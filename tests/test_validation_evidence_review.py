@@ -131,7 +131,7 @@ def test_notification_failure_is_reported_without_losing_command_evidence(candid
     assert result["exit_code"] == exit_code
     assert result["acceptance"] == "not-evaluated"
     assert "behavior-output-marker" in result_path.with_name("output.log").read_text()
-    assert str(result_path) in str(failure.value)
+    assert str(result_path.resolve()) in str(failure.value)
     error = str(failure.value).lower()
     assert "notification" in error or "notice" in error or "inbox" in error
 
@@ -165,4 +165,4 @@ def test_cli_reports_notification_failure_instead_of_command_success(candidate_r
     results = list((runs / "review-run" / "validation").glob("*/result.json"))
     assert len(results) == 1, completed.stdout + completed.stderr
     assert json.loads(results[0].read_text())["exit_code"] == 0
-    assert str(results[0]) in completed.stdout + completed.stderr
+    assert str(results[0].resolve()) in completed.stdout + completed.stderr

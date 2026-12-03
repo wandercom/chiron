@@ -11,6 +11,9 @@ public API is still pre-1.0.
   so `factory version` and new run records identify a build that has no Git checkout.
 - `FACTORY_AGENT_BIN` lets an operator select provider entrypoints retained across
   coordinator starts and author-lane launches and resumes.
+- On macOS, run trees live in a `<runs>.noindex` directory behind the configured runs path,
+  so Spotlight stops indexing them. Existing runs directories move there once no run is
+  live; runs created before the move still load.
 
 ### Fixed
 

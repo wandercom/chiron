@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from factory_runtime.kindex_workspace import NO_INDEX_MARKER, mark_no_index
+from factory_runtime.runs_location import socket_matches
 
 SCHEMA = "factory-run-archive/1"
 
@@ -191,8 +192,7 @@ def _active(root: Path) -> None:
     if record.get("schema_version") != "factory-harness/3" or record.get("run_id") != root.name:
         raise ValueError("unknown run ownership/schema; only ordinary Factory runs are supported")
     socket = record.get("tmux_socket", "")
-    expected = "factory-" + hashlib.sha256(str(root).encode()).hexdigest()[:20]
-    if socket != expected:
+    if not socket_matches(root, socket):
         raise ValueError("run socket does not match its directory")
     directory = record.get("tmux_tmpdir")
     if not isinstance(directory, str) or not Path(directory).is_absolute() or "\0" in directory:

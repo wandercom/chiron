@@ -29,6 +29,12 @@ from typing import Any, NoReturn, cast
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from factory_runtime.runs_location import (  # noqa: E402
+    prepare_runs,
+    socket_matches,
+    socket_name,
+)
+
 SCHEMA = "factory-harness/3"
 
 
@@ -134,6 +140,7 @@ def create(
     from factory_runtime.host_git import run_host_git
 
     resource_home()  # Refuse invalid resource selection before creating any run state.
+    prepare_runs(runs)
     root = run_root(runs, run)
     repository = repository.resolve(strict=True)
     agent_bin = os.environ.get("FACTORY_AGENT_BIN", "")
@@ -188,7 +195,7 @@ def create(
         budget_usd=budget,
         log=log,
         tmux_tmpdir=str(socket_dir),
-        tmux_socket="factory-" + hashlib.sha256(str(root).encode()).hexdigest()[:20],
+        tmux_socket=socket_name(root),
         created_at=dt.datetime.now(dt.UTC).isoformat(),
     )
     if agent_binding is not None:
@@ -213,7 +220,7 @@ def load(runs: Path, run: str) -> tuple[Path, dict]:
         )
     if (
         not re.fullmatch(r"factory-[0-9a-f]{20}", doc.get("tmux_socket", ""))
-        or doc["tmux_socket"] != "factory-" + hashlib.sha256(str(root).encode()).hexdigest()[:20]
+        or not socket_matches(root, doc["tmux_socket"])
     ):
         raise ValueError("run socket does not match its directory")
     if "tmux_tmpdir" in doc:

@@ -288,6 +288,14 @@ factory cleanup --restore /Volumes/Archive/factory/finished-task.tar.gz \
   --destination /new/path/finished-task --apply
 ```
 
+On macOS, creating a run makes the runs path (`.factory/runs`, `FACTORY_RUNS_DIR` or
+`--runs`) a link to a sibling `<name>.noindex` directory, which Spotlight does not index.
+An existing runs directory is moved there once, while none of its runs has a live tmux
+server, and the old path keeps working through the link. Runs created before the move keep
+their identity. A runs path that is already a link, sits inside a `.noindex` directory, or
+has a `<name>.noindex` sibling already is left alone. `factory init` ignores both names in
+`.factory/.gitignore`, and the move adds them to an ignore file `factory init` wrote.
+
 Without `--apply`, cleanup/restore only report their plan. Archival currently supports
 ordinary `factory-harness/3` directories, not arbitrary folders or historical signed
 runs. `--completed` is an explicit declaration that work is finished and all writers

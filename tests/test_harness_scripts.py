@@ -1701,7 +1701,7 @@ def test_factory_starts_a_git_target_without_catalog_or_operational_abi(tmp_path
     orchestrator = orchestrator_tmux_line(tmux_log)
     assert "--terminal" in orchestrator
     assert "--print" not in orchestrator and "--input-format" not in orchestrator
-    assert str(root / "TASK.md") in orchestrator
+    assert str(root.resolve() / "TASK.md") in orchestrator
     assert (root / "TASK.md").read_text() == "some task"
     assert "-n inbox-wake " not in commands
 
