@@ -49,6 +49,24 @@ def refuse_terminal(root: Path) -> None:
         raise ValueError("this run is retiring or stopped; create a new run")
 
 
+def reopen_incomplete(root: Path) -> bool:
+    """Let a resume restart a run stopped only because its Validator exited before acceptance.
+
+    A crashed, killed or closed Validator must not strand the run's work: the stop record moves
+    aside (kept as evidence) once its teardown is verified. A CI-green stop, or one whose teardown
+    is still pending, stays final. Call under the lifecycle lock.
+    """
+    path = root / TERMINAL
+    if not os.path.lexists(path):
+        return False
+    terminal = run_record.read_json(path)
+    if terminal.get("outcome") != "incomplete" or terminal.get("teardown") != "stopped":
+        refuse_terminal(root)
+    stamp = re.sub(r"[^0-9A-Za-z]", "", str(terminal.get("observed_at", ""))) or "unknown"
+    os.replace(path, root / f"lifecycle-terminal.reopened-{stamp}.json")
+    return True
+
+
 def record_validator_mode(root: Path, agent: str) -> None:
     """Pin startup selection under the lifecycle lock without changing task provenance."""
     path = root / VALIDATOR_MODE
