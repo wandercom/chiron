@@ -50,14 +50,14 @@ factory_resolve_tmux() {
 factory_select_lane_shell() {
   # Bash synthesizes an unexported SHELL from the account when none was inherited.
   # Only an exported, nonempty SHELL is an operator choice for the lane.
-  local attributes
+  local attributes selected_shell=$BASH
   attributes=$(declare -p SHELL 2>/dev/null) || attributes=
   attributes=${attributes#declare }
   attributes=${attributes%% *}
-  SAFE_SHELL=$BASH
   if [[ $attributes == -*x* ]]; then
-    SAFE_SHELL=${SHELL:-$BASH}
+    selected_shell=${SHELL:-$BASH}
   fi
+  printf -v "$1" '%s' "$selected_shell"
 }
 
 # Every shell operation is addressed to this run's private server, including teardown.

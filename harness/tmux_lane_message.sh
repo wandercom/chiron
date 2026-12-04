@@ -745,7 +745,7 @@ SAFE_TERM="${TERM:-xterm-256color}"
 # The generated lane commands are quoted for Bash, and tmux hands a one-string command to
 # its default-shell. Start them as "$LANE_BASH" -c <command>, on the Bash running this script.
 LANE_BASH="$BASH"
-factory_select_lane_shell
+factory_select_lane_shell SAFE_SHELL
 SAFE_LANG="${LANG:-en_US.UTF-8}"
 SAFE_CODEX_HOME="${CODEX_HOME:-$SAFE_HOME/.codex}"
 # Resume on the model the lane launched with: the Codex config overrides that selected it when

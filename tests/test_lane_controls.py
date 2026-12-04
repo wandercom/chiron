@@ -1524,13 +1524,20 @@ def test_a_tester_prompt_carries_the_testing_standard_itself(tmp_path: Path) -> 
     assert "FACTORY_TESTING_STANDARD" not in coder
 
 
+@pytest.mark.parametrize("operator_shell", [None, "", "/operator/login/shell"])
 def test_a_coder_prompt_carries_its_clock_and_its_review_cadence(
-    tmp_path: Path,
+    tmp_path: Path, operator_shell: str | None,
 ) -> None:
     """A capped (metered) Coder lane is told its cap, how to read what is left of it, the wrap-up
     it will get, and that the Validator will pause it for reviews."""
 
     lanes = Lanes(tmp_path, budget="50")
+    bash = shutil.which("bash", path=lanes.env["PATH"])
+    assert bash is not None
+    runtime_bash = lanes.stub / "bash"
+    runtime_bash.symlink_to(bash)
+    if operator_shell is not None:
+        lanes.env["SHELL"] = operator_shell
     _ollama_stub(lanes.stub, available=True)
     record_passing_qualification(lanes.root.parent, "coder", "codex-ollama", "glm-test:cloud")
     launched = lanes.lane("coder", "--agent", "codex-ollama", "--model", "glm-test:cloud",
@@ -1556,6 +1563,7 @@ def test_a_coder_prompt_carries_its_clock_and_its_review_cadence(
     assert delivery.stat().st_mode & 0o777 == 0o600
     recorded = dict(line.split("=", 1) for line in delivery.read_text().splitlines())
     assert {"PATH", "FACTORY_PYTHON", "FACTORY_RUNS_DIR"} <= set(recorded)
+    assert recorded.get("SHELL") == (operator_shell or str(runtime_bash))
     assert not ({"FACTORY_CLI", "FACTORY_GENESIS", "FACTORY_ROOT_PUBLIC_KEY",
                  "FACTORY_RESUME_CHECKPOINT", "FACTORY_RESUME_CONFIG_MANIFEST"} & set(recorded))
 
