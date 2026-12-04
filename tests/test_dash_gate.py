@@ -8,6 +8,7 @@ import json
 import pathlib
 import sys
 import threading
+import time
 
 import pytest
 
@@ -55,6 +56,8 @@ class FakeDash(http.server.BaseHTTPRequestHandler):
     decide_to = "approved"
     current_attempt = "session-1"
     redeemed: list[str] = []
+    redeem_reply: dict | None = None  # a 200 answer that is not a redemption
+    poll_delay = 0.0
 
     def log_message(self, *_):
         pass
@@ -72,6 +75,8 @@ class FakeDash(http.server.BaseHTTPRequestHandler):
                 key, {"id": key, "version": 1, "status": "pending", "action": body})
             return self.reply(200, self.approvals[key])
         approval = self.approvals[self.path.split("/")[2]]
+        if self.redeem_reply is not None:
+            return self.reply(200, self.redeem_reply)
         if approval["status"] != "approved" or body["lease"]["attempt"] != self.current_attempt:
             return self.reply(409, {"error": "stale"})
         approval["status"] = "redeemed"
@@ -79,6 +84,7 @@ class FakeDash(http.server.BaseHTTPRequestHandler):
         self.reply(200, approval)
 
     def do_GET(self):
+        time.sleep(self.poll_delay)
         approval = self.approvals[self.path.split("/")[2]]
         if approval["status"] == "pending" and self.decide_to:
             approval["status"] = self.decide_to
@@ -89,6 +95,7 @@ class FakeDash(http.server.BaseHTTPRequestHandler):
 def dash():
     FakeDash.approvals, FakeDash.redeemed = {}, []
     FakeDash.decide_to, FakeDash.current_attempt = "approved", "session-1"
+    FakeDash.redeem_reply, FakeDash.poll_delay = None, 0.0
     server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FakeDash)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     yield f"http://127.0.0.1:{server.server_address[1]}"
@@ -121,8 +128,34 @@ def test_stale_session_cannot_redeem(dash, monkeypatch, capsys):
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(CALL)))
     dash_gate.main(["--url", dash, "--run", "run-tester", "--step", "tester",
                     "--attempt", "session-1"])
-    assert verdict(json.loads(capsys.readouterr().out)) == "deny"
+    specific = json.loads(capsys.readouterr().out)["hookSpecificOutput"]
+    assert specific["permissionDecision"] == "deny"
+    assert "lease is stale" in specific["permissionDecisionReason"]
     assert FakeDash.redeemed == []
+
+
+def test_an_unconfirmed_redemption_does_not_run(dash):
+    FakeDash.redeem_reply = {"status": "approved"}
+    assert verdict(run(dash)) == "deny"
+
+
+def test_a_slow_dash_cannot_hold_the_hook_past_its_deadline(dash):
+    FakeDash.decide_to, FakeDash.poll_delay = None, 5.0
+    started = time.monotonic()
+    with pytest.raises(OSError):  # a timeout; main() turns it into a denial
+        dash_gate.gate(CALL, dash, "run-tester", "tester", "session-1", wait_s=0.5, poll_s=0.05)
+    assert time.monotonic() - started < 2.0
+
+
+def test_invalid_run_name_refuses_to_enable_gating():
+    with pytest.raises(ValueError, match="gating not enabled"):
+        dash_gate.settings("python3", "http://127.0.0.1:1", "run with spaces", "tester", "s")
+
+
+def test_calls_without_a_tool_use_id_stay_distinct():
+    call = {k: v for k, v in CALL.items() if k != "tool_use_id"}
+    assert (dash_gate.action(call, "r", "s")["intent"]
+            != dash_gate.action(call, "r", "s")["intent"])
 
 
 def test_unreachable_dash_denies(monkeypatch, capsys):

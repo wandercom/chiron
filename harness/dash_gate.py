@@ -21,7 +21,9 @@ import re
 import shlex
 import sys
 import time
+import urllib.error
 import urllib.request
+import uuid
 from typing import Any
 
 #: The one benign, read-only decision Dash owns first: the Kindex status tool.
@@ -36,10 +38,17 @@ IDENTIFIER = re.compile(r"[A-Za-z0-9_-]{1,128}")
 
 def settings(python: str, url: str, run: str, step: str, attempt: str) -> dict[str, object]:
     """The PreToolUse entry a lane gets when Dash gating is on; values are fixed at launch."""
+    for label, value in (("run", run), ("seat", step)):
+        if not IDENTIFIER.fullmatch(value):
+            raise ValueError(f"FACTORY_DASH_URL is set but the {label} name {value!r} is not a "
+                             "Dash identifier (letters, digits, _ or -, at most 128); "
+                             "gating not enabled")
     command = shlex.join([python, "-I", "-S", str(pathlib.Path(__file__).resolve()), "--url", url,
                           "--run", run, "--step", step, "--attempt", attempt])
+    # onFailure (Claude Code 2.1.295+): a gate that crashes or stalls blocks the call.
     return {"hooks": {"PreToolUse": [{"matcher": MATCHER, "hooks": [
-        {"type": "command", "command": command, "timeout": HOOK_TIMEOUT_S}]}]}}
+        {"type": "command", "command": command, "timeout": HOOK_TIMEOUT_S,
+         "onFailure": "block"}]}]}}
 
 
 def decision(allow: bool, reason: str) -> dict[str, Any]:
@@ -53,35 +62,46 @@ def action(payload: dict[str, Any], run: str, step: str) -> dict[str, str]:
     call_json = json.dumps({"tool": payload["tool_name"], "input": payload["tool_input"]},
                            sort_keys=True, separators=(",", ":"))
     effect = hashlib.sha256(call_json.encode()).hexdigest()
-    intent = str(payload.get("tool_use_id") or effect[:32])
-    if not all(IDENTIFIER.fullmatch(v) for v in (run, step, intent)):
-        raise ValueError("run, step or intent is not a Dash identifier")
+    # Claude sends tool_use_id; without one, a nonce keeps two identical calls distinct.
+    intent = str(payload.get("tool_use_id") or uuid.uuid4().hex)
+    if not IDENTIFIER.fullmatch(intent):
+        raise ValueError("intent is not a Dash identifier")
     return {"tenant": "wander", "run": run, "step": step, "intent": intent, "effectDigest": effect}
 
 
-def call(url: str, path: str, body: Any = None) -> dict[str, Any]:
+def call(url: str, path: str, deadline: float, body: Any = None) -> dict[str, Any]:
+    """One request, given only the time left before the deadline."""
+    left = deadline - time.monotonic()
+    if left <= 0:
+        raise TimeoutError("Dash did not answer in time")
     data = None if body is None else json.dumps(body).encode()
     request = urllib.request.Request(
         url.rstrip("/") + path, data=data, method="GET" if data is None else "POST",
         headers={"content-type": "application/json", "x-dash-actor": "runner"})
-    with urllib.request.urlopen(request, timeout=10) as response:
+    with urllib.request.urlopen(request, timeout=min(10.0, left)) as response:
         return json.load(response)
 
 
 def gate(payload: dict[str, Any], url: str, run: str, step: str, attempt: str,
          wait_s: float = WAIT_S, poll_s: float = POLL_S) -> dict[str, Any]:
-    act = action(payload, run, step)
-    approval = call(url, "/approvals", act)
     deadline = time.monotonic() + wait_s
-    while approval.get("status") == "pending" and time.monotonic() < deadline:
+    act = action(payload, run, step)
+    approval = call(url, "/approvals", deadline, act)
+    while approval.get("status") == "pending" and time.monotonic() + poll_s < deadline:
         time.sleep(poll_s)
-        approval = call(url, f"/approvals/{approval['id']}")
+        approval = call(url, f"/approvals/{approval['id']}", deadline)
     if approval.get("status") != "approved":
         status = approval.get("status", "unknown")
         return decision(False, f"Dash did not approve this call (status: {status}).")
-    call(url, f"/approvals/{approval['id']}/redeem", {
-        "version": approval["version"], "action": act,
-        "lease": {"runner": "runner", "attempt": attempt, "fence": 1}})
+    try:
+        redeemed = call(url, f"/approvals/{approval['id']}/redeem", deadline, {
+            "version": approval["version"], "action": act,
+            "lease": {"runner": "runner", "attempt": attempt, "fence": 1}})
+    except urllib.error.HTTPError:
+        return decision(False, "Dash refused to redeem: this session's lease is stale or the "
+                               "approval expired.")
+    if redeemed.get("status") != "redeemed":
+        return decision(False, "Dash did not confirm the approval was redeemed; action blocked.")
     return decision(True, f"Approved in Dash ({approval['id']}).")
 
 
