@@ -1860,19 +1860,43 @@ def test_a_lane_window_keeps_remain_on_exit_as_a_window_option(tmp_path: Path) -
     assert not any(call.endswith("set-option -t r1 remain-on-exit on") for call in calls)
 
 
-def test_lane_windows_run_under_bash_and_keep_the_operators_shell(tmp_path: Path) -> None:
-    """tmux gets Bash and the command as separate arguments, so its default-shell never
-    parses them; the lane's own SHELL is still the operator's, where their launcher lives."""
+@pytest.mark.parametrize("operator_shell", [None, "", "/operator/login/shell"])
+def test_lane_windows_run_under_bash_and_keep_the_operators_shell(
+    tmp_path: Path, operator_shell: str | None,
+) -> None:
+    """Launch and resume use the running Bash, with an operator shell override if supplied."""
     lanes = Lanes(tmp_path)
-    launched = lanes.lane("coder", env={"SHELL": "/operator/login/shell"})
+    bash = shutil.which("bash", path=lanes.env["PATH"])
+    assert bash is not None
+    runtime_bash = lanes.stub / "bash"
+    runtime_bash.symlink_to(bash)
+    if operator_shell is not None:
+        lanes.env["SHELL"] = operator_shell
+    expected_shell = operator_shell or str(runtime_bash)
+
+    launched = lanes.lane("coder")
     assert launched.returncode == 0, launched.stdout + launched.stderr
     [lane] = lanes.windows("coder")
     [watcher] = lanes.windows("watch-coder")
     for window in (lane, watcher):
         _, interpreter, command = re.split(r" (/\S*bash) -c ", window, maxsplit=1)
-        assert interpreter == shutil.which("bash", path=lanes.env["PATH"])
+        assert interpreter == str(runtime_bash)
         assert not command.startswith("-")
-    assert " SHELL=/operator/login/shell " in lane
+    assert f"SHELL={expected_shell}" in shlex.split(lane)
+
+    (lanes.root / "tmux-lanes" / "coder-thread-id").write_text(
+        "12345678-1234-4234-8234-123456789abc\n", encoding="utf-8")
+    resumed = run(
+        ["bash", str(HARNESS / "tmux_lane_message.sh"), "r1", "validator", "coder", "status",
+         "--runs", str(lanes.root.parent)],
+        lanes.operator, lanes.env,
+    )
+    # The recording tmux fixture does not run the command, so delivery is not confirmed.
+    assert resumed.returncode == 70 and "NOT recorded as delivered" in resumed.stderr
+    [respawn] = [call for call in lanes.tmux_log.read_text().splitlines() if "respawn-pane" in call]
+    arguments = shlex.split(respawn)
+    assert [str(runtime_bash), "-c"] == arguments[arguments.index(str(runtime_bash)):][:2]
+    assert f"SHELL={expected_shell}" in arguments
 
 
 @pytest.mark.parametrize("default_shell", ["sh", "false"])

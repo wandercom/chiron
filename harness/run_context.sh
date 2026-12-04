@@ -47,6 +47,19 @@ factory_resolve_tmux() {
   export FACTORY_TMUX
 }
 
+factory_select_lane_shell() {
+  # Bash synthesizes an unexported SHELL from the account when none was inherited.
+  # Only an exported, nonempty SHELL is an operator choice for the lane.
+  local attributes
+  attributes=$(declare -p SHELL 2>/dev/null) || attributes=
+  attributes=${attributes#declare }
+  attributes=${attributes%% *}
+  SAFE_SHELL=$BASH
+  if [[ $attributes == -*x* ]]; then
+    SAFE_SHELL=${SHELL:-$BASH}
+  fi
+}
+
 # Every shell operation is addressed to this run's private server, including teardown.
 tmux() { command "${FACTORY_TMUX:-tmux}" -L "${FACTORY_TMUX_SOCKET:?load the run before using tmux}" "$@"; }
 
