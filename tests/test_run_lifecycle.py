@@ -310,29 +310,35 @@ def test_pr_body_edit_keeps_explicit_checks(tmp_path):
     ]
 
 
-@pytest.mark.parametrize("terminal, reopens", [
-    ({"reason": "validator-exited", "outcome": "incomplete", "teardown": "stopped"}, True),
-    ({"reason": "validator-closed", "outcome": "incomplete", "teardown": "stopped"}, True),
-    ({"reason": "validator-exited", "outcome": "incomplete", "teardown": "pending"}, False),
-    ({"reason": "required-checks-green", "outcome": "ci-green", "teardown": "stopped"}, False),
+@pytest.mark.parametrize("terminal, kickoff, reopens", [
+    ({"reason": "validator-exited", "outcome": "incomplete", "teardown": "stopped"}, False, True),
+    ({"reason": "validator-exited", "outcome": "incomplete", "teardown": "stopped"}, True, False),
+    ({"reason": "validator-closed", "outcome": "incomplete", "teardown": "stopped"}, True, False),
+    ({"reason": "validator-exited", "outcome": "incomplete", "teardown": "pending"}, False, False),
+    ({"reason": "required-checks-green", "outcome": "ci-green", "teardown": "stopped"},
+     False, False),
 ])
-def test_resume_reopens_only_a_run_stopped_incomplete(tmp_path, monkeypatch, terminal, reopens):
+def test_resume_reopens_only_a_native_validator_exit(tmp_path, monkeypatch, terminal, kickoff,
+                                                     reopens):
+    from harness import seat_supervisor
+
     runs = tmp_path / "runs"
     root = runs / "r1"
     root.mkdir(parents=True)
     record = {**terminal, "observed_at": "2026-12-04T20:39:21.880639+00:00",
               "evidence": {}, "owned": []}
-    (root / run_lifecycle.TERMINAL).write_text(json.dumps(record))
+    monkeypatch.setattr(seat_supervisor, "kickoff_validator", lambda _root: kickoff)
     started = []
     monkeypatch.setattr(run_record, "_start_locked", lambda runs_dir, run: started.append(run))
-    if reopens:
-        run_record.start(runs, "r1")
-        assert started == ["r1"]
-        assert not (root / run_lifecycle.TERMINAL).exists()
-        kept = list(root.glob("lifecycle-terminal.reopened-*.json"))
-        assert [json.loads(path.read_text()) for path in kept] == [record]
-    else:
-        with pytest.raises(ValueError, match="retiring or stopped"):
+    for _ in range(2 if reopens else 1):  # a second crash and resume keeps both records
+        (root / run_lifecycle.TERMINAL).write_text(json.dumps(record))
+        if reopens:
             run_record.start(runs, "r1")
-        assert started == []
-        assert json.loads((root / run_lifecycle.TERMINAL).read_text()) == record
+            assert not (root / run_lifecycle.TERMINAL).exists()
+        else:
+            with pytest.raises(ValueError, match="retiring or stopped"):
+                run_record.start(runs, "r1")
+            assert json.loads((root / run_lifecycle.TERMINAL).read_text()) == record
+    kept = sorted(root.glob("lifecycle-terminal.reopened-*.json"))
+    assert started == (["r1", "r1"] if reopens else [])
+    assert [json.loads(path.read_text()) for path in kept] == ([record, record] if reopens else [])
