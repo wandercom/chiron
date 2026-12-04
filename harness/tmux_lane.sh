@@ -702,11 +702,10 @@ PY
   SAFE_TMPDIR="${TMPDIR:-/tmp}"
   SAFE_TERM="${TERM:-xterm-256color}"
   [ "$SAFE_TERM" != dumb ] || SAFE_TERM=xterm-256color
-  SAFE_SHELL="${SHELL:-/bin/bash}"
   # The generated lane commands are quoted for Bash, and tmux hands a one-string command to
   # its default-shell. Start them as "$LANE_BASH" -c <command>, on the Bash running this script.
-  # SAFE_SHELL stays the operator's login shell: the lane resolves their Claude launcher in it.
   LANE_BASH="$BASH"
+  factory_select_lane_shell SAFE_SHELL
   SAFE_LANG="${LANG:-en_US.UTF-8}"
   SAFE_CODEX_HOME="${CODEX_HOME:-$SAFE_HOME/.codex}"
   # A rebuilt environment starts a trusted Python helper too, so it carries the same
@@ -1433,7 +1432,10 @@ PY
     ( umask 077; : > "$DELIVERY_ENV"
       for NAME in FACTORY_PYTHON FACTORY_RUNS_DIR FACTORY_HOME FACTORY_TMUX \
         HOME USER PATH LANG TERM SHELL TMPDIR CODEX_HOME TMUX; do
-        VALUE="${!NAME:-}"
+        case "$NAME" in
+          SHELL) VALUE="$SAFE_SHELL" ;;
+          *) VALUE="${!NAME:-}" ;;
+        esac
         [ -n "$VALUE" ] && [[ "$VALUE" != *$'\n'* ]] && printf '%s=%s\n' "$NAME" "$VALUE" >> "$DELIVERY_ENV"
       done; true )
   fi
