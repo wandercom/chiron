@@ -130,7 +130,7 @@ def test_check_finds_operator_tools_after_factorys_own(task, tmp_path, monkeypat
         for name, status in tools.items():
             (directory / name).write_text(f"#!/bin/sh\nexit {status}\n")
             (directory / name).chmod(0o755)
-    monkeypatch.setenv("PATH", f"{factory_bin}:/usr/bin:/bin")
+    monkeypatch.setenv("PATH", os.pathsep.join((str(factory_bin), os.environ["PATH"])))
     monkeypatch.setenv("FACTORY_OPERATOR_PATH", str(operator_bin))
     code, attempt = validate_candidate.validate(
         runs, "task", repository, commit, ["sh", "-c", "fx-operator-only && fx-shared"])
