@@ -61,7 +61,10 @@ def _refuse(message: str) -> SystemExit:
 
 
 def _tool(name: str, override: str) -> pathlib.Path:
-    found = os.environ.get(override) or shutil.which(name)
+    configured = os.environ.get(override)
+    if configured and not pathlib.Path(configured).is_absolute():
+        raise _refuse(f"{override} must be an absolute executable path")
+    found = configured or shutil.which(name)
     if not found:
         raise _refuse(
             f"`{name}` not found. Coder and Tester lanes need Kindex >= 0.48.0 "
@@ -122,6 +125,13 @@ def host_runtime() -> tuple[pathlib.Path, pathlib.Path, str]:
     kin = lite.parent / "kin"
     if not os.access(kin, os.X_OK):
         raise _refuse(f"no `kin` beside {lite}; reinstall Kindex")
+    try:
+        ready = subprocess.run([str(lite), "--help"], capture_output=True, text=True,
+                               check=False, timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise _refuse(f"cannot start kindex-lite at {lite}; reinstall Kindex") from error
+    if ready.returncode != 0:
+        raise _refuse(f"kindex-lite at {lite} failed its startup check; reinstall Kindex")
     return lite, kin, _version(kin)
 
 
