@@ -687,8 +687,9 @@ def watched_dialog(folder: pathlib.Path, slot: str,
     if not isinstance(checked, (int, float)) or not 0 <= now() - checked <= DIALOG_FRESH_S:
         return False, None
     dialog = record.get("dialog")
-    kinds = [kind for kind in (dialog.get("kinds") or []) if kind != "usage_limit"] \
-        if isinstance(dialog, dict) else []
+    if not isinstance(dialog, dict):
+        return True, None
+    kinds = [kind for kind in (dialog.get("kinds") or []) if kind != "usage_limit"]
     if not kinds:
         return True, None
     return True, {"kinds": kinds, "digest": str(dialog.get("digest") or ""), "checked": checked}
