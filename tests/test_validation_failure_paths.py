@@ -435,3 +435,20 @@ def test_a_parallel_make_whose_other_job_failed_is_a_failed_check(task, tmp_path
     _, attempt = validate_candidate.validate(runs, "task", repository, commit, command)
     result = json.loads((attempt / "result.json").read_text())
     assert result["status"] == "tests-failed", (result, (attempt / "output.log").read_text())
+
+
+@pytest.mark.skipif(shutil.which("make") is None, reason="make is not installed")
+def test_an_earlier_make_failure_long_before_the_end_still_counts(task, tmp_path):
+    """Alex's review: a real failure followed by more than 64 KiB of output, then a missing
+    program. Falsifier: only the log's tail is checked, and the run reads command-not-found."""
+    runs, _, repository, commit = task
+    makefile = tmp_path / "Makefile"
+    makefile.write_text("check: a b\na:\n\tsleep 0.2; false\nb:\n\tsleep 1; "
+                        "head -c 100000 /dev/zero | tr '\\0' x; echo; "
+                        "factory-fixture-no-such-tool-9f3c\n")
+    _, attempt = validate_candidate.validate(
+        runs, "task", repository, commit, ["make", "-j2", "-f", str(makefile), "check"])
+    log = (attempt / "output.log").read_text()
+    assert log.index("Error 1") < len(log) - 64 * 1024  # the failure is out of the tail
+    result = json.loads((attempt / "result.json").read_text())
+    assert result["status"] == "tests-failed", (result, log[:300], log[-300:])

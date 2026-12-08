@@ -21,6 +21,7 @@ import subprocess
 import sys
 import tempfile
 import uuid
+from collections import deque
 from pathlib import Path
 from typing import Any
 
@@ -566,31 +567,39 @@ _MAKE_ERROR = re.compile(r"^make(?:\[\d+\])?: \*\*\* .*Error (\d+)$")
 _MAKE_LEAVING = re.compile(r"^make(?:\[\d+\])?: Leaving directory ")
 
 
-def make_missing_tool(log: Path, tail: int = 64 * 1024) -> str | None:
+def make_missing_tool(log: Path, keep: int = 200) -> str | None:
     """The program make stopped on because it could not find it, or None.
 
     Only when that alone is why make stopped: its report is followed by nothing but make's
     own closing lines (that job's error, a recursive make's parents reporting Error 2, and
-    "Leaving directory"), and no other job's error appears in the log (a parallel make's
-    earlier failure, "Waiting for unfinished jobs"). A check that failed and then went on
-    to a missing program is a failed check, and stays one."""
+    "Leaving directory"), and no other job's error appears anywhere in the log (a parallel
+    make's earlier failure, "Waiting for unfinished jobs"), however much output follows it.
+    The whole log is read line by line; only its last ``keep`` lines are held. A check that
+    failed and then went on to a missing program is a failed check, and stays one."""
+    tail: deque[str] = deque(maxlen=keep)
+    make_errors = 0
     try:
         with log.open("rb") as stream:
-            stream.seek(max(0, log.stat().st_size - tail))
-            lines = stream.read().decode("utf-8", "replace").splitlines()
+            for raw in stream:
+                line = raw.decode("utf-8", "replace").rstrip()
+                if not line.strip():
+                    continue
+                if "Waiting for unfinished jobs" in line:
+                    return None
+                make_errors += bool(_MAKE_ERROR.match(line))
+                tail.append(line)
     except OSError:
         return None
-    lines = [line.rstrip() for line in lines if line.strip()]
-    if any("Waiting for unfinished jobs" in line for line in lines):
-        return None
+    lines = list(tail)
     end, errors = len(lines), list[int]()
     while end and (_MAKE_ERROR.match(lines[end - 1]) or _MAKE_LEAVING.match(lines[end - 1])):
         stopped = _MAKE_ERROR.match(lines[end - 1])
         if stopped:
             errors.insert(0, int(stopped.group(1)))
         end -= 1
+    # Every make error in the whole log is one of the closing ones: no other job failed.
     if (not end or not errors or any(code != 2 for code in errors[1:])
-            or any(_MAKE_ERROR.match(line) for line in lines[:end - 1])):
+            or make_errors != len(errors)):
         return None
     found = _MAKE_MISSING.match(lines[end - 1])
     if found is None and errors[0] == 127:
