@@ -142,9 +142,12 @@ started through the operator's launcher on a terminal the lane wrapper owns
   with no report of it, so the dialog most likely took it: never typed again, no longer
   blocking later messages, and still `observed` if the session reports exactly it; or, in
   a Cursor lane, which reports a message as soon as it takes it, even into its follow-up
-  queue, it was typed and entered and not reported within 60 s, marked `unreported`,
-  with the same consequences; its text may still sit unsent in Cursor's input, and a
-  message typed next is sent with it and released the same way). A
+  queue, it was typed and entered and not reported within 60 s (60 s after its dialog
+  closed, if the watchdog saw one take it, with no turn needed), and a lane watchdog check
+  at most 120 s old shows no held dialog, marked `unreported`, with the same consequences;
+  without such a check (a stopped watchdog) it stays `submitted`. Its text may still sit
+  unsent in Cursor's input, and a message typed next is sent with it and released the
+  same way). A
   `queued` message held by a dialog carries `waiting_on`. `busy` means it was not
   accepted, with the reason. `observed` is receipt and the end of what can be known; there
   is no "acknowledged" or "completed". Asking again reports the state and never types a
