@@ -53,4 +53,4 @@ def test_preflight_accepts_the_configured_runtime_pair(tmp_path: Path) -> None:
     )
 
     assert result.returncode == 0, result.stderr
-    assert "Kindex runtime ready" in result.stdout
+    assert "Kindex 0.48.1 ready" in result.stdout

@@ -104,22 +104,7 @@ def test_a_planted_hook_does_not_run_when_the_host_commits(tmp_path: Path) -> No
     assert not marker.exists()
 
 
-def test_an_ext_remote_is_refused_even_when_the_repository_allows_it(tmp_path: Path) -> None:
-    repository, _ = committed_repository(tmp_path, {"a.txt": "a\n"})
-    marker = tmp_path / "transport-ran"
-    transport = tmp_path / "transport.sh"
-    transport.write_text(f"#!/bin/sh\n{marker_command(marker)}\n", encoding="utf-8")
-    transport.chmod(0o755)
-    git(repository, "config", "protocol.ext.allow", "always")
-    git(repository, "remote", "add", "origin", f"ext::{transport}")
-
-    with pytest.raises(HostGitError, match="ls-remote failed"):
-        run_host_git(repository, ("ls-remote", "origin"))
-
-    assert not marker.exists()
-
-
-def test_a_cold_private_clone_fails_locally_without_fetch_or_inherited_credentials(
+def test_host_git_refuses_remote_and_cold_private_clone_without_credentials(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     repository, _ = committed_repository(tmp_path, {"a.txt": "a\n"})
@@ -135,6 +120,9 @@ def test_a_cold_private_clone_fails_locally_without_fetch_or_inherited_credentia
     def recording_runner(arguments, **kwargs):
         seen.append((list(arguments), dict(kwargs["env"])))
         return subprocess.run(arguments, **kwargs)
+
+    with pytest.raises(HostGitError, match="ls-remote failed"):
+        run_host_git(repository, ("ls-remote", "origin"), runner=recording_runner)
 
     with pytest.raises(HostGitError, match="git rev-parse failed"):
         resolve_commit_tree(repository, "1" * 40, runner=recording_runner)

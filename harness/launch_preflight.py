@@ -9,10 +9,6 @@ author lane. Keeping this check before run_record.create avoids half-initialized
 from __future__ import annotations
 
 import argparse
-import os
-import re
-import shutil
-import subprocess
 import sys
 from pathlib import Path
 
@@ -21,42 +17,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from factory_runtime.host_git import HostGitError, run_host_git
-
-MINIMUM_KINDEX = (0, 48, 0)
-
-
-def _runtime() -> tuple[Path, Path]:
-    configured = os.environ.get("FACTORY_KINDEX_LITE_BIN")
-    found = configured or shutil.which("kindex-lite")
-    if not found:
-        raise ValueError(
-            "kindex-lite is missing or not executable in the Factory launch environment. "
-            "Install Kindex >= 0.48.1 (`pip install 'kindex[mcp,kinbase]>=0.48.1'`) "
-            "or set FACTORY_KINDEX_LITE_BIN to that installation's executable."
-        )
-    lite = Path(found).expanduser()
-    if not lite.is_file() or not os.access(lite, os.X_OK):
-        raise ValueError(
-            f"kindex-lite is missing or not executable at {lite}; reinstall Kindex >= 0.48.1 "
-            "or set FACTORY_KINDEX_LITE_BIN to that installation's executable."
-        )
-    kin = lite.resolve().parent / "kin"
-    if not kin.is_file() or not os.access(kin, os.X_OK):
-        raise ValueError(f"no executable `kin` beside {lite}; reinstall Kindex >= 0.48.1")
-    try:
-        result = subprocess.run([str(kin), "--version"], capture_output=True, text=True,
-                                check=False, timeout=10)
-    except (OSError, subprocess.TimeoutExpired) as error:
-        raise ValueError(f"cannot read the Kindex version from {kin}: {error}") from error
-    match = re.search(r"(\d+)\.(\d+)\.(\d+)", result.stdout)
-    if result.returncode or match is None:
-        raise ValueError(f"cannot read the Kindex version from {kin}")
-    if tuple(map(int, match.groups())) < MINIMUM_KINDEX:
-        raise ValueError(
-            f"Kindex {match.group(0)} is too old for hosted author lanes; "
-            "install >= 0.48.1"
-        )
-    return lite.resolve(), kin.resolve()
+from harness.lane_kindex import host_runtime
 
 
 def _validate_repository(value: str) -> None:
@@ -82,11 +43,18 @@ def main() -> int:
         print(f"factory preflight: {error}", file=sys.stderr)
         return 70
     try:
-        lite, kin = _runtime()
-    except ValueError as error:
+        lite, kin, version = host_runtime()
+    except SystemExit as error:
+        message = str(error)
+        if "kindex-lite` not found" in message:
+            message = ("kindex-lite is missing from the Factory launch environment. "
+                       "Install Kindex >= 0.48.1 or set FACTORY_KINDEX_LITE_BIN.")
+        print(f"factory preflight: {message}", file=sys.stderr)
+        return 69
+    except (OSError, ValueError) as error:
         print(f"factory preflight: {error}", file=sys.stderr)
         return 69
-    print(f"factory preflight: Kindex runtime ready ({lite}, {kin})")
+    print(f"factory preflight: Kindex {version} ready ({lite}, {kin})")
     return 0
 
 

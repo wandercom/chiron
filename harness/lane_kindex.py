@@ -115,6 +115,16 @@ def _version(kin: pathlib.Path) -> str:
     return match.group(0)
 
 
+def host_runtime() -> tuple[pathlib.Path, pathlib.Path, str]:
+    """Resolve the one Kindex installation shared by lane preparation and launch preflight."""
+
+    lite = _tool("kindex-lite", "FACTORY_KINDEX_LITE_BIN")
+    kin = lite.parent / "kin"
+    if not os.access(kin, os.X_OK):
+        raise _refuse(f"no `kin` beside {lite}; reinstall Kindex")
+    return lite, kin, _version(kin)
+
+
 def _discover(
     command: list[str], environment: dict[str, str], repo: pathlib.Path
 ) -> dict[str, object]:
@@ -233,11 +243,7 @@ def prepare(
     # Also cover standalone clones and explicit relaunches of older lanes. Keep
     # the marker on failed preparation; failure does not make a lane canonical.
     mark_no_index(repo)
-    lite = _tool("kindex-lite", "FACTORY_KINDEX_LITE_BIN")
-    kin = lite.parent / "kin"  # the same installation's CLI, never another one on PATH
-    if not os.access(kin, os.X_OK):
-        raise _refuse(f"no `kin` beside {lite}; reinstall Kindex")
-    version = _version(kin)
+    lite, kin, version = host_runtime()  # same installation's CLI, never another one on PATH
 
     # A relaunch of the same lane keeps its own store; a home bound to another repository is
     # another lane's memory and is never shared. The binding is written only after a launch
