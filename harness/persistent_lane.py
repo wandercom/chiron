@@ -31,6 +31,7 @@ import subprocess
 import tempfile
 import time
 import uuid
+from collections.abc import Callable
 
 import agents
 
@@ -651,11 +652,46 @@ def run(
 #:              later stop report may belong to an earlier turn the session was continuing
 #:              when it took this prompt from its queue (observed on Claude Code 2.1.323).
 #:   unknown    typing began under an earlier wrapper process and no report was seen; what
-#:              became of it cannot be observed any more. Never typed again.
+#:              became of it cannot be observed any more. Or it was typed and, before the
+#:              session reported it, the lane watchdog saw a host dialog on the pane, which
+#:              has since closed: the dialog may have taken the text. Never typed again; a
+#:              later report of exactly that message still records it as received.
 #: There is no "acknowledged" or "completed" here, because the session reports neither.
 OUTSTANDING = frozenset({"queued", "submitted"})
 #: What a caller may treat as the message having reached the session.
 RECEIVED = frozenset({"observed", "acknowledged"})  # "acknowledged": Agy's stream transport
+
+
+#: A lane watchdog check older than this says nothing about the pane now: a stopped watchdog
+#: must never hold a lane's input. Four of its default 30 s polls.
+DIALOG_FRESH_S = 120.0
+#: How often the wrapper rereads its lane's watch record.
+DIALOG_READ_S = 1.0
+
+
+def watched_dialog(folder: pathlib.Path, slot: str,
+                   now: Callable[[], float] = time.time) -> tuple[bool, dict | None]:
+    """What the lane watchdog's latest check of this lane's pane saw: ``(fresh, dialog)``.
+
+    ``fresh`` is False when there is no recent check (no watch record, an unreadable one, or one
+    older than ``DIALOG_FRESH_S``); then nothing is known and the caller acts as it always has.
+    ``dialog`` is the held host dialog it saw (a permission, trust or hook prompt or a panel,
+    which takes typed input), or None. A usage-limit screen is not one: input waits there."""
+    try:
+        record = json.loads((folder / f"{slot}-watch.json").read_text())
+    except (OSError, ValueError):
+        return False, None
+    if not isinstance(record, dict):
+        return False, None
+    checked = record.get("last_check")
+    if not isinstance(checked, (int, float)) or not 0 <= now() - checked <= DIALOG_FRESH_S:
+        return False, None
+    dialog = record.get("dialog")
+    kinds = [kind for kind in (dialog.get("kinds") or []) if kind != "usage_limit"] \
+        if isinstance(dialog, dict) else []
+    if not kinds:
+        return True, None
+    return True, {"kinds": kinds, "digest": str(dialog.get("digest") or ""), "checked": checked}
 
 
 INTENT_SCHEMA = "factory-launch-intent/1"
@@ -1174,6 +1210,14 @@ def run_terminal(
                            and record.get("via") == "provider-queue"
                            and record.get("token") in tokens
                            and reported and reported == record.get("typed_sha256")]
+            if not matched:
+                # A typed message released after a host dialog (release_from_dialog) binds
+                # exactly as it would have while submitted: by its own mark.
+                matched = [(key, "exact" if reported == record.get("typed_sha256") else "token")
+                           for key, record in deliveries.items()
+                           if record.get("state") == "unknown"
+                           and record.get("dialog_seen") is not None
+                           and record.get("token") in tokens]
             entered = False
             if not matched and withhold_followups:
                 # A held message is never typed here. A person may enter it in the session's
@@ -1341,6 +1385,52 @@ def run_terminal(
         save()  # durable before any byte is typed
         return result
 
+    seen = {"read_at": float("-inf"), "fresh": False, "dialog": None}
+
+    def pane_dialog(now=False):
+        # The lane watchdog reads this lane's pane; its latest verdict, reread at most every
+        # DIALOG_READ_S, or at once (``now``) just before a message is typed. Without a recent
+        # check nothing is known and nothing changes here.
+        current = time.monotonic()
+        if now or current - seen["read_at"] >= DIALOG_READ_S:
+            seen["fresh"], seen["dialog"] = watched_dialog(path.parent, slot)
+            seen["read_at"] = current
+        return seen["fresh"], seen["dialog"]
+
+    def release_from_dialog():
+        """A typed message the session never reported, while a host dialog took the pane.
+
+        Only on the watchdog's word: once a check after the message was typed sees a held
+        dialog, the message is marked; once a later check sees the dialog gone and the session
+        still has not reported it, the dialog may have taken the text. It becomes ``unknown``:
+        never typed again, no longer holding later messages, and still settled as received if
+        the session reports exactly it."""
+        fresh, dialog = pane_dialog()
+        if not fresh:
+            return
+        for identifier, record in list(deliveries.items()):
+            if (record.get("state") != "submitted" or record.get("via")
+                    or (typing is not None and typing[0] == identifier)):
+                continue  # only a message this wrapper typed, and finished typing
+            if dialog is not None:
+                if (record.get("dialog_seen") is None
+                        and dialog["checked"] >= float(record.get("at") or 0)):
+                    deliveries[identifier] = dict(record, dialog_seen={
+                        "kinds": dialog["kinds"], "digest": dialog["digest"],
+                        "checked": dialog["checked"]})
+                    save()
+            elif record.get("dialog_seen") is not None:
+                kinds = ", ".join(record["dialog_seen"].get("kinds") or [])
+                deliveries[identifier] = dict(
+                    record, state="unknown", last_state="submitted", released_at=time.time(),
+                    detail=(f"typed while the lane's pane showed a host dialog ({kinds}), "
+                            "which has closed; the session never reported it, so the dialog "
+                            "may have taken it. It is never typed again and no longer holds "
+                            "later messages; if the session reports exactly it, it is recorded "
+                            "as received. Send its content as a new message only if it is "
+                            "still needed"))
+                save()
+
     def may_type():
         # Not a claim that the session is idle. See "When a message is typed" above.
         return (
@@ -1353,6 +1443,7 @@ def run_terminal(
     def advance():
         """Move the one message being typed a step, or begin the next waiting one."""
         nonlocal typing
+        release_from_dialog()
         current = time.monotonic()
         if typing is not None:
             identifier, body, due = typing
@@ -1369,6 +1460,8 @@ def run_terminal(
             return
         if not waiting or ready_at is None or current < ready_at or not may_type():
             return
+        if pane_dialog(now=True)[1] is not None:
+            return  # a held host dialog takes typed input: the message waits, untyped
         identifier = next(iter(waiting))
         if [key for key in outstanding() if key != identifier]:
             return  # one outstanding message at a time, so a report can be attributed
