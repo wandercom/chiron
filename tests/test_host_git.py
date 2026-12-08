@@ -119,6 +119,31 @@ def test_an_ext_remote_is_refused_even_when_the_repository_allows_it(tmp_path: P
     assert not marker.exists()
 
 
+def test_a_cold_private_clone_fails_locally_without_fetch_or_inherited_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    repository, _ = committed_repository(tmp_path, {"a.txt": "a\n"})
+    marker = tmp_path / "transport-ran"
+    transport = tmp_path / "transport.sh"
+    transport.write_text(f"#!/bin/sh\n{marker_command(marker)}\n", encoding="utf-8")
+    transport.chmod(0o755)
+    git(repository, "config", "protocol.ext.allow", "always")
+    git(repository, "remote", "add", "origin", f"ext::{transport}")
+    monkeypatch.setenv("GITHUB_TOKEN", "SYNTHETIC_SECRET_MUST_NOT_REACH_GIT")
+    seen: list[tuple[list[str], dict[str, str]]] = []
+
+    def recording_runner(arguments, **kwargs):
+        seen.append((list(arguments), dict(kwargs["env"])))
+        return subprocess.run(arguments, **kwargs)
+
+    with pytest.raises(HostGitError, match="git rev-parse failed"):
+        resolve_commit_tree(repository, "1" * 40, runner=recording_runner)
+
+    assert seen and all("fetch" not in arguments for arguments, _ in seen)
+    assert all("GITHUB_TOKEN" not in environment for _, environment in seen)
+    assert not marker.exists()
+
+
 def test_the_judged_tree_keeps_paths_the_repository_marks_export_ignore(
     tmp_path: Path,
 ) -> None:

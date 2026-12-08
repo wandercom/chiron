@@ -78,6 +78,7 @@ def run(
     # Never let that accidentally reach native agents or the user's tmux server.
     blockers = support / "unmocked-native"
     blockers.mkdir(exist_ok=True)
+    install_kindex(blockers)
     for executable in ("tmux", "codex", "agy", "claude", "agent", "muse", "prime-agent", "ollama"):
         blocker = blockers / executable
         resolved = shutil.which(executable, path=env["PATH"])

@@ -18,6 +18,9 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 [ -n "$REPO" ] || { echo "factory: --repo is required" >&2; exit 64; }
+# Fail before copying task input or creating a run record if the required shared
+# memory runtime is missing. The lanes use this same host installation later.
+"$FACTORY_PYTHON" "$D/launch_preflight.py" --repo "$REPO"
 TMP_TASK="$(mktemp "${TMPDIR:-/tmp}/factory-task.XXXXXX")"
 trap 'rm -f "$TMP_TASK"' EXIT
 if [ -f "$TASK" ]; then cp "$TASK" "$TMP_TASK"; else printf '%s' "$TASK" > "$TMP_TASK"; fi
