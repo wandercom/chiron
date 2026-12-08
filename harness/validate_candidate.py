@@ -535,7 +535,7 @@ def validate(
         code = 127
         result["error"] = (f"make stopped because it could not find `{missing_tool}` (exit "
                            f"{code_seen}); this is a tool missing from the check's environment "
-                           "or a wrong name in the check command, not a test result "
+                           "or a wrong name in the check's recipe, not a test result "
                            "(see output.log)")
         result["make_exit_code"] = code_seen
     if code in (126, 127) and "error" not in result:
@@ -559,15 +559,21 @@ def validate(
 #: is a file of the candidate's, a failed check like any other).
 _MAKE_MISSING = re.compile(
     r"^make(?:\[\d+\])?: ([A-Za-z0-9_.+-]+): (?:No such file or directory|Command not found)$")
-_MAKE_STOPPED = re.compile(r"^make(?:\[\d+\])?: (?:\*\*\* |Leaving directory )")
+#: The shell's, for a recipe make ran through it (`cd x && deno test`): only with make's Error 127.
+_SHELL_MISSING = re.compile(
+    r"^(?:/bin/)?(?:ba|da|z)?sh: (?:line \d+: |\d+: )?([A-Za-z0-9_.+-]+): (?:command )?not found$")
+_MAKE_ERROR = re.compile(r"^make(?:\[\d+\])?: \*\*\* .*Error (\d+)$")
+_MAKE_LEAVING = re.compile(r"^make(?:\[\d+\])?: Leaving directory ")
 
 
 def make_missing_tool(log: Path, tail: int = 64 * 1024) -> str | None:
     """The program make stopped on because it could not find it, or None.
 
-    Only when that is why make stopped: its report is followed by nothing but make's own
-    "***" error lines (and, for a recursive make, its "Leaving directory" lines). A check
-    that failed and then went on to a missing program is a failed check, and stays one."""
+    Only when that alone is why make stopped: its report is followed by nothing but make's
+    own closing lines (that job's error, a recursive make's parents reporting Error 2, and
+    "Leaving directory"), and no other job's error appears in the log (a parallel make's
+    earlier failure, "Waiting for unfinished jobs"). A check that failed and then went on
+    to a missing program is a failed check, and stays one."""
     try:
         with log.open("rb") as stream:
             stream.seek(max(0, log.stat().st_size - tail))
@@ -575,9 +581,20 @@ def make_missing_tool(log: Path, tail: int = 64 * 1024) -> str | None:
     except OSError:
         return None
     lines = [line.rstrip() for line in lines if line.strip()]
-    while lines and _MAKE_STOPPED.match(lines[-1]):
-        lines.pop()
-    found = _MAKE_MISSING.match(lines[-1]) if lines else None
+    if any("Waiting for unfinished jobs" in line for line in lines):
+        return None
+    end, errors = len(lines), list[int]()
+    while end and (_MAKE_ERROR.match(lines[end - 1]) or _MAKE_LEAVING.match(lines[end - 1])):
+        stopped = _MAKE_ERROR.match(lines[end - 1])
+        if stopped:
+            errors.insert(0, int(stopped.group(1)))
+        end -= 1
+    if (not end or not errors or any(code != 2 for code in errors[1:])
+            or any(_MAKE_ERROR.match(line) for line in lines[:end - 1])):
+        return None
+    found = _MAKE_MISSING.match(lines[end - 1])
+    if found is None and errors[0] == 127:
+        found = _SHELL_MISSING.match(lines[end - 1])
     return found.group(1) if found else None
 
 

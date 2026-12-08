@@ -78,7 +78,7 @@ if [ "$TO" = "coder" ]; then
   if [ -n "$LEAKED" ]; then
     echo "oracle-leak refusal: coder-bound message names a test, fixture, or assertion." >&2
     # The sender's own text, so it can reword it in one try.
-    printf 'Matched: %s\n' "$(printf '%s\n' "$LEAKED" | sed -n 1p | cut -c1-120)" >&2
+    printf 'Matched: %s\n' "$(printf '%s\n' "$LEAKED" | sed -n 1p | sed -E 's/^[^A-Za-z0-9_]//' | cut -c1-120)" >&2
     echo "The Coder never learns how the oracle is built. Report WHAT failed by" >&2
     echo "requirement id, or an observation of the implementation's own behavior." >&2
     echo "There is no ambient override: a genuine false positive is a filter defect —" >&2

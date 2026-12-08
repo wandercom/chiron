@@ -7833,4 +7833,4 @@ def test_inject_oracle_leak_refusal_names_what_matched(tmp_path: Path) -> None:
         {"INJECT_VALIDATE_ONLY": "1", "HARNESS_RUN_ROOT": str(plain / "run")},
     )
     shutil.rmtree(plain)
-    assert r.returncode == 80 and "Matched:  test_refund_twice" in r.stderr, r.stderr
+    assert r.returncode == 80 and "Matched: test_refund_twice\n" in r.stderr, r.stderr
