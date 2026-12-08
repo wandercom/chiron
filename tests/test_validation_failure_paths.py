@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -155,6 +156,36 @@ def test_a_shell_reported_missing_tool_is_command_not_found_with_an_explanation(
     for claim in ("tests failed", "tests passed", "did not fail"):
         assert claim not in error.lower()
 
+
+
+@pytest.mark.skipif(shutil.which("make") is None, reason="make is not installed")
+@pytest.mark.parametrize(("recipe", "status"), [
+    # prop-431: make reports `make: deno: No such file or directory` and exits 2.
+    ("\tfactory-fixture-no-such-tool-9f3c check src", "command-not-found"),
+    ("\t$(MAKE) -f $(firstword $(MAKEFILE_LIST)) inner\ninner:\n"
+     "\tfactory-fixture-no-such-tool-9f3c check src", "command-not-found"),
+    # A check that failed first, then a missing program: a failed check.
+    ("\tfalse\n\tfactory-fixture-no-such-tool-9f3c", "tests-failed"),
+    # A failure the Makefile itself ignores (`-`) is not why make stopped.
+    ("\t-false\n\tfactory-fixture-no-such-tool-9f3c\n\ttrue", "command-not-found"),
+    # A path is the candidate's own file: a failed check like any other.
+    ("\t./scripts/factory-fixture-missing.sh", "tests-failed"),
+    ("\tfalse", "tests-failed"),
+])
+def test_a_tool_make_cannot_find_is_command_not_found_not_a_failed_check(
+        task, tmp_path, recipe, status):
+    """Falsifier: make's missing-program stop reads as tests-failed (a FAIL against a
+    candidate nothing checked), or a check that really failed is excused as a missing tool."""
+    runs, _, repository, commit = task
+    makefile = tmp_path / "Makefile"
+    makefile.write_text("check:\n" + recipe + "\n")
+    code, attempt = validate_candidate.validate(
+        runs, "task", repository, commit, ["make", "-f", str(makefile), "check"])
+    result = json.loads((attempt / "result.json").read_text())
+    assert result["status"] == status, (result, (attempt / "output.log").read_text())
+    if status == "command-not-found":
+        assert code == 127 and result["make_exit_code"] == 2
+        assert "factory-fixture-no-such-tool-9f3c" in result["error"]
 
 def _endgame(task, command, env_extra=None):
     runs, _, repository, commit = task
