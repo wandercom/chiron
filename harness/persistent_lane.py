@@ -667,6 +667,9 @@ RECEIVED = frozenset({"observed", "acknowledged"})  # "acknowledged": Agy's stre
 DIALOG_FRESH_S = 120.0
 #: How often the wrapper rereads its lane's watch record.
 DIALOG_READ_S = 1.0
+#: After the turn that follows a closed dialog ends, how long a message the program had queued
+#: is given to be reported before the dialog is taken to have consumed it.
+RELEASE_GRACE_S = 10.0
 
 
 def watched_dialog(folder: pathlib.Path, slot: str,
@@ -686,6 +689,9 @@ def watched_dialog(folder: pathlib.Path, slot: str,
     checked = record.get("last_check")
     if not isinstance(checked, (int, float)) or not 0 <= now() - checked <= DIALOG_FRESH_S:
         return False, None
+    evidence = record.get("evidence")
+    if not isinstance(evidence, dict) or evidence.get("pane") is None:
+        return False, None  # the pane was not read at that check: no word on any dialog
     dialog = record.get("dialog")
     if not isinstance(dialog, dict):
         return True, None
@@ -1282,6 +1288,7 @@ def run_terminal(
             # provider's own per-prompt id ties one to a message, and then it is recorded as
             # that and nothing more.
             state["stop_reports"] += 1
+            seen["stop_at"] = time.time()
             generation = row.get("generation")
             for identifier, record in deliveries.items():
                 if (isinstance(generation, str) and record.get("generation") == generation
@@ -1386,7 +1393,7 @@ def run_terminal(
         save()  # durable before any byte is typed
         return result
 
-    seen = {"read_at": float("-inf"), "fresh": False, "dialog": None}
+    seen: dict = {"read_at": float("-inf"), "fresh": False, "dialog": None, "stop_at": 0.0}
 
     def pane_dialog(now=False):
         # The lane watchdog reads this lane's pane; its latest verdict, reread at most every
@@ -1394,7 +1401,12 @@ def run_terminal(
         # check nothing is known and nothing changes here.
         current = time.monotonic()
         if now or current - seen["read_at"] >= DIALOG_READ_S:
-            seen["fresh"], seen["dialog"] = watched_dialog(path.parent, slot)
+            fresh, dialog = watched_dialog(path.parent, slot)
+            last = seen["dialog"]
+            if (not fresh and last is not None
+                    and time.time() - last["checked"] <= DIALOG_FRESH_S):
+                fresh, dialog = True, last  # an unreadable check is not a closed dialog
+            seen["fresh"], seen["dialog"] = fresh, dialog
             seen["read_at"] = current
         return seen["fresh"], seen["dialog"]
 
@@ -1420,16 +1432,30 @@ def run_terminal(
                         "kinds": dialog["kinds"], "digest": dialog["digest"],
                         "checked": dialog["checked"]})
                     save()
-            elif record.get("dialog_seen") is not None:
+                elif record.get("dialog_closed") is not None:
+                    # Open again: closed only counts from its last close.
+                    deliveries[identifier] = {key: value for key, value in record.items()
+                                              if key != "dialog_closed"}
+                    save()
+            elif record.get("dialog_seen") is not None and record.get("dialog_closed") is None:
+                deliveries[identifier] = dict(record, dialog_closed={
+                    "at": time.time(), "stops": state["stop_reports"]})
+                save()
+            elif (record.get("dialog_seen") is not None
+                  # A program that had queued the message gives it at the end of the turn that
+                  # follows; only a turn ended since the close, and the grace after it, with no
+                  # report of it, says the dialog took it.
+                  and state["stop_reports"] > record["dialog_closed"]["stops"]
+                  and time.time() - seen["stop_at"] >= RELEASE_GRACE_S):
                 kinds = ", ".join(record["dialog_seen"].get("kinds") or [])
                 deliveries[identifier] = dict(
                     record, state="unknown", last_state="submitted", released_at=time.time(),
-                    detail=(f"typed while the lane's pane showed a host dialog ({kinds}), "
-                            "which has closed; the session never reported it, so the dialog "
-                            "may have taken it. It is never typed again and no longer holds "
-                            "later messages; if the session reports exactly it, it is recorded "
-                            "as received. Send its content as a new message only if it is "
-                            "still needed"))
+                    detail=(f"typed while the lane's pane showed a host dialog ({kinds}); the "
+                            "dialog closed and a turn has ended since, and the session never "
+                            "reported it, so the dialog most likely took it. It is never typed "
+                            "again and no longer holds later messages; if the session reports "
+                            "exactly it, it is recorded as received. Read its state before "
+                            "sending its content again as a new message"))
                 save()
 
     def may_type():
@@ -1461,12 +1487,20 @@ def run_terminal(
             return
         if not waiting or ready_at is None or current < ready_at or not may_type():
             return
-        if pane_dialog(now=True)[1] is not None:
-            return  # a held host dialog takes typed input: the message waits, untyped
         identifier = next(iter(waiting))
         if [key for key in outstanding() if key != identifier]:
             return  # one outstanding message at a time, so a report can be attributed
         if inspect(root, slot)["process_state"] != "running":
+            return
+        dialog = pane_dialog()[1]
+        if dialog is None:
+            dialog = pane_dialog(now=True)[1]  # "no dialog" is confirmed by a fresh read
+        if dialog is not None:
+            # A held host dialog takes typed input: the message waits, untyped, and says why.
+            waiting_on = {"kinds": dialog["kinds"], "checked": dialog["checked"]}
+            if deliveries[identifier].get("waiting_on") != waiting_on:
+                deliveries[identifier] = dict(deliveries[identifier], waiting_on=waiting_on)
+                save()
             return
         text = native_session.typed_text(waiting.pop(identifier), journal.parent, slot)
         marker = token_for(identifier)

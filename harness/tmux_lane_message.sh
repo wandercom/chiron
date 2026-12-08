@@ -617,9 +617,13 @@ deliver_hosted() {
       exit 75 ;;
   esac
   case "$DELIVERY_RC:$DELIVERY_STATE" in
+    75:*'"state": "queued"'*'"waiting_on":'*)
+      # Accepted and not typed: the lane's pane shows a host dialog, which typed input would answer.
+      echo "lane-message: $MESSAGE_ID is accepted for $RUN:$SLOT but NOT typed: the lane's pane shows a host dialog (a permission, trust or hook prompt) that keys would answer. It is typed by itself once the lane watchdog sees the dialog closed; do not resend it. Someone at the run must answer the dialog in the lane's window. Its state: harness/persistent_lane.py status --root $ROOT --slot $SLOT" >&2
+      exit 75 ;;
     75:*'"state": "unknown"'*'"dialog_seen":'*|75:*'"dialog_seen":'*'"state": "unknown"'*)
       # Typed while a host dialog held the lane's pane, which then closed with no report of it.
-      echo "lane-message: $MESSAGE_ID was typed into $RUN:$SLOT while its pane showed a host dialog, which has closed, and the session has not reported it, so the dialog may have taken it. It is NOT recorded as delivered and is never typed again; later messages to this lane are accepted again. If its content is still needed, plan it as a new message. If the session does report it later, its state becomes observed: harness/persistent_lane.py status --root $ROOT --slot $SLOT" >&2
+      echo "lane-message: $MESSAGE_ID was typed into $RUN:$SLOT while its pane showed a host dialog; the dialog closed and a turn has ended since without the session reporting it, so the dialog most likely took it. It is NOT recorded as delivered and is never typed again; later messages to this lane are accepted again. If the session does report it later, its state becomes observed. Read its state before sending its content again as a new message: harness/persistent_lane.py status --root $ROOT --slot $SLOT" >&2
       exit 75 ;;
   esac
   if [ "$DELIVERY_RC" != 0 ]; then
