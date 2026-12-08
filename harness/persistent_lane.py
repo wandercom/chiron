@@ -10,7 +10,9 @@ session's own prompt hook reports it. That is receipt and the end of what can be
 operator's hooks run beside the observation hooks and may reject a prompt or continue past
 a stop, and a later stop report cannot be tied to a message, so nothing here is called
 acceptance or completion. Nothing is inferred from the screen, from silence or from elapsed
-time. Agy still uses its stream input (``run``).
+time, with one exception: a program that reports a message as soon as it takes it (Cursor,
+``reports_on_take``) is taken never to have taken one it left unreported for ``UNREPORTED_S``,
+and that message is released, never retyped. Agy still uses its stream input (``run``).
 """
 
 from __future__ import annotations
@@ -1490,18 +1492,23 @@ def run_terminal(
     def release_unreported():
         """A typed and entered message a ``reports_on_take`` program never reported.
 
-        Left to ``release_from_dialog`` while the watchdog sees, or saw, a host dialog after
-        it was typed: that dialog's close and the turn after it decide."""
+        Only on a recent watchdog check that shows no held dialog: without one a dialog may
+        still hold the pane, and releasing would let the next message be typed into it. A
+        message a watched dialog took is released here too once the dialog has been closed
+        for ``UNREPORTED_S``, whether or not a turn ended since (``release_from_dialog``)."""
         if not reports_on_take:
             return
         for identifier, record in list(deliveries.items()):
             entered = record.get("entered_at")
+            closed = record.get("dialog_closed")
             if (record.get("state") != "submitted" or record.get("via")
                     or not isinstance(entered, (int, float))
                     or time.time() - entered < UNREPORTED_S
-                    or record.get("dialog_seen") is not None):
+                    or (record.get("dialog_seen") is not None
+                        and (closed is None or time.time() - closed["at"] < UNREPORTED_S))):
                 continue
-            if pane_dialog()[1] is not None:
+            fresh, dialog = pane_dialog()
+            if not fresh or dialog is not None:
                 return
             deliveries[identifier] = dict(
                 record, state="unknown", last_state="submitted", released_at=time.time(),

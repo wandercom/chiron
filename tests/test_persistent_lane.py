@@ -164,7 +164,8 @@ def native_terminal(tmp_path, monkeypatch, slot, agent, program):
     prompt = root / "prompt"
     prompt.write_text("initial")
     workspace = tmp_path / "workspace"  # Cursor reads the lane's hooks from its workspace
-    workspace.mkdir()
+    if agent == "cursor-agent":
+        workspace.mkdir()
     harness = Path(__file__).resolve().parents[1] / "harness"
     output = (root / "wrapper-output").open("w")
     child = subprocess.Popen(
@@ -408,13 +409,17 @@ def test_a_message_cursor_never_took_is_released_and_settles_if_sent_later(curso
     """Shawn's prop-1368 Cursor Tester (M-0008) and M-0011 of the live f2-dialog run: typed,
     never reported, and every later message refused as busy until the lane was replaced.
 
-    Falsifier: it stays submitted, it is typed again, or a later report of exactly it (a
-    person pressing Enter on what was left in the input) is not recorded as received."""
+    Falsifier: it is released without a recent watchdog check showing the pane clear, it
+    stays submitted after one, it is typed again, or a later report of exactly it (a person
+    pressing Enter on what was left in the input) is not recorded as received."""
     lane = cursor_terminal
     (lane.folder / "dialog-flash").touch()
     taken = lane.plan("left unsent in the input")
     lane.send(taken)
     eventually(lambda: not (lane.folder / "dialog-flash").exists())
+    time.sleep(2.5)  # past the fixture's 1 s, but no watchdog check says the pane is clear
+    assert lane.send(taken)["state"] == "submitted"
+    watchdog_saw(lane, None)
     released = eventually(lambda: lane.send(taken)["state"] == "unknown" and lane.send(taken))
     assert released["unreported"] is True and released["last_state"] == "submitted"
     (lane.folder / "press-enter").touch()
@@ -430,6 +435,7 @@ def test_a_lane_whose_input_still_holds_unsent_text_moves_on(cursor_terminal):
     """Nobody presses Enter: the next message is sent with the text left in the input, is
     not recognised either, and is released the same way. Falsifier: the lane stays busy."""
     lane = cursor_terminal
+    watchdog_saw(lane, None)
     (lane.folder / "dialog-flash").touch()
     taken = lane.plan("left unsent")
     lane.send(taken)
@@ -457,3 +463,20 @@ def test_a_claude_message_its_program_queued_is_never_released_as_unreported(cla
     (lane.folder / "emit-stop").touch()
     reported = eventually(lambda: lane.send(message)["state"] == "observed" and lane.send(message))
     assert "settled_from" not in reported
+
+
+def test_a_cursor_message_a_watched_dialog_took_is_released_without_a_turn_after(
+        cursor_terminal):
+    """The watchdog saw the dialog that took it, and no turn ended after it closed (Cursor
+    reports none for a message it never took). Falsifier: the lane stays busy for good."""
+    lane = cursor_terminal
+    (lane.folder / "dialog-flash").touch()
+    taken = lane.plan("taken by a dialog the watchdog saw")
+    lane.send(taken)
+    eventually(lambda: not (lane.folder / "dialog-flash").exists())
+    watchdog_saw(lane, ["permission_prompt"])
+    eventually(lambda: lane.raw()["deliveries"][taken].get("dialog_seen"))
+    watchdog_saw(lane, None)
+    eventually(lambda: lane.raw()["deliveries"][taken].get("dialog_closed"))
+    released = eventually(lambda: lane.send(taken)["state"] == "unknown" and lane.send(taken))
+    assert released["unreported"] is True

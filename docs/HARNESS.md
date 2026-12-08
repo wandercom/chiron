@@ -178,8 +178,9 @@ started through the operator's launcher on a terminal the lane wrapper owns
   is typed then, because keys would answer it), `waiting-for-input` (Claude Code's own
   `idle_prompt` notice, about a minute after it stops). A folder-trust or sign-in question
   keeps the seat at `starting` with its first message `queued`; answer it in the window.
-  Nothing is inferred from the screen, from silence or from elapsed time, and nothing is
-  typed into a session that has not reported starting.
+  Nothing is inferred from the screen, from silence or from elapsed time (except a Cursor
+  lane's 60 s `unreported` release above, which types nothing), and nothing is typed into a
+  session that has not reported starting.
 - **When a message is typed.** Never because a phase looks idle. It is typed when the
   session has reported starting, no earlier message of the wrapper's is unaccounted for,
   the session is not asking the operator a question, and the lane watchdog's latest pane
