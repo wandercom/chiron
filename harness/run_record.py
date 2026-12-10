@@ -1090,6 +1090,23 @@ def _start_locked(runs: Path, run: str) -> None:
                 "this same conversation until the Validator explicitly stops the run's inbox "
                 "polling. Use the dispatcher's inbox_stopped result to tell when to exit. "
             )
+        waiting = ""
+        if role == "validator" and agent != "claude":
+            # Only a Validator seat Factory runs in Claude Code is woken (inbox_wake). Any other,
+            # the kickoff conversation included, sees a lane's question only if it waits for it.
+            wait = shlex.join([sys.executable, str(tools / "dispatcher.py"), "--run", run,
+                               "--root", str(root), "--observe", "--inbox", "validator",
+                               "--until-inbox-stopped", "--after", "CURSORS_JSON"])
+            waiting = (
+                "Nothing wakes you when a lane asks a question, reports or exits, so never stop "
+                f"without a wait running: {wait} --wait-seconds 30. It returns as soon as a "
+                "message reaches your inbox or a lane exits, or inbox_stopped is true. Begin "
+                "with {}; retain and pass the returned cursors to the next call. If you can run "
+                "a command in the background and be told when it exits, run it that way with "
+                "--wait-seconds 3600 and start it again after acting on each result; otherwise "
+                "call it again after each action. "
+            )
+            completion = waiting + completion
         prompt = (
             f"Act as Factory {role}. Read {resources}/prompts/{directive}.md, "
             f"{resources}/docs/SOFTWARE-FACTORY.md and {root}/TASK.md. "
@@ -1137,8 +1154,11 @@ def _start_locked(runs: Path, run: str) -> None:
                 # Do not overwrite a changed brief or follow a substituted file.
                 fd = os.open(brief, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
                 with os.fdopen(fd, "rb") as stream:
+                    retained = stream.read(len(prompt.encode()) + 1)
+                    # A brief from before the inbox wait was added is the same run's brief.
                     if (not stat.S_ISREG(os.fstat(stream.fileno()).st_mode)
-                            or stream.read(len(prompt.encode()) + 1) != prompt.encode()):
+                            or retained not in (prompt.encode(),
+                                                prompt.replace(waiting, "", 1).encode())):
                         raise ValueError("retained kickoff brief changed") from None
             continue
         # Claude Code's own files are never read or written here. A folder it has not seen asks

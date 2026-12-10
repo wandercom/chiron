@@ -9,6 +9,7 @@ import os
 import shlex
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -382,6 +383,114 @@ def test_kickoff_validator_gets_private_brief_without_duplicate_process(launch, 
     assert json.loads(inbox.read_text())["text"] == "Actual question"
     assert inbox.stat().st_mode & 0o077 == 0
     assert not (root / "validator-process.json").exists()
+
+
+def _inbox_wait(prompt):
+    """The exact wait command the Validator is told to run, as argv."""
+    command = prompt.split("never stop without a wait running: ", 1)[1].split(". It returns", 1)[0]
+    return [sys.executable, *shlex.split(command)[1:]]
+
+
+def test_kickoff_validator_wait_sees_a_lane_question_whenever_it_arrives(launch, monkeypatch):
+    from harness.inbox_wake import stop
+
+    root, repository, _, capture, _, _ = launch
+    monkeypatch.setenv("FACTORY_VALIDATOR_AGENT", "kickoff")
+    capture()
+    command = _inbox_wait((root / "validator/BRIEF.md").read_text())
+
+    started = []
+
+    def wait(cursors, seconds):
+        argv = command.copy()
+        argv[argv.index("--after") + 1] = json.dumps(cursors)
+        argv[argv.index("--wait-seconds") + 1] = str(seconds)
+        started.append(subprocess.Popen(argv, cwd=repository, stdout=subprocess.PIPE,
+                                        stderr=subprocess.PIPE, text=True))
+        return started[-1]
+
+    def result(process):
+        out, err = process.communicate(timeout=20)
+        assert process.returncode == 0, err
+        return json.loads(out)
+
+    try:
+        # A question asked before the wait starts is not missed, and lane terminal logs stay out.
+        (root / "coder-lane.log").write_text("terminal noise\n")
+        run_record.message(root, "validator", "host", "FACTORY_QUESTION Q-0001 which schema?")
+        first = result(wait({}, 30))
+        assert [e["source"] for e in first["entries"]] == ["validator/inbox.jsonl"]
+        assert "which schema?" in first["entries"][0]["text"]
+
+        # A background wait of up to an hour returns as soon as the next message lands.
+        waiting = wait(first["cursors"], 3600)
+        time.sleep(1.5)
+        assert waiting.poll() is None
+        run_record.message(root, "validator", "host", "FACTORY_QUESTION Q-0002 which port?")
+        second = result(waiting)
+        assert len(second["entries"]) == 1 and "which port?" in second["entries"][0]["text"]
+        assert second["inbox_stopped"] is False
+
+        # A lane that exits ends the wait too, as it wakes a Claude seat (inbox_wake.events).
+        waiting = wait(second["cursors"], 3600)
+        time.sleep(1.5)
+        assert waiting.poll() is None
+        (root / "tmux-lanes").mkdir(exist_ok=True)
+        (root / "tmux-lanes/coder-exits.jsonl").write_text('{"slot": "coder", "status": 1}\n')
+        exited = result(waiting)
+        assert [e["source"] for e in exited["entries"]] == ["tmux-lanes/coder-exits.jsonl"]
+
+        stop(root)
+        closed = result(wait(exited["cursors"], 3600))
+        assert closed["entries"] == [] and closed["inbox_stopped"] is True
+    finally:
+        for process in started:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
+
+
+def test_only_the_lane_activity_poll_keeps_the_one_minute_limit(launch):
+    root, repository, _, _, _, _ = launch
+    dispatcher = Path(run_record.__file__).with_name("dispatcher.py")
+    base = [sys.executable, str(dispatcher), "--run", "task", "--root", str(root), "--observe"]
+    refused = subprocess.run([*base, "--wait-seconds", "3600"], cwd=repository,
+                             capture_output=True, text=True)
+    assert refused.returncode == 2 and "between 0 and 60" in refused.stderr
+
+
+@pytest.mark.parametrize("agent", ["codex", "agy"])
+def test_a_validator_seat_without_a_native_wake_is_told_to_wait_on_its_inbox(
+    launch, monkeypatch, agent,
+):
+    _, _, _, capture, _, execute = launch
+    monkeypatch.setenv("FACTORY_VALIDATOR_AGENT", agent)
+    prompt = execute(capture(), "validator")["argv"][-1]
+    argv = _inbox_wait(prompt)
+    assert argv[argv.index("--inbox") + 1] == "validator" and "--until-inbox-stopped" in argv
+
+
+def test_a_kickoff_run_started_before_the_inbox_wait_still_retries(launch, monkeypatch):
+    root, _, _, capture, _, _ = launch
+    monkeypatch.setenv("FACTORY_VALIDATOR_AGENT", "kickoff")
+    capture()
+    brief = root / "validator/BRIEF.md"
+    text = brief.read_text()
+    start = text.index("Nothing wakes you")
+    old = text[:start] + text[text.index("Remain in this conversation", start):]
+    brief.write_text(old)
+    capture()
+    assert brief.read_text() == old
+
+
+def test_a_claude_validator_seat_is_woken_and_gets_no_wait_loop(launch, monkeypatch):
+    root, _, binary, capture, _, _ = launch
+    (binary / "claude").write_text((binary / "codex").read_text())
+    (binary / "claude").chmod(0o755)
+    monkeypatch.setenv("FACTORY_VALIDATOR_AGENT", "claude")
+    capture()
+    prompt = (root / "validator/initial-prompt.txt").read_text()
+    assert "Act as Factory validator" in prompt and "--inbox validator" not in prompt
 
 
 @pytest.mark.parametrize("sandbox", ["on", "off"])

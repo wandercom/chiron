@@ -305,6 +305,7 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
     supervisor = importlib.import_module("harness.seat_supervisor")
     kickoff = supervisor.kickoff_validator(root)
     observed: list[dict[str, Any]] = []
+    seen = told = False
     next_ci = 0.0
     while True:
         try:
@@ -314,6 +315,20 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
                     if terminal["teardown"] != "stopped":
                         _retire(root, doc, terminal)
                     return
+            # The run's tmux session going away while the run is unfinished stops every seat
+            # and lane at once, and nothing writes to any inbox (some processes may outlive it).
+            # A kickoff Validator lives outside the run and would never hear of it: tell it once.
+            session = _tmux(doc, "has-session", "-t", f"={root.name}")
+            if session.returncode == 0:
+                seen = True
+            elif seen and not told and any(sign in session.stderr for sign in (
+                    "no server running", "can't find session", "error connecting")):
+                told = True
+                run_record.message(root, "validator", "host", (
+                    f"FACTORY_RUN_STOPPED (from host): run {root.name}'s tmux session is gone "
+                    "before the run finished, so no lane or Orchestrator is working on it. "
+                    f"Restart it with `factory resume {root.name}`."),
+                    log=doc.get("log") or os.devnull)
             table = lane_watchdog.process_snapshot()
             if table is not None:
                 current = _owned(root, doc, table)
