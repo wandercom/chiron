@@ -1450,14 +1450,12 @@ PY
   if [ -e "$ROOT/lifecycle-terminal.json" ] || [ -L "$ROOT/lifecycle-terminal.json" ]; then
     refuse 64 "this run is retiring or stopped; create a new run"
   fi
-  LANE_CMD_FILE=$(factory_command_file "$TMUX_ROOT" "$SLOT-launch" "$LANE_CMD") || exit 70
-  WATCH_CMD_FILE=$(factory_command_file "$TMUX_ROOT" "$SLOT-watch" "$WATCH_CMD") || exit 70
-  if ! tmux new-window -t "$RUN" -n "$LANE" -c "$REPOSITORY" "$LANE_BASH" "$LANE_CMD_FILE"; then
+  if ! tmux new-window -t "$RUN" -n "$LANE" -c "$REPOSITORY" "$LANE_BASH" -c "$LANE_CMD"; then
     append_event "$(mark launch-failed)"
     refuse 70 "failed to launch $RUN:$LANE"
   fi
   # Completion and stall observation are required even when a plan lane has no cap.
-  if ! tmux new-window -d -t "$RUN" -n "watch-$LANE" -c "$ROOT" "$LANE_BASH" "$WATCH_CMD_FILE"; then
+  if ! tmux new-window -d -t "$RUN" -n "watch-$LANE" -c "$ROOT" "$LANE_BASH" -c "$WATCH_CMD"; then
     WID=$(window_id "$LANE"); [ -z "$WID" ] || tmux kill-window -t "$WID" >/dev/null 2>&1 || true
     append_event "$(mark launch-failed)"
     refuse 70 "the watcher for $RUN:$LANE could not start, so the lane was stopped: a lane with no watcher is not launched"

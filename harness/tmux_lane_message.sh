@@ -1035,12 +1035,11 @@ finally:
 PY
   refuse_retiring_run
   # No live turn: resume the retained thread, in a fresh window when the lane's was closed.
-  RESUME_CMD_FILE=$(factory_command_file "$TMUX_ROOT" "$SLOT-resume" "$RESUME_CMD") || exit 70
   if [ "$PANE_DEAD" = "missing" ]; then
-    tmux new-window -t "$RUN" -n "$WINDOW" -c "$REPOSITORY" "$LANE_BASH" "$RESUME_CMD_FILE"
+    tmux new-window -t "$RUN" -n "$WINDOW" -c "$REPOSITORY" "$LANE_BASH" -c "$RESUME_CMD"
     tmux set-option -w -t "$RUN:$WINDOW" remain-on-exit on >/dev/null 2>&1 || true
   else
-    tmux respawn-pane -k -t "$RUN:$WINDOW" -c "$REPOSITORY" "$LANE_BASH" "$RESUME_CMD_FILE"
+    tmux respawn-pane -k -t "$RUN:$WINDOW" -c "$REPOSITORY" "$LANE_BASH" -c "$RESUME_CMD"
   fi
   # Match first launch: only an explicitly capped lane needs the spend/qualification watcher.
   # Ordinary plan-funded work must not gain automatic pauses merely by receiving a message.
@@ -1050,8 +1049,7 @@ PY
   if [ -n "$WALL_CAP_S" ] || [ "$HOSTED_RESUME" = 1 ]; then
     WATCH_WID=$(window_id "watch-$WINDOW")
     [ -z "$WATCH_WID" ] || tmux kill-window -t "$WATCH_WID" >/dev/null 2>&1 || true
-    WATCH_CMD_FILE=$(factory_command_file "$TMUX_ROOT" "$SLOT-watch" "$WATCH_CMD") || exit 70
-    tmux new-window -d -t "$RUN" -n "watch-$WINDOW" -c "$ROOT" "$LANE_BASH" "$WATCH_CMD_FILE" || {
+    tmux new-window -d -t "$RUN" -n "watch-$WINDOW" -c "$ROOT" "$LANE_BASH" -c "$WATCH_CMD" || {
       WID=$(window_id "$WINDOW"); [ -z "$WID" ] || tmux send-keys -t "$WID" C-c >/dev/null 2>&1 || true
       echo "lane-message: the watcher for $RUN:$WINDOW could not start; the resumed turn was interrupted" >&2
       exit 70

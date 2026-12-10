@@ -74,13 +74,3 @@ factory_seat_env() {
   done
   printf ' CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false'
 }
-
-# tmux takes a command of at most ~16 KB, and a lane's environment (a long operator PATH above
-# all) exceeds it with "command too long". A window runs the command from this owner-only file
-# instead: `"$LANE_BASH" "$(factory_command_file DIR NAME "$COMMAND")"`.
-factory_command_file() {
-  local file
-  file="$(mktemp "$1/.$2.XXXXXX")" || return 70
-  printf '%s\n' "$3" > "$file" || return 70
-  printf '%s' "$file"
-}

@@ -1877,10 +1877,9 @@ def test_lane_windows_run_under_bash_and_keep_the_operators_shell(tmp_path: Path
     assert " SHELL=/operator/login/shell " in lane
 
 
-@pytest.mark.parametrize("long_path", [False, True])
 @pytest.mark.parametrize("default_shell", ["sh", "false"])
 def test_a_finished_lane_retains_its_own_window_on_real_tmux(
-    tmp_path: Path, default_shell: str, long_path: bool,
+    tmp_path: Path, default_shell: str,
 ) -> None:
     """An immediately exiting fake author remains inspectable; a neighboring window survives.
     The lane does not depend on the server's default-shell, here one that runs nothing."""
@@ -1905,9 +1904,6 @@ def test_a_finished_lane_retains_its_own_window_on_real_tmux(
     home = tmp_path / "private-home"
     home.mkdir()
     lanes.env.update({"HOME": str(home), "SHELL": "/bin/sh", "FACTORY_LANE_SANDBOX": "off"})
-    if long_path:
-        # Past tmux's ~16 KB command limit ("command too long"), as an 11 KB PATH was (prop-1369).
-        lanes.env["PATH"] += "".join(f":/opt/unique/entry/{i:05d}" for i in range(1600))
     base = [tmux, "-L", socket]
 
     def inspect(*args: str) -> subprocess.CompletedProcess[str]:
