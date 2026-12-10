@@ -21,6 +21,10 @@ public API is still pre-1.0.
   (`make: deno: No such file or directory`, or the shell's `not found` with Error 127) is
   `command-not-found`, not `tests-failed` against a candidate nothing checked. A check that
   failed first, a parallel job's failure, or a missing file path stays `tests-failed`.
+- A kickoff run whose tmux server stops (every seat and lane gone at once) now tells its
+  Validator: the run's watcher, which lives outside tmux, writes `FACTORY_RUN_STOPPED` with the
+  `factory resume` command to the Validator's inbox. Before, it exited silently, and a Validator
+  waiting on lane messages could sit for over an hour while nothing ran.
 - A Validator nothing wakes (the kickoff conversation, or a Codex or Antigravity seat) is told
   the exact command that waits for what wakes a Claude Validator seat: `dispatcher.py --observe
   --inbox validator --until-inbox-stopped`. It returns as soon as a message reaches the

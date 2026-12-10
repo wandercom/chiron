@@ -305,6 +305,7 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
     supervisor = importlib.import_module("harness.seat_supervisor")
     kickoff = supervisor.kickoff_validator(root)
     observed: list[dict[str, Any]] = []
+    seen = False
     next_ci = 0.0
     while True:
         try:
@@ -318,7 +319,16 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
             if table is not None:
                 current = _owned(root, doc, table)
                 if not current and not observed and validator is None:
+                    if seen:
+                        # A kickoff Validator lives outside the run, so the run's tmux server
+                        # dying stops every seat and lane with nothing in any inbox: tell it.
+                        run_record.message(root, "validator", "host", (
+                            f"FACTORY_RUN_STOPPED (from host): every process of run {root.name} "
+                            "stopped (its tmux session is gone) before the run finished, so no "
+                            "lane or Orchestrator is working on it. Restart it with "
+                            f"`factory resume {root.name}`."), log=doc.get("log") or os.devnull)
                     return
+                seen = seen or bool(current)
                 observed = lane_watchdog.process_tree(
                     table, [p for p in observed if _alive(p, table)] + current,
                 )

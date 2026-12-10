@@ -291,9 +291,51 @@ def test_kickoff_teardown_and_handoff(tmp_path, monkeypatch, trigger):
         assert old not in record["owned"]
         if trigger == "close":
             assert lane_watchdog.process_snapshot()[old["pid"]]["started"] == old["started"]
+        runner.join(timeout=5)
+        inbox = root / "validator/inbox.jsonl"
+        assert "FACTORY_RUN_STOPPED" not in (inbox.read_text() if inbox.exists() else "")
     finally:
         tmux(doc, "kill-session", "-t", "=watched", check=False)
         tmux(external_doc, "kill-session", "-t", "=outside", check=False)
+        if runner:
+            runner.join(timeout=2)
+
+
+def test_a_kickoff_run_whose_tmux_server_dies_tells_its_validator(tmp_path, monkeypatch):
+    import threading
+
+    if not shutil.which("tmux"):
+        pytest.skip("tmux unavailable")
+    monkeypatch.setenv("TMUX_TMPDIR", "/tmp")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=t@example.test",
+         "commit", "-q", "--allow-empty", "-m", "base"], check=True,
+    )
+    root = run_record.create(tmp_path / "runs", "crashed", repo, b"kickoff acceptance")
+    _, doc = run_record.load(root.parent, root.name)
+    run_lifecycle.record_validator_mode(root, "kickoff")
+    inbox = root / "validator/inbox.jsonl"
+    runner = None
+    try:
+        run_lifecycle._tmux(doc, "new-session", "-d", "-s", "crashed", "-n", "coder",
+                            "exec sleep 120").check_returncode()
+        runner = threading.Thread(target=run_lifecycle.watch, args=(root,),
+                                  kwargs={"interval": 0.08}, daemon=True)
+        runner.start()
+        time.sleep(0.5)
+        assert runner.is_alive() and not inbox.exists()
+        # The whole server goes, as when a laptop sleeps through it or tmux is killed.
+        run_lifecycle._tmux(doc, "kill-server")
+        runner.join(timeout=10)
+        assert not runner.is_alive()
+        rows = [json.loads(line) for line in inbox.read_text().splitlines()]
+        assert [row["text"].split(" ", 1)[0] for row in rows] == ["FACTORY_RUN_STOPPED"]
+        assert "factory resume crashed" in rows[0]["text"]
+    finally:
+        run_lifecycle._tmux(doc, "kill-server")
         if runner:
             runner.join(timeout=2)
 
