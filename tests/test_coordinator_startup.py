@@ -16,6 +16,24 @@ import pytest
 from harness import run_record
 
 
+_RUN = subprocess.run  # tests below replace subprocess.run; reading a launcher is not a seat
+
+
+def seat_words(tmux_command):
+    """The exact words a seat's tmux command execs: its launcher run with exec swapped for a
+    print, under the credentials the short tmux command passes it."""
+    start = shlex.split(tmux_command.split(" && exec ", 1)[1])
+    assert start[0] == "env" and start[-2] == "/bin/sh", start
+    launcher = Path(start[-1])
+    assert launcher.stat().st_mode & 0o077 == 0
+    text = launcher.read_text()
+    assert text.startswith("#!/bin/sh\nexec env -i ")
+    printed = _RUN(
+        ["/bin/sh", "-c", text.replace("exec env -i ", "printf '%s\\0' exec env -i ", 1)],
+        env=dict(word.split("=", 1) for word in start[1:-2]), capture_output=True, check=True)
+    return printed.stdout.decode().split("\0")[:-1]
+
+
 @pytest.fixture
 def launch(tmp_path, monkeypatch):
     repository = tmp_path / "source with spaces"
@@ -74,8 +92,7 @@ def launch(tmp_path, monkeypatch):
 
     def invocation(calls, role):
         call = next(c for c in calls if "-n" in c and c[c.index("-n") + 1] == role)
-        words = shlex.split(call[-1].split(" && exec ", 1)[1])
-        words.insert(0, "exec")
+        words = seat_words(call[-1])
         assert words[:3] == ["exec", "env", "-i"]
         environment = {}
         index = 3
@@ -526,6 +543,25 @@ def _seats(monkeypatch, on_wait=lambda role: None):
     return calls
 
 
+def test_a_long_operator_path_still_starts_every_seat(launch, monkeypatch):
+    # tmux refuses a command over ~16 KB ("command too long"); prop-1369 had an 11 KB PATH.
+    root, _, _, capture, invocation, _ = launch
+    long_path = os.environ["PATH"] + "".join(f":/opt/unique/entry/{i:05d}" for i in range(1600))
+    assert len(long_path) > 32_000
+    monkeypatch.setenv("PATH", long_path)
+    monkeypatch.setenv("GH_TOKEN", "gh-secret-value")
+    calls = capture()
+    for role in ("validator", "orchestrator"):
+        call, environment, _ = invocation(calls, role)
+        assert len(call[-1].encode()) < 4096
+        assert environment["PATH"].endswith(long_path.split(":", 1)[1])
+        launcher = next((root / role).glob("launch-*.sh"))
+        assert "gh-secret-value" not in launcher.read_text()
+        assert ("GH_TOKEN" in environment) == (role == "validator")
+    assert next(c for c in calls if "-n" in c and c[c.index("-n") + 1] == "validator")[-1].count(
+        "gh-secret-value") == 1
+
+
 def test_startup_waits_for_each_seat_to_register(launch, monkeypatch):
     root, _, _, _, _, _ = launch
     calls = _seats(monkeypatch)
@@ -535,7 +571,8 @@ def test_startup_waits_for_each_seat_to_register(launch, monkeypatch):
     for role in ("validator", "orchestrator"):
         window = next(c for c in calls if "-n" in c and c[c.index("-n") + 1] == role)
         channel = next(w[-1] for w in waits if w[-1].split("-")[2] == role)
-        assert shlex.join(["--ready-channel", channel]) in window[-1]
+        words = seat_words(window[-1])
+        assert words[words.index("--ready-channel") + 1] == channel
 
 
 def test_a_seat_that_stops_during_startup_fails_the_start_and_can_be_retried(

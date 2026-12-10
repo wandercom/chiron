@@ -1766,7 +1766,14 @@ def factory_ignition_env(tmp_path: Path, root: Path) -> tuple[dict[str, str], Pa
         'printf "${TMUX_STUB_WINDOWS-coder\\ntester}\\n"; exit 0; fi\n'
         'if [ "$1" = display-message ] && [ "$2" = -p ]; then printf "1\\n"; exit 0; fi\n'
         'if [ "$1" = "${TMUX_STUB_FAIL-}" ]; then exit 1; fi\n'
-        f'printf \'%s\\n\' "$*" >> "{log!s}"\n'
+        # A window's command arrives as a file (factory_command_file); log what it runs, as
+        # `bash -c <command>` is the same thing, so assertions read the command itself.
+        'args=(); for a in "$@"; do if [[ "$a" == */tmux-lanes/.*.* && -f "$a" ]]; then '
+        'args+=(-c "$(cat "$a")"); elif [[ "$a" =~ (/[^ ]*/launch-factory-ready-[^ ]*\\.sh) ]] '
+        '&& [ -f "${BASH_REMATCH[1]}" ]; then c=$(tail -n +2 "${BASH_REMATCH[1]}"); '
+        'args+=("$a" "${c//$\'\\n\'/ }"); '
+        'else args+=("$a"); fi; done\n'
+        f'printf \'%s\\n\' "${{args[*]}}" >> "{log!s}"\n'
         "exit 0\n",
         encoding="utf-8",
     )
