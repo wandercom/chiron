@@ -515,11 +515,30 @@ PY
   ) || exit $?
   if [ "$LANE" = "tester" ] && [ "$MESSAGE_KIND" = "progress-review" ]; then
     # The other direction of oracle independence (I3): a Tester review names requirements and
-    # observed behaviour, never the implementation. Refuse a diff or a source path outside tests.
-    if grep -E -q '^(diff --git|@@ |\+\+\+ |--- a/)|(^|[^A-Za-z0-9_./-])([A-Za-z0-9_-]+/)*[A-Za-z0-9_-]+\.(py|ts|tsx|js|jsx|mjs|go|rs|rb|java|kt)($|[^A-Za-z0-9_])' \
-        < <(grep -v -E '(^|[^A-Za-z0-9_-])tests?/' "$FULL_TMP"); then
+    # observed behaviour, never the implementation. Refuse a diff or any source path the Tester
+    # does not own; each path is judged on its own, wherever the repository keeps its tests.
+    LEAKED=$("$FACTORY_PYTHON" - "$FULL_TMP" <<'PY'
+import re, sys
+text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
+TEST_DIRS = {"test", "tests", "__tests__", "__integration__", "spec"}
+TEST_NAME = re.compile(r"[^/]+[._](test|spec)\.[A-Za-z0-9]+|test_[^/]+\.py|conftest\.py")
+PATH = re.compile(r"(?<![A-Za-z0-9_./-])((?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_][A-Za-z0-9_.-]*"
+                  r"\.(?:py|ts|tsx|js|jsx|mjs|go|rs|rb|java|kt))(?![A-Za-z0-9_])")
+def owned(path):
+    return (bool(TEST_DIRS & set(path.split("/")[:-1]))
+            or TEST_NAME.fullmatch(path.rsplit("/", 1)[-1]) is not None)
+for line in text.splitlines():
+    if re.match(r"diff --git|@@ |\+\+\+ |--- a/", line):
+        print(line[:120]); break
+    leaked = next((m.group(1) for m in PATH.finditer(line) if not owned(m.group(1))), None)
+    if leaked:
+        print(leaked[:120]); break
+PY
+    ) || exit $?
+    if [ -n "$LEAKED" ]; then
       echo "lane-message: implementation-leak refusal: a Tester review names implementation source or a diff." >&2
       echo "Name the requirement and the behaviour observed from the product's outputs, never its code." >&2
+      printf 'Matched: %s\n' "$LEAKED" >&2
       exit 77
     fi
   fi
