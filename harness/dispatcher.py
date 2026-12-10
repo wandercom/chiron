@@ -1004,16 +1004,18 @@ def observe(root: pathlib.Path, previous: dict, inbox: str | None = None) -> dic
     context, so its output log is excluded to avoid feeding each observation back into
     the next. Offsets are pagination, never assessments or authority to suspend work.
     Raw bytes remain in the original logs; a digest and byte range identify each chunk.
+    With ``inbox``, only what wakes that coordinator's Claude seat is read (inbox_wake.events):
+    its inbox and every lane's exit journal, never the lane terminal logs.
     """
-    candidates = [*root.glob("*-lane.log"), *root.glob("*-exits.jsonl"),
-                  *(root / "tmux-lanes").glob("*-lane.log"),
-                  *(root / "tmux-lanes").glob("*-exits.jsonl"),
-                  *(root / "tmux-lanes").glob("*-launch.jsonl"),
-                  root / "validator" / "inbox.jsonl", root / "orchestrator" / "inbox.jsonl",
-                  *(root / "provenance").glob("*.json")]
     if inbox:
-        # A Validator without a native wake waits on its own inbox, not every lane's terminal log.
-        candidates = [root / inbox / "inbox.jsonl"]
+        candidates = [root / inbox / "inbox.jsonl", *(root / "tmux-lanes").glob("*-exits.jsonl")]
+    else:
+        candidates = [*root.glob("*-lane.log"), *root.glob("*-exits.jsonl"),
+                      *(root / "tmux-lanes").glob("*-lane.log"),
+                      *(root / "tmux-lanes").glob("*-exits.jsonl"),
+                      *(root / "tmux-lanes").glob("*-launch.jsonl"),
+                      root / "validator" / "inbox.jsonl", root / "orchestrator" / "inbox.jsonl",
+                      *(root / "provenance").glob("*.json")]
     entries, cursors = [], dict(previous)
     for path in sorted(set(candidates)):
         if path.name == "orchestrator-lane.log":

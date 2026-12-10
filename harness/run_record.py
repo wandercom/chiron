@@ -1094,16 +1094,17 @@ def _start_locked(runs: Path, run: str) -> None:
         if role == "validator" and agent != "claude":
             # Only a Validator seat Factory runs in Claude Code is woken (inbox_wake). Any other,
             # the kickoff conversation included, sees a lane's question only if it waits for it.
-            wait = (f"{sys.executable} {tools}/dispatcher.py --run {run} --root {root} --observe "
-                    "--inbox validator --until-inbox-stopped --after CURSORS_JSON")
+            wait = shlex.join([sys.executable, str(tools / "dispatcher.py"), "--run", run,
+                               "--root", str(root), "--observe", "--inbox", "validator",
+                               "--until-inbox-stopped", "--after", "CURSORS_JSON"])
             waiting = (
-                "Nothing wakes you when a lane asks a question or finishes, so never stop "
+                "Nothing wakes you when a lane asks a question, reports or exits, so never stop "
                 f"without a wait running: {wait} --wait-seconds 30. It returns as soon as a "
-                "message reaches your inbox, or inbox_stopped is true. Begin with {}; retain and "
-                "pass the returned cursors to the next call. If you can run a command in the "
-                "background and be told when it exits, run it that way with --wait-seconds 3600 "
-                "and start it again after acting on each result; otherwise call it again after "
-                "each action. "
+                "message reaches your inbox or a lane exits, or inbox_stopped is true. Begin "
+                "with {}; retain and pass the returned cursors to the next call. If you can run "
+                "a command in the background and be told when it exits, run it that way with "
+                "--wait-seconds 3600 and start it again after acting on each result; otherwise "
+                "call it again after each action. "
             )
             completion = waiting + completion
         prompt = (

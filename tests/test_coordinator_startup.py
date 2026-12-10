@@ -383,37 +383,55 @@ def test_kickoff_validator_wait_sees_a_lane_question_whenever_it_arrives(launch,
     capture()
     command = _inbox_wait((root / "validator/BRIEF.md").read_text())
 
+    started = []
+
     def wait(cursors, seconds):
         argv = command.copy()
         argv[argv.index("--after") + 1] = json.dumps(cursors)
         argv[argv.index("--wait-seconds") + 1] = str(seconds)
-        return subprocess.Popen(argv, cwd=repository, stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, text=True)
+        started.append(subprocess.Popen(argv, cwd=repository, stdout=subprocess.PIPE,
+                                        stderr=subprocess.PIPE, text=True))
+        return started[-1]
 
     def result(process):
         out, err = process.communicate(timeout=20)
         assert process.returncode == 0, err
         return json.loads(out)
 
-    # A question asked before the wait starts is not missed, and lane terminal logs stay out.
-    (root / "coder-lane.log").write_text("terminal noise\n")
-    run_record.message(root, "validator", "host", "FACTORY_QUESTION Q-0001 which schema?")
-    first = result(wait({}, 30))
-    assert [e["source"] for e in first["entries"]] == ["validator/inbox.jsonl"]
-    assert "which schema?" in first["entries"][0]["text"]
+    try:
+        # A question asked before the wait starts is not missed, and lane terminal logs stay out.
+        (root / "coder-lane.log").write_text("terminal noise\n")
+        run_record.message(root, "validator", "host", "FACTORY_QUESTION Q-0001 which schema?")
+        first = result(wait({}, 30))
+        assert [e["source"] for e in first["entries"]] == ["validator/inbox.jsonl"]
+        assert "which schema?" in first["entries"][0]["text"]
 
-    # A background wait of up to an hour returns as soon as the next message lands.
-    waiting = wait(first["cursors"], 3600)
-    time.sleep(1.5)
-    assert waiting.poll() is None
-    run_record.message(root, "validator", "host", "FACTORY_QUESTION Q-0002 which port?")
-    second = result(waiting)
-    assert len(second["entries"]) == 1 and "which port?" in second["entries"][0]["text"]
-    assert second["inbox_stopped"] is False
+        # A background wait of up to an hour returns as soon as the next message lands.
+        waiting = wait(first["cursors"], 3600)
+        time.sleep(1.5)
+        assert waiting.poll() is None
+        run_record.message(root, "validator", "host", "FACTORY_QUESTION Q-0002 which port?")
+        second = result(waiting)
+        assert len(second["entries"]) == 1 and "which port?" in second["entries"][0]["text"]
+        assert second["inbox_stopped"] is False
 
-    stop(root)
-    closed = result(wait(second["cursors"], 3600))
-    assert closed["entries"] == [] and closed["inbox_stopped"] is True
+        # A lane that exits ends the wait too, as it wakes a Claude seat (inbox_wake.events).
+        waiting = wait(second["cursors"], 3600)
+        time.sleep(1.5)
+        assert waiting.poll() is None
+        (root / "tmux-lanes").mkdir(exist_ok=True)
+        (root / "tmux-lanes/coder-exits.jsonl").write_text('{"slot": "coder", "status": 1}\n')
+        exited = result(waiting)
+        assert [e["source"] for e in exited["entries"]] == ["tmux-lanes/coder-exits.jsonl"]
+
+        stop(root)
+        closed = result(wait(exited["cursors"], 3600))
+        assert closed["entries"] == [] and closed["inbox_stopped"] is True
+    finally:
+        for process in started:
+            if process.poll() is None:
+                process.kill()
+                process.communicate()
 
 
 def test_only_the_lane_activity_poll_keeps_the_one_minute_limit(launch):

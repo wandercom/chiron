@@ -26,14 +26,16 @@ error does not authorize a model substitution. For a retired default, the Valida
 verifies a current replacement and asks the user.
 
 The launcher creates resident Validator and Orchestrator conversations. A kickoff
-Validator reuses its existing conversation instead of creating another one. Each task
-has its own private tmux socket; inspect and control only the exact owned session.
-Never send status prose to a shell or fall back to another pane when an agent exits. Only a Validator seat run in
-Claude Code is woken when its inbox changes. Any other Validator, the kickoff conversation
-included, is given `dispatcher.py --observe --inbox validator --until-inbox-stopped
---after CURSORS --wait-seconds N`: it returns as soon as an inbox message is past the cursors
-(one that arrived before the wait included) or `inbox_wake.py stop` has run; `N` may be up to
-3600 for a wait run in the background, and stays at most 60 without `--inbox`.
+Validator reuses its existing conversation instead of creating another one. Each task has
+its own private tmux socket; inspect and control only the exact owned session. Never send
+status prose to a shell or fall back to another pane when an agent exits. Only a
+Validator seat run in Claude Code is woken when its inbox changes or a lane exits. Any
+other Validator, the kickoff conversation included, is given `dispatcher.py --observe
+--inbox validator --until-inbox-stopped --after CURSORS --wait-seconds N`, which reads
+the same sources as that wake (`inbox_wake.events`): it returns as soon as an inbox
+message or a lane exit is past the cursors, one from before the wait included, or
+`inbox_wake.py stop` has run. `N` may be up to 3600 for a wait run in the background, and
+stays at most 60 without `--inbox`.
 
 The launcher reports a run started only after each seat has registered its process. A
 seat that stops or never registers fails the start: the launcher closes the run's tmux

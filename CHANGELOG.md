@@ -22,11 +22,11 @@ public API is still pre-1.0.
   `command-not-found`, not `tests-failed` against a candidate nothing checked. A check that
   failed first, a parallel job's failure, or a missing file path stays `tests-failed`.
 - A Validator nothing wakes (the kickoff conversation, or a Codex or Antigravity seat) is told
-  the exact command that waits for its next inbox message: `dispatcher.py --observe --inbox
-  validator --until-inbox-stopped`, which returns as soon as a lane's question or result lands,
-  even one that arrived before the wait started. It may run in the background for up to an hour.
-  Before, the Validator improvised its own watch, and a lane's question could sit unanswered
-  for many minutes. A Claude Code Validator seat is still woken as before.
+  the exact command that waits for what wakes a Claude Validator seat: `dispatcher.py --observe
+  --inbox validator --until-inbox-stopped`. It returns as soon as a message reaches the
+  Validator's inbox or a lane exits, even one from before the wait started, and may run in the
+  background for up to an hour. Before, the Validator improvised its own watch, and a lane's
+  question could sit unanswered for many minutes. A Claude Code Validator seat is woken as before.
 - A Cursor lane message Cursor never reported taking no longer blocks the lane: after 60 s
   with a clear watchdog check it is released, never typed again (#178).
 - `factory resume` restarts a run whose own Validator seat exited before acceptance (a crash or
