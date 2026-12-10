@@ -11,6 +11,18 @@ public API is still pre-1.0.
   so `factory version` and new run records identify a build that has no Git checkout.
 - `FACTORY_AGENT_BIN` lets an operator select provider entrypoints retained across
   coordinator starts and author-lane launches and resumes.
+- Factory can send its own OpenTelemetry spans and counters over OTLP/HTTP. Telemetry is off
+  by default and requires `FACTORY_OTEL_ENDPOINT`. See [Optional telemetry](README.md#optional-telemetry)
+  for the `FACTORY_OTEL_*` settings and the optional `factory-core[otel]` extra.
+- With telemetry on, each run is one trace: a `factory.orchestrator.run` span with child spans
+  for each coordinator seat's start and life, each coder or tester lane's life and a resume, plus run, agent and error
+  counters and run and agent duration histograms. A killed run's open spans are exported as
+  `abandoned` when it resumes.
+- Telemetry labels a run's counters with its repository (`factory.repository`, the origin
+  remote's owner/name), counts each Validator review sent to a lane by verdict
+  (`factory.reviews`, and `factory.run.review_rounds` per run), and counts a Codex or Claude
+  Code agent's input, cached and output tokens (`factory.agent.tokens`), read from that CLI's
+  own transcript. Antigravity keeps no readable token record, so its seats count none.
 
 ### Fixed
 

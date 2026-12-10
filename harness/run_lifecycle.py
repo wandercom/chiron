@@ -298,6 +298,42 @@ def _validator_terminal(
     return "validator-exited", {"validator": external}
 
 
+def _report(root: Path, terminal: dict[str, Any]) -> None:
+    """End the run's span with its outcome. A watcher restarted after the end reports nothing."""
+    telemetry = importlib.import_module("harness.telemetry")
+    outcome, reason = str(terminal.get("outcome")), str(terminal.get("reason"))
+    attributes: dict[str, Any] = {"factory.run.outcome": outcome, "factory.run.reason": reason}
+    # A Validator that closes its inbox finished the task; one that exited left it unfinished.
+    failed = reason == "validator-exited"
+    if failed:
+        attributes.update({"factory.error.category": "agent", "factory.error.type": reason,
+                           "factory.error.retryable": True})
+    # Each Validator review sent to a lane is one review round trip.
+    verdicts: list[tuple[str, str]] = []
+    try:
+        for line in (root / "dialogue" / "journal.jsonl").read_text(encoding="utf-8").splitlines():
+            row = json.loads(line)
+            if row.get("message_kind") == "progress-review":
+                found = re.search(r"FACTORY_REVIEW verdict=(\w+)", str(row.get("text")))
+                verdicts.append((str(row.get("lane")).split(".")[0].split("-")[0],
+                                 found.group(1).lower() if found else "unknown"))
+    except (OSError, ValueError, AttributeError):
+        pass
+    attributes["factory.run.review_rounds"] = len(verdicts)
+    seconds = telemetry.end_run(root, "ERROR" if failed else "OK", attributes)
+    if seconds is not None:
+        labels = {"factory.run.outcome": outcome}
+        telemetry.count("factory.runs", attributes={"factory.run.event": "ended", **labels})
+        telemetry.observe("factory.run.duration", seconds, labels)
+        telemetry.observe_count("factory.run.review_rounds", len(verdicts), labels)
+        for lane, verdict in verdicts:
+            telemetry.count("factory.reviews", attributes={
+                "factory.agent.role": lane, "factory.review.verdict": verdict})
+        if failed:
+            telemetry.count("factory.errors", attributes={
+                "factory.error.category": "agent", "factory.error.type": reason})
+
+
 def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> None:
     root, doc = run_record.load(root.parent, root.name)
     # Read the startup binding once. A replaced/reused process never becomes this Validator.
@@ -305,14 +341,19 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
     supervisor = importlib.import_module("harness.seat_supervisor")
     kickoff = supervisor.kickoff_validator(root)
     observed: list[dict[str, Any]] = []
-    next_ci = 0.0
+    next_ci = next_beat = 0.0
+    telemetry = importlib.import_module("harness.telemetry")
     while True:
         try:
+            if time.monotonic() >= next_beat:
+                telemetry.heartbeat(root)
+                next_beat = time.monotonic() + 60
             if (root / TERMINAL).exists():
                 with run_storage_lock(root, lifecycle=True):
                     terminal = run_record.read_json(root / TERMINAL)
                     if terminal["teardown"] != "stopped":
                         _retire(root, doc, terminal)
+                    _report(root, terminal)
                     return
             table = lane_watchdog.process_snapshot()
             if table is not None:
@@ -356,6 +397,7 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
                         }
                         store(root / TERMINAL, terminal)
                         _retire(root, doc, terminal)
+                        _report(root, terminal)
                         return
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
             # Status stays pending. An observation failure never turns into success.
