@@ -14,6 +14,11 @@ public API is still pre-1.0.
 
 ### Fixed
 
+- `factory run` no longer fails with a bare `command too long` when the operator's PATH is
+  long. tmux takes a command of at most ~16 KB, and each coordinator seat put its whole
+  environment (PATH above all), prompt and settings into one. Each seat now starts from an
+  owner-only launcher file made for that start attempt; GitHub credentials stay on the short
+  tmux command and never reach the disk.
 - A Validator review to the Tester may name the Tester's own files wherever the repository keeps
   them: any path under `test/`, `tests/`, `__tests__/`, `__integration__/` or `spec/`, or a
   test-named file (`x.test.ts`, `x_test.go`, `user_spec.rb`, `test_x.py`, `conftest.py`). Each
