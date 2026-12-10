@@ -1314,8 +1314,19 @@ def _start_locked(runs: Path, run: str) -> None:
         # Use this pane identity even in a detached window. A bare =target expands in zsh.
         pipe = shlex.join([*socket_env, *tmux, "pipe-pane", "-O", "-t"])
         pipe += ' "$TMUX_PANE" ' + shlex.quote(capture)
+        # tmux takes a command of at most ~16 KB, and a long operator PATH, the prompt and a
+        # seat's settings exceed it. The command goes in a launcher file made for this attempt;
+        # credentials stay on the short tmux command, as before, and never reach the disk.
+        secrets_here = [key for key in GITHUB_ENV if key in env]
+        launcher = directory / f"launch-{channel}.sh"
+        write_new(launcher, ("#!/bin/sh\nexec env -i " + " ".join(
+            [*(shlex.quote(f"{k}={v}") for k, v in env.items() if k not in secrets_here),
+             *(f'${{{key}+"{key}=${key}"}}' for key in secrets_here),
+             shlex.join(command[2 + len(env):])]) + "\n").encode())
+        start = shlex.join(["env", *(f"{key}={env[key]}" for key in secrets_here),
+                            "/bin/sh", str(launcher)])
         commands.append((role, channel, exits.stat().st_size if exits.exists() else 0,
-                         pipe + " && exec " + shlex.join(command)))
+                         pipe + " && exec " + start))
     def stopped(role: str, before: int) -> str:
         exits = root / f"{role}-exits.jsonl"
         if exits.exists() and exits.stat().st_size > before:
