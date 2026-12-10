@@ -379,6 +379,10 @@ def test_a_progress_review_is_leak_guarded_and_only_the_validator_sends_it(
     ("R-3: src/spec_helpers/build.ts is where it breaks.", "src/spec_helpers/build.ts"),
     ("diff --git a/tests/x.py b/tests/x.py", "diff --git a/tests/x.py b/tests/x.py"),
     ("@@ -1,2 +1,3 @@", "@@ -1,2 +1,3 @@"),
+    ("R-3: at /repo/src/foo.ts:12:4 the call throws.", "/repo/src/foo.ts"),
+    ("R-3: ~/x/src/a.ts is where it starts.", "~/x/src/a.ts"),
+    ("R-3: tests/../src/secret.ts holds it.", "tests/../src/secret.ts"),
+    ("R-2: /repo/tests/test_refunds.py misses a case.", None),
 ])
 def test_a_tester_review_may_name_any_test_file_and_no_implementation(
     tmp_path: Path, review: str, matched: str | None,

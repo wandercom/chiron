@@ -518,13 +518,15 @@ PY
     # observed behaviour, never the implementation. Refuse a diff or any source path the Tester
     # does not own; each path is judged on its own, wherever the repository keeps its tests.
     LEAKED=$("$FACTORY_PYTHON" - "$FULL_TMP" <<'PY'
-import re, sys
+import posixpath, re, sys
 text = open(sys.argv[1], encoding="utf-8", errors="replace").read()
 TEST_DIRS = {"test", "tests", "__tests__", "__integration__", "spec"}
 TEST_NAME = re.compile(r"[^/]+[._](test|spec)\.[A-Za-z0-9]+|test_[^/]+\.py|conftest\.py")
-PATH = re.compile(r"(?<![A-Za-z0-9_./-])((?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_][A-Za-z0-9_.-]*"
+PATH = re.compile(r"(?<![A-Za-z0-9_.~-])((?:~?/)?(?:[A-Za-z0-9_.-]+/)*[A-Za-z0-9_][A-Za-z0-9_.-]*"
                   r"\.(?:py|ts|tsx|js|jsx|mjs|go|rs|rb|java|kt))(?![A-Za-z0-9_])")
 def owned(path):
+    # Judge where the path lands: tests/../src/a.ts is src/a.ts.
+    path = posixpath.normpath(path)
     return (bool(TEST_DIRS & set(path.split("/")[:-1]))
             or TEST_NAME.fullmatch(path.rsplit("/", 1)[-1]) is not None)
 for line in text.splitlines():
