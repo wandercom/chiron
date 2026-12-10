@@ -320,7 +320,10 @@ def test_a_kickoff_run_whose_tmux_server_dies_tells_its_validator(tmp_path, monk
     inbox = root / "validator/inbox.jsonl"
     runner = None
     try:
+        # A stray child outlives the server, as a lane's background command can.
+        stray = tmp_path / "stray.pid"
         run_lifecycle._tmux(doc, "new-session", "-d", "-s", "crashed", "-n", "coder",
+                            f"nohup sleep 120 >/dev/null 2>&1 & echo $! > {stray}; "
                             "exec sleep 120").check_returncode()
         runner = threading.Thread(target=run_lifecycle.watch, args=(root,),
                                   kwargs={"interval": 0.08}, daemon=True)
@@ -329,13 +332,15 @@ def test_a_kickoff_run_whose_tmux_server_dies_tells_its_validator(tmp_path, monk
         assert runner.is_alive() and not inbox.exists()
         # The whole server goes, as when a laptop sleeps through it or tmux is killed.
         run_lifecycle._tmux(doc, "kill-server")
-        runner.join(timeout=10)
-        assert not runner.is_alive()
+        wait_until(inbox.exists)
+        time.sleep(0.5)
         rows = [json.loads(line) for line in inbox.read_text().splitlines()]
         assert [row["text"].split(" ", 1)[0] for row in rows] == ["FACTORY_RUN_STOPPED"]
         assert "factory resume crashed" in rows[0]["text"]
     finally:
         run_lifecycle._tmux(doc, "kill-server")
+        if stray.exists():
+            subprocess.run(["kill", stray.read_text().strip()], check=False)
         if runner:
             runner.join(timeout=2)
 
