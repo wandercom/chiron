@@ -15,7 +15,6 @@ import pytest
 
 from harness import run_record
 
-
 _RUN = subprocess.run  # tests below replace subprocess.run; reading a launcher is not a seat
 
 
