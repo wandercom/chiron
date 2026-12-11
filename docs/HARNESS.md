@@ -79,6 +79,39 @@ Start runs from a shell outside any sandbox. On macOS the run's tmux server and 
 seat inherit the launching shell's sandbox, and an agent there cannot save its state; the
 launcher warns when it detects one.
 
+Before it creates a run, `factory.sh` checks that its launch environment can execute
+`kindex-lite` and the adjacent `kin` at Kindex 0.48.0 or newer. The author lanes use this
+same installation; they do not install or fetch it from a seat. If the check fails, install
+`kindex[mcp,kinbase]>=0.48.1` in the host environment or set
+`FACTORY_KINDEX_LITE_BIN` to that installation's executable, then retry. The failure occurs
+before a task copy or run record is created.
+
+### Cold private-repository bootstrap and startup recovery
+
+The host must already have an authorized clone containing the exact commit and Git objects
+the Factory is asked to prepare. For a private GitHub repository, use the operator's
+established host-side GitHub route (for example, `gh repo clone`) in an ordinary host shell,
+then verify the intended branch and commit before starting the run. Keep that clone outside
+the worker seats. Factory's Host Git reader disables credential helpers and all network
+transports; it reads existing local objects only. If the clone or a required object is
+missing, preparation fails with the Git error. Restore access or populate the host clone
+through the authorized host route and retry; a worker seat never fetches the repository or
+receives host credentials.
+
+Workspace and generated-hook trust remain explicit, narrowly scoped provider decisions. When
+a native session asks, inspect and approve only the exact Factory lane workspace and the
+generated hook set for that lane. The Factory does not auto-trust either. A late native
+start/prompt receipt is recovered by the live lane wrapper only when the configured provider
+hook reports the exact session identity; interactive Codex additionally requires the
+launch message mark, so a background session cannot bind the lane. Until then the lane stays
+`starting` and refuses queued work. Do not edit its state or thread-id file to simulate a
+receipt. If the lane process is still active, finish the provider's narrow approval and let
+its hook report. If the exact process receipt proves that same run's lane is inactive and no
+safe receipt can be reconciled, relaunch that lane with `tmux_lane.sh launch --replace-session
+'<why the prior session cannot be reconciled>'`; the launcher checks the prior owner before
+starting a replacement. Never replace a live lane or reuse a message already handed to a
+provider.
+
 ## Author inputs and conversations
 
 The Validator uses `harness/role_inputs.py prepare` to make separate author repositories.

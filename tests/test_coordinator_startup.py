@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 
 from harness import run_record
+from tests.test_lane_kindex import install_kindex
 
 _RUN = subprocess.run  # tests below replace subprocess.run; reading a launcher is not a seat
 
@@ -57,6 +58,7 @@ def launch(tmp_path, monkeypatch):
         path = binary / name
         path.write_text(stub)
         path.chmod(0o755)
+    install_kindex(binary)
     # A new home and explicit adapter choices keep real user configuration out of fixtures.
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("PATH", str(binary) + ":/usr/bin:/bin")

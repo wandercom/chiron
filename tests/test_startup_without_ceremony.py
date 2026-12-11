@@ -16,6 +16,8 @@ from pathlib import Path
 
 import pytest
 
+from tests.test_lane_kindex import install_kindex
+
 FACTORY = Path(__file__).resolve().parents[1] / "harness/factory.sh"
 
 
@@ -64,6 +66,7 @@ def test_shell_startup_needs_no_authorization_or_os_schedule_registry(
         executable = binary / agent
         executable.write_text("#!/bin/sh\necho unexpected-native-agent >&2\nexit 97\n")
         executable.chmod(0o755)
+    install_kindex(binary)
     scheduler_calls = tmp_path / "scheduler-calls.jsonl"
     for scheduler in ("launchctl", "crontab", "atq", "systemctl"):
         executable = binary / scheduler
