@@ -389,6 +389,7 @@ def test_restart_preserves_legacy_completion_briefs_and_session(launch, monkeypa
     )
     for path in files:
         text = path.read_text()
+        assert start in text, f"{path}: missing the retained completion sentence"
         first = text.index(start)
         last = text.index(end, first)
         path.write_text(text[:first] + legacy + text[last:])
