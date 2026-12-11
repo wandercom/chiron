@@ -108,6 +108,12 @@ def track(
             prior = run_record.read_json(root / TRACK)
         except FileNotFoundError:
             prior = {}
+        except (OSError, ValueError):
+            # An explicit replacement need not inherit unreadable metadata. A body-only
+            # edit must instead refuse if it cannot prove which checks to carry forward.
+            if preserve_checks and not checks:
+                raise
+            prior = {}
         if preserve_checks and not checks and prior.get("url") == url:
             checks = tuple(prior["expected_checks"])
             validate_check_names(checks)

@@ -368,7 +368,6 @@ def test_ollama_coordinator_requires_named_model_before_launch(launch, monkeypat
         capture()
 
 
-
 @pytest.mark.parametrize("validator", ["kickoff", "claude"])
 def test_restart_preserves_legacy_completion_briefs_and_session(launch, monkeypatch, validator):
     root, _, binary, capture, invocation, _ = launch
@@ -382,7 +381,8 @@ def test_restart_preserves_legacy_completion_briefs_and_session(launch, monkeypa
     start = "Remain in this conversation until the Validator completes the task. "
     end = "Use relevant Kindex history"
     tools = Path(run_record.__file__).resolve().parent
-    # The immutable completion text recorded before lifecycle observations were introduced.
+    # Byte-level compatibility tripwire for the retained pre-change completion text.
+    # This verifies startup custody, not whether a model follows the instruction.
     legacy = (
         start + f"At completion run {sys.executable} {tools}/inbox_wake.py stop "
         f"--root {root} to stop inbox polling. "

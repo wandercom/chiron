@@ -117,6 +117,29 @@ def test_tracking_replacement_clears_observation_but_body_only_edit_keeps_it(tmp
         run_lifecycle.store(observation, record)
 
 
+@pytest.mark.parametrize("symlink", [False, True])
+def test_retrack_can_replace_unreadable_prior_without_inheriting_checks(tmp_path, symlink):
+    old = tmp_path / run_lifecycle.TRACK
+    observation = tmp_path / run_lifecycle.CI_OBSERVATION
+    outside = tmp_path / "outside"
+    outside.write_text("untouched")
+    if symlink:
+        old.symlink_to(outside)
+    else:
+        old.write_text("not valid JSON")
+    observation.write_text("stale observation")
+    with pytest.raises((ValueError, OSError)):
+        run_lifecycle.track(tmp_path, URL, HEAD, preserve_checks=True)
+    assert observation.exists()
+    assert old.is_symlink() == symlink
+
+    run_lifecycle.track(tmp_path, URL, HEAD, ("Verify/CI",), preserve_checks=True)
+    assert not old.is_symlink()
+    assert run_record.read_json(old) == {"url": URL, "head": HEAD, "expected_checks": ["Verify/CI"]}
+    assert not observation.exists()
+    assert outside.read_text() == "untouched"
+
+
 @pytest.mark.parametrize("trigger", ["exit", "green", "merged"])
 def test_terminal_stops_only_its_registered_run(tmp_path, monkeypatch, trigger):
     if not shutil.which("tmux"):
