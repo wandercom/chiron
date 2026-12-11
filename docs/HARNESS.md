@@ -123,6 +123,11 @@ started through the operator's launcher on a terminal the lane wrapper owns
   `REQUESTS_CA_BUNDLE` and `CURL_CA_BUNDLE`, when set, reach every seat, lane and resume.
   Use it when a seat fails with `UNABLE_TO_GET_ISSUER_CERT_LOCALLY`. Without the switch,
   nothing changes.
+- **Dash approval (opt-in).** With `FACTORY_DASH_URL` set when a lane launches, its settings
+  add one PreToolUse hook (`harness/dash_gate.py`, `onFailure: block`, Claude Code 2.1.295+)
+  that pauses the read-only Kindex status call until a passkey approval in Dash, then allows
+  it once; anything else denies. Identity is the local demo's dev header, so it is for
+  Dash's local demo only. Unset, the settings are unchanged.
 - **What is added.** `--name=<run>-<slot>`, `--session-id <uuid>` (or `--resume <uuid>` to
   continue), `--settings <file>` carrying four observation hooks beside the operator's own,
   the assigned `--model`/`--effort` if any, the lane's Kindex by `--mcp-config`, and the

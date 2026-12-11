@@ -341,6 +341,11 @@ def plan(arguments: Sequence[str], *, launcher: Launcher, directory: pathlib.Pat
     if journal.is_symlink():
         raise ValueError("symlinked native event journal")
     settings = hook_settings(journal, python)
+    if os.environ.get("FACTORY_DASH_URL"):
+        import dash_gate  # loaded only when Dash gating is on; unset leaves settings unchanged
+
+        settings = merge_settings(settings, dash_gate.settings(
+            python, os.environ["FACTORY_DASH_URL"], name, slot, session))
     if "--settings" in args:
         # One --settings reaches the program: fold the lane's existing file into ours.
         index = args.index("--settings")
