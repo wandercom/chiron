@@ -7,6 +7,9 @@ public API is still pre-1.0.
 
 ### Added
 
+- `factory resume RUN --seat orchestrator` starts only the Orchestrator again, in the run's
+  live session, when it has ended while lanes still work. A plain `factory resume` still
+  refuses a live session.
 - A package can state the revision it was built from in `factory_runtime/BUILD_REVISION`,
   so `factory version` and new run records identify a build that has no Git checkout.
 - `FACTORY_AGENT_BIN` lets an operator select provider entrypoints retained across
@@ -17,6 +20,11 @@ public API is still pre-1.0.
 
 ### Fixed
 
+- The Validator is told when the Orchestrator ends before the run finishes
+  (`FACTORY_SEAT_EXITED`) or waits at its agent's own dialog (`FACTORY_SEAT_DIALOG`), with
+  the command that starts it again. Nothing read the Orchestrator's window or exit record
+  before, so a kickoff Validator never heard of either. Nothing is told once the Validator
+  has stopped its inbox, when an Antigravity Orchestrator leaves by design.
 - `factory run` no longer fails with a bare `command too long` when the operator's PATH is
   long. tmux takes a command of at most ~16 KB, and each coordinator seat put its whole
   environment (PATH above all), prompt and settings into one. Each seat now starts from an
