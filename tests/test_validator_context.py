@@ -4,10 +4,12 @@ from __future__ import annotations
 import hashlib
 import io
 import json
-import tempfile
-import unittest
+import subprocess
+import sys
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
+
+import pytest
 
 from factory_runtime.cli import main
 from harness.run_record import SCHEMA
@@ -70,103 +72,178 @@ def invoke(root: Path, *options: str, head: str = _HEAD) -> tuple[int, str, str]
     return code, out.getvalue(), err.getvalue()
 
 
-class TestValidatorContext(unittest.TestCase):
-    def setUp(self) -> None:
-        scratch = tempfile.TemporaryDirectory()
-        self.addCleanup(scratch.cleanup)
-        self.root = fixture(Path(scratch.name), old=2)
+@pytest.fixture
+def root(tmp_path: Path) -> Path:
+    return fixture(tmp_path, old=2)
 
-    def test_exact_candidate_and_real_raw_receipt_recovery(self) -> None:
-        code, raw, err = invoke(self.root)
-        self.assertEqual((code, err), (0, ""))
-        packet = json.loads(raw)
-        self.assertEqual(packet["tracked_candidate"], _HEAD)
-        self.assertEqual(packet["acceptance"], "not-evaluated")
-        for value in ("inbox-content-not-inlined", "raw-review-not-inlined",
-                      "retained-command-not-inlined", "full-test-output-not-inlined", _OLDER):
-            self.assertNotIn(value, raw)
-        self.assertEqual(
-            [(row["status"], row["exit_code"]) for row in packet["validation"]],
-            [("tests-passed", 0), ("tests-failed", 1)],
-        )
-        for row in packet["validation"]:
-            original = (self.root / row["result"]).read_bytes()
-            parsed = json.loads(original)
-            self.assertEqual(row["receipt_digest"], _digest(original))
-            self.assertEqual(parsed["candidate"]["commit"], _HEAD)
-            self.assertEqual(row["exit_code"], parsed["exit_code"])
-            self.assertEqual(row["status"], parsed["status"])
-            self.assertTrue((self.root / row["output"]).is_file())
-        for item in ("validator/inbox.jsonl", "orchestrator/reports.jsonl"):
-            self.assertEqual(packet["raw_context"][item], _digest((self.root / item).read_bytes()))
-        self.assertEqual(invoke(self.root, "--expect-digest", packet["digest"]), (0, raw, ""))
 
-    def test_changed_evidence_or_check_policy_is_not_reused(self) -> None:
-        _, raw, _ = invoke(self.root)
-        digest = json.loads(raw)["digest"]
-        tracked = self.root/"lifecycle-pr.json"
-        doc = json.loads(tracked.read_text())
-        _write(tracked, {**doc, "expected_checks": ["verify/other"]})
-        code, out, err = invoke(self.root, "--expect-digest", digest)
-        self.assertEqual((code, out), (2, ""))
-        self.assertIn("retained context changed", err)
-        _write(tracked, doc)
-        with (self.root/"validator/inbox.jsonl").open("a") as stream:
-            stream.write('{"text":"new review finding"}\n')
-        code, out, err = invoke(self.root, "--expect-digest", digest)
-        self.assertEqual((code, out), (2, ""))
-        self.assertIn("retained context changed", err)
+def test_exact_candidate_and_real_raw_receipt_recovery(root: Path) -> None:
+    code, raw, err = invoke(root)
+    assert (code, err) == (0, "")
+    packet = json.loads(raw)
+    assert packet["tracked_candidate"] == _HEAD
+    assert packet["acceptance"] == "not-evaluated"
+    for value in ("inbox-content-not-inlined", "raw-review-not-inlined",
+                  "retained-command-not-inlined", "full-test-output-not-inlined", _OLDER):
+        assert value not in raw
+    assert [(row["status"], row["exit_code"]) for row in packet["validation"]] == [
+        ("tests-passed", 0), ("tests-failed", 1),
+    ]
+    for row in packet["validation"]:
+        original = (root / row["result"]).read_bytes()
+        parsed = json.loads(original)
+        assert row["receipt_digest"] == _digest(original)
+        assert parsed["candidate"]["commit"] == _HEAD
+        assert row["exit_code"] == parsed["exit_code"]
+        assert row["status"] == parsed["status"]
+        assert (root / row["output"]).is_file()
+    for item in ("validator/inbox.jsonl", "orchestrator/reports.jsonl"):
+        assert packet["raw_context"][item] == _digest((root / item).read_bytes())
+    assert invoke(root, "--expect-digest", packet["digest"]) == (0, raw, "")
 
-    def test_terminal_transition_refuses_cached_context(self) -> None:
-        _, raw, _ = invoke(self.root)
-        _write(self.root/"lifecycle-terminal.json", {"outcome": "incomplete"})
-        code, out, err = invoke(self.root, "--expect-digest", json.loads(raw)["digest"])
-        self.assertEqual((code, out), (2, ""))
-        self.assertIn("retained context changed", err)
 
-    def test_stale_head_is_not_an_evidence_packet(self) -> None:
-        code, out, err = invoke(self.root, head=_OLDER)
-        self.assertEqual((code, out), (2, ""))
-        self.assertIn("does not match", err)
+def test_changed_evidence_or_check_policy_is_not_reused(root: Path) -> None:
+    _, raw, _ = invoke(root)
+    digest = json.loads(raw)["digest"]
+    tracked = root / "lifecycle-pr.json"
+    doc = json.loads(tracked.read_text())
+    _write(tracked, {**doc, "expected_checks": ["verify/other"]})
+    code, out, err = invoke(root, "--expect-digest", digest)
+    assert (code, out) == (2, "")
+    assert "retained context changed" in err
+    _write(tracked, doc)
+    with (root / "validator/inbox.jsonl").open("a") as stream:
+        stream.write('{"text":"new review finding"}\n')
+    code, out, err = invoke(root, "--expect-digest", digest)
+    assert (code, out) == (2, "")
+    assert "retained context changed" in err
 
-    def test_incomplete_or_symlinked_record_does_not_produce_a_packet(self) -> None:
-        attempt = self.root / _VALIDATION / f"{0:032x}" / "result.json"
-        content = attempt.read_bytes()
-        attempt.unlink()
-        code, out, err = invoke(self.root)
-        self.assertEqual((code, out), (2, ""))
-        self.assertIn("validation is incomplete", err)
-        outside = self.root.parent/"outside.json"
-        outside.write_bytes(content)
-        attempt.symlink_to(outside)
-        code, out, _ = invoke(self.root)
-        self.assertEqual((code, out), (2, ""))
 
-    def test_validation_unavailable_before_materialization_is_not_a_pass(self) -> None:
-        attempt = self.root / _VALIDATION / f"{0:032x}" / "result.json"
-        record = json.loads(attempt.read_text())
-        del record["candidate"]
-        _write(attempt, {**record, "requested_commit": _HEAD, "exit_code": 70,
-                         "status": "validation-unavailable"})
-        code, raw, err = invoke(self.root)
-        self.assertEqual((code, err), (0, ""))
-        packet = json.loads(raw)
-        row = packet["validation"][0]
-        self.assertEqual((row["status"], row["exit_code"]), ("validation-unavailable", 70))
-        self.assertFalse(row["materialized"])
-        self.assertEqual(packet["acceptance"], "not-evaluated")
+def test_terminal_transition_refuses_cached_context(root: Path) -> None:
+    _, raw, _ = invoke(root)
+    _write(root / "lifecycle-terminal.json", {"outcome": "incomplete"})
+    code, out, err = invoke(root, "--expect-digest", json.loads(raw)["digest"])
+    assert (code, out) == (2, "")
+    assert "retained context changed" in err
 
-    def test_pending_notice_is_raw_and_non_authoritative(self) -> None:
-        path = self.root/"validator/notices.jsonl"
-        path.write_text('{"op":"post","id":"decision-owed","text":"do not recycle consent"}\n')
-        code, raw, _ = invoke(self.root)
-        self.assertEqual(code, 0)
-        value = json.loads(raw)
-        self.assertEqual(value["raw_context"]["validator/notices.jsonl"],
-                         _digest(path.read_bytes()))
-        self.assertEqual(value["acceptance"], "not-evaluated")
-        self.assertNotIn("decision-owed", raw)
-        path.write_text('{"op":"post"')
-        code, out, err = invoke(self.root)
-        self.assertEqual((code, out), (2, ""))
-        self.assertIn("incomplete retained", err)
+
+def test_stale_or_untracked_head_is_not_an_evidence_packet(root: Path) -> None:
+    code, out, err = invoke(root, head=_OLDER)
+    assert (code, out) == (2, "")
+    assert "does not match" in err
+    (root / "lifecycle-pr.json").unlink()
+    code, out, err = invoke(root)
+    assert (code, out) == (2, "")
+    assert "requires a retained tracked PR" in err
+
+
+def test_incomplete_or_symlinked_record_does_not_produce_a_packet(root: Path) -> None:
+    attempt = root / _VALIDATION / f"{0:032x}" / "result.json"
+    content = attempt.read_bytes()
+    attempt.unlink()
+    code, out, err = invoke(root)
+    assert (code, out) == (2, "")
+    assert "validation is incomplete" in err
+    outside = root.parent / "outside.json"
+    outside.write_bytes(content)
+    attempt.symlink_to(outside)
+    code, out, _ = invoke(root)
+    assert (code, out) == (2, "")
+
+
+def test_validation_unavailable_before_materialization_is_not_a_pass(root: Path) -> None:
+    attempt = root / _VALIDATION / f"{0:032x}" / "result.json"
+    record = json.loads(attempt.read_text())
+    del record["candidate"]
+    _write(attempt, {**record, "requested_commit": _HEAD, "exit_code": 70,
+                     "status": "validation-unavailable"})
+    code, raw, err = invoke(root)
+    assert (code, err) == (0, "")
+    packet = json.loads(raw)
+    row = packet["validation"][0]
+    assert (row["status"], row["exit_code"]) == ("validation-unavailable", 70)
+    assert not row["materialized"]
+    assert packet["acceptance"] == "not-evaluated"
+
+
+def test_pending_notice_is_raw_and_non_authoritative(root: Path) -> None:
+    path = root / "validator/notices.jsonl"
+    path.write_text('{"op":"post","id":"decision-owed","text":"do not recycle consent"}\n')
+    code, raw, _ = invoke(root)
+    assert code == 0
+    value = json.loads(raw)
+    assert value["raw_context"]["validator/notices.jsonl"] == _digest(path.read_bytes())
+    assert value["acceptance"] == "not-evaluated"
+    assert "decision-owed" not in raw
+    path.write_text('{"op":"post"')
+    code, out, err = invoke(root)
+    assert (code, out) == (2, "")
+    assert "incomplete retained" in err
+
+
+def test_report_larger_than_four_mebibytes_is_hashed_in_full(root: Path) -> None:
+    path = root / "orchestrator/reports.jsonl"
+    row = b'{"text":"' + b"x" * (64 * 1024) + b'"}\n'
+    digest = hashlib.sha256()
+    with path.open("wb") as stream:
+        for _ in range(72):
+            stream.write(row)
+            digest.update(row)
+    assert path.stat().st_size > 4 * 1024 * 1024
+    code, raw, err = invoke(root)
+    assert (code, err) == (0, "")
+    packet = json.loads(raw)
+    assert packet["raw_context"]["orchestrator/reports.jsonl"] == "sha256:" + digest.hexdigest()
+    assert len(raw) < 4096
+    with path.open("r+b") as stream:
+        stream.seek(row.index(b"x"))
+        stream.write(b"y")  # Change an old byte without growing the journal.
+    code, out, err = invoke(root, "--expect-digest", packet["digest"])
+    assert (code, out) == (2, "")
+    assert "retained context changed" in err
+
+
+def test_report_above_the_retained_reader_limit_refuses(root: Path) -> None:
+    path = root / "orchestrator/reports.jsonl"
+    with path.open("wb") as stream:
+        stream.truncate(128 * 1024 * 1024 + 1)  # Sparse, never read in this test.
+    code, out, err = invoke(root)
+    assert (code, out) == (2, "")
+    assert "bounded regular retained file" in err
+
+
+def test_stray_names_do_not_count_as_attempts_but_directory_work_is_bounded(tmp_path: Path) -> None:
+    root = fixture(tmp_path, old=28)
+    validation = root / _VALIDATION
+    for name in ("notes", "manual.log", "README"):
+        (validation / name).touch()
+    code, raw, err = invoke(root)
+    assert (code, err) == (0, "")
+    assert len(json.loads(raw)["validation"]) == 2
+    for i in range(257):
+        (validation / f"non-attempt-{i}").touch()
+    code, out, err = invoke(root)
+    assert (code, out) == (2, "")
+    assert "too many validation directory entries" in err
+
+
+def test_more_than_thirty_two_matching_attempts_refuses_the_index(tmp_path: Path) -> None:
+    root = fixture(tmp_path, old=31)
+    code, out, err = invoke(root)
+    assert (code, out) == (2, "")
+    assert "too many validation attempts" in err
+
+
+def test_module_entrypoint_works_with_seat_python_and_checkout(root: Path) -> None:
+    checkout = Path(__file__).resolve().parents[1]
+    run = subprocess.run(
+        [sys.executable, "-m", "factory_runtime.cli", "validator-context", _RUN,
+         "--runs", str(root.parent), "--candidate", _HEAD],
+        cwd=root.parent,
+        env={"PYTHONPATH": str(checkout), "PYTHONDONTWRITEBYTECODE": "1"},
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    assert (run.returncode, run.stdout, run.stderr) == invoke(root)

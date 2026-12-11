@@ -1179,8 +1179,9 @@ evidence that bears on the decision, including unresolved review, and verify the
 current remote head. Neither a digest nor command success is acceptance. The
 index cannot certify that messages were read, reviews were resolved, or approvals
 were granted. Missing sources are not proof of absence. Log paths are not content digests.
-This command never sends
-input, clears holds, changes a session, alters review, or reads native transcripts.
+This command never sends input, clears holds, changes a session, alters review, or
+reads native transcripts. Within a seat, use the same Factory Python and checkout as
+the harness commands: `python -m factory_runtime.cli validator-context ...`.
 
 The result is deterministic for unchanged retained inputs. Optional
 `--expect-digest sha256:...` rejects reuse after tracked evidence changes. A stale

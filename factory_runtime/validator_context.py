@@ -20,7 +20,12 @@ _ATTEMPT = re.compile(r"[0-9a-f]{32}")
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _MAX_RECORD = 128 * 1024
 _MAX_JOURNAL = 4 * 1024 * 1024
+# Match the retained report reader in harness/orchestrator_channel.py without importing
+# the source-only harness into the distributed CLI.
+_MAX_REPORT_JOURNAL = 128 * 1024 * 1024
+_HASH_CHUNK = 64 * 1024
 _MAX_ATTEMPTS = 32
+_MAX_VALIDATION_ENTRIES = 256
 _SOURCES = (
     "lifecycle-terminal.json",
     "validator-mode.json",
@@ -82,22 +87,53 @@ def _doc(data: bytes | None) -> dict[str, Any]:
     return result
 
 
-def _refs(root: int) -> dict[str, str | None]:
+def _source(
+    parent: int, name: str, limit: int, *, stamp_only: bool,
+) -> tuple[str | None, _Stamp]:
+    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    with os.fdopen(fd, "rb", buffering=0) as stream:
+        info = os.fstat(stream.fileno())
+        before = _stamp(info)
+        if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
+            raise ValueError(f"{name} must be a bounded regular retained file")
+        if stamp_only:
+            return None, before
+        digest = hashlib.sha256()
+        remaining = info.st_size
+        last = b""
+        while remaining:
+            data = stream.read(min(_HASH_CHUNK, remaining))
+            if not data:
+                raise ValueError(f"{name} changed while reading; retry or use native resume")
+            digest.update(data)
+            last = data[-1:]
+            remaining -= len(data)
+        if stream.read(1) or _stamp(os.fstat(stream.fileno())) != before:
+            raise ValueError(f"{name} changed while reading; retry or use native resume")
+        if last and name.endswith(".jsonl") and last != b"\n":
+            raise ValueError(f"incomplete retained {name}; read the native evidence instead")
+        return "sha256:" + digest.hexdigest(), before
+
+
+def _refs(root: int, *, stamp_only: bool = False) -> tuple[
+    dict[str, str | None], dict[str, _Stamp | None]
+]:
     refs: dict[str, str | None] = {}
+    stamps: dict[str, _Stamp | None] = {}
     for path in _SOURCES:
         directory, _, name = path.rpartition("/")
-        if not directory:
-            data = _bytes(root, name, _MAX_RECORD, missing_ok=True)
-        else:
-            try:
+        try:
+            if not directory:
+                refs[path], stamps[path] = _source(root, name, _MAX_RECORD, stamp_only=stamp_only)
+            else:
+                limit = (
+                    _MAX_REPORT_JOURNAL if path == "orchestrator/reports.jsonl" else _MAX_JOURNAL
+                )
                 with _dir(root, directory) as parent:
-                    data = _bytes(parent, name, _MAX_JOURNAL, missing_ok=True)
-            except FileNotFoundError:
-                data = None
-        if data and name.endswith(".jsonl") and not data.endswith(b"\n"):
-            raise ValueError(f"incomplete retained {path}; read the native evidence instead")
-        refs[path] = _digest(data) if data is not None else None
-    return refs
+                    refs[path], stamps[path] = _source(parent, name, limit, stamp_only=stamp_only)
+        except FileNotFoundError:
+            refs[path], stamps[path] = None, None
+    return refs, stamps
 
 
 def _attempts(
@@ -110,11 +146,15 @@ def _attempts(
         return []
     with _dir(root, "validation") as parent:
         with os.scandir(parent) as entries:
+            count = 0
             for i, entry in enumerate(entries):
-                if i >= _MAX_ATTEMPTS:
-                    raise ValueError("too many validation attempts; use the full retained record")
+                if i >= _MAX_VALIDATION_ENTRIES:
+                    raise ValueError("too many validation directory entries; use the full record")
                 if not _ATTEMPT.fullmatch(entry.name):
                     continue
+                count += 1
+                if count > _MAX_ATTEMPTS:
+                    raise ValueError("too many validation attempts; use the full retained record")
                 with _dir(parent, entry.name) as attempt:
                     if stamps_only:
                         stamps[entry.name] = _stamp(os.stat(
@@ -190,12 +230,14 @@ def validator_context(
             or not isinstance(base, str) or not _SHA.fullmatch(base)
         ):
             raise ValueError("invalid retained task identity")
-        tracked = _bytes(root, "lifecycle-pr.json", _MAX_RECORD)
+        tracked = _bytes(root, "lifecycle-pr.json", _MAX_RECORD, missing_ok=True)
+        if tracked is None:
+            raise ValueError("validator-context requires a retained tracked PR")
         if _doc(tracked).get("head") != candidate:
             raise ValueError("candidate does not match the retained tracked PR head")
         # The second snapshot detects movement while collecting. It is not a lock on GitHub
         # or later evidence and does not turn a digest into an authorization.
-        refs = _refs(root)
+        refs, source_stamps = _refs(root)
         stamps: dict[str, _Stamp] = {}
         checked_stamps: dict[str, _Stamp] = {}
         attempts = _attempts(root, run, candidate, stamps)
@@ -203,7 +245,7 @@ def validator_context(
             raise ValueError("no retained validation for this candidate; read the full evidence")
         _attempts(root, run, candidate, checked_stamps, stamps_only=True)
         if (
-            checked_stamps != stamps or _refs(root) != refs
+            checked_stamps != stamps or _refs(root, stamp_only=True)[1] != source_stamps
             or _bytes(root, "harness.json", _MAX_RECORD) != meta_raw
             or _bytes(root, "TASK.md", _MAX_RECORD) != task
             or _bytes(root, "lifecycle-pr.json", _MAX_RECORD) != tracked
@@ -217,7 +259,7 @@ def validator_context(
         "run": run,
         "task": {"path": "TASK.md", "digest": task_digest, "base_commit": base},
         "tracked_candidate": candidate,
-        "tracked_pr_digest": _digest(tracked) if tracked is not None else None,
+        "tracked_pr_digest": _digest(tracked),
         "validation": attempts,
         "raw_context": refs,
         "acceptance": "not-evaluated",
