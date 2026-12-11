@@ -20,11 +20,14 @@ _ATTEMPT = re.compile(r"[0-9a-f]{32}")
 _DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
 _MAX_RECORD = 128 * 1024
 _MAX_JOURNAL = 4 * 1024 * 1024
-# Match the retained report reader in harness/orchestrator_channel.py without importing
-# the source-only harness into the distributed CLI.
-_MAX_REPORT_JOURNAL = 128 * 1024 * 1024
+# Match the retained readers in harness/orchestrator_channel.py and harness/lane_dialogue.py
+# without importing the source-only harness into the distributed CLI.
+_SOURCE_LIMITS = {
+    "orchestrator/reports.jsonl": 128 * 1024 * 1024,
+    "dialogue/journal.jsonl": 8 * 1024 * 1024,
+}
 _HASH_CHUNK = 64 * 1024
-_MAX_ATTEMPTS = 32
+_MAX_ATTEMPTS = 64
 _MAX_VALIDATION_ENTRIES = 256
 _SOURCES = (
     "lifecycle-terminal.json",
@@ -88,14 +91,14 @@ def _doc(data: bytes | None) -> dict[str, Any]:
 
 
 def _source(
-    parent: int, name: str, limit: int, *, stamp_only: bool,
+    parent: int, name: str, limit: int, *, label: str, stamp_only: bool,
 ) -> tuple[str | None, _Stamp]:
     fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
     with os.fdopen(fd, "rb", buffering=0) as stream:
         info = os.fstat(stream.fileno())
         before = _stamp(info)
         if not stat.S_ISREG(info.st_mode) or info.st_size > limit:
-            raise ValueError(f"{name} must be a bounded regular retained file")
+            raise ValueError(f"{label} must be a bounded regular retained file")
         if stamp_only:
             return None, before
         digest = hashlib.sha256()
@@ -104,14 +107,14 @@ def _source(
         while remaining:
             data = stream.read(min(_HASH_CHUNK, remaining))
             if not data:
-                raise ValueError(f"{name} changed while reading; retry or use native resume")
+                raise ValueError(f"{label} changed while reading; retry or use native resume")
             digest.update(data)
             last = data[-1:]
             remaining -= len(data)
         if stream.read(1) or _stamp(os.fstat(stream.fileno())) != before:
-            raise ValueError(f"{name} changed while reading; retry or use native resume")
+            raise ValueError(f"{label} changed while reading; retry or use native resume")
         if last and name.endswith(".jsonl") and last != b"\n":
-            raise ValueError(f"incomplete retained {name}; read the native evidence instead")
+            raise ValueError(f"incomplete retained {label}; read the native evidence instead")
         return "sha256:" + digest.hexdigest(), before
 
 
@@ -124,15 +127,19 @@ def _refs(root: int, *, stamp_only: bool = False) -> tuple[
         directory, _, name = path.rpartition("/")
         try:
             if not directory:
-                refs[path], stamps[path] = _source(root, name, _MAX_RECORD, stamp_only=stamp_only)
-            else:
-                limit = (
-                    _MAX_REPORT_JOURNAL if path == "orchestrator/reports.jsonl" else _MAX_JOURNAL
+                refs[path], stamps[path] = _source(
+                    root, name, _MAX_RECORD, label=path, stamp_only=stamp_only,
                 )
+            else:
+                limit = _SOURCE_LIMITS.get(path, _MAX_JOURNAL)
                 with _dir(root, directory) as parent:
-                    refs[path], stamps[path] = _source(parent, name, limit, stamp_only=stamp_only)
+                    refs[path], stamps[path] = _source(
+                        parent, name, limit, label=path, stamp_only=stamp_only,
+                    )
         except FileNotFoundError:
             refs[path], stamps[path] = None, None
+        except OSError as exc:
+            raise ValueError(f"cannot read retained {path}: {exc.strerror}") from exc
     return refs, stamps
 
 
@@ -220,8 +227,9 @@ def validator_context(
     try:
         meta_raw = _bytes(root, "harness.json", _MAX_RECORD)
         meta = _doc(meta_raw)
-        task = _bytes(root, "TASK.md", _MAX_RECORD)
-        assert task is not None  # Required by _bytes.
+        task = _bytes(root, "TASK.md", _MAX_RECORD, missing_ok=True)
+        if task is None:
+            raise ValueError("validator-context requires a retained TASK.md")
         task_digest = _digest(task)
         base = meta.get("resolved_commit")
         if (

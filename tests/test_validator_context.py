@@ -52,7 +52,7 @@ def fixture(directory: Path, old: int = 0) -> Path:
         _write(attempt/"result.json", {
             "run": _RUN, "candidate": {"commit": head},
             "status": status, "exit_code": code, "acceptance": "not-evaluated",
-            "finished_at": f"2026-01-10T12:00:{index:02}+00:00",
+            "finished_at": f"2026-01-10T12:{index // 60:02}:{index % 60:02}+00:00",
             "command": "retained-command-not-inlined",
             "example_provenance": "synthetic metadata" * 240,
         })
@@ -181,8 +181,9 @@ def test_pending_notice_is_raw_and_non_authoritative(root: Path) -> None:
     assert "incomplete retained" in err
 
 
-def test_report_larger_than_four_mebibytes_is_hashed_in_full(root: Path) -> None:
-    path = root / "orchestrator/reports.jsonl"
+@pytest.mark.parametrize("source", ["orchestrator/reports.jsonl", "dialogue/journal.jsonl"])
+def test_journal_larger_than_four_mebibytes_is_hashed_in_full(root: Path, source: str) -> None:
+    path = root / source
     row = b'{"text":"' + b"x" * (64 * 1024) + b'"}\n'
     digest = hashlib.sha256()
     with path.open("wb") as stream:
@@ -193,7 +194,7 @@ def test_report_larger_than_four_mebibytes_is_hashed_in_full(root: Path) -> None
     code, raw, err = invoke(root)
     assert (code, err) == (0, "")
     packet = json.loads(raw)
-    assert packet["raw_context"]["orchestrator/reports.jsonl"] == "sha256:" + digest.hexdigest()
+    assert packet["raw_context"][source] == "sha256:" + digest.hexdigest()
     assert len(raw) < 4096
     with path.open("r+b") as stream:
         stream.seek(row.index(b"x"))
@@ -203,17 +204,29 @@ def test_report_larger_than_four_mebibytes_is_hashed_in_full(root: Path) -> None
     assert "retained context changed" in err
 
 
-def test_report_above_the_retained_reader_limit_refuses(root: Path) -> None:
-    path = root / "orchestrator/reports.jsonl"
+@pytest.mark.parametrize(("source", "limit_mib"), [
+    ("orchestrator/reports.jsonl", 128), ("dialogue/journal.jsonl", 8),
+])
+def test_journal_above_the_retained_reader_limit_refuses(
+    root: Path, source: str, limit_mib: int,
+) -> None:
+    path = root / source
     with path.open("wb") as stream:
-        stream.truncate(128 * 1024 * 1024 + 1)  # Sparse, never read in this test.
+        stream.truncate(limit_mib * 1024 * 1024 + 1)  # Sparse, never read in this test.
     code, out, err = invoke(root)
     assert (code, out) == (2, "")
-    assert "bounded regular retained file" in err
+    assert f"{source} must be a bounded regular retained file" in err
+
+
+def test_missing_task_refuses_with_readable_context_error(root: Path) -> None:
+    (root / "TASK.md").unlink()
+    code, out, err = invoke(root)
+    assert (code, out) == (2, "")
+    assert "requires a retained TASK.md" in err
 
 
 def test_stray_names_do_not_count_as_attempts_but_directory_work_is_bounded(tmp_path: Path) -> None:
-    root = fixture(tmp_path, old=28)
+    root = fixture(tmp_path, old=62)
     validation = root / _VALIDATION
     for name in ("notes", "manual.log", "README"):
         (validation / name).touch()
@@ -227,8 +240,8 @@ def test_stray_names_do_not_count_as_attempts_but_directory_work_is_bounded(tmp_
     assert "too many validation directory entries" in err
 
 
-def test_more_than_thirty_two_matching_attempts_refuses_the_index(tmp_path: Path) -> None:
-    root = fixture(tmp_path, old=31)
+def test_more_than_sixty_four_matching_attempts_refuses_the_index(tmp_path: Path) -> None:
+    root = fixture(tmp_path, old=63)
     code, out, err = invoke(root)
     assert (code, out) == (2, "")
     assert "too many validation attempts" in err

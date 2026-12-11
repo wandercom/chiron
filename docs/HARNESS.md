@@ -1170,7 +1170,7 @@ with a tracked PR can ask for exact-candidate mechanical evidence without loadin
 every historical validation receipt or its output:
 
 ```bash
-factory validator-context RUN --runs RUNS_ROOT --candidate FULL_COMMIT_SHA
+factory validator-context RUN --runs RUNS --candidate FULL_COMMIT_SHA
 ```
 
 Use the index to locate the raw task, exact-candidate results and output, current
