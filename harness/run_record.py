@@ -7,6 +7,7 @@ exact inputs/results and never turns status text into terminal input.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import fcntl
 import hashlib
@@ -997,14 +998,20 @@ def start(runs: Path, run: str, only: str = "") -> None:
     from factory_runtime.storage import run_storage_lock
 
     root = run_root(runs, run)
-    with run_storage_lock(root), run_storage_lock(root, lifecycle=True):
+    with contextlib.ExitStack() as held:
+        try:
+            held.enter_context(run_storage_lock(root))
+            held.enter_context(run_storage_lock(root, lifecycle=True))
+        except BlockingIOError:
+            # Another run operation (a candidate's validation, an archive) holds the run.
+            raise ValueError(f"run {run} is busy with another Factory operation (a validation "
+                             "or an archive); retry once it has finished") from None
         if only:
             if os.path.lexists(root / "lifecycle-terminal.json"):
                 raise ValueError(f"run {run} has finished; nothing is restarted")
         elif importlib.import_module("harness.run_lifecycle").reopen_incomplete(root):
             print(f"Factory {run}: resuming a run its Validator left incomplete", file=sys.stderr)
-        # Called as before for a whole start (tests replace it with a two-argument stand-in).
-        _start_locked(runs, run, only) if only else _start_locked(runs, run)
+        _start_locked(runs, run, only)
 
 
 def _start_locked(runs: Path, run: str, only: str = "") -> None:
@@ -1048,7 +1055,10 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
                              f"`factory resume {run}`")
         windows = subprocess.run([*tmux, "list-windows", "-t", f"={run}", "-F", "#W"],
                                  capture_output=True, text=True, env=tmux_env)
-        if windows.returncode or only in windows.stdout.split():
+        if windows.returncode:
+            raise ValueError(f"run {run}'s windows could not be read "
+                             f"({windows.stderr.strip()}); nothing was started")
+        if only in windows.stdout.split():
             raise ValueError(f"run {run} still has its {only} window; nothing was started")
     elif live:
         raise ValueError("run session already exists; existing sessions are never replaced")
@@ -1382,17 +1392,21 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
                 raise SeatStartFailed(seat)
             if waited.returncode:
                 raise SeatStartFailed(f"the {role} did not register: {waited.stderr.strip()}")
-        if only:
-            # The session's inbox wake and the host watcher are still running.
-            print(f"Factory {run}: the {only} seat started again in the run's session")
-            return
         if any(agent == "claude" for agent in selected.values()):
             wake = shlex.join([*(socket_env or ["env"]), f"FACTORY_TMUX={tmux[0]}",
                                sys.executable, str(tools / "inbox_wake.py"),
                                "run", "--root", str(root)])
-            subprocess.run([*tmux, "new-window", "-d", "-t", f"={run}",
-                            "-n", "inbox-wake", "-c", doc['repository'], wake],
-                           check=True, env=tmux_env)
+            # A restarted seat's wake may have ended with the seat it woke (no recipient left).
+            if not only or "inbox-wake" not in subprocess.run(
+                    [*tmux, "list-windows", "-t", f"={run}", "-F", "#W"],
+                    capture_output=True, text=True, env=tmux_env).stdout.split():
+                subprocess.run([*tmux, "new-window", "-d", "-t", f"={run}",
+                                "-n", "inbox-wake", "-c", doc['repository'], wake],
+                               check=True, env=tmux_env)
+        if only:
+            # The host watcher is still running.
+            print(f"Factory {run}: the {only} seat started again in the run's session")
+            return
         # The host watcher stays outside tmux so it can verify teardown after the session
         # disappears. It inherits GitHub access only, not the author/provider keys.
         if (root / "orchestrator-process.json").is_file():

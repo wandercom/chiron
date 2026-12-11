@@ -409,6 +409,41 @@ def test_a_validator_hears_once_of_an_orchestrator_at_a_dialog_or_ended(tmp_path
             runner.join(timeout=2)
 
 
+def test_dialog_words_on_a_working_orchestrator_screen_are_not_its_dialog(tmp_path, monkeypatch):
+    import threading
+
+    if not shutil.which("tmux"):
+        pytest.skip("tmux unavailable")
+    monkeypatch.setenv("TMUX_TMPDIR", "/tmp")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=t@example.test",
+         "commit", "-q", "--allow-empty", "-m", "base"], check=True,
+    )
+    root = run_record.create(tmp_path / "runs", "echoed", repo, b"kickoff acceptance")
+    _, doc = run_record.load(root.parent, root.name)
+    run_lifecycle.record_validator_mode(root, "kickoff")
+    inbox = root / "validator/inbox.jsonl"
+    # A lane's prompt, as the Orchestrator's dispatcher printed it, under a seat still at work.
+    working = ("while :; do clear; printf 'Requesting permission for:\\n   sleep 300\\n"
+               "  ctrl+g edit/expand command\\n'; date +%s%N; sleep 0.2; done")
+    runner = None
+    try:
+        run_lifecycle._tmux(doc, "new-session", "-d", "-s", "echoed", "-n", "orchestrator",
+                            working).check_returncode()
+        runner = threading.Thread(target=run_lifecycle.watch, args=(root,),
+                                  kwargs={"interval": 1.0}, daemon=True)
+        runner.start()
+        time.sleep(5)
+        assert runner.is_alive() and not inbox.exists()
+    finally:
+        run_lifecycle._tmux(doc, "kill-session", "-t", "=echoed")
+        if runner:
+            runner.join(timeout=3)
+
+
 def test_pr_body_edit_keeps_explicit_checks(tmp_path):
     run_lifecycle.track(tmp_path, URL, HEAD, ("CI/required", "CI/slow"))
     run_lifecycle.track(tmp_path, URL, "b" * 40, preserve_checks=True)
@@ -440,7 +475,7 @@ def test_resume_reopens_only_a_native_validator_exit(tmp_path, monkeypatch, term
               "evidence": {}, "owned": []}
     monkeypatch.setattr(seat_supervisor, "kickoff_validator", lambda _root: kickoff)
     started = []
-    monkeypatch.setattr(run_record, "_start_locked", lambda runs_dir, run: started.append(run))
+    monkeypatch.setattr(run_record, "_start_locked", lambda runs_dir, run, *_: started.append(run))
     for _ in range(2 if reopens else 1):  # a second crash and resume keeps both records
         (root / run_lifecycle.TERMINAL).write_text(json.dumps(record))
         if reopens:

@@ -678,13 +678,27 @@ def test_an_ended_orchestrator_starts_again_alone_in_the_live_session(launch, mo
     assert not any("kill-session" in c or "kill-window" in c for c in calls)
     assert [c[-1].split("-")[2] for c in calls if "wait-for" in c] == ["orchestrator"]
     # Never beside its own window, and never into a session that is gone.
-    for windows, why in (("orchestrator\ncoder\n", "still has its orchestrator window"),):
-        _live_run(monkeypatch, windows)
-        with pytest.raises(ValueError, match=why):
-            run_record.start(root.parent, "task", "orchestrator")
+    _live_run(monkeypatch, "orchestrator\ncoder\n")
+    with pytest.raises(ValueError, match="still has its orchestrator window"):
+        run_record.start(root.parent, "task", "orchestrator")
     _seats(monkeypatch)
     with pytest.raises(ValueError, match="session is gone; restart the whole run"):
         run_record.start(root.parent, "task", "orchestrator")
+
+
+def test_a_restarted_claude_orchestrator_gets_its_inbox_wake_back_once(launch, monkeypatch):
+    # Claude Code seats are woken by inbox_wake, which ends with the last seat it wakes.
+    root, _, _, _, _, _ = launch
+    claude = Path(os.environ["PATH"].split(os.pathsep)[0]) / "claude"
+    claude.write_text((claude.parent / "codex").read_text())
+    claude.chmod(0o755)
+    monkeypatch.setenv("FACTORY_ORCHESTRATOR_AGENT", "claude")
+    for windows, opened in (("coder\n", ["orchestrator", "inbox-wake"]),
+                            ("coder\ninbox-wake\n", ["orchestrator"])):
+        (root / "orchestrator-session-id").unlink(missing_ok=True)
+        calls = _live_run(monkeypatch, windows)
+        run_record.start(root.parent, "task", "orchestrator")
+        assert [c[c.index("-n") + 1] for c in calls if "new-window" in c] == opened
 
 
 def test_a_restarted_orchestrator_that_fails_closes_only_its_window(launch, monkeypatch):

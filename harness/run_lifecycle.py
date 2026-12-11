@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import hashlib
 import importlib
 import json
 import os
@@ -305,7 +306,7 @@ def _orchestrator_watch(root: Path, doc: dict[str, Any], state: dict[str, Any]) 
     journal, so a kickoff Validator (outside the run) never heard of either. Only while the
     run's session is live and the Validator has not stopped its inbox: an Antigravity
     Orchestrator leaves by design once it has. Each exit row and each dialog is told once; a
-    dialog only once it has been seen on two checks in a row."""
+    dialog only once the whole window has stayed the same on two checks in a row."""
     if importlib.import_module("harness.inbox_wake").stopped(root):
         return
     run = root.name
@@ -326,31 +327,45 @@ def _orchestrator_watch(root: Path, doc: dict[str, Any], state: dict[str, Any]) 
             except (ValueError, AttributeError):
                 pass
         rc = f" (exit {codes[-1]})" if codes else ""
-        run_record.message(root, "validator", "host", (
+        _tell(root, doc, (
             f"FACTORY_SEAT_EXITED (from host): run {run}'s Orchestrator ended{rc} before the "
             "run finished, so nothing oversees the lanes, which keep working. Start it again "
-            f"in the run's session with {restart}; it rereads its inbox and the run's records."),
-            log=doc.get("log") or os.devnull)
+            f"in the run's session with {restart}; it rereads its inbox and the run's records."))
         state["exits"] = size  # only once told: a failed write is retried at the next check
-    shown = _tmux(doc, "capture-pane", "-pJ", "-t", f"={run}:=orchestrator", "-S", "-60")
-    dialog = lane_watchdog.LaneWatch._dialog(shown.stdout) if shown.returncode == 0 else None
-    held = [kind for kind in (dialog or {}).get("kinds", []) if kind in lane_watchdog.HELD_DIALOGS]
-    digest = dialog.get("digest") if dialog and held else None
+    target = f"={run}:=orchestrator"
+    shown = _tmux(doc, "capture-pane", "-pJ", "-t", target, "-S", "-60")
     if shown.returncode != 0:
         return  # an unreadable pane decides nothing
-    seen, state["dialog_seen"] = state.get("dialog_seen"), digest
-    if digest is None:
+    width = _tmux(doc, "display-message", "-p", "-t", target, "#{pane_width}").stdout.strip()
+    dialog = lane_watchdog.LaneWatch._dialog(
+        shown.stdout, int(width) if width.isdigit() else None) or {}
+    kinds = [kind for kind in dialog.get("kinds", [])
+             if kind in (*lane_watchdog.HELD_DIALOGS, "usage_limit")]
+    # A held dialog freezes the whole window; a seat at work changes it (a spinner, a timer),
+    # so lane text its dispatcher printed is never read as its own dialog.
+    screen = hashlib.sha256(shown.stdout.encode()).hexdigest()
+    key = f"{dialog.get('digest')}:{screen}" if kinds else None
+    seen, state["dialog_seen"] = state.get("dialog_seen"), key
+    if key is None:
         state["dialog_told"] = None
-    elif seen == digest and state.get("dialog_told") != digest:
-        run_record.message(root, "validator", "host", (
-            f"FACTORY_SEAT_DIALOG (from host): run {run}'s Orchestrator is stopped at its "
-            f"agent's own dialog ({', '.join(held)}) and does nothing until it is answered; "
-            "nothing in the harness answers it. Tell the human in their conversation that the "
-            f"Orchestrator waits for an answer in its window (`factory attach {run} --runs "
-            f"{root.parent}`, window orchestrator), and what it asks if you know. If they "
-            f"would rather not, its window can be closed and the seat started again with "
-            f"{restart}."), log=doc.get("log") or os.devnull)
-        state["dialog_told"] = digest
+    elif seen == key and state.get("dialog_told") != dialog.get("digest"):
+        what = ("has reached its provider's usage limit and does nothing until it resets"
+                if kinds == ["usage_limit"] else
+                f"is stopped at its agent's own dialog ({', '.join(kinds)}) and does nothing "
+                "until it is answered; nothing in the harness answers it")
+        _tell(root, doc, (
+            f"FACTORY_SEAT_DIALOG (from host): run {run}'s Orchestrator {what}. Tell the human "
+            "in their conversation that the Orchestrator waits in its window (`factory attach "
+            f"{run} --runs {root.parent}`, window orchestrator), and what it asks if you know. "
+            "If they would rather not answer it, its window can be closed and the seat started "
+            f"again with {restart}."))
+        state["dialog_told"] = dialog.get("digest")
+
+
+def _tell(root: Path, doc: dict[str, Any], text: str) -> None:
+    # Bounded like the lane watchdog's notices: a held inbox lock never stalls this watcher.
+    run_record.message(root, "validator", "host", text, log=doc.get("log") or os.devnull,
+                       wait_s=run_record.SUPERVISOR_WAIT_S)
 
 
 def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> None:
@@ -380,7 +395,12 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
             session = _tmux(doc, "has-session", "-t", f"={root.name}")
             if session.returncode == 0:
                 seen = True
-                _orchestrator_watch(root, doc, orchestrator)
+                try:
+                    _orchestrator_watch(root, doc, orchestrator)
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    # Retried at the next check; never in the way of retiring the run below.
+                    print(f"lifecycle: orchestrator notice not written: {error}",
+                          file=sys.stderr, flush=True)
             elif seen and not told and any(sign in session.stderr for sign in (
                     "no server running", "can't find session", "error connecting")):
                 told = True
