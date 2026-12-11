@@ -1,4 +1,4 @@
-"""Observe exact-head GitHub checks without conferring Validator closure."""
+"""Observe exact-head GitHub CI and retire only after Validator close or verified exit."""
 from __future__ import annotations
 
 import datetime as dt
@@ -104,12 +104,19 @@ def track(
     validate_check_names(checks)
     with run_storage_lock(root, lifecycle=True):
         refuse_terminal(root)
-        if preserve_checks and not checks and (root / TRACK).is_file():
+        try:
             prior = run_record.read_json(root / TRACK)
-            if prior.get("url") == url:
-                checks = tuple(prior["expected_checks"])
-                validate_check_names(checks)
-        store(root / TRACK, {"url": url, "head": head, "expected_checks": sorted(set(checks))})
+        except FileNotFoundError:
+            prior = {}
+        if preserve_checks and not checks and prior.get("url") == url:
+            checks = tuple(prior["expected_checks"])
+            validate_check_names(checks)
+        candidate = {"url": url, "head": head, "expected_checks": sorted(set(checks))}
+        if candidate != prior:
+            # A retained observation is a memo of the currently tracked candidate only.
+            # Invalidate it under the same lock before publishing replacement tracking.
+            (root / CI_OBSERVATION).unlink(missing_ok=True)
+            store(root / TRACK, candidate)
 
 
 def green(root: Path) -> dict[str, Any] | None:

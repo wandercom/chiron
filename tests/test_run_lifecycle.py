@@ -91,6 +91,32 @@ def test_corrupt_ci_observation_cannot_mask_new_poll(tmp_path, corruption):
     assert run_lifecycle.observed_green(tmp_path) is None
 
 
+def test_tracking_replacement_clears_observation_but_body_only_edit_keeps_it(tmp_path):
+    expected = ("Verify/CI",)
+    run_lifecycle.track(tmp_path, URL, HEAD, expected)
+    observation = tmp_path / run_lifecycle.CI_OBSERVATION
+    record = {
+        "pr": run_record.read_json(tmp_path / run_lifecycle.TRACK),
+        "checks": [{"workflow": "Verify", "name": "CI", "state": "SUCCESS"}],
+        "observed_at": "2026-12-11T02:00:00+00:00",
+        "acceptance": "not-evaluated",
+    }
+    run_lifecycle.store(observation, record)
+    run_lifecycle.track(tmp_path, URL, HEAD, preserve_checks=True)
+    assert run_lifecycle.observed_green(tmp_path) == record
+    for new_head, new_checks in (
+        ("b" * 40, expected),
+        (HEAD, ("Verify/replacement",)),
+    ):
+        run_lifecycle.track(tmp_path, URL, new_head, new_checks)
+        assert not observation.exists()
+        assert run_lifecycle.observed_green(tmp_path) is None
+        # Re-tracking the original tuple must not restore its old observation.
+        run_lifecycle.track(tmp_path, URL, HEAD, expected)
+        assert run_lifecycle.observed_green(tmp_path) is None
+        run_lifecycle.store(observation, record)
+
+
 @pytest.mark.parametrize("trigger", ["exit", "green", "merged"])
 def test_terminal_stops_only_its_registered_run(tmp_path, monkeypatch, trigger):
     if not shutil.which("tmux"):

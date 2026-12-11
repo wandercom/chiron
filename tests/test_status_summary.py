@@ -51,3 +51,17 @@ def test_status_describes_ci_as_dated_observation_not_verdict(tmp_path: Path) ->
     text = run_record.status_summary(tmp_path, doc)
     assert "observed green on aaaaaaaaaaaa at 2026-12-11T01:00:00Z" in text
     assert "not a Validator verdict" in text
+
+
+def test_summary_skips_malformed_ci_observations(tmp_path: Path) -> None:
+    for malformed in (
+        {"checks": []},
+        {"pr": "unknown", "observed_at": "2026-12-11T01:00:00Z"},
+        {"pr": {"head": 42}, "observed_at": "2026-12-11T01:00:00Z"},
+        {"pr": {"head": "a" * 40}, "observed_at": "not a date", "acceptance": "not-evaluated"},
+    ):
+        doc = _doc([])
+        doc["pr_checks_observation"] = malformed
+        text = run_record.status_summary(tmp_path, doc)
+        assert "observed green" not in text
+        assert "validation   none yet" in text

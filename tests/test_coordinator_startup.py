@@ -368,6 +368,42 @@ def test_ollama_coordinator_requires_named_model_before_launch(launch, monkeypat
         capture()
 
 
+
+@pytest.mark.parametrize("validator", ["kickoff", "claude"])
+def test_restart_preserves_legacy_completion_briefs_and_session(launch, monkeypatch, validator):
+    root, _, binary, capture, invocation, _ = launch
+    (binary / "claude").write_text((binary / "codex").read_text())
+    (binary / "claude").chmod(0o755)
+    monkeypatch.setenv("FACTORY_VALIDATOR_AGENT", validator)
+    monkeypatch.setenv("FACTORY_ORCHESTRATOR_AGENT", "claude")
+    capture()
+    brief = "BRIEF.md" if validator == "kickoff" else "initial-prompt.txt"
+    files = [root / "validator" / brief, root / "orchestrator/initial-prompt.txt"]
+    start = "Remain in this conversation until the Validator completes the task. "
+    end = "Use relevant Kindex history"
+    tools = Path(run_record.__file__).resolve().parent
+    # The immutable completion text recorded before lifecycle observations were introduced.
+    legacy = (
+        start + f"At completion run {sys.executable} {tools}/inbox_wake.py stop "
+        f"--root {root} to stop inbox polling. "
+    )
+    for path in files:
+        text = path.read_text()
+        first = text.index(start)
+        last = text.index(end, first)
+        path.write_text(text[:first] + legacy + text[last:])
+    retained = [path.read_bytes() for path in files]
+    session = "b03c1ff2-5793-4c3f-bac6-3dd968938160"
+    (root / "orchestrator-session-id").write_text(session)
+    if validator == "claude":
+        (root / "validator-session-id").write_text(session)
+    calls = capture()
+    for role in ("orchestrator", "validator") if validator == "claude" else ("orchestrator",):
+        _, _, command = invocation(calls, role)
+        assert command[command.index("--resume") + 1] == session
+    assert [path.read_bytes() for path in files] == retained
+
+
 def test_kickoff_validator_gets_private_brief_without_duplicate_process(launch, monkeypatch):
     root, _, _, capture, _, _ = launch
     monkeypatch.setenv("FACTORY_VALIDATOR_AGENT", "kickoff")
