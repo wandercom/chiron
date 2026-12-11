@@ -666,8 +666,10 @@ def main(argv: list[str] | None = None) -> int:
         if arguments.command == "validator-context":
             from factory_runtime.validator_context import validator_context
 
-            runs = Path(arguments.runs or os.environ.get("FACTORY_RUNS_DIR") or ".factory/runs")
-            result = validator_context(runs, arguments.run, arguments.candidate,
+            context_runs = Path(
+                arguments.runs or os.environ.get("FACTORY_RUNS_DIR") or ".factory/runs",
+            )
+            result = validator_context(context_runs, arguments.run, arguments.candidate,
                                        expected_digest=arguments.expect_digest)
             print(json.dumps(result, sort_keys=True, separators=(",", ":")))
             return 0
