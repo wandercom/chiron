@@ -7,6 +7,10 @@ public API is still pre-1.0.
 
 ### Added
 
+- `factory validator-context` gives a resumed Validator a bounded exact-candidate index of
+  retained mechanical validation and raw evidence references, without changing its native
+  conversation, permissions, or acceptance decision.
+
 - A package can state the revision it was built from in `factory_runtime/BUILD_REVISION`,
   so `factory version` and new run records identify a build that has no Git checkout.
 - `FACTORY_AGENT_BIN` lets an operator select provider entrypoints retained across

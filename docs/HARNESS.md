@@ -1160,3 +1160,33 @@ resident context until completion; stop only the intended owned processes.
 Release checks remain in `make ship`; focused checks alone do not justify claiming
 that the full release is green. Prior run evidence remains on disk and is never
 silently restarted by an ordinary command.
+
+
+### Recovering a Validator's exact-candidate context
+
+Keep the original native conversation and normal operator permission prompts. After
+the provider resumes it (or after operator-initiated native compaction), a Validator
+with a tracked PR can ask for exact-candidate mechanical evidence without loading
+every historical validation receipt or its output:
+
+```bash
+factory validator-context RUN --runs RUNS --candidate FULL_COMMIT_SHA
+```
+
+Use the index to locate the raw task, exact-candidate results and output, current
+Validator inbox and notices, dialogue, and Orchestrator reports. Read the original
+evidence that bears on the decision, including unresolved review, and verify the
+current remote head. Neither a digest nor command success is acceptance. The
+index cannot certify that messages were read, reviews were resolved, or approvals
+were granted. Missing sources are not proof of absence. Log paths are not content digests.
+This command never sends input, clears holds, changes a session, alters review, or
+reads native transcripts. Within a seat, use the same Factory Python and checkout as
+the harness commands: `python -m factory_runtime.cli validator-context ...`.
+
+The result is deterministic for unchanged retained inputs. Optional
+`--expect-digest sha256:...` rejects reuse after tracked evidence changes. A stale
+candidate, incomplete validation, unstable snapshot or exceeded safety bound also
+refuses the compact path; use the ordinary native resume and original evidence.
+For a token benchmark, keep identical provider/model/settings and cache conditions
+and count any compaction, follow-up evidence reads and final judgement. The index
+alone does not shrink the provider's stored conversation or establish token savings.
