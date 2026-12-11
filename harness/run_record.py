@@ -7,7 +7,6 @@ exact inputs/results and never turns status text into terminal input.
 from __future__ import annotations
 
 import argparse
-import contextlib
 import datetime as dt
 import fcntl
 import hashlib
@@ -998,14 +997,7 @@ def start(runs: Path, run: str, only: str = "") -> None:
     from factory_runtime.storage import run_storage_lock
 
     root = run_root(runs, run)
-    with contextlib.ExitStack() as held:
-        try:
-            held.enter_context(run_storage_lock(root))
-            held.enter_context(run_storage_lock(root, lifecycle=True))
-        except BlockingIOError:
-            # Another run operation (a candidate's validation, an archive) holds the run.
-            raise ValueError(f"run {run} is busy with another Factory operation (a validation "
-                             "or an archive); retry once it has finished") from None
+    with run_storage_lock(root), run_storage_lock(root, lifecycle=True):
         if only:
             if os.path.lexists(root / "lifecycle-terminal.json"):
                 raise ValueError(f"run {run} has finished; nothing is restarted")
@@ -1516,7 +1508,12 @@ def main() -> int:
                 )
             )
         elif args.action == "start":
-            start(args.runs, args.run, args.seat or "")
+            try:
+                start(args.runs, args.run, args.seat or "")
+            except BlockingIOError:
+                # Another run operation (a candidate's validation, an archive) holds the run.
+                raise ValueError(f"run {args.run} is busy with another Factory operation (a "
+                                 "validation or an archive); retry once it has finished") from None
         elif args.action == "attach":
             attach(args.runs, args.run)
         elif args.action == "context":
