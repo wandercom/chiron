@@ -180,6 +180,9 @@ polling until its session is closed. For a kickoff Validator the command also re
 the run without terminating the external conversation. An explicitly bound host Validator's
 process exit also retires its run. A desktop or remote conversation without a verifiable local
 binding must use the explicit command; the harness cannot observe its exit.
+For a native Validator, leave the conversation after reporting its exact-candidate
+verdict; the host observes process exit, not product acceptance. GitHub checks
+are reported as dated observations and never retire the run.
 
 For intentional host replacement of a bound kickoff Validator, run
 `python harness/seat_supervisor.py prepare-validator-rebind --root RUN_ROOT --session RUN_ID`

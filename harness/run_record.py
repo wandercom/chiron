@@ -958,6 +958,10 @@ def status_summary(root: Path, doc: dict[str, Any]) -> str:
                      + (f" ({last['error']})" if last.get("error") else ""))
     else:
         lines.append("  validation   none yet")
+    if (ci := doc.get("pr_checks_observation")) and isinstance(ci, dict):
+        commit = ci["pr"]["head"]
+        lines.append(f"  PR checks    observed green on {commit[:12]} at {ci['observed_at']}; "
+                     "not a Validator verdict")
     dialogue = (importlib.import_module("harness.lane_dialogue") if __package__
                 else importlib.import_module("lane_dialogue"))
     try:
@@ -1078,11 +1082,16 @@ def _start_locked(runs: Path, run: str) -> None:
         model, effort = choices[role]["model"], choices[role]["effort"]
         directive = "validate" if role == "validator" else "orchestrate"
         agy_observer = role == "orchestrator" and agent == "agy"
-        completion = (
-            "Remain in this conversation until the Validator completes the task. "
-            f"At completion run {sys.executable} {tools}/inbox_wake.py stop "
-            f"--root {root} to stop inbox polling. "
-        )
+        completion = "Remain in this conversation until the Validator completes the task. "
+        if role == "validator":
+            completion += (
+                "Green PR checks are not a verdict and do not retire the run. Keep working "
+                "through applicable reviews, then report the exact-candidate verdict. "
+                f"At completion run {sys.executable} {tools}/inbox_wake.py stop "
+                f"--root {root} to stop inbox polling. "
+                + ("This closes the kickoff run. " if agent == "kickoff"
+                   else "Then exit your Validator conversation to retire the run. ")
+            )
         if agy_observer:
             completion = (
                 "After giving a review, immediately return to the dispatcher loop. An assessment "
@@ -1440,8 +1449,9 @@ def main() -> int:
     parser.add_argument("--github-repo", help="explicit OWNER/REPO for authorized PR creation")
     parser.add_argument("--base")
     parser.add_argument("--draft", action="store_true")
-    parser.add_argument("--shutdown-check", action="append", default=[],
-                        help="expected workflow/check; repeat for the full set")
+    parser.add_argument("--ci-check", "--shutdown-check", dest="shutdown_check",
+                        action="append", default=[],
+                        help="expected workflow/check to observe; repeat for the full set")
     parser.add_argument("--budget", type=float)
     parser.add_argument("--log", default=os.environ.get("FACTORY_LOG", os.devnull))
     parser.add_argument("--to", choices=["validator", "orchestrator"])
@@ -1541,6 +1551,9 @@ def main() -> int:
                 ]
                 doc["seats"] = {role: seat_status(root, role)
                                 for role in ("validator", "orchestrator")}
+                lifecycle = importlib.import_module("harness.run_lifecycle")
+                if (ci := lifecycle.observed_green(root)) is not None:
+                    doc["pr_checks_observation"] = ci
                 print(status_summary(root, doc) if args.summary else json.dumps(doc, indent=2))
         return 0
     except (ValueError, OSError, RuntimeError) as error:
