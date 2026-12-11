@@ -1,0 +1,230 @@
+"""Read a compact index of retained Validator evidence; never grant acceptance or resume a seat."""
+
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+import os
+import re
+import stat
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any, Iterator
+
+_RUN_SCHEMA = "factory-harness/3"
+_RUN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
+_SHA = re.compile(r"[0-9a-f]{40}")
+_ATTEMPT = re.compile(r"[0-9a-f]{32}")
+_DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
+_MAX_RECORD = 128 * 1024
+_MAX_JOURNAL = 4 * 1024 * 1024
+_MAX_ATTEMPTS = 32
+_SOURCES = (
+    "lifecycle-terminal.json",
+    "validator-mode.json",
+    "validator/inbox.jsonl",
+    "validator/notices.jsonl",
+    "orchestrator/reports.jsonl",
+    "orchestrator/OUTSTANDING-WORK.md",
+    "dialogue/journal.jsonl",
+)
+_DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+_Stamp = tuple[int, int, int, int, int, int]
+
+
+def _stamp(info: os.stat_result) -> _Stamp:
+    return (info.st_dev, info.st_ino, info.st_mode, info.st_size,
+            info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _digest(data: bytes) -> str:
+    return "sha256:" + hashlib.sha256(data).hexdigest()
+
+
+@contextmanager
+def _dir(parent: int, name: str) -> Iterator[int]:
+    fd = os.open(name, _DIR_FLAGS, dir_fd=parent)
+    try:
+        yield fd
+    finally:
+        os.close(fd)
+
+
+def _bytes(
+    parent: int, name: str, limit: int, *, missing_ok: bool = False,
+    stamps: dict[str, _Stamp] | None = None, entry: str = "",
+) -> bytes | None:
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    except FileNotFoundError:
+        if missing_ok:
+            return None
+        raise
+    with os.fdopen(fd, "rb") as stream:
+        a = os.fstat(stream.fileno())
+        if not stat.S_ISREG(a.st_mode) or a.st_size > limit:
+            raise ValueError(f"{name} must be a bounded regular retained file")
+        data = stream.read(limit + 1)
+        b = os.fstat(stream.fileno())
+    if len(data) != a.st_size or _stamp(a) != _stamp(b):
+        raise ValueError(f"{name} changed while reading; retry or use native resume")
+    if stamps is not None:
+        stamps[entry] = _stamp(b)
+    return data
+
+
+def _doc(data: bytes | None) -> dict[str, Any]:
+    result = json.loads(data if data is not None else b"null")
+    if not isinstance(result, dict):
+        raise ValueError("expected an object in the retained Factory record")
+    return result
+
+
+def _refs(root: int) -> dict[str, str | None]:
+    refs: dict[str, str | None] = {}
+    for path in _SOURCES:
+        directory, _, name = path.rpartition("/")
+        if not directory:
+            data = _bytes(root, name, _MAX_RECORD, missing_ok=True)
+        else:
+            try:
+                with _dir(root, directory) as parent:
+                    data = _bytes(parent, name, _MAX_JOURNAL, missing_ok=True)
+            except FileNotFoundError:
+                data = None
+        if data and name.endswith(".jsonl") and not data.endswith(b"\n"):
+            raise ValueError(f"incomplete retained {path}; read the native evidence instead")
+        refs[path] = _digest(data) if data is not None else None
+    return refs
+
+
+def _attempts(
+    root: int, run: str, candidate: str, stamps: dict[str, _Stamp], *, stamps_only: bool = False,
+) -> list[dict[str, Any]]:
+    found: list[dict[str, Any]] = []
+    try:
+        os.stat("validation", dir_fd=root, follow_symlinks=False)
+    except FileNotFoundError:
+        return []
+    with _dir(root, "validation") as parent:
+        with os.scandir(parent) as entries:
+            for i, entry in enumerate(entries):
+                if i >= _MAX_ATTEMPTS:
+                    raise ValueError("too many validation attempts; use the full retained record")
+                if not _ATTEMPT.fullmatch(entry.name):
+                    continue
+                with _dir(parent, entry.name) as attempt:
+                    if stamps_only:
+                        stamps[entry.name] = _stamp(os.stat(
+                            "result.json", dir_fd=attempt, follow_symlinks=False,
+                        ))
+                        continue
+                    raw = _bytes(attempt, "result.json", _MAX_RECORD, missing_ok=True,
+                                 stamps=stamps, entry=entry.name)
+                if raw is None:
+                    raise ValueError("validation is incomplete; read the current run evidence")
+                record = _doc(raw)
+                if record.get("run") != run:
+                    raise ValueError("retained validation names another run")
+                materialized = record.get("candidate", {})
+                if not isinstance(materialized, dict):
+                    raise ValueError("invalid retained validation candidate")
+                head = materialized.get("commit", record.get("requested_commit"))
+                if head != candidate:
+                    continue
+                if record.get("acceptance") != "not-evaluated":
+                    raise ValueError("unrecognized retained validation receipt")
+                status, code = record.get("status"), record.get("exit_code")
+                if not isinstance(status, str) or status not in {
+                    "tests-passed", "tests-failed", "tests-timed-out",
+                    "validation-failed", "validation-unavailable",
+                    "command-not-found", "command-not-executable",
+                } or type(code) is not int or (status == "tests-passed") != (code == 0):
+                    raise ValueError("invalid retained validation outcome")
+                finished = record.get("finished_at")
+                try:
+                    stamp = (
+                        dt.datetime.fromisoformat(finished) if isinstance(finished, str) else None
+                    )
+                except ValueError:
+                    stamp = None
+                if stamp is None or stamp.tzinfo is None:
+                    raise ValueError("retained validation has no completion time")
+                report = f"validation/{entry.name}"
+                found.append({
+                    "result": f"{report}/result.json",
+                    "output": f"{report}/output.log",
+                    "receipt_digest": _digest(raw),
+                    "materialized": bool(materialized),
+                    "status": status,
+                    "exit_code": code,
+                    "finished_at": stamp.astimezone(dt.UTC).isoformat(),
+                })
+    return sorted(found, key=lambda record: (record["finished_at"], record["result"]))
+
+
+def validator_context(
+    runs: Path, run: str, candidate: str, *, expected_digest: str | None = None,
+) -> dict[str, Any]:
+    """Index exact-head mechanical results while pointing back to undecided raw evidence."""
+    if not _SHA.fullmatch(candidate):
+        raise ValueError("validator-context requires an exact 40-character candidate SHA")
+    if expected_digest is not None and not _DIGEST.fullmatch(expected_digest):
+        raise ValueError("invalid expected context digest")
+    if not _RUN_NAME.fullmatch(run):
+        raise ValueError("invalid run name")
+    path = runs.resolve() / run
+    root = os.open(path, _DIR_FLAGS)
+    try:
+        meta_raw = _bytes(root, "harness.json", _MAX_RECORD)
+        meta = _doc(meta_raw)
+        task = _bytes(root, "TASK.md", _MAX_RECORD)
+        assert task is not None  # Required by _bytes.
+        task_digest = _digest(task)
+        base = meta.get("resolved_commit")
+        if (
+            meta.get("schema_version") != _RUN_SCHEMA or meta.get("run_id") != run
+            or meta.get("task_digest") != task_digest
+            or not isinstance(base, str) or not _SHA.fullmatch(base)
+        ):
+            raise ValueError("invalid retained task identity")
+        tracked = _bytes(root, "lifecycle-pr.json", _MAX_RECORD)
+        if _doc(tracked).get("head") != candidate:
+            raise ValueError("candidate does not match the retained tracked PR head")
+        # The second snapshot detects movement while collecting. It is not a lock on GitHub
+        # or later evidence and does not turn a digest into an authorization.
+        refs = _refs(root)
+        stamps: dict[str, _Stamp] = {}
+        checked_stamps: dict[str, _Stamp] = {}
+        attempts = _attempts(root, run, candidate, stamps)
+        if not attempts:
+            raise ValueError("no retained validation for this candidate; read the full evidence")
+        _attempts(root, run, candidate, checked_stamps, stamps_only=True)
+        if (
+            checked_stamps != stamps or _refs(root) != refs
+            or _bytes(root, "harness.json", _MAX_RECORD) != meta_raw
+            or _bytes(root, "TASK.md", _MAX_RECORD) != task
+            or _bytes(root, "lifecycle-pr.json", _MAX_RECORD) != tracked
+        ):
+            raise ValueError("retained evidence advanced; refresh the context before using it")
+    finally:
+        os.close(root)
+    packet = {
+        "schema": "factory-validator-context/1",
+        "role": "validator",
+        "run": run,
+        "task": {"path": "TASK.md", "digest": task_digest, "base_commit": base},
+        "tracked_candidate": candidate,
+        "tracked_pr_digest": _digest(tracked) if tracked is not None else None,
+        "validation": attempts,
+        "raw_context": refs,
+        "acceptance": "not-evaluated",
+        "note": "Evidence index only. Verify the current PR head and read the raw task, "
+        "inbox, dialogue and review before judging. Missing means not observed, not approved. "
+        "Output log paths are pointers, not digests.",
+    }
+    digest = _digest(json.dumps(packet, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+    if expected_digest is not None and digest != expected_digest:
+        raise ValueError("retained context changed; read current evidence rather than reusing it")
+    return {**packet, "digest": digest}
