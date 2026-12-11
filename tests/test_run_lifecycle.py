@@ -68,6 +68,78 @@ def test_green_requires_exact_head_and_complete_checks(tmp_path, monkeypatch, fi
     assert bool(run_lifecycle.green(tmp_path)) == should_stop
 
 
+@pytest.mark.parametrize("corruption", ["timestamp", "checks", "verdict", "head"])
+def test_corrupt_ci_observation_cannot_mask_new_poll(tmp_path, corruption):
+    run_lifecycle.track(tmp_path, URL, HEAD, ("Verify/CI",))
+    observed = {
+        "pr": run_record.read_json(tmp_path / run_lifecycle.TRACK),
+        "checks": [{"workflow": "Verify", "name": "CI", "state": "SUCCESS"}],
+        "observed_at": "2026-12-11T02:00:00+00:00",
+        "acceptance": "not-evaluated",
+    }
+    run_lifecycle.store(tmp_path / run_lifecycle.CI_OBSERVATION, observed)
+    assert run_lifecycle.observed_green(tmp_path) == observed
+    if corruption == "timestamp":
+        observed["observed_at"] = "invalid timestamp"
+    elif corruption == "checks":
+        observed["checks"] = [{"name": "other", "state": "SUCCESS"}]
+    elif corruption == "verdict":
+        observed["acceptance"] = "accepted"
+    else:
+        observed["pr"]["head"] = "b" * 40
+    run_lifecycle.store(tmp_path / run_lifecycle.CI_OBSERVATION, observed)
+    assert run_lifecycle.observed_green(tmp_path) is None
+
+
+def test_tracking_replacement_clears_observation_but_body_only_edit_keeps_it(tmp_path):
+    expected = ("Verify/CI",)
+    run_lifecycle.track(tmp_path, URL, HEAD, expected)
+    observation = tmp_path / run_lifecycle.CI_OBSERVATION
+    record = {
+        "pr": run_record.read_json(tmp_path / run_lifecycle.TRACK),
+        "checks": [{"workflow": "Verify", "name": "CI", "state": "SUCCESS"}],
+        "observed_at": "2026-12-11T02:00:00+00:00",
+        "acceptance": "not-evaluated",
+    }
+    run_lifecycle.store(observation, record)
+    run_lifecycle.track(tmp_path, URL, HEAD, preserve_checks=True)
+    assert run_lifecycle.observed_green(tmp_path) == record
+    for new_head, new_checks in (
+        ("b" * 40, expected),
+        (HEAD, ("Verify/replacement",)),
+    ):
+        run_lifecycle.track(tmp_path, URL, new_head, new_checks)
+        assert not observation.exists()
+        assert run_lifecycle.observed_green(tmp_path) is None
+        # Re-tracking the original tuple must not restore its old observation.
+        run_lifecycle.track(tmp_path, URL, HEAD, expected)
+        assert run_lifecycle.observed_green(tmp_path) is None
+        run_lifecycle.store(observation, record)
+
+
+@pytest.mark.parametrize("symlink", [False, True])
+def test_retrack_can_replace_unreadable_prior_without_inheriting_checks(tmp_path, symlink):
+    old = tmp_path / run_lifecycle.TRACK
+    observation = tmp_path / run_lifecycle.CI_OBSERVATION
+    outside = tmp_path / "outside"
+    outside.write_text("untouched")
+    if symlink:
+        old.symlink_to(outside)
+    else:
+        old.write_text("not valid JSON")
+    observation.write_text("stale observation")
+    with pytest.raises((ValueError, OSError)):
+        run_lifecycle.track(tmp_path, URL, HEAD, preserve_checks=True)
+    assert observation.exists()
+    assert old.is_symlink() == symlink
+
+    run_lifecycle.track(tmp_path, URL, HEAD, ("Verify/CI",), preserve_checks=True)
+    assert not old.is_symlink()
+    assert run_record.read_json(old) == {"url": URL, "head": HEAD, "expected_checks": ["Verify/CI"]}
+    assert not observation.exists()
+    assert outside.read_text() == "untouched"
+
+
 @pytest.mark.parametrize("trigger", ["exit", "green", "merged"])
 def test_terminal_stops_only_its_registered_run(tmp_path, monkeypatch, trigger):
     if not shutil.which("tmux"):
@@ -130,12 +202,14 @@ def test_terminal_stops_only_its_registered_run(tmp_path, monkeypatch, trigger):
         }))
         (first / "evidence").write_text("keep")
         green_ready = tmp_path / "green"
+        remote_head = tmp_path / "head"
+        remote_head.write_text(HEAD)
         bin_dir = tmp_path / "fake"
         bin_dir.mkdir()
         gh = bin_dir / "gh"
         gh_polled = tmp_path / "polled"
         view_pattern = json.dumps({
-            "headRefOid": HEAD, "isDraft": False, "mergeStateStatus": "%s", "state": "%s",
+            "headRefOid": "%s", "isDraft": False, "mergeStateStatus": "%s", "state": "%s",
         }) + "\n"
         checks_pattern = json.dumps([
             {"name": "verify", "workflow": "CI", "state": "%s"},
@@ -146,8 +220,9 @@ def test_terminal_stops_only_its_registered_run(tmp_path, monkeypatch, trigger):
             + ("state=MERGED; merge=UNKNOWN; " if trigger == "merged"
                else "state=OPEN; merge=CLEAN; ")
             + "result=SUCCESS; else state=OPEN; merge=BLOCKED; result=PENDING; fi\n"
-            + f'if [ "$2" = view ]; then printf {shlex.quote(view_pattern)} "$merge" "$state"; '
-            + f"else touch {shlex.quote(str(gh_polled))}; "
+            + f'if [ "$2" = view ]; then printf {shlex.quote(view_pattern)} '
+            + f'"$(cat {shlex.quote(str(remote_head))})" "$merge" "$state"; '
+            + f"else echo check >> {shlex.quote(str(gh_polled))}; "
             + f'printf {shlex.quote(checks_pattern)} "$result"; fi\n'
         )
         gh.chmod(0o700)
@@ -170,15 +245,42 @@ def test_terminal_stops_only_its_registered_run(tmp_path, monkeypatch, trigger):
         # A concurrent validation may still hold storage custody. It cannot veto
         # a terminal transition, although it would prevent storage compaction.
         with run_storage_lock(first, shared=True):
-            if trigger == "exit":
-                os.kill(v, 15)
-            else:
+            if trigger != "exit":
                 green_ready.touch()
+                observed = wait_until(lambda: run_lifecycle.observed_green(first))
+                assert observed["pr"]["head"] == HEAD
+                assert observed["acceptance"] == "not-evaluated"
+                assert not (first / run_lifecycle.TERMINAL).exists()
+                active = lane_watchdog.process_snapshot()
+                assert active is not None and run_lifecycle._alive(identity, active)
+                assert c in active and not active[c]["state"].startswith("Z")
+                polls = gh_polled.read_text().splitlines()
+                time.sleep(0.25)
+                assert gh_polled.read_text().splitlines() == polls
+                assert run_lifecycle.observed_green(first) == observed
 
+                if trigger == "green":
+                    # This is the next edit after review found changes. Keep the
+                    # same workers and do not label the old head's CI as current.
+                    next_head = "b" * 40
+                    green_ready.unlink()
+                    remote_head.write_text(next_head)
+                    run_lifecycle.track(first, URL, next_head)
+                    assert run_lifecycle.observed_green(first) is None
+                    assert not (first / run_lifecycle.TERMINAL).exists()
+                    green_ready.touch()
+                    corrected = wait_until(lambda: run_lifecycle.observed_green(first))
+                    assert corrected["pr"]["head"] == next_head
+                    assert stopped() is None
+                    assert window(doc, f"{first.name}:coder") == c
+                    assert window(doc, f"{first.name}:validator") == v
+
+            os.kill(v, 15)
             report = wait_until(stopped)
         monitor.join(timeout=2)
         assert not monitor.is_alive()
-        assert report["outcome"] == ("incomplete" if trigger == "exit" else "ci-green")
+        assert report["reason"] == "validator-exited"
+        assert report["outcome"] == "incomplete"
         assert tmux(doc, "has-session", "-t", f"={first.name}").returncode != 0
         assert tmux(sibling, "has-session", "-t", f"={other.name}").returncode == 0
         table = lane_watchdog.process_snapshot()

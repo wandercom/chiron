@@ -299,21 +299,26 @@ Commit-only checks explicitly report `pr_verification: not-checked`; provider fa
 Recheck after artifact changes;
 this attributes the builder, independently of the product version being released.
 
-For new runs, the host stops the run's own processes when its registered Validator
-exits or when GitHub verifies required checks on its tracked published PR head.
-A Validator exit before green records incomplete; CI green does not mean the Validator
-accepted the work. No checkout or evidence is deleted by shutdown. When a run's own
-Validator seat exits early (a crash, a killed tmux server), `factory resume` starts the
-run again and keeps the earlier stop record beside it; a kickoff Validator, a deliberate
-close and CI green stay final. A run must use the
-Factory PR publishing command to track its exact head. If GitHub cannot show the PR is
-clean, including when unrelated branch rules block it, CI does not trigger shutdown.
-For repos without a protected check set, publish with one `--shutdown-check
-WORKFLOW/CHECK` per check in the complete expected set (use `/CHECK` for an
-unaffiliated commit status). With explicit checks, unconfigured jobs and review
-state don't count, and an absent, duplicate, skipped, or pending expected check
-cannot trigger shutdown. A complete explicit set can still be checked if the PR
-merged between polls; the merge itself does not count as green. The terminal receipt and diagnostic log stay under the run root.
+Green CI on a tracked published PR head does not stop the run. A green check may
+still report findings; the Validator addresses applicable reviews and reports the exact
+candidate's verdict separately. At handoff, a native Validator exits its conversation;
+a kickoff Validator closes through `harness/inbox_wake.py stop --root RUN_ROOT`.
+A native Validator's verified process exit still retires the run and records an
+incomplete host outcome, not an acceptance verdict. If it exited early, `factory resume`
+reopens the run and keeps the old stop record. A kickoff close and an older CI-green
+terminal record are still final. No checkout or evidence is deleted by shutdown. A
+live run left without a close or process exit can keep its workers active; inspect its
+status and close it explicitly when there is no remaining work.
+
+Use Factory's PR publishing command to track the exact head. `factory status RUN --summary`
+reports the last successful CI observation for its current tracking record, with a
+timestamp; it is not a live GitHub status or a Validator verdict. The watcher does not
+repeat a successful query for the same tracking record. For repos without a protected
+check set, publish with one `--ci-check WORKFLOW/CHECK` per expected check (use `/CHECK`
+for an unaffiliated commit status). The old `--shutdown-check` spelling remains an alias.
+With explicit checks, unconfigured jobs and reviews are not evaluated; an absent,
+duplicate, skipped or pending expected check is not green. A merge by itself does not
+count as green. The observation, terminal receipt and diagnostic log stay under the run root.
 
 Inspect storage before deciding what to reclaim:
 

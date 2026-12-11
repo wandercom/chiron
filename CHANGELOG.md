@@ -17,6 +17,9 @@ public API is still pre-1.0.
 
 ### Fixed
 
+- Green checks on a tracked PR no longer retire Factory before the Validator can handle
+  outstanding reviews. Status retains the dated CI observation without waking any model;
+  retirement still follows a Validator close or a verified process exit.
 - `factory run` no longer fails with a bare `command too long` when the operator's PATH is
   long. tmux takes a command of at most ~16 KB, and each coordinator seat put its whole
   environment (PATH above all), prompt and settings into one. Each seat now starts from an

@@ -977,6 +977,19 @@ def status_summary(root: Path, doc: dict[str, Any]) -> str:
                      + (f" ({last['error']})" if last.get("error") else ""))
     else:
         lines.append("  validation   none yet")
+    ci = doc.get("pr_checks_observation")
+    if isinstance(ci, dict):
+        pr, observed_at = ci.get("pr"), ci.get("observed_at")
+        commit = pr.get("head") if isinstance(pr, dict) else None
+        if (isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit)
+                and isinstance(observed_at, str) and ci.get("acceptance") == "not-evaluated"):
+            try:
+                dated = dt.datetime.fromisoformat(observed_at).tzinfo is not None
+            except ValueError:
+                dated = False
+            if dated:
+                lines.append(f"  PR checks    observed green on {commit[:12]} at {observed_at}; "
+                             "not a Validator verdict")
     dialogue = (importlib.import_module("harness.lane_dialogue") if __package__
                 else importlib.import_module("lane_dialogue"))
     try:
@@ -1483,8 +1496,9 @@ def main() -> int:
     parser.add_argument("--github-repo", help="explicit OWNER/REPO for authorized PR creation")
     parser.add_argument("--base")
     parser.add_argument("--draft", action="store_true")
-    parser.add_argument("--shutdown-check", action="append", default=[],
-                        help="expected workflow/check; repeat for the full set")
+    parser.add_argument("--ci-check", "--shutdown-check", dest="shutdown_check",
+                        action="append", default=[],
+                        help="expected workflow/check to observe; repeat for the full set")
     parser.add_argument("--budget", type=float)
     parser.add_argument("--log", default=os.environ.get("FACTORY_LOG", os.devnull))
     parser.add_argument("--to", choices=["validator", "orchestrator"])
@@ -1584,6 +1598,9 @@ def main() -> int:
                 ]
                 doc["seats"] = {role: seat_status(root, role)
                                 for role in ("validator", "orchestrator")}
+                lifecycle = importlib.import_module("harness.run_lifecycle")
+                if (ci := lifecycle.observed_green(root)) is not None:
+                    doc["pr_checks_observation"] = ci
                 print(status_summary(root, doc) if args.summary else json.dumps(doc, indent=2))
         return 0
     except (ValueError, OSError, RuntimeError) as error:

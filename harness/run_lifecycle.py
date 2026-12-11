@@ -1,4 +1,4 @@
-"""Retire one run after Validator exit or exact-head required GitHub checks."""
+"""Observe exact-head GitHub CI and retire only after Validator close or verified exit."""
 from __future__ import annotations
 
 import datetime as dt
@@ -21,6 +21,7 @@ run_record = importlib.import_module("harness.run_record")
 
 TERMINAL = "lifecycle-terminal.json"
 TRACK = "lifecycle-pr.json"
+CI_OBSERVATION = "lifecycle-ci-observation.json"
 VALIDATOR_MODE = "validator-mode.json"
 PR_URL = re.compile(r"https://github\.com/[^/]+/[^/]+/pull/[1-9][0-9]*")
 SHA = re.compile(r"[0-9a-f]{40}")
@@ -54,8 +55,8 @@ def reopen_incomplete(root: Path) -> bool:
 
     A crashed or killed native Validator must not strand the run's work: once teardown is
     verified, the stop record moves aside (kept as evidence) and the run starts again. Every
-    other stop stays final: CI green, a deliberate close, a kickoff Validator (its conversation
-    holds custody, which a new start cannot rebind) or a teardown still pending.
+    other stop stays final: an old CI-green stop, a deliberate close, a kickoff Validator
+    (its conversation holds custody, which a new start cannot rebind) or a teardown still pending.
     Call under the lifecycle lock.
     """
     path = root / TERMINAL
@@ -103,12 +104,25 @@ def track(
     validate_check_names(checks)
     with run_storage_lock(root, lifecycle=True):
         refuse_terminal(root)
-        if preserve_checks and not checks and (root / TRACK).is_file():
+        try:
             prior = run_record.read_json(root / TRACK)
-            if prior.get("url") == url:
-                checks = tuple(prior["expected_checks"])
-                validate_check_names(checks)
-        store(root / TRACK, {"url": url, "head": head, "expected_checks": sorted(set(checks))})
+        except FileNotFoundError:
+            prior = {}
+        except (OSError, ValueError):
+            # An explicit replacement need not inherit unreadable metadata. A body-only
+            # edit must instead refuse if it cannot prove which checks to carry forward.
+            if preserve_checks and not checks:
+                raise
+            prior = {}
+        if preserve_checks and not checks and prior.get("url") == url:
+            checks = tuple(prior["expected_checks"])
+            validate_check_names(checks)
+        candidate = {"url": url, "head": head, "expected_checks": sorted(set(checks))}
+        if candidate != prior:
+            # A retained observation is a memo of the currently tracked candidate only.
+            # Invalidate it under the same lock before publishing replacement tracking.
+            (root / CI_OBSERVATION).unlink(missing_ok=True)
+            store(root / TRACK, candidate)
 
 
 def green(root: Path) -> dict[str, Any] | None:
@@ -176,6 +190,40 @@ def green(root: Path) -> dict[str, Any] | None:
         return {"pr": candidate, "checks": checks}
     except (OSError, AttributeError, KeyError, TypeError, ValueError, subprocess.SubprocessError):
         return None
+
+
+def observed_green(root: Path) -> dict[str, Any] | None:
+    """Return the last successful observation only for the current tracking record.
+
+    An observation describes checks at a point in time. In particular, it
+    does not establish review disposition, current remote state or acceptance.
+    """
+    try:
+        record = run_record.read_json(root / CI_OBSERVATION)
+        pr = run_record.read_json(root / TRACK)
+        url, head, expected = pr.get("url"), pr.get("head"), pr.get("expected_checks")
+        checks = record.get("checks")
+        observed_at = record.get("observed_at")
+        if (record.get("pr") != pr or not isinstance(url, str) or not PR_URL.fullmatch(url)
+                or not isinstance(head, str) or not SHA.fullmatch(head)
+                or not isinstance(expected, list) or not all(isinstance(n, str) for n in expected)
+                or record.get("acceptance") != "not-evaluated"
+                or not isinstance(observed_at, str)
+                or dt.datetime.fromisoformat(observed_at).tzinfo is None
+                or not isinstance(checks, list) or not checks):
+            return None
+        validate_check_names(tuple(expected))
+        if not all(isinstance(check, dict)
+                   and isinstance(check.get("name"), str) and check["name"]
+                   and check.get("state") == "SUCCESS" for check in checks):
+            return None
+        names = sorted(f"{check.get('workflow') or ''}/{check['name']}" for check in checks)
+        if expected and names != sorted(expected):
+            return None
+        return record
+    except (OSError, ValueError):
+        pass
+    return None
 
 
 def _alive(identity: dict[str, Any], table: dict[int, dict[str, Any]]) -> bool:
@@ -341,8 +389,11 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
                     finishing = _validator_terminal(root, kickoff, validator, table)
                 ci_evidence = None
                 if finishing is None and time.monotonic() >= next_ci and (root / TRACK).is_file():
-                    ci_evidence = green(root)
+                    # A successful observation is historical, not a live "green" state. Do
+                    # not keep fetching the same successful snapshot for an idle seat.
                     next_ci = time.monotonic() + ci_interval
+                    if observed_green(root) is None:
+                        ci_evidence = green(root)
                 if finishing is not None or ci_evidence is not None:
                     with run_storage_lock(root, lifecycle=True):
                         if os.path.lexists(root / TERMINAL):
@@ -351,27 +402,33 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
                         if table is None:
                             continue
                         finishing = _validator_terminal(root, kickoff, validator, table)
-                        if finishing is not None:
-                            reason, evidence = finishing
-                            outcome = "incomplete"
-                        elif ci_evidence is not None and (
-                            run_record.read_json(root / TRACK) == ci_evidence["pr"]
-                        ):
-                            reason, evidence = "required-checks-green", ci_evidence
-                            outcome = "ci-green"
+                        if finishing is None:
+                            # A green check may still carry findings, and a PR may have
+                            # another review outstanding. Keep the existing Validator and
+                            # author sessions alive; no CI state can stand in for closure.
+                            if ci_evidence is not None and (
+                                run_record.read_json(root / TRACK) == ci_evidence["pr"]
+                                and observed_green(root) is None
+                            ):
+                                store(root / CI_OBSERVATION, {
+                                    **ci_evidence,
+                                    "observed_at": dt.datetime.now(dt.UTC).isoformat(),
+                                    "acceptance": "not-evaluated",
+                                })
                         else:
-                            continue
-                        terminal = {
-                            "reason": reason, "observed_at": dt.datetime.now(dt.UTC).isoformat(),
-                            "outcome": outcome,
-                            "evidence": evidence, "owned": lane_watchdog.process_tree(
-                                table, [*observed, *_owned(root, doc, table)],
-                            ),
-                            "teardown": "pending",
-                        }
-                        store(root / TERMINAL, terminal)
-                        _retire(root, doc, terminal)
-                        return
+                            reason, evidence = finishing
+                            terminal = {
+                                "reason": reason,
+                                "observed_at": dt.datetime.now(dt.UTC).isoformat(),
+                                "outcome": "incomplete",
+                                "evidence": evidence, "owned": lane_watchdog.process_tree(
+                                    table, [*observed, *_owned(root, doc, table)],
+                                ),
+                                "teardown": "pending",
+                            }
+                            store(root / TERMINAL, terminal)
+                            _retire(root, doc, terminal)
+                            return
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
             # Status stays pending. An observation failure never turns into success.
             if not (root / "harness.json").is_file():

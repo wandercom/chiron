@@ -39,3 +39,29 @@ def test_latest_validation_is_the_last_finished_and_falls_back_to_the_requested_
         {"status": "tests-failed", "exit_code": 1, "finished_at": "2026-12-04T09:00",
          "candidate": {"commit": "old" * 10}}]))
     assert "latest tests-passed exit 0 on newnewnewnew" in text
+
+
+def test_status_describes_ci_as_dated_observation_not_verdict(tmp_path: Path) -> None:
+    doc = _doc([])
+    doc["pr_checks_observation"] = {
+        "pr": {"head": "a" * 40},
+        "observed_at": "2026-12-11T01:00:00Z",
+        "acceptance": "not-evaluated",
+    }
+    text = run_record.status_summary(tmp_path, doc)
+    assert "observed green on aaaaaaaaaaaa at 2026-12-11T01:00:00Z" in text
+    assert "not a Validator verdict" in text
+
+
+def test_summary_skips_malformed_ci_observations(tmp_path: Path) -> None:
+    for malformed in (
+        {"checks": []},
+        {"pr": "unknown", "observed_at": "2026-12-11T01:00:00Z"},
+        {"pr": {"head": 42}, "observed_at": "2026-12-11T01:00:00Z"},
+        {"pr": {"head": "a" * 40}, "observed_at": "not a date", "acceptance": "not-evaluated"},
+    ):
+        doc = _doc([])
+        doc["pr_checks_observation"] = malformed
+        text = run_record.status_summary(tmp_path, doc)
+        assert "observed green" not in text
+        assert "validation   none yet" in text
