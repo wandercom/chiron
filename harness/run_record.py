@@ -991,17 +991,23 @@ def attach(runs: Path, run: str) -> NoReturn:
     os.execve(tmux[0], [*tmux, "attach", "-t", f"={run}"], env)
 
 
-def start(runs: Path, run: str) -> None:
+def start(runs: Path, run: str, only: str = "") -> None:
+    """Start a run's coordinators, or with ``only`` just that one seat again, in the run's live
+    session: the one way back for an Orchestrator that ended while lanes still work."""
     from factory_runtime.storage import run_storage_lock
 
     root = run_root(runs, run)
     with run_storage_lock(root), run_storage_lock(root, lifecycle=True):
-        if importlib.import_module("harness.run_lifecycle").reopen_incomplete(root):
+        if only:
+            if os.path.lexists(root / "lifecycle-terminal.json"):
+                raise ValueError(f"run {run} has finished; nothing is restarted")
+        elif importlib.import_module("harness.run_lifecycle").reopen_incomplete(root):
             print(f"Factory {run}: resuming a run its Validator left incomplete", file=sys.stderr)
-        _start_locked(runs, run)
+        # Called as before for a whole start (tests replace it with a two-argument stand-in).
+        _start_locked(runs, run, only) if only else _start_locked(runs, run)
 
 
-def _start_locked(runs: Path, run: str) -> None:
+def _start_locked(runs: Path, run: str, only: str = "") -> None:
     import importlib
     import shutil
     import subprocess
@@ -1031,9 +1037,20 @@ def _start_locked(runs: Path, run: str) -> None:
     tmux_env = {**os.environ, "TMUX_TMPDIR": socket_directory} if socket_directory else None
     socket_env = ["env", f"TMUX_TMPDIR={socket_directory}"] if socket_directory else []
     retry = shlex.join([sys.executable, str(tools / "run_record.py"), "start",
-                        "--runs", str(root.parent), "--run", run])
-    if subprocess.run([*tmux, "has-session", "-t", f"={run}"],
-                      capture_output=True, env=tmux_env).returncode == 0:
+                        "--runs", str(root.parent), "--run", run,
+                        *(["--seat", only] if only else [])])
+    live = subprocess.run([*tmux, "has-session", "-t", f"={run}"],
+                          capture_output=True, env=tmux_env).returncode == 0
+    if only:
+        # Only into the run's own live session, and never beside a window of that seat.
+        if not live:
+            raise ValueError(f"run {run}'s session is gone; restart the whole run with "
+                             f"`factory resume {run}`")
+        windows = subprocess.run([*tmux, "list-windows", "-t", f"={run}", "-F", "#W"],
+                                 capture_output=True, text=True, env=tmux_env)
+        if windows.returncode or only in windows.stdout.split():
+            raise ValueError(f"run {run} still has its {only} window; nothing was started")
+    elif live:
         raise ValueError("run session already exists; existing sessions are never replaced")
     # A seat's earlier life may still be stopping although its tmux session is gone: a wrapper
     # that was signalled waits for its program and writes its exit record last. Below, a seat
@@ -1043,7 +1060,7 @@ def _start_locked(runs: Path, run: str) -> None:
     # for a bounded time; if it is still stopping, nothing is started. It is never signalled.
     lane_watchdog = (importlib.import_module("harness.lane_watchdog") if __package__
                      else importlib.import_module("lane_watchdog"))
-    for role in ("validator", "orchestrator"):
+    for role in ((only,) if only else ("validator", "orchestrator")):
         receipt = root / f"{role}-process.json"
         earlier = lane_watchdog.await_previous_owner(receipt)
         if earlier is None:
@@ -1071,6 +1088,8 @@ def _start_locked(runs: Path, run: str) -> None:
     lifecycle.record_validator_mode(root, selected["validator"])
     commands = []
     for role, agent in selected.items():
+        if only and role != only:
+            continue
         directory = root / role
         if directory.is_symlink():
             raise ValueError(f"{role} inbox directory is a symlink")
@@ -1334,7 +1353,8 @@ def _start_locked(runs: Path, run: str) -> None:
                     f"{last_lane_line(root / f'{role}-lane.log')}")
         return ""
 
-    created = False
+    # A restarted seat joins the live session; only a whole start creates (and on failure ends) one.
+    created = bool(only)
     try:
         for role, _, _, shell_command in commands:
             args = (
@@ -1362,6 +1382,10 @@ def _start_locked(runs: Path, run: str) -> None:
                 raise SeatStartFailed(seat)
             if waited.returncode:
                 raise SeatStartFailed(f"the {role} did not register: {waited.stderr.strip()}")
+        if only:
+            # The session's inbox wake and the host watcher are still running.
+            print(f"Factory {run}: the {only} seat started again in the run's session")
+            return
         if any(agent == "claude" for agent in selected.values()):
             wake = shlex.join([*(socket_env or ["env"]), f"FACTORY_TMUX={tmux[0]}",
                                sys.executable, str(tools / "inbox_wake.py"),
@@ -1397,7 +1421,11 @@ def _start_locked(runs: Path, run: str) -> None:
         if selected["validator"] == "kickoff":
             print(f"Existing Validator: read {root}/validator/BRIEF.md")
     except BaseException as error:
-        if created:
+        if only:
+            # Never the live session the lanes work in: only the window this attempt opened.
+            subprocess.run([*tmux, "kill-window", "-t", f"={run}:={only}"],
+                           capture_output=True, env=tmux_env)
+        elif created:
             subprocess.run([*tmux, "kill-session", "-t", f"={run}"],
                            capture_output=True, env=tmux_env)
         if created and isinstance(error, subprocess.CalledProcessError):
@@ -1412,8 +1440,11 @@ def _start_locked(runs: Path, run: str) -> None:
             where = (" from a shell outside the macOS sandbox this one runs in, which the run's "
                      "tmux server and every seat inherited," if confined else "")
             notice = (
-                f"Coordinator startup failed {cause}. The run's tmux session is closed and its "
-                f"task inputs are preserved; correct the cause, then retry{where} with: {retry}"
+                f"Coordinator startup failed {cause}. "
+                + (f"The {only} window was closed; the run's session and lanes are untouched"
+                   if only else "The run's tmux session is closed")
+                + f" and its task inputs are preserved; correct the cause, then retry{where} "
+                f"with: {retry}"
             )
             message(root, "validator", "host", notice, log=doc["log"])
             raise ValueError(notice) from None
@@ -1445,6 +1476,8 @@ def main() -> int:
     parser.add_argument("--budget", type=float)
     parser.add_argument("--log", default=os.environ.get("FACTORY_LOG", os.devnull))
     parser.add_argument("--to", choices=["validator", "orchestrator"])
+    parser.add_argument("--seat", choices=["orchestrator"],
+                        help="start: start only this seat again, in the run's live session")
     parser.add_argument("--slot", help="author slot for terminal output capture")
     parser.add_argument("--from", dest="sender", default="host")
     parser.add_argument("--message-file", type=Path)
@@ -1469,7 +1502,7 @@ def main() -> int:
                 )
             )
         elif args.action == "start":
-            start(args.runs, args.run)
+            start(args.runs, args.run, args.seat or "")
         elif args.action == "attach":
             attach(args.runs, args.run)
         elif args.action == "context":

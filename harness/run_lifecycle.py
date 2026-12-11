@@ -298,6 +298,61 @@ def _validator_terminal(
     return "validator-exited", {"validator": external}
 
 
+def _orchestrator_watch(root: Path, doc: dict[str, Any], state: dict[str, Any]) -> None:
+    """Tell the Validator when the Orchestrator seat ends or waits at its agent's own dialog.
+
+    Lanes have their own watcher; nothing else reads the Orchestrator's window or its exits
+    journal, so a kickoff Validator (outside the run) never heard of either. Only while the
+    run's session is live and the Validator has not stopped its inbox: an Antigravity
+    Orchestrator leaves by design once it has. Each exit row and each dialog is told once; a
+    dialog only once it has been seen on two checks in a row."""
+    if importlib.import_module("harness.inbox_wake").stopped(root):
+        return
+    run = root.name
+    restart = f"`factory resume {run} --runs {root.parent} --seat orchestrator`"
+    exits = root / "orchestrator-exits.jsonl"
+    try:
+        size = exits.stat().st_size
+    except OSError:
+        size = 0
+    if size > state["exits"]:
+        with exits.open("rb") as stream:
+            stream.seek(state["exits"])
+            fresh = stream.read(size - state["exits"])
+        codes = []
+        for line in fresh.splitlines():
+            try:
+                codes.append(json.loads(line).get("rc"))
+            except (ValueError, AttributeError):
+                pass
+        rc = f" (exit {codes[-1]})" if codes else ""
+        run_record.message(root, "validator", "host", (
+            f"FACTORY_SEAT_EXITED (from host): run {run}'s Orchestrator ended{rc} before the "
+            "run finished, so nothing oversees the lanes, which keep working. Start it again "
+            f"in the run's session with {restart}; it rereads its inbox and the run's records."),
+            log=doc.get("log") or os.devnull)
+        state["exits"] = size  # only once told: a failed write is retried at the next check
+    shown = _tmux(doc, "capture-pane", "-pJ", "-t", f"={run}:=orchestrator", "-S", "-60")
+    dialog = lane_watchdog.LaneWatch._dialog(shown.stdout) if shown.returncode == 0 else None
+    held = [kind for kind in (dialog or {}).get("kinds", []) if kind in lane_watchdog.HELD_DIALOGS]
+    digest = dialog.get("digest") if dialog and held else None
+    if shown.returncode != 0:
+        return  # an unreadable pane decides nothing
+    seen, state["dialog_seen"] = state.get("dialog_seen"), digest
+    if digest is None:
+        state["dialog_told"] = None
+    elif seen == digest and state.get("dialog_told") != digest:
+        run_record.message(root, "validator", "host", (
+            f"FACTORY_SEAT_DIALOG (from host): run {run}'s Orchestrator is stopped at its "
+            f"agent's own dialog ({', '.join(held)}) and does nothing until it is answered; "
+            "nothing in the harness answers it. Tell the human in their conversation that the "
+            f"Orchestrator waits for an answer in its window (`factory attach {run} --runs "
+            f"{root.parent}`, window orchestrator), and what it asks if you know. If they "
+            f"would rather not, its window can be closed and the seat started again with "
+            f"{restart}."), log=doc.get("log") or os.devnull)
+        state["dialog_told"] = digest
+
+
 def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> None:
     root, doc = run_record.load(root.parent, root.name)
     # Read the startup binding once. A replaced/reused process never becomes this Validator.
@@ -306,6 +361,10 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
     kickoff = supervisor.kickoff_validator(root)
     observed: list[dict[str, Any]] = []
     seen = told = False
+    try:
+        orchestrator = {"exits": (root / "orchestrator-exits.jsonl").stat().st_size}
+    except OSError:
+        orchestrator = {"exits": 0}
     next_ci = 0.0
     while True:
         try:
@@ -321,6 +380,7 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
             session = _tmux(doc, "has-session", "-t", f"={root.name}")
             if session.returncode == 0:
                 seen = True
+                _orchestrator_watch(root, doc, orchestrator)
             elif seen and not told and any(sign in session.stderr for sign in (
                     "no server running", "can't find session", "error connecting")):
                 told = True

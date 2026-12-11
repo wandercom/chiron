@@ -1,6 +1,7 @@
 """Terminal outcome and process scope through real, disposable tmux sessions."""
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import shlex
@@ -341,6 +342,69 @@ def test_a_kickoff_run_whose_tmux_server_dies_tells_its_validator(tmp_path, monk
         run_lifecycle._tmux(doc, "kill-server")
         if stray.exists():
             subprocess.run(["kill", stray.read_text().strip()], check=False)
+        if runner:
+            runner.join(timeout=2)
+
+
+def test_a_validator_hears_once_of_an_orchestrator_at_a_dialog_or_ended(tmp_path, monkeypatch):
+    import threading
+
+    if not shutil.which("tmux"):
+        pytest.skip("tmux unavailable")
+    monkeypatch.setenv("TMUX_TMPDIR", "/tmp")
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=t@example.test",
+         "commit", "-q", "--allow-empty", "-m", "base"], check=True,
+    )
+    root = run_record.create(tmp_path / "runs", "seatwatch", repo, b"kickoff acceptance")
+    _, doc = run_record.load(root.parent, root.name)
+    run_lifecycle.record_validator_mode(root, "kickoff")
+    inbox = root / "validator/inbox.jsonl"
+    exits = root / "orchestrator-exits.jsonl"
+    exits.write_text('{"rc":0,"slot":"orchestrator"}\n')  # an earlier life, before this watcher
+    runner = None
+    # Antigravity's command approval, as its pane shows it, held at the bottom.
+    dialog = ("printf 'Requesting permission for:\\n   sleep 300\\nRun this command?\\n"
+              "> 1. Yes, run command\\n  4. No, cancel\\n"
+              "  ctrl+g edit/expand command\\n'; exec sleep 120")
+
+    def texts():
+        rows = inbox.read_text().splitlines() if inbox.exists() else []
+        return [json.loads(row)["text"] for row in rows]
+
+    try:
+        run_lifecycle._tmux(doc, "new-session", "-d", "-s", "seatwatch", "-n", "orchestrator",
+                            dialog).check_returncode()
+        run_lifecycle._tmux(doc, "new-window", "-d", "-t", "=seatwatch", "-n", "coder",
+                            "exec sleep 120").check_returncode()
+        runner = threading.Thread(target=run_lifecycle.watch, args=(root,),
+                                  kwargs={"interval": 0.08}, daemon=True)
+        runner.start()
+        wait_until(lambda: texts())
+        time.sleep(0.5)
+        assert [t.split(" ", 1)[0] for t in texts()] == ["FACTORY_SEAT_DIALOG"]
+        assert "permission_prompt" in texts()[0]
+        # The Orchestrator ends while the coder lane keeps the session.
+        run_lifecycle._tmux(doc, "kill-window", "-t", "=seatwatch:=orchestrator")
+        with exits.open("a") as stream:
+            stream.write('{"rc":0,"slot":"orchestrator"}\n')
+        wait_until(lambda: len(texts()) == 2)
+        time.sleep(0.5)
+        told = texts()
+        assert [t.split(" ", 1)[0] for t in told] == ["FACTORY_SEAT_DIALOG", "FACTORY_SEAT_EXITED"]
+        assert "(exit 0)" in told[1]
+        assert f"factory resume seatwatch --runs {root.parent} --seat orchestrator" in told[1]
+        # Once the Validator stops its inbox, an Orchestrator leaving is the run ending.
+        importlib.import_module("harness.inbox_wake").stop(root)
+        with exits.open("a") as stream:
+            stream.write('{"rc":0,"slot":"orchestrator"}\n')
+        time.sleep(0.6)
+        assert len(texts()) == 2
+    finally:
+        run_lifecycle._tmux(doc, "kill-session", "-t", "=seatwatch")
         if runner:
             runner.join(timeout=2)
 
