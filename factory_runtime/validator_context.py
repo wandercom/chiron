@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import errno
 import hashlib
 import json
 import os
@@ -51,9 +52,30 @@ def _digest(data: bytes) -> str:
     return "sha256:" + hashlib.sha256(data).hexdigest()
 
 
+def _path_problem(
+    parent: int | None, name: str | Path, label: str, error: OSError,
+) -> ValueError:
+    if error.errno == errno.ENOENT:
+        return ValueError(f"missing retained {label}")
+    if error.errno in {errno.ELOOP, errno.ENOTDIR}:
+        try:
+            info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        except OSError:
+            pass
+        else:
+            if stat.S_ISLNK(info.st_mode):
+                return ValueError(f"retained {label} is a symlink; refusing to follow it")
+    return ValueError(f"cannot read retained {label}: {error.strerror or type(error).__name__}")
+
+
 @contextmanager
-def _dir(parent: int, name: str) -> Iterator[int]:
-    fd = os.open(name, _DIR_FLAGS, dir_fd=parent)
+def _dir(parent: int, name: str, *, label: str | None = None) -> Iterator[int]:
+    try:
+        fd = os.open(name, _DIR_FLAGS, dir_fd=parent)
+    except FileNotFoundError:
+        raise
+    except OSError as error:
+        raise _path_problem(parent, name, label or name, error) from error
     try:
         yield fd
     finally:
@@ -62,22 +84,25 @@ def _dir(parent: int, name: str) -> Iterator[int]:
 
 def _bytes(
     parent: int, name: str, limit: int, *, missing_ok: bool = False,
-    stamps: dict[str, _Stamp] | None = None, entry: str = "",
+    stamps: dict[str, _Stamp] | None = None, entry: str = "", label: str | None = None,
 ) -> bytes | None:
+    subject = label or name
     try:
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-    except FileNotFoundError:
+    except FileNotFoundError as error:
         if missing_ok:
             return None
-        raise
+        raise _path_problem(parent, name, subject, error) from error
+    except OSError as error:
+        raise _path_problem(parent, name, subject, error) from error
     with os.fdopen(fd, "rb") as stream:
         a = os.fstat(stream.fileno())
         if not stat.S_ISREG(a.st_mode) or a.st_size > limit:
-            raise ValueError(f"{name} must be a bounded regular retained file")
+            raise ValueError(f"{subject} must be a bounded regular retained file")
         data = stream.read(limit + 1)
         b = os.fstat(stream.fileno())
     if len(data) != a.st_size or _stamp(a) != _stamp(b):
-        raise ValueError(f"{name} changed while reading; retry or use native resume")
+        raise ValueError(f"{subject} changed while reading; retry or use native resume")
     if stamps is not None:
         stamps[entry] = _stamp(b)
     return data
@@ -93,7 +118,12 @@ def _doc(data: bytes | None) -> dict[str, Any]:
 def _source(
     parent: int, name: str, limit: int, *, label: str, stamp_only: bool,
 ) -> tuple[str | None, _Stamp]:
-    fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    try:
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+    except FileNotFoundError:
+        raise
+    except OSError as error:
+        raise _path_problem(parent, name, label, error) from error
     with os.fdopen(fd, "rb", buffering=0) as stream:
         info = os.fstat(stream.fileno())
         before = _stamp(info)
@@ -132,7 +162,7 @@ def _refs(root: int, *, stamp_only: bool = False) -> tuple[
                 )
             else:
                 limit = _SOURCE_LIMITS.get(path, _MAX_JOURNAL)
-                with _dir(root, directory) as parent:
+                with _dir(root, directory, label=f"{directory} directory for {path}") as parent:
                     refs[path], stamps[path] = _source(
                         parent, name, limit, label=path, stamp_only=stamp_only,
                     )
@@ -162,22 +192,27 @@ def _attempts(
                 count += 1
                 if count > _MAX_ATTEMPTS:
                     raise ValueError("too many validation attempts; use the full retained record")
-                with _dir(parent, entry.name) as attempt:
+                report = f"validation/{entry.name}"
+                result_path = f"{report}/result.json"
+                with _dir(parent, entry.name, label=report) as attempt:
                     if stamps_only:
-                        stamps[entry.name] = _stamp(os.stat(
-                            "result.json", dir_fd=attempt, follow_symlinks=False,
-                        ))
+                        try:
+                            info = os.stat("result.json", dir_fd=attempt, follow_symlinks=False)
+                        except OSError as error:
+                            problem = _path_problem(attempt, "result.json", result_path, error)
+                            raise problem from error
+                        stamps[entry.name] = _stamp(info)
                         continue
                     raw = _bytes(attempt, "result.json", _MAX_RECORD, missing_ok=True,
-                                 stamps=stamps, entry=entry.name)
+                                 stamps=stamps, entry=entry.name, label=result_path)
                 if raw is None:
-                    raise ValueError("validation is incomplete; read the current run evidence")
+                    raise ValueError(f"validation is incomplete: missing {result_path}")
                 record = _doc(raw)
                 if record.get("run") != run:
                     raise ValueError("retained validation names another run")
                 materialized = record.get("candidate", {})
                 if not isinstance(materialized, dict):
-                    raise ValueError("invalid retained validation candidate")
+                    raise ValueError(f"invalid retained validation candidate in {result_path}")
                 head = materialized.get("commit", record.get("requested_commit"))
                 if head != candidate:
                     continue
@@ -199,7 +234,6 @@ def _attempts(
                     stamp = None
                 if stamp is None or stamp.tzinfo is None:
                     raise ValueError("retained validation has no completion time")
-                report = f"validation/{entry.name}"
                 found.append({
                     "result": f"{report}/result.json",
                     "output": f"{report}/output.log",
@@ -223,7 +257,10 @@ def validator_context(
     if not _RUN_NAME.fullmatch(run):
         raise ValueError("invalid run name")
     path = runs.resolve() / run
-    root = os.open(path, _DIR_FLAGS)
+    try:
+        root = os.open(path, _DIR_FLAGS)
+    except OSError as error:
+        raise _path_problem(None, path, f"run root {run}", error) from error
     try:
         meta_raw = _bytes(root, "harness.json", _MAX_RECORD)
         meta = _doc(meta_raw)

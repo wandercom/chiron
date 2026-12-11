@@ -144,11 +144,13 @@ def test_incomplete_or_symlinked_record_does_not_produce_a_packet(root: Path) ->
     code, out, err = invoke(root)
     assert (code, out) == (2, "")
     assert "validation is incomplete" in err
+    assert attempt.relative_to(root).as_posix() in err
     outside = root.parent / "outside.json"
     outside.write_bytes(content)
     attempt.symlink_to(outside)
-    code, out, _ = invoke(root)
+    code, out, err = invoke(root)
     assert (code, out) == (2, "")
+    assert f"{attempt.relative_to(root).as_posix()} is a symlink" in err
 
 
 def test_validation_unavailable_before_materialization_is_not_a_pass(root: Path) -> None:
@@ -260,3 +262,46 @@ def test_module_entrypoint_works_with_seat_python_and_checkout(root: Path) -> No
         check=False,
     )
     assert (run.returncode, run.stdout, run.stderr) == invoke(root)
+
+
+def test_missing_and_unsafe_run_root_errors_name_the_run(tmp_path: Path) -> None:
+    missing = tmp_path / _RUN
+    code, out, err = invoke(missing)
+    assert (code, out) == (2, "")
+    assert f"missing retained run root {_RUN}" in err
+    missing.symlink_to(tmp_path, target_is_directory=True)
+    code, out, err = invoke(missing)
+    assert (code, out) == (2, "")
+    assert f"retained run root {_RUN} is a symlink" in err
+
+
+def test_unsafe_source_directory_does_not_mislabel_a_regular_file(root: Path) -> None:
+    source_directory = root / "orchestrator"
+    source_directory.rename(root.parent / "outside")
+    source_directory.symlink_to(root.parent / "outside", target_is_directory=True)
+    code, out, err = invoke(root)
+    assert (code, out) == (2, "")
+    assert "orchestrator/reports.jsonl is a symlink" in err
+    source_directory.unlink()
+    source_directory.write_text("not a directory")
+    code, out, err = invoke(root)
+    assert (code, out) == (2, "")
+    assert "orchestrator directory for orchestrator/reports.jsonl" in err
+    assert "symlink" not in err
+
+
+def test_unsafe_task_and_invalid_candidate_errors_name_the_source(root: Path) -> None:
+    task = root / "TASK.md"
+    task.rename(root.parent / "outside-task")
+    task.symlink_to(root.parent / "outside-task")
+    code, out, err = invoke(root)
+    assert (code, out) == (2, "")
+    assert "retained TASK.md is a symlink" in err
+    task.unlink()
+    (root.parent / "outside-task").rename(task)
+    relative = f"validation/{0:032x}/result.json"
+    path = root / relative
+    _write(path, {**json.loads(path.read_text()), "candidate": []})
+    code, out, err = invoke(root)
+    assert (code, out) == (2, "")
+    assert f"invalid retained validation candidate in {relative}" in err
