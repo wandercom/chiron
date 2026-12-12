@@ -34,8 +34,9 @@ Validator's attention has no control at all, so the watcher, not a person, does 
   any check for ``HUNG_CONFIRM_S`` (5 minutes). Only then is it stopped (SIGTERM to its pane's
   individually verified process tree), with a ``refusal-lane-stall`` event and the operator
   woken. A persistent lane whose session never reported a single turn is *unreported* instead:
-  it may be waiting at its prompt, so it is kept and the Validator is told once. A failed pane read or process snapshot is *uncertain*: the lane is kept and assessed
-  again at every check.
+  it may be waiting at its prompt, so it is kept and the Validator is told once. A failed
+  pane read or process snapshot is *uncertain*: the lane is kept and assessed again at every
+  check.
   A lane with no wall or spend cap (plan-billed) is escalated to the Validator with a
   diagnosis each ``HOLD_LIMIT_S`` (8 hours) it goes without a commit or a new turn, whatever
   holds it; elapsed time alone never stops it.
