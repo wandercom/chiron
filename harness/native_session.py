@@ -942,9 +942,8 @@ def codex_plan(arguments: Sequence[str], *, executable: str, directory: pathlib.
 
     - The lane's report hooks go into ``.codex/hooks.json`` in the lane's own clone, which
       Codex runs beside the operator's hooks when the folder is trusted and the hooks are.
-      Neither trust is given here: Codex asks about the folder in the lane's window, and it
-      skips a hook it has not been told to trust unless the caller passed Codex's own
-      per-run option for that.
+      Neither trust is given here: the lane wrapper adds both as launch options once these
+      hooks exist (seat_trust.codex_launch_args).
     - The first message is the launch argument (after ``--``), with its mark; Codex reported
       it as the session's first prompt.
     - Codex chooses its own session id. Its hooks also report sessions of its own that this

@@ -20,6 +20,14 @@ public API is still pre-1.0.
 
 ### Fixed
 
+- Codex lanes now report their turns, so the watchdog no longer stops a lane that finished
+  its turn and waits at its prompt as hung. Codex skipped the lane's report hooks unless
+  someone trusted them with `/hooks` or `FACTORY_SEAT_TRUST=1`; each Codex lane is now
+  launched trusting its own folder and its own report hooks, pinned to their hashes, with
+  launch options only: the operator's Codex configuration is not written. A clone that ships
+  Codex files of its own is not trusted this way, since a trusted folder loads them. A lane whose
+  session never reported a turn is no longer stopped on a guess either: it is kept and the
+  Validator is told once (`lane-unreported`).
 - The Validator is told when the Orchestrator ends before the run finishes
   (`FACTORY_SEAT_EXITED`) or waits at its agent's own dialog (`FACTORY_SEAT_DIALOG`), with
   the command that starts it again. Nothing read the Orchestrator's window or exit record

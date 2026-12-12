@@ -1313,9 +1313,9 @@ PY
     codex-interactive)
       # Codex's own interactive session on a terminal the wrapper owns (harness/native_session.py
       # codex_plan): the wrapper adds the lane's report hooks and gives the first message at
-      # launch. Codex skips a hook it has not been told to trust; FACTORY_LANE_SANDBOX=off is
-      # the explicit per-run choice that also passes its own bypass for that. Nothing else
-      # about trust is decided here.
+      # launch, trusting the lane's own folder and report hooks for that launch only
+      # (harness/seat_trust.py). FACTORY_LANE_SANDBOX=off also passes Codex's own bypass,
+      # which covers every hook. Nothing else about trust is decided here.
       CODEX_HOOK_TRUST_ARG=""
       [ "${FACTORY_LANE_SANDBOX:-on}" != off ] || CODEX_HOOK_TRUST_ARG="--dangerously-bypass-hook-trust"
       printf -v LANE_CMD '%s %s --session-agent codex-interactive --session-file %q --prompt-arg %q -- codex --no-daemon --no-alt-screen %s %s %s -C %q -c %q -c %q -c %q -c %q -c allow_login_shell=false' \
