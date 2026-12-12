@@ -1052,7 +1052,8 @@ def run_lane(
                     at = 2 if native_plan.resumed else 1
                     native_plan = dataclasses.replace(native_plan, argv=(
                         *native_plan.argv[:at], *trust, *native_plan.argv[at:]))
-                except (OSError, ValueError, KeyError, TypeError) as error:
+                except (OSError, ValueError, KeyError, TypeError,
+                        subprocess.TimeoutExpired) as error:
                     _append(log, f"lane-agent: lane hooks not trusted ({error}); the agent "
                                  "asks its own trust question\n".encode())
             elif seat_trust.enabled(os.environ) and chosen is not None:
