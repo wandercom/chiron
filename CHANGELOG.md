@@ -24,7 +24,8 @@ public API is still pre-1.0.
   its turn and waits at its prompt as hung. Codex skipped the lane's report hooks unless
   someone trusted them with `/hooks` or `FACTORY_SEAT_TRUST=1`; each Codex lane is now
   launched trusting its own folder and its own report hooks, pinned to their hashes, with
-  launch options only: the operator's Codex configuration is not written. A lane whose
+  launch options only: the operator's Codex configuration is not written. A clone that ships
+  Codex files of its own is not trusted this way, since a trusted folder loads them. A lane whose
   session never reported a turn is no longer stopped on a guess either: it is kept and the
   Validator is told once (`lane-unreported`).
 - The Validator is told when the Orchestrator ends before the run finishes

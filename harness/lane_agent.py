@@ -1053,8 +1053,16 @@ def run_lane(
                     native_plan = dataclasses.replace(native_plan, argv=(
                         *native_plan.argv[:at], *trust, *native_plan.argv[at:]))
                 except (OSError, ValueError, KeyError, TypeError) as error:
-                    _append(log, f"lane-agent: lane hooks not trusted ({error}); the agent "
-                                 "asks its own trust question\n".encode())
+                    _append(log, f"lane-agent: lane hooks not trusted for this launch ({error})"
+                                 "\n".encode())
+                    try:
+                        # The operator's opt-in writes the same trust, as it always has.
+                        if not seat_trust.enabled(os.environ):
+                            raise ValueError("FACTORY_SEAT_TRUST is not set")
+                        seat_trust.codex(launcher.path, pathlib.Path.cwd(), child_env)
+                    except (OSError, ValueError, KeyError, TypeError) as error:
+                        _append(log, f"lane-agent: folder not pre-trusted ({error}); the agent "
+                                     "asks its own trust question\n".encode())
             elif seat_trust.enabled(os.environ) and chosen is not None:
                 try:
                     if chosen.dialect == "claude" and session_agent == "claude":
