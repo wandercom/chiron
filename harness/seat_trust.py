@@ -58,7 +58,7 @@ def codex(executable: str, cwd: pathlib.Path, environ: Mapping[str, str], *,
           timeout: float = 15) -> list[str]:
     """Trust ``cwd`` and its own ``.codex/hooks.json`` hooks in Codex's configuration, through
     Codex's app-server. Returns the hook keys it trusted."""
-    return _codex(executable, cwd, environ, timeout=timeout, write=True)
+    return sorted(_codex(executable, cwd, environ, timeout=timeout, write=True))
 
 
 def codex_launch_args(executable: str, cwd: pathlib.Path, environ: Mapping[str, str], *,
@@ -94,7 +94,7 @@ def _inline(table: Mapping[str, Mapping[str, str]]) -> str:
 
 
 def _codex(executable: str, cwd: pathlib.Path, environ: Mapping[str, str], *, timeout: float,
-           write: bool, overrides: str = "") -> dict[str, str] | list[str]:
+           write: bool, overrides: str = "") -> dict[str, str]:
     folder = str(cwd.resolve())
     own_hooks = str(cwd.resolve() / ".codex/hooks.json")
     process = subprocess.Popen([executable, *(["-c", overrides] if overrides else []),
@@ -147,7 +147,7 @@ def _codex(executable: str, cwd: pathlib.Path, environ: Mapping[str, str], *, ti
             call(4, "config/value/write", {
                 "keyPath": "hooks", "mergeStrategy": "upsert",
                 "value": {"state": {key: {"trusted_hash": digest} for key, digest in own.items()}}})
-        return sorted(own)
+        return own
     finally:
         selector.close()
         process.stdin.close()
