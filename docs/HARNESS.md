@@ -973,8 +973,10 @@ through `lane_agent.py`. It is an author-lane adapter and is not accepted.
   `hooks.state={"<key>"={trusted_hash="<hash>"}}`. A hook changed after that is Codex's
   `modified` and is skipped; the operator's own hooks and trust are kept (observed on
   codex-cli 0.172.0, 2026-12-11). The dotted form `-c projects."<folder>".trust_level=...`
-  is not read for a folder path; the inline table is. If the listing fails, the lane
-  starts as before and Codex asks. `FACTORY_LANE_SANDBOX=off` still passes Codex's own
+  is not read for a folder path; the inline table is. A trusted folder also loads the
+  repository's own Codex configuration, so a clone that ships any `.codex` file besides
+  these hooks gets neither trust. If that or the listing fails, the lane starts as before
+  and Codex asks. `FACTORY_LANE_SANDBOX=off` still passes Codex's own
   `--dangerously-bypass-hook-trust`, which covers every enabled hook in the run. Opt-in, for
   the coordinator seats: with `FACTORY_SEAT_TRUST=1` set before the run, a Codex
   coordinator's folder is trusted through Codex's app-server (`config/value/write`) and a

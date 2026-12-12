@@ -7,6 +7,8 @@ import pathlib
 import sys
 import textwrap
 
+import pytest
+
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "harness"))
 
 import seat_trust  # noqa: E402
@@ -85,7 +87,6 @@ def test_codex_trusts_the_folder_and_only_its_own_project_hooks(tmp_path: pathli
     assert hook["value"] == {"state": {own + ":stop:0:0": {"trusted_hash": "sha256:" + "a" * 64}}}
 
 
-
 def test_codex_launch_args_trust_only_its_own_hooks_and_write_nothing(
         tmp_path: pathlib.Path) -> None:
     """A Codex lane's report hooks are trusted for its launch alone (Mike's stalled run: an
@@ -125,6 +126,13 @@ def test_codex_launch_args_trust_only_its_own_hooks_and_write_nothing(
     rows = [json.loads(line) for line in seen.read_text().splitlines()]
     assert rows[0] == ["-c", projects, "app-server", "--stdio"]
     assert "config/value/write" not in rows
+    # A repository's own Codex configuration would load in a trusted folder: no trust then.
+    (lane / ".codex" / "config.toml").write_text('model = "x"\n')
+    seen.unlink()
+    with pytest.raises(ValueError, match="config.toml"):
+        seat_trust.codex_launch_args(str(fake), lane, dict(os.environ))
+    assert not seen.exists()
+
 
 def test_off_unless_asked_for() -> None:
     assert not seat_trust.enabled({}) and not seat_trust.enabled({"FACTORY_SEAT_TRUST": "0"})

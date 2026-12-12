@@ -608,6 +608,7 @@ def test_a_lane_whose_session_never_reported_is_kept_and_the_validator_told(
     told = [row for row in rows if "unreported" in str(row.get("text", ""))]
     assert len(told) == 1 and watched.wakes("lane-unreported"), rows
 
+
 @pytest.mark.parametrize("name", list(WAITING_LANES))
 def test_a_waiting_lane_gets_no_wrap_up_and_is_capped_at_the_cap(
     tmp_path: Path, name: str,

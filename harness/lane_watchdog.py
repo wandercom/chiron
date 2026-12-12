@@ -1387,8 +1387,9 @@ class LaneWatch:
                 evidence: Mapping[str, Any], summary: str, elapsed: float | None) -> str:
         """The lane's stall window has run out: assess it from
         what was read at this check against the previous one, and act. ``waiting``, ``working``,
-        ``uncertain`` or ``hung`` (the module docstring); only ``hung`` stops it. Each situation
-        of a hold is told to the Validator once, and a wait again every ``REASSESS_S``."""
+        ``uncertain``, ``unreported`` or ``hung`` (the module docstring); only ``hung`` stops
+        it. Each situation of a hold is told to the Validator once, and a wait again every
+        ``REASSESS_S``."""
         watch = launch.get("watch") or {}
         current = self.now()
         confirm = float(watch.get("hung_confirm_s", HUNG_CONFIRM_S))
