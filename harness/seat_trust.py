@@ -6,8 +6,9 @@ coordinator. For Codex, the only hooks trusted are the lane's own report hooks, 
 ``.codex/hooks.json`` in that folder, which this Factory wrote. Codex's own app-server reads the
 hooks and writes the trust, so its configuration keeps its own format. Claude Code's trust is
 the project entry in its own ``.claude.json``. Best effort: on any failure the agent asks its
-question as before. Opt-in: only with FACTORY_SEAT_TRUST=1, since it writes the operator's
-agent profiles.
+question as before. A Codex lane is always given both trusts for its launch only
+(``codex_launch_args``), which writes nothing. Writing them is opt-in: only with
+FACTORY_SEAT_TRUST=1, since it writes the operator's agent profiles.
 """
 from __future__ import annotations
 
@@ -57,9 +58,40 @@ def codex(executable: str, cwd: pathlib.Path, environ: Mapping[str, str], *,
           timeout: float = 15) -> list[str]:
     """Trust ``cwd`` and its own ``.codex/hooks.json`` hooks in Codex's configuration, through
     Codex's app-server. Returns the hook keys it trusted."""
+    return _codex(executable, cwd, environ, timeout=timeout, write=True)
+
+
+def codex_launch_args(executable: str, cwd: pathlib.Path, environ: Mapping[str, str], *,
+                      timeout: float = 15) -> list[str]:
+    """Codex options that trust ``cwd`` and its own ``.codex/hooks.json`` hooks for one launch.
+
+    Nothing is written: Codex's app-server lists the hooks with the folder trusted by the same
+    option, and each of this folder's own hooks is trusted at the hash Codex reports for it, so
+    a hook changed after this is skipped as Codex's ``modified``. The operator's own hooks and
+    trust are kept (observed on codex-cli 0.172.0, 2026-12-11)."""
+    folder = str(cwd.resolve())
+    projects = "projects=" + _inline({folder: {"trust_level": "trusted"}})
+    own = _codex(executable, cwd, environ, timeout=timeout, write=False, overrides=projects)
+    args = ["-c", projects]
+    if own:
+        args += ["-c", "hooks.state=" + _inline(
+            {key: {"trusted_hash": digest} for key, digest in own.items()})]
+    return args
+
+
+def _inline(table: Mapping[str, Mapping[str, str]]) -> str:
+    """A TOML inline table of tables, keys and values quoted (a JSON string is a TOML string)."""
+    return "{" + ",".join(json.dumps(key) + "={" + ",".join(
+        f"{name}={json.dumps(value)}" for name, value in inner.items()) + "}"
+        for key, inner in table.items()) + "}"
+
+
+def _codex(executable: str, cwd: pathlib.Path, environ: Mapping[str, str], *, timeout: float,
+           write: bool, overrides: str = ""):
     folder = str(cwd.resolve())
     own_hooks = str(cwd.resolve() / ".codex/hooks.json")
-    process = subprocess.Popen([executable, "app-server", "--stdio"], cwd=folder, env=dict(environ),
+    process = subprocess.Popen([executable, *(["-c", overrides] if overrides else []),
+                                "app-server", "--stdio"], cwd=folder, env=dict(environ),
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                stderr=subprocess.DEVNULL)
     assert process.stdin is not None and process.stdout is not None
@@ -94,13 +126,16 @@ def codex(executable: str, cwd: pathlib.Path, environ: Mapping[str, str], *,
                                "capabilities": {"experimentalApi": True}})
         process.stdin.write(b'{"method":"initialized","params":{}}\n')
         process.stdin.flush()
-        call(2, "config/value/write", {"keyPath": "projects", "mergeStrategy": "upsert",
-                                       "value": {folder: {"trust_level": "trusted"}}})
+        if write:
+            call(2, "config/value/write", {"keyPath": "projects", "mergeStrategy": "upsert",
+                                           "value": {folder: {"trust_level": "trusted"}}})
         listed = call(3, "hooks/list", {"cwds": [folder]})
         own = {hook["key"]: hook["currentHash"]
                for entry in listed["data"] for hook in entry["hooks"]
                if hook.get("source") == "project" and hook.get("sourcePath") == own_hooks
-               and hook.get("trustStatus") != "trusted"}
+               and (not write or hook.get("trustStatus") != "trusted")}
+        if not write:
+            return own
         if own:
             call(4, "config/value/write", {
                 "keyPath": "hooks", "mergeStrategy": "upsert",
