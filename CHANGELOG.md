@@ -21,8 +21,12 @@ public API is still pre-1.0.
 ### Fixed
 
 - Green checks on a tracked PR no longer retire Factory before the Validator can handle
-  outstanding reviews. Status retains the dated CI observation without waking any model;
-  retirement still follows a Validator close or a verified process exit.
+  outstanding reviews. Status retains the dated CI observation without waking any model.
+  The run stops at a Validator close (an inbox stop, native or kickoff), a native Validator
+  exit, a merged PR, or 24 hours without activity after green; `factory resume` reopens an
+  exit or idle stop. A new head drops the old head's observation, `provenance --pr`
+  re-tracks after a repair push, and a watcher from an earlier start never acts on a resumed
+  run.
 - Codex lanes now report their turns, so the watchdog no longer stops a lane that finished
   its turn and waits at its prompt as hung. Codex skipped the lane's report hooks unless
   someone trusted them with `/hooks` or `FACTORY_SEAT_TRUST=1`; each Codex lane is now

@@ -1,4 +1,9 @@
-"""Observe exact-head GitHub CI and retire only after Validator close or verified exit."""
+"""Observe exact-head GitHub CI; retire on Validator close or exit, a merged PR, or long idling.
+
+Green CI is a dated observation, not a verdict: the run stays up for late reviews. Once checks
+are green it still ends when its PR merges or nothing has happened for IDLE_AFTER_GREEN_S, so an
+abandoned run does not keep its seats forever. A watcher acts only for the start that launched it.
+"""
 from __future__ import annotations
 
 import datetime as dt
@@ -23,7 +28,17 @@ run_record = importlib.import_module("harness.run_record")
 TERMINAL = "lifecycle-terminal.json"
 TRACK = "lifecycle-pr.json"
 CI_OBSERVATION = "lifecycle-ci-observation.json"
+GENERATION = "lifecycle-watch.json"
 VALIDATOR_MODE = "validator-mode.json"
+IDLE_AFTER_GREEN_S = 24 * 3600.0
+#: Paths that change only when someone works on the run: messages to the Validator, its own tool
+#: events, validation attempts, PR tracking and each full start, so a resumed run is idle only
+#: from its resume (lane turn and exit records are added in _last_activity). Panes and polling
+#: loops are left out: they print while nothing happens.
+ACTIVITY = ("validator/inbox.jsonl", "validator-native-events.jsonl", "validation", TRACK,
+            GENERATION)
+#: Stops a later `factory resume` may reopen: nobody closed the run.
+REOPENABLE = ("validator-exited", "idle-after-ci-green")
 PR_URL = re.compile(r"https://github\.com/[^/]+/[^/]+/pull/[1-9][0-9]*")
 SHA = re.compile(r"[0-9a-f]{40}")
 
@@ -54,19 +69,21 @@ def refuse_terminal(root: Path) -> None:
 def reopen_incomplete(root: Path) -> bool:
     """Let a resume restart a run stopped only because its own Validator seat exited early.
 
-    A crashed or killed native Validator must not strand the run's work: once teardown is
-    verified, the stop record moves aside (kept as evidence) and the run starts again. Every
-    other stop stays final: an old CI-green stop, a deliberate close, a kickoff Validator
-    (its conversation holds custody, which a new start cannot rebind) or a teardown still pending.
-    Call under the lifecycle lock.
+    A crashed or killed native Validator, or a run retired for idling after green CI, must not
+    strand the run's work: once teardown is verified, the stop record moves aside (kept as
+    evidence) and the run starts again. Every other stop stays final: an old CI-green stop, a
+    merged PR, a deliberate close (including an inbox stop left beside an exit, which would end
+    the new start's inbox delivery at once), a kickoff Validator (its conversation holds custody,
+    which a new start cannot rebind) or a teardown still pending. Call under the lifecycle lock.
     """
     path = root / TERMINAL
     if not os.path.lexists(path):
         return False
     terminal = run_record.read_json(path)
     supervisor = importlib.import_module("harness.seat_supervisor")
-    if (terminal.get("outcome") != "incomplete" or terminal.get("reason") != "validator-exited"
-            or terminal.get("teardown") != "stopped" or supervisor.kickoff_validator(root)):
+    if (terminal.get("outcome") != "incomplete" or terminal.get("reason") not in REOPENABLE
+            or terminal.get("teardown") != "stopped" or supervisor.kickoff_validator(root)
+            or importlib.import_module("harness.inbox_wake").stopped(root)):
         refuse_terminal(root)
     stamp = re.sub(r"[^0-9A-Za-z]", "", str(terminal.get("observed_at", ""))) or "unknown"
     for attempt in range(1000):
@@ -89,6 +106,47 @@ def record_validator_mode(root: Path, agent: str) -> None:
             raise ValueError("Validator selection differs from the retained run; create a new run")
     else:
         store(path, recorded)
+
+
+def begin_generation(root: Path) -> str:
+    """Mark a full start. Call under the lifecycle lock, before the new seats start.
+
+    An earlier start's watcher can outlive a crash; bound to that start's Validator, it would
+    read the old one's exit as this run's and retire the fresh seats. Each watcher carries the
+    token of the start that launched it and does nothing once a later start has replaced it.
+    """
+    generation = os.urandom(16).hex()
+    store(root / GENERATION, {"generation": generation})
+    return generation
+
+
+def current_generation(root: Path) -> str | None:
+    try:
+        value = run_record.read_json(root / GENERATION).get("generation")
+    except (OSError, ValueError):
+        return None
+    return value if isinstance(value, str) else None
+
+
+def retrack(root: Path, url: str, commit: str, remote_head: str) -> bool:
+    """Follow a repair push: a provenance check of the tracked PR at its new head tracks it.
+
+    Without this the observation stays bound to the old head. Only the same PR, only the head
+    GitHub reports for it, never a stopped run; the expected checks carry forward.
+    """
+    if remote_head != commit or os.path.lexists(root / TERMINAL):
+        return False
+    try:
+        prior = run_record.read_json(root / TRACK)
+    except (OSError, ValueError):
+        return False
+    if prior.get("url") != url or prior.get("head") == commit:
+        return False
+    try:
+        track(root, url, commit, preserve_checks=True)
+    except ValueError:
+        return False  # Stopped meanwhile: tracking a retired run would mean nothing.
+    return True
 
 
 def validate_check_names(checks: tuple[str, ...]) -> None:
@@ -227,6 +285,83 @@ def observed_green(root: Path) -> dict[str, Any] | None:
     return None
 
 
+def _pr_state(url: str) -> dict[str, Any] | None:
+    """One read of the tracked PR's state and head; None when GitHub cannot say."""
+    try:
+        response = run_record.github_command(
+            ["pr", "view", url, "--json", "headRefOid,state"], timeout=5)
+        response.check_returncode()
+        pr = json.loads(response.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
+    if (not isinstance(pr, dict) or not isinstance(pr.get("headRefOid"), str)
+            or pr.get("state") not in ("OPEN", "CLOSED", "MERGED")):
+        return None
+    return pr
+
+
+def _last_activity(root: Path, observed: dict[str, Any]) -> float:
+    latest = dt.datetime.fromisoformat(observed["observed_at"]).timestamp()
+    paths = [root / name for name in ACTIVITY]
+    lanes = root / "tmux-lanes"
+    if lanes.is_dir() and not lanes.is_symlink():
+        paths += [path for path in lanes.iterdir()
+                  if path.name.endswith(("-turn.json", "-exits.jsonl"))]
+    for path in paths:
+        try:
+            latest = max(latest, path.lstat().st_mtime)
+        except OSError:
+            pass
+    return latest
+
+
+def _observe_pr(
+    root: Path, idle_s: float,
+) -> tuple[dict[str, Any] | None, tuple[str, dict[str, Any], str] | None]:
+    """Poll the tracked PR once: new green evidence, or a reason to retire (reason, evidence,
+    outcome). A moved head drops the old head's observation, so status never shows it green."""
+    tracked = run_record.read_json(root / TRACK)
+    pr = _pr_state(tracked["url"])
+    if pr is None:
+        return None, None
+    if pr["state"] == "MERGED":
+        return None, ("pr-merged", {"pr": tracked, "merged_head": pr["headRefOid"]}, "pr-merged")
+    if pr["headRefOid"] != tracked["head"]:
+        with run_storage_lock(root, lifecycle=True):
+            if (run_record.read_json(root / TRACK) == tracked
+                    and os.path.lexists(root / CI_OBSERVATION)):
+                (root / CI_OBSERVATION).unlink()
+                print(f"lifecycle: PR head moved to {pr['headRefOid']}; the observation for "
+                      f"{tracked['head']} no longer applies", file=sys.stderr, flush=True)
+        return None, None
+    observed = observed_green(root)
+    if observed is None:
+        return green(root), None
+    return None, _idle(root, tracked, observed, idle_s)
+
+
+def _idle(root: Path, tracked: dict[str, Any], observed: dict[str, Any],
+          idle_s: float) -> tuple[str, dict[str, Any], str] | None:
+    last = _last_activity(root, observed)
+    if time.time() - last < idle_s:
+        return None
+    return "idle-after-ci-green", {
+        "pr": tracked, "observed_at": observed["observed_at"],
+        "last_activity": dt.datetime.fromtimestamp(last, dt.UTC).isoformat(),
+    }, "incomplete"
+
+
+def _ending_holds(root: Path, ending: tuple[str, dict[str, Any], str], idle_s: float) -> bool:
+    """Recheck a PR-side ending under the lifecycle lock: tracking unchanged, still idle."""
+    reason, evidence, _ = ending
+    if run_record.read_json(root / TRACK) != evidence["pr"]:
+        return False
+    if reason != "idle-after-ci-green":
+        return True
+    observed = observed_green(root)
+    return observed is not None and _idle(root, evidence["pr"], observed, idle_s) is not None
+
+
 def _alive(identity: dict[str, Any], table: dict[int, dict[str, Any]]) -> bool:
     row = table.get(identity["pid"])
     return bool(row and row["started"] == identity["started"] and not row["state"].startswith("Z"))
@@ -325,14 +460,19 @@ def _validator_terminal(
     root: Path, kickoff: bool, native: dict[str, Any] | None,
     table: dict[int, dict[str, Any]],
 ) -> tuple[str, dict[str, Any]] | None:
-    """Call under lifecycle custody so a handoff cannot race a terminal decision."""
+    """Call under lifecycle custody so a handoff cannot race a terminal decision.
+
+    Stopping the run's inbox is the completion step every seat prompt gives, so it closes the
+    run for a native Validator too: a native seat stays in its conversation after it, and
+    green CI no longer ends the run in its place.
+    """
+    inbox = importlib.import_module("harness.inbox_wake")
+    if inbox.stopped(root):
+        return "validator-closed", {"source": "inbox-wake/stop.json"}
     if not kickoff:
         return ("validator-exited", {"validator": native}) if (
             native is not None and not _alive(native, table)
         ) else None
-    inbox = importlib.import_module("harness.inbox_wake")
-    if inbox.stopped(root):
-        return "validator-closed", {"source": "inbox-wake/stop.json"}
     # Some kickoff conversations are remote or desktop-hosted, with no safe host
     # binding. They use explicit close. Never infer custody from a parent shell.
     supervisor = importlib.import_module("harness.seat_supervisor")
@@ -416,7 +556,8 @@ def _tell(root: Path, doc: dict[str, Any], text: str) -> None:
                        wait_s=run_record.SUPERVISOR_WAIT_S)
 
 
-def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> None:
+def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0,
+          idle_s: float = IDLE_AFTER_GREEN_S, generation: str | None = None) -> None:
     root, doc = run_record.load(root.parent, root.name)
     # Read the startup binding once. A replaced/reused process never becomes this Validator.
     validator = _validator(root)
@@ -431,6 +572,8 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
     next_ci = 0.0
     while True:
         try:
+            if generation is not None and current_generation(root) != generation:
+                return  # A later start runs its own watcher; this one's bindings are stale.
             if (root / TERMINAL).exists():
                 with run_storage_lock(root, lifecycle=True):
                     terminal = run_record.read_json(root / TERMINAL)
@@ -467,21 +610,27 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
                 )
                 with run_storage_lock(root, lifecycle=True):
                     finishing = _validator_terminal(root, kickoff, validator, table)
-                ci_evidence = None
+                ci_evidence = ending = None
                 if finishing is None and time.monotonic() >= next_ci and (root / TRACK).is_file():
-                    # A successful observation is historical, not a live "green" state. Do
-                    # not keep fetching the same successful snapshot for an idle seat.
+                    # A successful observation is historical, not a live "green" state: after
+                    # one, only the PR's head and state are read (a merge, a repair push).
                     next_ci = time.monotonic() + ci_interval
-                    if observed_green(root) is None:
-                        ci_evidence = green(root)
-                if finishing is not None or ci_evidence is not None:
+                    ci_evidence, ending = _observe_pr(root, idle_s)
+                if finishing is not None or ci_evidence is not None or ending is not None:
                     with run_storage_lock(root, lifecycle=True):
+                        if generation is not None and current_generation(root) != generation:
+                            return
                         if os.path.lexists(root / TERMINAL):
                             continue
                         table = lane_watchdog.process_snapshot()
                         if table is None:
                             continue
                         finishing = _validator_terminal(root, kickoff, validator, table)
+                        outcome = "incomplete"
+                        if finishing is None and ending is not None and _ending_holds(
+                                root, ending, idle_s):
+                            reason, evidence, outcome = ending
+                            finishing = reason, evidence
                         if finishing is None:
                             # A green check may still carry findings, and a PR may have
                             # another review outstanding. Keep the existing Validator and
@@ -500,7 +649,7 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
                             terminal = {
                                 "reason": reason,
                                 "observed_at": dt.datetime.now(dt.UTC).isoformat(),
-                                "outcome": "incomplete",
+                                "outcome": outcome,
                                 "evidence": evidence, "owned": lane_watchdog.process_tree(
                                     table, [*observed, *_owned(root, doc, table)],
                                 ),
@@ -518,4 +667,4 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
 
 
 if __name__ == "__main__":
-    watch(Path(sys.argv[1]))
+    watch(Path(sys.argv[1]), generation=sys.argv[2] if len(sys.argv) > 2 else None)

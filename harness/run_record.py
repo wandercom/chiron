@@ -1035,6 +1035,9 @@ def start(runs: Path, run: str, only: str = "") -> None:
                 raise ValueError(f"run {run} has finished; nothing is restarted")
         elif importlib.import_module("harness.run_lifecycle").reopen_incomplete(root):
             print(f"Factory {run}: resuming a run its Validator left incomplete", file=sys.stderr)
+        if not only:
+            # Before any new seat starts: an earlier start's watcher must stop acting here.
+            importlib.import_module("harness.run_lifecycle").begin_generation(root)
         _start_locked(runs, run, only)
 
 
@@ -1465,8 +1468,10 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
             fd = os.open(root / "lifecycle.log", os.O_CREAT | os.O_APPEND | os.O_WRONLY
                          | os.O_NOFOLLOW, 0o600)
             try:
+                generation = lifecycle.current_generation(root)
                 subprocess.Popen(
-                    [sys.executable, "-m", "harness.run_lifecycle", str(root)],
+                    [sys.executable, "-m", "harness.run_lifecycle", str(root),
+                     *([generation] if generation else [])],
                     cwd=home, env=lifecycle_env, stdin=subprocess.DEVNULL, stdout=fd,
                     stderr=fd, start_new_session=True,
                 )
@@ -1596,6 +1601,10 @@ def main() -> int:
                     report = check_builder(root, doc, args.repo or Path(doc["repository"]),
                                            args.commit, pr=pr)
                     path = retain_provenance(root, report)
+                    if pr is not None:
+                        # After a repair push the tracked PR's CI is observed at its new head.
+                        importlib.import_module("harness.run_lifecycle").retrack(
+                            root, args.pr, args.commit, pr["headRefOid"])
                     print(json.dumps(dict(report, evidence=str(path)), indent=2))
                     return 0 if report["status"] == "consistent" else 1
             elif args.action == "capture":
