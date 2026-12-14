@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import io
 import json
+import os
 import subprocess
 import sys
 from contextlib import redirect_stderr, redirect_stdout
@@ -39,10 +40,12 @@ def fixture(directory: Path, old: int = 0) -> Path:
         "head": _HEAD, "url": "https://github.com/example/project/pull/17",
         "expected_checks": ["verify/unit"],
     })
-    for sub in ("validator", "orchestrator", "dialogue"):
+    for sub in ("validator", "orchestrator", "dialogue", "lanes"):
         (root/sub).mkdir()
     (root/"validator/inbox.jsonl").write_text('{"text":"inbox-content-not-inlined"}\n')
     (root/"orchestrator/reports.jsonl").write_text('{"text":"raw-review-not-inlined"}\n')
+    (root/"orchestrator/inbox.jsonl").write_text('{"text":"orchestrator-inbox-not-inlined"}\n')
+    (root/"lanes/validator.blocking").write_text('{"class":"pending-block-not-inlined"}\n')
     for index, head, status, code in [
         (0, _HEAD, "tests-passed", 0), (1, _HEAD, "tests-failed", 1),
         *((num+2, _OLDER, "tests-passed", 0) for num in range(old)),
@@ -77,6 +80,20 @@ def root(tmp_path: Path) -> Path:
     return fixture(tmp_path, old=2)
 
 
+@pytest.fixture(autouse=True)
+def github(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """A `gh` on PATH that reports the PR head written in the returned file ("" fails)."""
+    bin_dir = tmp_path_factory.mktemp("gh-bin")
+    head = bin_dir / "head"
+    head.write_text(_HEAD)
+    gh = bin_dir / "gh"
+    gh.write_text(f'#!/bin/sh\nh=$(cat "{head}")\n[ -n "$h" ] || exit 1\n'
+                  'printf \'{"headRefOid":"%s"}\\n\' "$h"\n')
+    gh.chmod(0o700)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    return head
+
+
 def test_exact_candidate_and_real_raw_receipt_recovery(root: Path) -> None:
     code, raw, err = invoke(root)
     assert (code, err) == (0, "")
@@ -84,6 +101,7 @@ def test_exact_candidate_and_real_raw_receipt_recovery(root: Path) -> None:
     assert packet["tracked_candidate"] == _HEAD
     assert packet["acceptance"] == "not-evaluated"
     for value in ("inbox-content-not-inlined", "raw-review-not-inlined",
+                  "orchestrator-inbox-not-inlined", "pending-block-not-inlined",
                   "retained-command-not-inlined", "full-test-output-not-inlined", _OLDER):
         assert value not in raw
     assert [(row["status"], row["exit_code"]) for row in packet["validation"]] == [
@@ -96,8 +114,9 @@ def test_exact_candidate_and_real_raw_receipt_recovery(root: Path) -> None:
         assert parsed["candidate"]["commit"] == _HEAD
         assert row["exit_code"] == parsed["exit_code"]
         assert row["status"] == parsed["status"]
-        assert (root / row["output"]).is_file()
-    for item in ("validator/inbox.jsonl", "orchestrator/reports.jsonl"):
+        assert row["output_digest"] == _digest((root / row["output"]).read_bytes())
+    for item in ("validator/inbox.jsonl", "orchestrator/reports.jsonl",
+                 "orchestrator/inbox.jsonl", "lanes/validator.blocking"):
         assert packet["raw_context"][item] == _digest((root / item).read_bytes())
     assert invoke(root, "--expect-digest", packet["digest"]) == (0, raw, "")
 
@@ -249,16 +268,18 @@ def test_more_than_sixty_four_matching_attempts_refuses_the_index(tmp_path: Path
     assert "too many validation attempts" in err
 
 
-def test_module_entrypoint_works_with_seat_python_and_checkout(root: Path) -> None:
+def test_seat_harness_command_gives_the_same_index(root: Path) -> None:
+    # The Antigravity seat allowlist admits harness script paths, not `python -m`.
     checkout = Path(__file__).resolve().parents[1]
     run = subprocess.run(
-        [sys.executable, "-m", "factory_runtime.cli", "validator-context", _RUN,
-         "--runs", str(root.parent), "--candidate", _HEAD],
+        [sys.executable, str(checkout / "harness" / "run_record.py"), "validator-context",
+         "--runs", str(root.parent), "--run", _RUN, "--commit", _HEAD],
         cwd=root.parent,
-        env={"PYTHONPATH": str(checkout), "PYTHONDONTWRITEBYTECODE": "1"},
+        env={"PYTHONPATH": str(checkout), "PYTHONDONTWRITEBYTECODE": "1",
+             "PATH": os.environ["PATH"]},
         capture_output=True,
         text=True,
-        timeout=5,
+        timeout=20,
         check=False,
     )
     assert (run.returncode, run.stdout, run.stderr) == invoke(root)
@@ -305,3 +326,52 @@ def test_unsafe_task_and_invalid_candidate_errors_name_the_source(root: Path) ->
     code, out, err = invoke(root)
     assert (code, out) == (2, "")
     assert f"invalid retained validation candidate in {relative}" in err
+
+
+def test_a_pr_head_github_no_longer_shows_is_not_indexed(root: Path, github: Path) -> None:
+    moved = "d" * 40
+    github.write_text(moved)  # A repair push nobody has re-tracked yet.
+    code, out, err = invoke(root)
+    assert (code, out) == (2, "")
+    assert f"head moved to {moved}" in err
+    github.write_text("")
+    code, out, err = invoke(root)
+    assert (code, out) == (2, "")
+    assert "cannot read the tracked PR's current head" in err
+
+
+@pytest.mark.parametrize("source", ["lanes/validator.blocking", "orchestrator/inbox.jsonl"])
+def test_blocking_events_and_orchestrator_inbox_are_in_the_digest(root: Path, source: str) -> None:
+    _, raw, _ = invoke(root)
+    with (root / source).open("a") as stream:
+        stream.write('{"text":"arrived after the index"}\n')
+    code, out, err = invoke(root, "--expect-digest", json.loads(raw)["digest"])
+    assert (code, out) == (2, "")
+    assert "retained context changed" in err
+
+
+def test_a_damaged_interior_row_refuses(root: Path) -> None:
+    inbox = root / "validator/inbox.jsonl"
+    inbox.write_text('{"text":"first"}\n{"text": truncated\n{"text":"last"}\n')
+    code, out, err = invoke(root)
+    assert (code, out) == (2, "")
+    assert "damaged retained validator/inbox.jsonl row 2" in err
+
+
+def test_output_log_must_be_the_regular_file_whose_digest_is_indexed(root: Path) -> None:
+    _, raw, _ = invoke(root)
+    log = root / _VALIDATION / f"{0:032x}" / "output.log"
+    relative = log.relative_to(root).as_posix()
+    log.write_text("different test output\n")
+    code, out, err = invoke(root, "--expect-digest", json.loads(raw)["digest"])
+    assert (code, out) == (2, "")
+    assert "retained context changed" in err
+    outside = root.parent / "outside.log"
+    log.rename(outside)
+    code, out, err = invoke(root)
+    assert (code, out) == (2, "")
+    assert f"validation is incomplete: missing {relative}" in err
+    log.symlink_to(outside)
+    code, out, err = invoke(root)
+    assert (code, out) == (2, "")
+    assert f"{relative} is a symlink" in err

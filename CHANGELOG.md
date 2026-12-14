@@ -7,9 +7,12 @@ public API is still pre-1.0.
 
 ### Added
 
-- `factory validator-context` gives a resumed Validator a bounded exact-candidate index of
-  retained mechanical validation and raw evidence references, without changing its native
-  conversation, permissions, or acceptance decision.
+- `factory validator-context` (in a seat, `run_record.py validator-context`) gives a resumed
+  Validator a bounded exact-candidate index of retained mechanical validation and raw
+  evidence references, without changing its native conversation, permissions, or acceptance
+  decision. It refuses when GitHub shows another head for the tracked PR, a journal row is
+  damaged, or an indexed output log is missing or not a regular file, and it covers the
+  Validator's blocking events and the Orchestrator's inbox.
 - `factory resume RUN --seat orchestrator` starts only the Orchestrator again, in the run's
   live session, when it has ended while lanes still work. A plain `factory resume` still
   refuses a live session.

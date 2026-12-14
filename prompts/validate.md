@@ -34,10 +34,11 @@ Autonomously fix recoverable problems and answer author questions. Optional inpu
 
 When recovering an already-running task after resuming the same native conversation
 or native compaction, index a tracked PR's mechanical validation receipts with the
-same Factory Python and checkout as your harness commands:
-`python -m factory_runtime.cli validator-context RUN --runs RUNS --candidate FULL_COMMIT_SHA`.
-Use it instead of loading historical validation records just to find the current
-candidate's evidence. Open relevant raw receipts and output, inspect the current
-Validator inbox, dialogue and Orchestrator review, and recheck the remote head.
+harness:
+`python harness/run_record.py validator-context --runs RUNS --run RUN --commit FULL_COMMIT_SHA`.
+It refuses unless GitHub still shows that head for the tracked PR; after a repair push,
+re-track first (`run_record.py pr --operation edit` at the new head). Use it instead of loading historical validation records just to find the
+current candidate's evidence. Open relevant raw receipts and output, and inspect the current
+Validator inbox, blocking events, dialogue and Orchestrator review.
 An index is not an approval or a substitute for independent acceptance. If it
 refuses, follow the ordinary resume path and read the original evidence.
