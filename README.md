@@ -304,21 +304,25 @@ still report findings; the Validator addresses applicable reviews and reports th
 candidate's verdict separately. The run stops when:
 
 - its Validator closes it with `harness/inbox_wake.py stop --root RUN_ROOT` (the completion
-  step every seat prompt gives, native or kickoff);
+  step its prompt gives, native or kickoff; the Orchestrator is told never to run it);
 - a native Validator's process exits;
 - the tracked PR merges; or
-- after green CI nothing has happened for 24 hours: no message to the Validator, no lane
-  turn or exit, no validation, no re-tracking and no start or resume.
+- after green CI nothing has happened for 24 hours: no message to either coordinator, no
+  Orchestrator review, no lane message, turn or exit, no validation, no re-tracking and no
+  start or resume. A Validator other than Claude Code leaves no record of its own work, so
+  it counts as idle only while it waits in its inbox (`dispatcher.py --inbox validator`).
 
 An exit or the idle stop records an incomplete host outcome, not an acceptance verdict, and
 `factory resume` reopens such a run, keeping the old stop record. A close, a merged PR, a
 kickoff Validator's run and an older CI-green terminal record are final. Each full start
 retires the previous start's watcher, so a watcher left over from before a crash never stops
-the resumed run. No checkout or evidence is deleted by shutdown.
+the resumed run; a start refused because the run is still live changes nothing. A watcher
+started by an earlier Factory version does not know this, so let such a run end before
+resuming it with this one. No checkout or evidence is deleted by shutdown.
 
 Use Factory's PR publishing command to track the exact head. After a repair push,
-`run_record.py provenance --pr URL --commit SHA` re-tracks the same PR at the head GitHub
-shows. `factory status RUN --summary` reports the last successful CI observation for the
+`run_record.py provenance --pr URL --commit REV` re-tracks the same PR at the head GitHub
+shows, when `REV` names that commit; otherwise it says so and leaves the tracking as it was. `factory status RUN --summary` reports the last successful CI observation for the
 current tracking record, with a timestamp; it is not a live GitHub status or a Validator
 verdict. After a successful observation the watcher only reads the PR's head and state:
 a merge stops the run, and a new head drops the old head's observation. For repos without a

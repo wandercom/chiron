@@ -141,7 +141,9 @@ def test_retrack_can_replace_unreadable_prior_without_inheriting_checks(tmp_path
     assert outside.read_text() == "untouched"
 
 
-@pytest.mark.parametrize("trigger", ["exit", "green", "merged", "close", "idle", "superseded"])
+@pytest.mark.parametrize("trigger", [
+    "exit", "green", "merged", "close", "idle", "superseded", "refused",
+])
 def test_terminal_stops_only_its_registered_run(tmp_path, monkeypatch, trigger):
     if not shutil.which("tmux"):
         pytest.skip("tmux unavailable")
@@ -231,6 +233,8 @@ def test_terminal_stops_only_its_registered_run(tmp_path, monkeypatch, trigger):
         gh.chmod(0o700)
         monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ["PATH"])
         run_lifecycle.track(first, URL, HEAD, ("CI/verify",) if trigger == "merged" else ())
+        if trigger == "idle":
+            run_lifecycle.record_validator_mode(first, "claude")  # its hooks report its work
         generation = run_lifecycle.begin_generation(first)
         monitor = watcher()
         if trigger == "merged":
@@ -246,6 +250,12 @@ def test_terminal_stops_only_its_registered_run(tmp_path, monkeypatch, trigger):
                     return record
             return None
 
+        if trigger == "refused":
+            # A resume refused because the run is live leaves its watcher in charge: the
+            # Validator's later close still retires the run.
+            with pytest.raises(ValueError, match="session already exists"):
+                run_record.start(runs, first.name)
+            assert run_lifecycle.current_generation(first) == generation
         # A concurrent validation may still hold storage custody. It cannot veto
         # a terminal transition, although it would prevent storage compaction.
         with run_storage_lock(first, shared=True):
@@ -289,7 +299,7 @@ def test_terminal_stops_only_its_registered_run(tmp_path, monkeypatch, trigger):
                 assert stopped() is None
                 assert window(doc, f"{first.name}:coder") == c
                 assert window(doc, f"{first.name}:validator") == v
-            if trigger == "close":
+            if trigger in ("close", "refused"):
                 importlib.import_module("harness.inbox_wake").stop(first)
             if trigger in ("exit", "green"):
                 os.kill(v, 15)
@@ -299,6 +309,7 @@ def test_terminal_stops_only_its_registered_run(tmp_path, monkeypatch, trigger):
         assert (report["reason"], report["outcome"]) == {
             "merged": ("pr-merged", "pr-merged"),
             "close": ("validator-closed", "incomplete"),
+            "refused": ("validator-closed", "incomplete"),
             "idle": ("idle-after-ci-green", "incomplete"),
         }.get(trigger, ("validator-exited", "incomplete"))
         assert tmux(doc, "has-session", "-t", f"={first.name}").returncode != 0
@@ -612,12 +623,8 @@ def test_resume_reopens_only_a_run_nobody_closed(tmp_path, monkeypatch, terminal
     for _ in range(2 if reopens else 1):  # a second crash and resume keeps both records
         (root / run_lifecycle.TERMINAL).write_text(json.dumps(record))
         if reopens:
-            before, resumed_at = run_lifecycle.current_generation(root), time.time()
             run_record.start(runs, "r1")
             assert not (root / run_lifecycle.TERMINAL).exists()
-            assert run_lifecycle.current_generation(root) not in (None, before)
-            # Idle is counted from the resume, not from the green the run was idle after.
-            assert run_lifecycle._last_activity(root, record) >= int(resumed_at)
         else:
             with pytest.raises(ValueError, match="retiring or stopped"):
                 run_record.start(runs, "r1")
@@ -639,3 +646,50 @@ def test_retrack_follows_only_the_tracked_pr_to_the_head_github_shows(tmp_path):
         "url": URL, "head": moved, "expected_checks": ["CI/verify"]}
     (root / run_lifecycle.TERMINAL).write_text("{}")
     assert not run_lifecycle.retrack(root, URL, HEAD, HEAD)
+
+
+def test_idle_counts_lane_work_and_a_non_claude_validator_only_while_it_waits(tmp_path):
+    import datetime as dt
+    import sys
+
+    from harness import inbox_wake
+
+    repo = tmp_path / "project"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=Test", "-c",
+                    "user.email=t@example.test", "commit", "-q", "--allow-empty", "-m", "base"],
+                   check=True)
+    root = run_record.create(tmp_path / "runs", "quiet", repo, b"Retire only an idle run.")
+    run_lifecycle.track(root, URL, HEAD, ())
+    run_lifecycle.record_validator_mode(root, "codex")
+    (root / "validator").mkdir(mode=0o700)  # As a start creates it.
+    old = time.time() - 7200
+    for path in [root, *root.rglob("*")]:
+        os.utime(path, (old, old))
+    tracked = run_record.read_json(root / run_lifecycle.TRACK)
+    observed = {"observed_at": dt.datetime.fromtimestamp(old, dt.UTC).isoformat()}
+
+    def idle():
+        return run_lifecycle._idle(root, tracked, observed, 3600)
+
+    assert idle() is None  # Outside its inbox wait a Codex Validator may be at work.
+    checkout = Path(__file__).resolve().parents[1]
+    wait = subprocess.Popen(
+        [sys.executable, str(checkout / "harness/dispatcher.py"), "--run", "quiet", "--root",
+         str(root), "--observe", "--inbox", "validator", "--wait-seconds", "60",
+         "--until-inbox-stopped"],
+        env={**os.environ, "PYTHONPATH": str(checkout), "FACTORY_SYSTEM_ONE_PROFILE": "0"},
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        wait_until(lambda: (root / run_lifecycle.INBOX_WAIT).exists())
+        assert idle()[0] == "idle-after-ci-green"
+        lane = root / "tmux-lanes" / "coder-launch.jsonl"
+        lane.parent.mkdir(exist_ok=True)
+        lane.write_text("{}\n")  # The Validator sends a lane follow-up work.
+        assert idle() is None
+        inbox_wake.stop(root)
+        assert wait.wait(timeout=10) == 0
+    finally:
+        wait.kill()
+    assert not (root / run_lifecycle.INBOX_WAIT).exists()

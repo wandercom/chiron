@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from harness import run_record
+from harness import run_lifecycle, run_record
 
 _RUN = subprocess.run  # tests below replace subprocess.run; reading a launcher is not a seat
 
@@ -128,7 +128,12 @@ def launch(tmp_path, monkeypatch):
 def test_startup_pins_exact_inputs_and_uses_only_two_coordinators(launch):
     root, repository, _, capture, invocation, _ = launch
     before = (root / "harness.json").read_bytes()
+    started_at = time.time()
     calls = capture()
+    # A full start supersedes any earlier watcher, and idle is counted from it.
+    assert run_lifecycle.current_generation(root)
+    assert run_lifecycle._last_activity(root, {"observed_at": "2026-12-04T20:39:21+00:00"}) >= int(
+        started_at)
     record = json.loads(before)
     assert (root / "TASK.md").read_bytes() == b"Keep this exact task.\n"
     assert (root / "harness.json").read_bytes() == before
@@ -244,7 +249,11 @@ def test_agy_orchestrator_observes_another_review_until_inbox_polling_stops(laun
 def test_codex_orchestrator_keeps_the_regular_observer_prompt(launch, monkeypatch):
     _, _, _, capture, _, execute = launch
     monkeypatch.setenv("FACTORY_ORCHESTRATOR_AGENT", "codex")
-    prompt = execute(capture(), "orchestrator")["argv"][-1]
+    calls = capture()
+    prompt = execute(calls, "orchestrator")["argv"][-1]
+    # Stopping the inbox closes the run: only the Validator is told to.
+    assert "inbox_wake.py stop" not in prompt and "never stop it yourself" in prompt
+    assert "inbox_wake.py stop" in execute(calls, "validator")["argv"][-1]
     assert "--observe --wait-seconds 30" in prompt
     assert "--until-inbox-stopped" not in prompt
     assert ("retain and pass the returned cursors to the next call. Keep observing and acting "

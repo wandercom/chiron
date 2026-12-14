@@ -31,12 +31,18 @@ CI_OBSERVATION = "lifecycle-ci-observation.json"
 GENERATION = "lifecycle-watch.json"
 VALIDATOR_MODE = "validator-mode.json"
 IDLE_AFTER_GREEN_S = 24 * 3600.0
-#: Paths that change only when someone works on the run: messages to the Validator, its own tool
-#: events, validation attempts, PR tracking and each full start, so a resumed run is idle only
-#: from its resume (lane turn and exit records are added in _last_activity). Panes and polling
-#: loops are left out: they print while nothing happens.
-ACTIVITY = ("validator/inbox.jsonl", "validator-native-events.jsonl", "validation", TRACK,
-            GENERATION)
+#: Paths that change only when someone works on the run: messages to either coordinator, the
+#: Orchestrator's reviews, the Validator's own tool events, validation attempts, PR tracking and
+#: each full start, so a resumed run is idle only from its resume (lane records are added in
+#: _last_activity). Panes and polling loops are left out: they print while nothing happens.
+ACTIVITY = ("validator/inbox.jsonl", "orchestrator/inbox.jsonl", "orchestrator/reports.jsonl",
+            "validator-native-events.jsonl", "validation", TRACK, GENERATION)
+#: A lane's records of work: launch and each message it is sent, its turn state and native
+#: events (both reported by its own hooks), and its exits. Its watchdog's state is left out.
+LANE_ACTIVITY = ("-launch.jsonl", "-turn.json", "-persistent.json", "-native-events.jsonl",
+                 "-exits.jsonl")
+#: Written by dispatcher.py while a Validator waits in its inbox (harness.dispatcher).
+INBOX_WAIT = "validator/inbox-wait.json"
 #: Stops a later `factory resume` may reopen: nobody closed the run.
 REOPENABLE = ("validator-exited", "idle-after-ci-green")
 PR_URL = re.compile(r"https://github\.com/[^/]+/[^/]+/pull/[1-9][0-9]*")
@@ -305,8 +311,7 @@ def _last_activity(root: Path, observed: dict[str, Any]) -> float:
     paths = [root / name for name in ACTIVITY]
     lanes = root / "tmux-lanes"
     if lanes.is_dir() and not lanes.is_symlink():
-        paths += [path for path in lanes.iterdir()
-                  if path.name.endswith(("-turn.json", "-exits.jsonl"))]
+        paths += [path for path in lanes.iterdir() if path.name.endswith(LANE_ACTIVITY)]
     for path in paths:
         try:
             latest = max(latest, path.lstat().st_mtime)
@@ -340,10 +345,29 @@ def _observe_pr(
     return None, _idle(root, tracked, observed, idle_s)
 
 
+def _waiting(root: Path) -> bool:
+    """Whether the Validator is known to have nothing in hand.
+
+    A Claude Code Validator's own hooks record each of its tool uses and turns, so a quiet one
+    is idle. Any other Validator leaves no record of its own work; it reads new work only
+    inside its inbox wait, so it counts as idle only while that wait runs."""
+    try:
+        if run_record.read_json(root / VALIDATOR_MODE).get("agent") == "claude":
+            return True
+        record = run_record.read_json(root / INBOX_WAIT)
+        identity = {"pid": record["pid"], "started": record["started"]}
+    except (OSError, KeyError, ValueError, AttributeError):
+        return False
+    if type(identity["pid"]) is not int or not isinstance(identity["started"], str):
+        return False
+    table = lane_watchdog.process_snapshot()
+    return table is not None and _alive(identity, table)
+
+
 def _idle(root: Path, tracked: dict[str, Any], observed: dict[str, Any],
           idle_s: float) -> tuple[str, dict[str, Any], str] | None:
     last = _last_activity(root, observed)
-    if time.time() - last < idle_s:
+    if time.time() - last < idle_s or not _waiting(root):
         return None
     return "idle-after-ci-green", {
         "pr": tracked, "observed_at": observed["observed_at"],

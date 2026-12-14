@@ -172,9 +172,9 @@ native receipt, not completion, validation or approval. Pending/uncertain writes
 same ID; they are not replayed as new requests. Native process/session identity is checked on
 all delivery attempts. The worker does not restart a dead seat.
 
-Use `python harness/inbox_wake.py status --root RUN_ROOT` for delivery state and
-`python harness/inbox_wake.py stop --root RUN_ROOT` when
-the run is complete. That stop is also what ends an Antigravity Orchestrator's dispatcher loop:
+Use `python harness/inbox_wake.py status --root RUN_ROOT` for delivery state. The Validator
+alone runs `python harness/inbox_wake.py stop --root RUN_ROOT` when
+the run is complete: the stop closes the run. That stop is also what ends an Antigravity Orchestrator's dispatcher loop:
 it keeps polling for further reviews until then, so a run abandoned before the stop leaves it
 polling until its session is closed. For a kickoff Validator the command also retires
 the run without terminating the external conversation. An explicitly bound host Validator's

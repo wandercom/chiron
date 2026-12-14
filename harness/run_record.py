@@ -1035,9 +1035,6 @@ def start(runs: Path, run: str, only: str = "") -> None:
                 raise ValueError(f"run {run} has finished; nothing is restarted")
         elif importlib.import_module("harness.run_lifecycle").reopen_incomplete(root):
             print(f"Factory {run}: resuming a run its Validator left incomplete", file=sys.stderr)
-        if not only:
-            # Before any new seat starts: an earlier start's watcher must stop acting here.
-            importlib.import_module("harness.run_lifecycle").begin_generation(root)
         _start_locked(runs, run, only)
 
 
@@ -1154,11 +1151,17 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
         model, effort = choices[role]["model"], choices[role]["effort"]
         directive = "validate" if role == "validator" else "orchestrate"
         agy_observer = role == "orchestrator" and agent == "agy"
-        completion = (
+        # Stopping the inbox closes the run, which is the Validator's call alone. Runs started
+        # before that gave every seat the Validator's sentence (earlier_completion).
+        earlier_completion = (
             "Remain in this conversation until the Validator completes the task. "
             f"At completion run {sys.executable} {tools}/inbox_wake.py stop "
             f"--root {root} to stop inbox polling. "
         )
+        completion = earlier_completion if role == "validator" else (
+            "Remain in this conversation until the Validator completes the task. "
+            "The Validator stops the run's inbox polling when it closes the run; never "
+            "stop it yourself. ")
         if agy_observer:
             completion = (
                 "After giving a review, immediately return to the dispatcher loop. An assessment "
@@ -1277,7 +1280,9 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
             prompt_file = directory / "initial-prompt.txt"
             if not prompt_file.exists():
                 write_new(prompt_file, prompt.encode())
-            elif prompt_file.read_text() != prompt:
+            elif prompt_file.read_text() not in (
+                    prompt, prompt.replace(completion, earlier_completion, 1)):
+                # An earlier start's prompt for the same seat is the same conversation's.
                 raise ValueError("retained initial coordinator prompt changed")
         else:
             argv = resident_command(agent, model, effort, prompt, root, settings=seat_settings)
@@ -1408,6 +1413,11 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
                     f"{last_lane_line(root / f'{role}-lane.log')}")
         return ""
 
+    if not only:
+        # Past every refusal and before any seat starts: an earlier start's watcher stops acting
+        # here. A start refused above (a live session, a previous seat still stopping) leaves
+        # the running watcher in charge of the run.
+        lifecycle.begin_generation(root)
     # A restarted seat joins the live session; only a whole start creates (and on failure ends) one.
     created = bool(only)
     try:
@@ -1601,10 +1611,15 @@ def main() -> int:
                     report = check_builder(root, doc, args.repo or Path(doc["repository"]),
                                            args.commit, pr=pr)
                     path = retain_provenance(root, report)
-                    if pr is not None:
-                        # After a repair push the tracked PR's CI is observed at its new head.
-                        importlib.import_module("harness.run_lifecycle").retrack(
-                            root, args.pr, args.commit, pr["headRefOid"])
+                    if pr is not None and not importlib.import_module(
+                            "harness.run_lifecycle").retrack(root, args.pr, report["commit"],
+                                                              pr["headRefOid"]):
+                        # After a repair push the tracked PR's CI is observed at its new head;
+                        # say why not when GitHub shows another head than the one checked.
+                        if pr["headRefOid"] != report["commit"]:
+                            print(f"factory: GitHub shows head {pr['headRefOid']} for {args.pr},"
+                                  f" not {report['commit']}; PR tracking is unchanged",
+                                  file=sys.stderr)
                     print(json.dumps(dict(report, evidence=str(path)), indent=2))
                     return 0 if report["status"] == "consistent" else 1
             elif args.action == "capture":
