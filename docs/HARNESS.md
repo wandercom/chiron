@@ -1180,18 +1180,20 @@ factory validator-context RUN --runs RUNS --candidate FULL_COMMIT_SHA
 ```
 
 It first asks GitHub for the tracked PR's current head and refuses unless it is the
-candidate: after a repair push, re-track it first (`run_record.py pr --operation edit` at the
-new head).
+candidate: after a repair push, re-track the PR at its new head first. It reads GitHub again
+once the index is built, so a push while indexing refuses too.
 Use the index to locate the raw task, exact-candidate results and output, current
 Validator inbox, notices and blocking events, dialogue, and the Orchestrator's inbox and
 reports. Read the original evidence that bears on the decision, including unresolved
 review. Neither a digest nor command success is acceptance. The index cannot certify that
 messages were read, reviews were resolved, or approvals were granted. Missing sources are
 not proof of absence. Every retained journal row must parse, and each indexed output log
-must be a regular file; its digest is in the index. This command never sends input, clears
+must be a regular file; its digest is in the index. Only an attempt that ended before its
+check ran (exit 70) has no log. This command never sends input, clears
 holds, changes a session, alters review, or reads native transcripts. Within a seat, use the
-harness command, which every seat may run without a permission prompt:
-`python harness/run_record.py validator-context --runs RUNS --run RUN --commit FULL_COMMIT_SHA`.
+harness command, which every seat may run without a permission prompt. Seats are given
+the absolute path, which is what an Antigravity seat's allowlist names:
+`python FACTORY_HOME/harness/run_record.py validator-context --runs RUNS --run RUN --commit FULL_COMMIT_SHA`.
 
 The result is deterministic for unchanged retained inputs. Optional
 `--expect-digest sha256:...` rejects reuse after tracked evidence changes. A stale

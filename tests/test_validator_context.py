@@ -88,7 +88,8 @@ def github(tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyP
     head.write_text(_HEAD)
     gh = bin_dir / "gh"
     gh.write_text(f'#!/bin/sh\nh=$(cat "{head}")\n[ -n "$h" ] || exit 1\n'
-                  'printf \'{"headRefOid":"%s"}\\n\' "$h"\n')
+                  'printf \'{"headRefOid":"%s"}\\n\' "$h"\n'
+                  f'[ -f "{head}.next" ] && mv "{head}.next" "{head}"\nexit 0\n')
     gh.chmod(0o700)
     monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
     return head
@@ -185,6 +186,13 @@ def test_validation_unavailable_before_materialization_is_not_a_pass(root: Path)
     assert (row["status"], row["exit_code"]) == ("validation-unavailable", 70)
     assert not row["materialized"]
     assert packet["acceptance"] == "not-evaluated"
+    # It ended before any check ran, so it may have no log; a later retry is still indexed.
+    (attempt.parent / "output.log").unlink()
+    code, raw, err = invoke(root)
+    assert (code, err) == (0, "")
+    row = json.loads(raw)["validation"][0]
+    assert (row["output"], row["output_digest"], row["status"]) == (
+        None, None, "validation-unavailable")
 
 
 def test_pending_notice_is_raw_and_non_authoritative(root: Path) -> None:
@@ -338,6 +346,11 @@ def test_a_pr_head_github_no_longer_shows_is_not_indexed(root: Path, github: Pat
     code, out, err = invoke(root)
     assert (code, out) == (2, "")
     assert "cannot read the tracked PR's current head" in err
+    github.write_text(_HEAD)
+    github.with_name("head.next").write_text(moved)  # Pushed while the index is built.
+    code, out, err = invoke(root)
+    assert (code, out) == (2, "")
+    assert f"head moved to {moved}" in err
 
 
 @pytest.mark.parametrize("source", ["lanes/validator.blocking", "orchestrator/inbox.jsonl"])

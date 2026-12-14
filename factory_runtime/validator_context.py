@@ -187,6 +187,16 @@ def _lstamp(parent: int, name: str) -> _Stamp | None:
         return None
 
 
+def _same_remote_head(url: str, candidate: str) -> None:
+    remote = _remote_head(url)
+    if remote is None:
+        raise ValueError("cannot read the tracked PR's current head from GitHub; recheck it and "
+                         "use the ordinary resume path")
+    if remote != candidate:
+        raise ValueError(f"the tracked PR's head moved to {remote}; re-track the PR at its new "
+                         "head before indexing its evidence")
+
+
 def _remote_head(url: str) -> str | None:
     """The tracked PR's head as GitHub shows it now, read like harness/run_record.py's
     github_command (gh outside any repository and Git configuration); None if unreadable."""
@@ -307,15 +317,22 @@ def _attempts(
                     row = _attempt(raw, run, candidate, result_path)
                     if row is None:
                         continue
+                    log: str | None = output_path
+                    output: str | None = None
                     try:
                         output, _ = _source(attempt, "output.log", _MAX_OUTPUT,
                                             label=output_path, stamp_only=False)
                     except FileNotFoundError:
-                        raise ValueError(
-                            f"validation is incomplete: missing {output_path}") from None
+                        # Only an attempt that ended before its check ran (materializing, LFS)
+                        # has no log; validate_candidate.py records it as exit 70.
+                        if row["exit_code"] != 70 or row["status"] not in (
+                                "validation-failed", "validation-unavailable"):
+                            raise ValueError(
+                                f"validation is incomplete: missing {output_path}") from None
+                        log = None
                 found.append({
                     "result": result_path,
-                    "output": output_path,
+                    "output": log,
                     "output_digest": output,
                     "receipt_digest": _digest(raw),
                     **row,
@@ -363,13 +380,7 @@ def validator_context(
             raise ValueError("invalid retained tracked PR")
         # Tracking moves only when someone re-tracks. A repair push without that leaves the
         # retained head behind GitHub's, and its evidence describes code no longer under review.
-        remote = _remote_head(url)
-        if remote is None:
-            raise ValueError("cannot read the tracked PR's current head from GitHub; recheck "
-                             "it and use the ordinary resume path")
-        if remote != candidate:
-            raise ValueError(f"the tracked PR's head moved to {remote}; re-track it (run_record.py "
-                             "pr --operation edit) before indexing its evidence")
+        _same_remote_head(url, candidate)
         # The second snapshot detects movement while collecting. It is not a lock on GitHub
         # or later evidence and does not turn a digest into an authorization.
         refs, source_stamps = _refs(root)
@@ -386,6 +397,7 @@ def validator_context(
             or _bytes(root, "lifecycle-pr.json", _MAX_RECORD) != tracked
         ):
             raise ValueError("retained evidence advanced; refresh the context before using it")
+        _same_remote_head(url, candidate)  # Again: a push while indexing refuses too.
     finally:
         os.close(root)
     packet = {
@@ -401,7 +413,7 @@ def validator_context(
         "note": "Evidence index only. GitHub showed this head for the tracked PR when it was "
         "indexed. Read the raw task, inbox, blocking events, dialogue and review before "
         "judging. Missing means not observed, not approved. Each output log is listed with "
-        "the digest of the bytes indexed.",
+        "the digest of the bytes indexed; an attempt that ended before its check ran has none.",
     }
     digest = _digest(json.dumps(packet, sort_keys=True, separators=(",", ":")).encode("utf-8"))
     if expected_digest is not None and digest != expected_digest:
