@@ -651,6 +651,73 @@ def _seats(monkeypatch, on_wait=lambda role: None):
     return calls
 
 
+def _live_run(monkeypatch, windows="validator\ncoder\n", on_wait=lambda role: None):
+    """tmux for a run whose session is live and has ``windows``."""
+    calls = []
+
+    def tmux(argv, **kwargs):
+        if argv == ["ps", "-A", "-o", "pid=,ppid=,lstart=,stat=,time="]:
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        calls.append(argv)
+        if "wait-for" in argv:
+            on_wait(argv[-1].split("-")[2])
+        out = windows if "list-windows" in argv else ""
+        return subprocess.CompletedProcess(argv, 0, out, "")
+
+    monkeypatch.setattr(subprocess, "run", tmux)
+    return calls
+
+
+def test_an_ended_orchestrator_starts_again_alone_in_the_live_session(launch, monkeypatch):
+    root, _, _, _, _, _ = launch
+    calls = _live_run(monkeypatch)
+    run_record.start(root.parent, "task", "orchestrator")
+    opened = [c for c in calls if "new-window" in c or "new-session" in c]
+    assert [c[c.index("-n") + 1] for c in opened] == ["orchestrator"]
+    assert "new-window" in opened[0]
+    assert not any("kill-session" in c or "kill-window" in c for c in calls)
+    assert [c[-1].split("-")[2] for c in calls if "wait-for" in c] == ["orchestrator"]
+    # Never beside its own window, and never into a session that is gone.
+    _live_run(monkeypatch, "orchestrator\ncoder\n")
+    with pytest.raises(ValueError, match="still has its orchestrator window"):
+        run_record.start(root.parent, "task", "orchestrator")
+    _seats(monkeypatch)
+    with pytest.raises(ValueError, match="session is gone; restart the whole run"):
+        run_record.start(root.parent, "task", "orchestrator")
+
+
+def test_a_restarted_claude_orchestrator_gets_its_inbox_wake_back_once(launch, monkeypatch):
+    # Claude Code seats are woken by inbox_wake, which ends with the last seat it wakes.
+    root, _, _, _, _, _ = launch
+    claude = Path(os.environ["PATH"].split(os.pathsep)[0]) / "claude"
+    claude.write_text((claude.parent / "codex").read_text())
+    claude.chmod(0o755)
+    monkeypatch.setenv("FACTORY_ORCHESTRATOR_AGENT", "claude")
+    for windows, opened in (("coder\n", ["orchestrator", "inbox-wake"]),
+                            ("coder\ninbox-wake\n", ["orchestrator"])):
+        (root / "orchestrator-session-id").unlink(missing_ok=True)
+        calls = _live_run(monkeypatch, windows)
+        run_record.start(root.parent, "task", "orchestrator")
+        assert [c[c.index("-n") + 1] for c in calls if "new-window" in c] == opened
+
+
+def test_a_restarted_orchestrator_that_fails_closes_only_its_window(launch, monkeypatch):
+    root, _, _, _, _, _ = launch
+
+    def stops(role):
+        with open(root / f"{role}-exits.jsonl", "a") as exits:
+            exits.write(json.dumps({"rc": 1, "slot": role}) + "\n")
+
+    calls = _live_run(monkeypatch, on_wait=stops)
+    with pytest.raises(ValueError, match="the orchestrator stopped during startup"):
+        run_record.start(root.parent, "task", "orchestrator")
+    assert calls[-1][-3:] == ["kill-window", "-t", "=task:=orchestrator"]
+    assert not any("kill-session" in c for c in calls)
+    notice = json.loads((root / "validator/inbox.jsonl").read_text().splitlines()[-1])["text"]
+    assert "the run's session and lanes are untouched" in notice
+    assert notice.endswith("--seat orchestrator")
+
+
 def test_a_long_operator_path_still_starts_every_seat(launch, monkeypatch):
     # tmux refuses a command over ~16 KB ("command too long"); prop-1369 had an 11 KB PATH.
     root, _, _, capture, invocation, _ = launch
