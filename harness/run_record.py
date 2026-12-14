@@ -1356,9 +1356,7 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
                 env[f"FACTORY_{assigned_role.upper()}_{field.upper()}"] = value
         channel = f"factory-ready-{role}-{secrets.token_hex(8)}"
         exits = root / f"{role}-exits.jsonl"
-        command = [
-            *clean_env,
-            *(f"{k}={v}" for k, v in env.items()),
+        wrapper = [
             sys.executable,
             str(tools / "lane_agent.py"),
             "run",
@@ -1391,10 +1389,11 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
         # credentials stay on the short tmux command, as before, and never reach the disk.
         secrets_here = [key for key in GITHUB_ENV if key in env]
         launcher = directory / f"launch-{channel}.sh"
-        write_new(launcher, ("#!/bin/sh\nexec env -i " + " ".join(
-            [*(shlex.quote(f"{k}={v}") for k, v in env.items() if k not in secrets_here),
+        write_new(launcher, ("#!/bin/sh\nexec " + " ".join(
+            [shlex.join(clean_env),
+             *(shlex.quote(f"{k}={v}") for k, v in env.items() if k not in secrets_here),
              *(f'${{{key}+"{key}=${key}"}}' for key in secrets_here),
-             shlex.join(command[2 + len(env):])]) + "\n").encode())
+             shlex.join(wrapper)]) + "\n").encode())
         start = shlex.join(["env", *(f"{key}={env[key]}" for key in secrets_here),
                             "/bin/sh", str(launcher)])
         commands.append((role, channel, exits.stat().st_size if exits.exists() else 0,
