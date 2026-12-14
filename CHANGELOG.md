@@ -7,16 +7,35 @@ public API is still pre-1.0.
 
 ### Added
 
+- `factory resume RUN --seat orchestrator` starts only the Orchestrator again, in the run's
+  live session, when it has ended while lanes still work. A plain `factory resume` still
+  refuses a live session.
 - A package can state the revision it was built from in `factory_runtime/BUILD_REVISION`,
   so `factory version` and new run records identify a build that has no Git checkout.
 - `FACTORY_AGENT_BIN` lets an operator select provider entrypoints retained across
   coordinator starts and author-lane launches and resumes.
+- Factory can send its own OpenTelemetry spans and counters over OTLP/HTTP. Telemetry is off
+  by default and requires `FACTORY_OTEL_ENDPOINT`. See [Optional telemetry](README.md#optional-telemetry)
+  for the `FACTORY_OTEL_*` settings and the optional `factory-core[otel]` extra.
 
 ### Fixed
 
 - Green checks on a tracked PR no longer retire Factory before the Validator can handle
   outstanding reviews. Status retains the dated CI observation without waking any model;
   retirement still follows a Validator close or a verified process exit.
+- Codex lanes now report their turns, so the watchdog no longer stops a lane that finished
+  its turn and waits at its prompt as hung. Codex skipped the lane's report hooks unless
+  someone trusted them with `/hooks` or `FACTORY_SEAT_TRUST=1`; each Codex lane is now
+  launched trusting its own folder and its own report hooks, pinned to their hashes, with
+  launch options only: the operator's Codex configuration is not written. A clone that ships
+  Codex files of its own is not trusted this way, since a trusted folder loads them. A lane whose
+  session never reported a turn is no longer stopped on a guess either: it is kept and the
+  Validator is told once (`lane-unreported`).
+- The Validator is told when the Orchestrator ends before the run finishes
+  (`FACTORY_SEAT_EXITED`) or waits at its agent's own dialog (`FACTORY_SEAT_DIALOG`), with
+  the command that starts it again. Nothing read the Orchestrator's window or exit record
+  before, so a kickoff Validator never heard of either. Nothing is told once the Validator
+  has stopped its inbox, when an Antigravity Orchestrator leaves by design.
 - `factory run` no longer fails with a bare `command too long` when the operator's PATH is
   long. tmux takes a command of at most ~16 KB, and each coordinator seat put its whole
   environment (PATH above all), prompt and settings into one. Each seat now starts from an
