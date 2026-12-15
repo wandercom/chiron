@@ -219,7 +219,8 @@ def test_a_briefing_is_primed_from_the_lanes_own_store_and_only_when_asked(
     briefing = lane / ".git" / "factory-brief" / "kindex.md"
     record = lane_kindex.prepare(lane, home, None, briefing)
     prime = [line for line in log.read_text().splitlines() if line.startswith("prime|")]
-    assert prime == [f"prime|{home.resolve()}|{lane.resolve()}"]  # the lane's store, not the operator's
+    # The lane's own store, never the operator's.
+    assert prime == [f"prime|{home.resolve()}|{lane.resolve()}"]
     assert briefing.read_text() == "Import complete: 3 created, 0 updated\n"
     assert briefing.stat().st_mode & 0o777 == 0o600
     assert record["briefing"]["path"] == str(briefing) and record["briefing"]["bytes"] > 0
