@@ -394,3 +394,8 @@ def test_certificate_trust_paths_cross_the_boundary_only_when_opted_in() -> None
     # The digest pinned at lane admission covers ENVIRONMENT_KEYS only, so in-flight runs keep it.
     assert not validator_boundary.CA_ENVIRONMENT_KEYS & validator_boundary.ENVIRONMENT_KEYS
     assert "FACTORY_PASS_CA_CERTS" not in validator_boundary.ENVIRONMENT_KEYS
+
+
+def test_a_confined_lane_keeps_the_kindex_hook_silencer() -> None:
+    assert seat_environment({"HOME": "/h", "KINDEX_REVIEW_WORKER": "1"}) == {
+        "HOME": "/h", "KINDEX_REVIEW_WORKER": "1"}

@@ -1953,6 +1953,7 @@ def test_tmux_codex_lane_owns_local_git_and_drops_legacy_sandbox_flag(
     else:
         assert "exec" in coder_call and "--oss" in coder_call
     assert "env -i" in coder_call
+    assert "KINDEX_REVIEW_WORKER=1" in coder_call  # the operator's Kindex hooks stay silent
     assert "--ignore-user-config" not in coder_call and "--ignore-rules" not in coder_call
     assert "--strict-config" not in coder_call and "--disable apps" not in coder_call
     assert "default_permissions" in coder_call and "factory-lane" in coder_call
@@ -7731,6 +7732,8 @@ def test_a_lane_whose_window_is_gone_is_resumed_in_a_new_window_not_queued(
     assert tmux_log.exists(), probe.stderr
     calls = tmux_log.read_text()
     assert "new-window -t r1 -n coder" in calls and "codex resume" in calls
+    # A resumed lane keeps the operator's Kindex hooks silent, as its launch did.
+    assert "KINDEX_REVIEW_WORKER=1" in calls
     # Native recovery restores its existing watcher, including the retained
     # stall policy; it must not invent a cap, periodic review or wrap-up policy.
     assert "-n watch-coder" in calls

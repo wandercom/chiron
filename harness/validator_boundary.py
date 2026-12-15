@@ -34,6 +34,8 @@ ENVIRONMENT_KEYS = frozenset({
     "FACTORY_TESSERA_BIN", "FACTORY_RUNS_DIR", "HARNESS_RUN_ROOT",
     "FACTORY_REQUIRE_SIGNET", "FACTORY_SIGNET_CONTRACT", "FACTORY_SIGNET_DIGEST",
     "BASH_FUNC_cl%%",
+    # Keeps the operator's Kindex hooks silent in a confined lane (harness/tmux_lane.sh).
+    "KINDEX_REVIEW_WORKER",
 })
 
 

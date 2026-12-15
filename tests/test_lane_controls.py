@@ -1761,6 +1761,9 @@ def test_a_writable_or_reserved_lane_environment_is_refused(tmp_path: Path) -> N
     store = _read_only_dir(tmp_path / "store")
     reserved = lanes.lane("coder", "--cache-env", f"HOME={store}")
     assert reserved.returncode == 64 and "reserved" in reserved.stderr
+    # Nor may a cache setting turn the operator's Kindex hooks back on in a lane.
+    silencer = lanes.lane("coder", "--cache-env", f"KINDEX_REVIEW_WORKER={store}")
+    assert silencer.returncode == 64 and "reserved" in silencer.stderr
     assert lanes.windows("coder") == []
 
 

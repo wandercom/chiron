@@ -282,7 +282,7 @@ def prepare(
 
     source = next((repo / ".kin" / name for name in KNOWLEDGE_EXPORTS
                    if (repo / ".kin" / name).is_file()), None)
-    imported = 0
+    imported = seed_imported = kinbase_imported = 0
     kinbase = None
     seeded = None if seed is None else {"path": str(seed.resolve()), "digest": _sha256(seed),
                                         "imported": 0}
@@ -298,16 +298,18 @@ def prepare(
             # tests.
             if seed is not None and seeded is not None:
                 tagged = _tagged_seed(seed, home / "lane-seed.tagged.jsonl")
-                seeded["imported"] = created(
+                seed_imported = created(
                     load(["import", str(tagged), "--project-path", str(repo)], seed)
                 )
+                seeded["imported"] = seed_imported
                 seeded["tag"] = SEED_TAG
             events = repo / ".kin" / "events"
             if events.is_dir() and not events.is_symlink():
                 synced = json.loads(load(["kinbase", "sync", "--repo", str(repo),
                                           "--project-path", str(repo), "--mode", "raw",
                                           "--json"], events))
-                kinbase = {"events": str(events), "imported": synced.get("imported", 0),
+                kinbase_imported = int(synced.get("imported", 0))
+                kinbase = {"events": str(events), "imported": kinbase_imported,
                            "quarantined": synced.get("quarantined", 0),
                            "reads": "frozen-at-launch", "writes": "unavailable"}
         discovered = _discover(command, environment, repo)
@@ -318,10 +320,12 @@ def prepare(
             shutil.rmtree(local, ignore_errors=True)
         raise
     marker.write_text(str(repo) + "\n", encoding="utf-8")
-    stored = imported + (seeded or {}).get("imported", 0) + (kinbase or {}).get("imported", 0)
-    # An empty store has nothing to brief, and priming it would only create the store.
-    briefed = (_brief(kin, environment, repo, briefing)
-               if briefing is not None and (stored or relaunch) else None)
+    # An empty store has nothing to brief, and priming it would only create the store. A
+    # relaunch keeps its store, so it re-primes exactly when its first launch had a briefing.
+    briefed = None
+    if briefing is not None and (
+            imported + seed_imported + kinbase_imported if not relaunch else briefing.is_file()):
+        briefed = _brief(kin, environment, repo, briefing)
     scope = discovered["scope"]
     assert isinstance(scope, dict)
 
@@ -358,18 +362,27 @@ def prepare(
 def _brief(kin: pathlib.Path, environment: dict[str, str], repo: pathlib.Path,
            target: pathlib.Path) -> dict[str, object]:
     """The lane's session briefing, `kin prime` of its own store, written for its prompt to name.
-    A briefing is advice: when priming fails the lane starts without one and the record says why."""
-    done = subprocess.run([str(kin), "prime"], env=environment, cwd=repo, capture_output=True,
-                          text=True, check=False, timeout=60)
-    if done.returncode != 0 or not done.stdout.strip():
-        return {"path": None, "error": (done.stderr.strip() or "empty briefing")[:500]}
-    if target.is_symlink() or target.parent.is_symlink() or not target.parent.is_dir():
+    A briefing is advice: when priming fails the lane starts without one (no stale file is left)
+    and the record says why."""
+    if target.parent.is_symlink() or not target.parent.is_dir():
         raise _refuse(f"briefing destination is aliased or missing: {target}")
-    body = done.stdout.encode("utf-8")
-    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+    target.unlink(missing_ok=True)  # never leave an older briefing readable
+    try:
+        done = subprocess.run([str(kin), "prime"], env=environment, cwd=repo,
+                              capture_output=True, check=False, timeout=60)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return {"path": None, "error": f"kin prime failed: {error}"[:500]}
+    body = done.stdout
+    if done.returncode != 0 or not body.strip():
+        reason = done.stderr.decode("utf-8", "replace").strip() or "empty briefing"
+        return {"path": None, "error": reason[:500]}
+    # A fresh 0600 file renamed into place: no inherited mode, no write through a link.
+    temporary = target.with_name(f".{target.name}.{os.getpid()}")
+    fd = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0),
                  0o600)
     with os.fdopen(fd, "wb") as stream:
         stream.write(body)
+    os.replace(temporary, target)
     return {"path": str(target), "bytes": len(body),
             "sha256": "sha256:" + hashlib.sha256(body).hexdigest()}
 

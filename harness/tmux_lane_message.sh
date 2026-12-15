@@ -883,6 +883,8 @@ elif [ "$PANE_DEAD" = "1" ] || [ "$PANE_DEAD" = "missing" ]; then
   # helper of this script does, and the wrapper keeps both variables from the provider.
   printf -v STARTUP_ENV ' PYTHONSAFEPATH=1 PYTHONPATH=%q' "$D/trusted_startup:$D:$REPO_ROOT"
   ENV_PREFIX+="$STARTUP_ENV"
+  # As at launch (tmux_lane.sh): the operator's Kindex hooks stay silent in a resumed lane too.
+  ENV_PREFIX+=" KINDEX_REVIEW_WORKER=1"
   # The launch's cache settings, carried in one variable for the provider's program alone
   # (as at launch): none of them is set under its own name on a trusted program.
   ENV_PREFIX+="${LANE_ENV_ASSIGN:+ $LANE_ENV_ASSIGN}"

@@ -1444,7 +1444,8 @@ def run_lane(
 # directory the lane cannot write: a read-only store, never a credential.
 CORE_SHELL_POLICY = 'shell_environment_policy={inherit="core",ignore_default_excludes=false}'
 RESERVED_ENV = frozenset({"HOME", "USER", "PATH", "TMPDIR", "TERM", "SHELL", "LANG", "CODEX_HOME",
-                          "FACTORY_RUNS_DIR", "HARNESS_RUN_ROOT", PROVIDER_ENV})
+                          "FACTORY_RUNS_DIR", "HARNESS_RUN_ROOT", "KINDEX_REVIEW_WORKER",
+                          PROVIDER_ENV})
 
 
 @dataclass(frozen=True)
