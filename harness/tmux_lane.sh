@@ -873,7 +873,9 @@ PY
   printf -v CLOCK_CMD '%q %q remaining --root %q --slot %q' \
     "$FACTORY_PYTHON" "$D/lane_watchdog.py" "$ROOT" "$SLOT"
   RESUMABLE="$AGENT_RESUMABLE"
-  PROMPT_DIGEST=$(LANE_PROTOCOL_NOTE="$PROTOCOL_NOTE" PYTHONPATH="$PYTHONPATH:$REPO_ROOT" "$FACTORY_PYTHON" - "$TASK_COPY" "$PROMPT" "$ROLE" "$SLOT" "$STANDARD_BLOCK" \
+  KINDEX_BRIEF=1
+  case "$AGENT" in claude|claude-ollama) KINDEX_BRIEF="" ;; esac
+  PROMPT_DIGEST=$(LANE_PROTOCOL_NOTE="$PROTOCOL_NOTE" LANE_KINDEX_BRIEF="$KINDEX_BRIEF" PYTHONPATH="$PYTHONPATH:$REPO_ROOT" "$FACTORY_PYTHON" - "$TASK_COPY" "$PROMPT" "$ROLE" "$SLOT" "$STANDARD_BLOCK" \
     "$LANE_ENV_NOTICE" "$WALL_CAP_S" "$WRAP_S" "$REVIEW_S" "$RESUMABLE" "$CLOCK_CMD" \
     "$REPOSITORY" "$BRIEF_MANIFEST" "$ROOT" "$D" <<'PY'
 import hashlib, json, os, pathlib, sys
@@ -961,6 +963,11 @@ protocol += ("These files are this lane's inputs. Read every line of each, check
              "treat it exactly as if it were written here. Do not edit, move or commit them.\n")
 for item in brief:
     protocol += f"- {item['path']} ({item['what']}; {item['bytes']} bytes, {item['sha256']})\n"
+if os.environ.get("LANE_KINDEX_BRIEF"):
+    # Written after this prompt, once the lane's Kindex is built; absent if priming failed.
+    protocol += (f"- {brief_dir / 'kindex.md'} (this lane's Kindex briefing, from its own scoped "
+                 "Kindex: read it, then search that Kindex before exploring the repository; "
+                 "skip it if the file is missing)\n")
 raw = protocol.encode("utf-8")
 fd = os.open(manifest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
 with os.fdopen(fd, "w", encoding="utf-8") as stream:
@@ -1032,8 +1039,13 @@ PY
   # Kindex scoped to this lane's own copy of the target's .kin (harness/lane_kindex.py).
   SEED_ARGS=()
   [ ! -e "$ROOT/lane-seed.jsonl" ] || SEED_ARGS=(--seed "$ROOT/lane-seed.jsonl")
+  # Every lane but a Claude one (whose SessionStart hook primes the same store) is briefed
+  # from a file its prompt names.
+  BRIEFING_ARGS=()
+  [ -z "$KINDEX_BRIEF" ] || BRIEFING_ARGS=(--briefing "$REPOSITORY/.git/factory-brief/kindex.md")
   KINDEX=$("$FACTORY_PYTHON" "$D/lane_kindex.py" prepare --repo "$REPOSITORY" \
-    --home "$KINDEX_HOME" ${SEED_ARGS[@]+"${SEED_ARGS[@]}"}) || exit 70
+    --home "$KINDEX_HOME" ${SEED_ARGS[@]+"${SEED_ARGS[@]}"} \
+    ${BRIEFING_ARGS[@]+"${BRIEFING_ARGS[@]}"}) || exit 70
   # The seed may not move between the check above and the load: the store must hold what was checked.
   printf '%s' "$KINDEX" | "$FACTORY_PYTHON" -c '
 import json, sys
@@ -1259,6 +1271,13 @@ PY
   # what it hands the provider's program, so the lane's own environment is unchanged.
   printf -v STARTUP_ENV ' PYTHONSAFEPATH=1 PYTHONPATH=%q' "$D/trusted_startup:$D:$REPO_ROOT"
   ENV_PREFIX+="$STARTUP_ENV"
+  # The operator's own Kindex hooks (Codex, Antigravity, Cursor, OpenCode, Claude's plugin) still
+  # load in a lane, and each would brief it from the operator's graph. Kindex's hook commands
+  # stay silent under KINDEX_REVIEW_WORKER=1; the lane is briefed from its own scoped Kindex
+  # instead (.git/factory-brief/kindex.md, or a Claude lane's own SessionStart hook, which starts
+  # from env -i). Only Kindex's hook commands read it; its MCP servers and every other hook
+  # are unchanged.
+  ENV_PREFIX+=" KINDEX_REVIEW_WORKER=1"
   # Agents without a shell policy (cursor-agent) read the cache variables from their own
   # environment. Those settings are the provider's and nobody else's: they travel in one
   # variable (FACTORY_LANE_PROVIDER_ENV), and the wrapper sets them, under their own names,

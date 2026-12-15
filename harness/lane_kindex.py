@@ -223,7 +223,8 @@ def _importable_export(source: pathlib.Path, scratch: pathlib.Path) -> pathlib.P
 
 
 def prepare(
-    repo: pathlib.Path, home: pathlib.Path, seed: pathlib.Path | None = None
+    repo: pathlib.Path, home: pathlib.Path, seed: pathlib.Path | None = None,
+    briefing: pathlib.Path | None = None,
 ) -> dict[str, object]:
     if repo.is_symlink():
         raise _refuse(f"lane repository must not be a symlink: {repo}")
@@ -317,6 +318,10 @@ def prepare(
             shutil.rmtree(local, ignore_errors=True)
         raise
     marker.write_text(str(repo) + "\n", encoding="utf-8")
+    stored = imported + (seeded or {}).get("imported", 0) + (kinbase or {}).get("imported", 0)
+    # An empty store has nothing to brief, and priming it would only create the store.
+    briefed = (_brief(kin, environment, repo, briefing)
+               if briefing is not None and (stored or relaunch) else None)
     scope = discovered["scope"]
     assert isinstance(scope, dict)
 
@@ -343,10 +348,30 @@ def prepare(
         "seed": seeded,
         "kinbase": kinbase,
         "mcp_override": override,
+        "briefing": briefed,
         # The same server as data, for a harness configured by file rather than by -c override
         # (harness/agents.py lane_setup).
         "mcp_server": {"command": command[0], "args": command[1:], "env": dict(environment)},
     }
+
+
+def _brief(kin: pathlib.Path, environment: dict[str, str], repo: pathlib.Path,
+           target: pathlib.Path) -> dict[str, object]:
+    """The lane's session briefing, `kin prime` of its own store, written for its prompt to name.
+    A briefing is advice: when priming fails the lane starts without one and the record says why."""
+    done = subprocess.run([str(kin), "prime"], env=environment, cwd=repo, capture_output=True,
+                          text=True, check=False, timeout=60)
+    if done.returncode != 0 or not done.stdout.strip():
+        return {"path": None, "error": (done.stderr.strip() or "empty briefing")[:500]}
+    if target.is_symlink() or target.parent.is_symlink() or not target.parent.is_dir():
+        raise _refuse(f"briefing destination is aliased or missing: {target}")
+    body = done.stdout.encode("utf-8")
+    fd = os.open(target, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0),
+                 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write(body)
+    return {"path": str(target), "bytes": len(body),
+            "sha256": "sha256:" + hashlib.sha256(body).hexdigest()}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -356,9 +381,11 @@ def main(argv: list[str] | None = None) -> int:
     prep.add_argument("--repo", required=True, help="the lane's own repository copy")
     prep.add_argument("--home", required=True, help="the lane's private Kindex home")
     prep.add_argument("--seed", help="the run's shared seed (node JSONL), same for both lanes")
+    prep.add_argument("--briefing", help="where to write the lane's Kindex briefing")
     arguments = parser.parse_args(argv)
     record = prepare(pathlib.Path(arguments.repo), pathlib.Path(arguments.home),
-                     pathlib.Path(arguments.seed) if arguments.seed else None)
+                     pathlib.Path(arguments.seed) if arguments.seed else None,
+                     pathlib.Path(arguments.briefing) if arguments.briefing else None)
     print(json.dumps(record, sort_keys=True, separators=(",", ":")))
     return 0
 
