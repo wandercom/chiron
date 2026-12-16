@@ -300,21 +300,32 @@ Recheck after artifact changes;
 this attributes the builder, independently of the product version being released.
 
 Green CI on a tracked published PR head does not stop the run. A green check may
-still report findings; the Validator addresses applicable reviews and reports the exact
-candidate's verdict separately. The run stops when:
+still report findings. The Validator addresses applicable reviews and reports the exact
+candidate's verdict separately. The run stops in these cases.
 
-- its Validator closes it with `harness/inbox_wake.py stop --root RUN_ROOT` (the completion
-  step its prompt gives, native or kickoff; the Orchestrator is told never to run it);
-- a native Validator's process exits;
-- the tracked PR merges; or
-- after green CI nothing has happened for 24 hours: no message to either coordinator, no
-  Orchestrator review, no lane message, turn or exit, no validation, no re-tracking and no
-  start or resume. A Validator other than Claude Code leaves no record of its own work, so
-  it counts as idle only while it waits in its inbox (`dispatcher.py --inbox validator`).
+- The Validator closes it with `harness/inbox_wake.py stop --root RUN_ROOT`. The
+  Orchestrator is told never to run that command.
+- A native Validator's process exits or a bound kickoff conversation exits.
+- The tracked PR merges.
+- CI has gone green, the run has had 24 hours without recorded activity and the
+  native Validator appears idle. Messages to either coordinator, Orchestrator reviews,
+  Validator turn events, lane messages, turns or exits, validation, PR re-tracking
+  and a full start or resume reset the clock.
 
-An exit or the idle stop records an incomplete host outcome, not an acceptance verdict, and
-`factory resume` reopens such a run, keeping the old stop record. A close, a merged PR, a
-kickoff Validator's run and an older CI-green terminal record are final. Each full start
+A kickoff run never retires for idling. It stays up until the Validator closes it,
+its bound conversation exits or its PR merges.
+
+Claude Code's journal must show no open turn or pending question. A missing, unreadable
+or inconclusive journal keeps the run up. If Claude resumes on its own after `Stop`,
+the watcher sees no work until the next event.
+Other native Validators count as idle only while their inbox wait
+(`dispatcher.py --inbox validator`) runs, even in the background while they work.
+The journal and the wait are the best signs available, but neither proves idleness.
+Any native run can stop mid-turn after 24 quiet hours.
+
+A Validator exit or an idle stop records an incomplete host outcome, not an acceptance verdict.
+`factory resume` reopens a native run in either case and keeps the old stop record.
+A close, a merged PR, any kickoff stop and an older CI-green stop are final. Each full start
 retires the previous start's watcher, so a watcher left over from before a crash never stops
 the resumed run; a start refused because the run is still live changes nothing. A watcher
 started by an earlier Factory version does not know this, so let such a run end before

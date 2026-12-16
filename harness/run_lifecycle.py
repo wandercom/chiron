@@ -1,8 +1,7 @@
 """Observe exact-head GitHub CI; retire on Validator close or exit, a merged PR, or long idling.
 
-Green CI is a dated observation, not a verdict: the run stays up for late reviews. Once checks
-are green it still ends when its PR merges or nothing has happened for IDLE_AFTER_GREEN_S, so an
-abandoned run does not keep its seats forever. A watcher acts only for the start that launched it.
+Green CI is a dated observation, not a verdict: the run stays up for late reviews. Only a native
+Validator's run can retire for idling after it. A watcher acts only for the start that launched it.
 """
 from __future__ import annotations
 
@@ -13,6 +12,7 @@ import json
 import os
 import re
 import signal
+import stat
 import subprocess
 import sys
 import tempfile
@@ -30,13 +30,14 @@ TRACK = "lifecycle-pr.json"
 CI_OBSERVATION = "lifecycle-ci-observation.json"
 GENERATION = "lifecycle-watch.json"
 VALIDATOR_MODE = "validator-mode.json"
+VALIDATOR_EVENTS = "validator-native-events.jsonl"
 IDLE_AFTER_GREEN_S = 24 * 3600.0
 #: Paths that change only when someone works on the run: messages to either coordinator, the
-#: Orchestrator's reviews, the Validator's own tool events, validation attempts, PR tracking and
+#: Orchestrator's reviews, the Validator's turn events, validation attempts, PR tracking and
 #: each full start, so a resumed run is idle only from its resume (lane records are added in
 #: _last_activity). Panes and polling loops are left out: they print while nothing happens.
 ACTIVITY = ("validator/inbox.jsonl", "orchestrator/inbox.jsonl", "orchestrator/reports.jsonl",
-            "validator-native-events.jsonl", "validation", TRACK, GENERATION)
+            VALIDATOR_EVENTS, "validation", TRACK, GENERATION)
 #: A lane's records of work: launch and each message it is sent, its turn state and native
 #: events (both reported by its own hooks), and its exits. Its watchdog's state is left out.
 LANE_ACTIVITY = ("-launch.jsonl", "-turn.json", "-persistent.json", "-native-events.jsonl",
@@ -73,7 +74,7 @@ def refuse_terminal(root: Path) -> None:
 
 
 def reopen_incomplete(root: Path) -> bool:
-    """Let a resume restart a run stopped only because its own Validator seat exited early.
+    """Let `factory resume` reopen a run after a native Validator exit or an idle stop.
 
     A crashed or killed native Validator, or a run retired for idling after green CI, must not
     strand the run's work: once teardown is verified, the stop record moves aside (kept as
@@ -346,14 +347,33 @@ def _observe_pr(
 
 
 def _waiting(root: Path) -> bool:
-    """Whether the Validator is known to have nothing in hand.
+    """Does the native Validator appear idle?
 
-    A Claude Code Validator's own hooks record each of its tool uses and turns, so a quiet one
-    is idle. Any other Validator leaves no record of its own work; it reads new work only
-    inside its inbox wait, so it counts as idle only while that wait runs."""
+    Claude Code's journal records turn starts, stops and questions. If Claude resumes on
+    its own after `Stop`, the watcher sees no work until the next event. Other native
+    Validators can work while their inbox wait runs in the background. The journal and
+    the wait are the best signs available, but neither proves idleness. `factory resume`
+    reopens a run stopped for idling.
+    """
     try:
         if run_record.read_json(root / VALIDATOR_MODE).get("agent") == "claude":
-            return True
+            native_session = importlib.import_module("harness.native_session")
+            waiting = False  # Require a deciding event, even after a long silence.
+            fd = os.open(root / VALIDATOR_EVENTS, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, encoding="utf-8") as stream:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    return False
+                for line in stream:
+                    row = json.loads(line)
+                    event = row.get("event")
+                    notice = row.get("notification_type") if event == "Notification" else None
+                    if event == "UserPromptSubmit" or notice in native_session.ASKING:
+                        waiting = False
+                    elif (event in ("Stop", "SessionEnd")
+                          or (event == "SessionStart" and row.get("source") != "compact")
+                          or notice == native_session.WAITING):
+                        waiting = True
+            return waiting
         record = run_record.read_json(root / INBOX_WAIT)
         identity = {"pid": record["pid"], "started": record["started"]}
     except (OSError, KeyError, ValueError, AttributeError):
@@ -367,7 +387,14 @@ def _waiting(root: Path) -> bool:
 def _idle(root: Path, tracked: dict[str, Any], observed: dict[str, Any],
           idle_s: float) -> tuple[str, dict[str, Any], str] | None:
     last = _last_activity(root, observed)
-    if time.time() - last < idle_s or not _waiting(root):
+    if time.time() - last < idle_s:
+        return None
+    # A resume cannot rebind the kickoff conversation.
+    supervisor = importlib.import_module("harness.seat_supervisor")
+    try:
+        if supervisor.kickoff_validator(root) or not _waiting(root):
+            return None
+    except (OSError, ValueError, supervisor.SupervisorError):
         return None
     return "idle-after-ci-green", {
         "pr": tracked, "observed_at": observed["observed_at"],

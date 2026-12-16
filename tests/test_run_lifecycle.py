@@ -234,7 +234,8 @@ def test_terminal_stops_only_its_registered_run(tmp_path, monkeypatch, trigger):
         monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ["PATH"])
         run_lifecycle.track(first, URL, HEAD, ("CI/verify",) if trigger == "merged" else ())
         if trigger == "idle":
-            run_lifecycle.record_validator_mode(first, "claude")  # its hooks report its work
+            run_lifecycle.record_validator_mode(first, "claude")
+            (first / "validator-native-events.jsonl").write_text('{"event":"Stop"}\n')
         generation = run_lifecycle.begin_generation(first)
         monitor = watcher()
         if trigger == "merged":
@@ -648,9 +649,10 @@ def test_retrack_follows_only_the_tracked_pr_to_the_head_github_shows(tmp_path):
     assert not run_lifecycle.retrack(root, URL, HEAD, HEAD)
 
 
-def test_idle_counts_lane_work_and_a_non_claude_validator_only_while_it_waits(tmp_path):
+def test_idle_counts_lane_work_and_a_native_inbox_wait_but_never_kickoff(tmp_path):
     import datetime as dt
     import sys
+    from unittest.mock import patch
 
     from harness import inbox_wake
 
@@ -688,8 +690,44 @@ def test_idle_counts_lane_work_and_a_non_claude_validator_only_while_it_waits(tm
         lane.parent.mkdir(exist_ok=True)
         lane.write_text("{}\n")  # The Validator sends a lane follow-up work.
         assert idle() is None
+        os.utime(lane, (old, old))
+        mode = root / run_lifecycle.VALIDATOR_MODE
+        mode.write_text("[]")
+        assert idle() is None
+        mode.write_text('{"agent":"kickoff"}')
+        assert idle() is None
+        mode.unlink()
+        task = root / "harness.json"
+        run_lifecycle.store(task, {**run_record.read_json(task), "validator_agent": "kickoff"})
+        # A missing mode alone makes _waiting return False. Exercise the kickoff check itself.
+        with patch.object(run_lifecycle, "_waiting", return_value=True):
+            assert idle() is None
         inbox_wake.stop(root)
         assert wait.wait(timeout=10) == 0
     finally:
         wait.kill()
     assert not (root / run_lifecycle.INBOX_WAIT).exists()
+
+
+TURN = '{"event":"SessionStart"}\n{"event":"UserPromptSubmit"}\n'
+ASK = '{"event":"Notification","notification_type":"permission_prompt"}\n'
+IDLE = '{"event":"Notification","notification_type":"idle_prompt"}\n'
+
+
+@pytest.mark.parametrize("journal, waiting", [
+    (None, False), (ASK, False), (TURN, False),
+    (TURN + '{"event":"SessionStart","source":"compact"}\n', False),
+    (TURN + ASK, False),
+    (TURN + '{"event":"Stop"}\n', True),
+    (TURN + IDLE, True),
+    (TURN + '{"event":"SessionEnd"}\n', True),
+    (TURN + '{"event":"SessionStart"}\n', True),
+    ('{"event":"Stop"}\n' + ASK, False),
+    ('{"event":"Stop"}\n' + ASK + IDLE, True),
+    ('{"event":"Stop"}\n{', False),
+])
+def test_claude_waits_only_between_recorded_turns(tmp_path, journal, waiting):
+    run_lifecycle.record_validator_mode(tmp_path, "claude")
+    if journal is not None:
+        (tmp_path / "validator-native-events.jsonl").write_text(journal)
+    assert run_lifecycle._waiting(tmp_path) is waiting

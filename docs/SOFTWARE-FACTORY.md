@@ -182,8 +182,13 @@ process exit also retires its run. A desktop or remote conversation without a ve
 binding must use the explicit command; the harness cannot observe its exit.
 After reporting its exact-candidate verdict, a Validator closes the run with
 `harness/inbox_wake.py stop`; the host observes that close or a native process exit, not
-product acceptance. GitHub checks are reported as dated observations and never retire the
-run themselves; a merged PR, or a day without activity after green, does.
+product acceptance. GitHub checks are dated observations. A merged PR ends the run.
+A kickoff run never retires for idling. After green CI a native run can also end after
+24 hours without recorded activity. Claude Code's journal must show no open turn or
+pending question. If Claude resumes on its own after `Stop`, the watcher sees no work
+until the next event. For other native Validators the watcher requires a live inbox wait,
+which can run in the background during work. The journal and the wait are the best signs
+available, but neither proves idleness. A run can stop mid-turn. `factory resume` reopens it.
 
 For intentional host replacement of a bound kickoff Validator, run
 `python harness/seat_supervisor.py prepare-validator-rebind --root RUN_ROOT --session RUN_ID`

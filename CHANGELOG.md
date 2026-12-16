@@ -22,10 +22,16 @@ public API is still pre-1.0.
 
 - Green checks on a tracked PR no longer retire Factory before the Validator can handle
   outstanding reviews. Status retains the dated CI observation without waking any model.
-  The run stops at a Validator close (an inbox stop, native or kickoff), a native Validator
-  exit, a merged PR, or 24 hours without activity after green; a Validator other than
-  Claude Code counts as idle only while it waits in its inbox. `factory resume` reopens an
-  exit or idle stop. A new head drops the old head's observation, `provenance --pr`
+  A kickoff run never retires for idling. It stays up until the Validator stops the inbox,
+  its bound conversation exits or its PR merges. The same endings apply to native runs.
+  After green CI, a native run can also stop after 24 hours without recorded activity.
+  Claude Code's journal must show no open turn or pending question. If Claude resumes
+  on its own after `Stop`, the watcher sees no work until the next event. For other native
+  Validators the watcher requires a live inbox wait, which can run in the background
+  during work. The journal and the wait are the best signs available, but neither proves
+  idleness. Any native run can stop mid-turn.
+  `factory resume` reopens a run after a native Validator exit or an idle stop.
+  A new head drops the old head's observation, `provenance --pr`
   re-tracks after a repair push, and a watcher from an earlier start never acts on a resumed
   run. Only the Validator is told to stop the inbox. A watcher started by an earlier version
   ignores this; let its run end before resuming it.

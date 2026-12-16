@@ -1113,8 +1113,8 @@ def main() -> None:
     deadline = time.monotonic() + args.wait_seconds
     waiting = root / "validator" / "inbox-wait.json"
     if args.inbox == "validator" and args.wait_seconds > 0:
-        # While this runs the Validator has nothing in hand; the run's watcher counts a non-Claude
-        # Validator idle only then (run_lifecycle._waiting). Identity, not a PID alone.
+        # A live wait is the watcher's best sign of idleness for a native Validator other
+        # than Claude Code. It can also run in the background while the Validator works.
         from lane_agent import _started
 
         mine = {"pid": os.getpid(), "started": " ".join(_started(os.getpid()).split())}
