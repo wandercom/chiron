@@ -13,6 +13,7 @@ question counts as work; idle-awaiting-handoff is healthy and is never prodded
 """
 
 import argparse
+import atexit
 import datetime
 import fcntl
 import hashlib
@@ -1073,6 +1074,14 @@ def observe(root: pathlib.Path, previous: dict, inbox: str | None = None) -> dic
     return dict(entries=entries, cursors=cursors)
 
 
+def _end_wait(path: pathlib.Path, mine: dict) -> None:
+    try:
+        if json.loads(path.read_text()) == mine:
+            path.unlink()
+    except (OSError, ValueError):
+        pass
+
+
 def main() -> None:
     p = argparse.ArgumentParser()
     p.add_argument("--run", required=True)
@@ -1102,6 +1111,21 @@ def main() -> None:
     if args.until_inbox_stopped:
         from inbox_wake import stopped as inbox_stopped
     deadline = time.monotonic() + args.wait_seconds
+    waiting = root / "validator" / "inbox-wait.json"
+    if args.inbox == "validator" and args.wait_seconds > 0:
+        # A live wait is the watcher's best sign of idleness for a native Validator other
+        # than Claude Code. It can also run in the background while the Validator works.
+        from lane_agent import _started
+
+        mine = {"pid": os.getpid(), "started": " ".join(_started(os.getpid()).split())}
+        temporary = waiting.with_name(f".inbox-wait.{os.getpid()}.tmp")
+        try:
+            if mine["started"]:
+                temporary.write_text(json.dumps(mine))
+                os.replace(temporary, waiting)
+                atexit.register(_end_wait, waiting, mine)
+        except OSError:
+            pass  # Unrecorded, the Validator only counts as busy; the wait itself goes on.
     while True:
         result = observe(root, previous, args.inbox)
         stopped = args.until_inbox_stopped and inbox_stopped(root)

@@ -977,6 +977,19 @@ def status_summary(root: Path, doc: dict[str, Any]) -> str:
                      + (f" ({last['error']})" if last.get("error") else ""))
     else:
         lines.append("  validation   none yet")
+    ci = doc.get("pr_checks_observation")
+    if isinstance(ci, dict):
+        pr, observed_at = ci.get("pr"), ci.get("observed_at")
+        commit = pr.get("head") if isinstance(pr, dict) else None
+        if (isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit)
+                and isinstance(observed_at, str) and ci.get("acceptance") == "not-evaluated"):
+            try:
+                dated = dt.datetime.fromisoformat(observed_at).tzinfo is not None
+            except ValueError:
+                dated = False
+            if dated:
+                lines.append(f"  PR checks    observed green on {commit[:12]} at {observed_at}; "
+                             "not a Validator verdict")
     dialogue = (importlib.import_module("harness.lane_dialogue") if __package__
                 else importlib.import_module("lane_dialogue"))
     try:
@@ -1138,11 +1151,17 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
         model, effort = choices[role]["model"], choices[role]["effort"]
         directive = "validate" if role == "validator" else "orchestrate"
         agy_observer = role == "orchestrator" and agent == "agy"
-        completion = (
+        # Stopping the inbox closes the run, which is the Validator's call alone. Runs started
+        # before that gave every seat the Validator's sentence (earlier_completion).
+        earlier_completion = (
             "Remain in this conversation until the Validator completes the task. "
             f"At completion run {sys.executable} {tools}/inbox_wake.py stop "
             f"--root {root} to stop inbox polling. "
         )
+        completion = earlier_completion if role == "validator" else (
+            "Remain in this conversation until the Validator completes the task. "
+            "The Validator stops the run's inbox polling when it closes the run; never "
+            "stop it yourself. ")
         if agy_observer:
             completion = (
                 "After giving a review, immediately return to the dispatcher loop. An assessment "
@@ -1261,7 +1280,9 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
             prompt_file = directory / "initial-prompt.txt"
             if not prompt_file.exists():
                 write_new(prompt_file, prompt.encode())
-            elif prompt_file.read_text() != prompt:
+            elif prompt_file.read_text() not in (
+                    prompt, prompt.replace(completion, earlier_completion, 1)):
+                # An earlier start's prompt for the same seat is the same conversation's.
                 raise ValueError("retained initial coordinator prompt changed")
         else:
             argv = resident_command(agent, model, effort, prompt, root, settings=seat_settings)
@@ -1392,6 +1413,11 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
                     f"{last_lane_line(root / f'{role}-lane.log')}")
         return ""
 
+    if not only:
+        # Past every refusal and before any seat starts: an earlier start's watcher stops acting
+        # here. A start refused above (a live session, a previous seat still stopping) leaves
+        # the running watcher in charge of the run.
+        lifecycle.begin_generation(root)
     # A restarted seat joins the live session; only a whole start creates (and on failure ends) one.
     created = bool(only)
     try:
@@ -1452,8 +1478,10 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
             fd = os.open(root / "lifecycle.log", os.O_CREAT | os.O_APPEND | os.O_WRONLY
                          | os.O_NOFOLLOW, 0o600)
             try:
+                generation = lifecycle.current_generation(root)
                 subprocess.Popen(
-                    [sys.executable, "-m", "harness.run_lifecycle", str(root)],
+                    [sys.executable, "-m", "harness.run_lifecycle", str(root),
+                     *([generation] if generation else [])],
                     cwd=home, env=lifecycle_env, stdin=subprocess.DEVNULL, stdout=fd,
                     stderr=fd, start_new_session=True,
                 )
@@ -1522,8 +1550,9 @@ def main() -> int:
     parser.add_argument("--github-repo", help="explicit OWNER/REPO for authorized PR creation")
     parser.add_argument("--base")
     parser.add_argument("--draft", action="store_true")
-    parser.add_argument("--shutdown-check", action="append", default=[],
-                        help="expected workflow/check; repeat for the full set")
+    parser.add_argument("--ci-check", "--shutdown-check", dest="shutdown_check",
+                        action="append", default=[],
+                        help="expected workflow/check to observe; repeat for the full set")
     parser.add_argument("--budget", type=float)
     parser.add_argument("--log", default=os.environ.get("FACTORY_LOG", os.devnull))
     parser.add_argument("--to", choices=["validator", "orchestrator"])
@@ -1595,6 +1624,15 @@ def main() -> int:
                     report = check_builder(root, doc, args.repo or Path(doc["repository"]),
                                            args.commit, pr=pr)
                     path = retain_provenance(root, report)
+                    if pr is not None and not importlib.import_module(
+                            "harness.run_lifecycle").retrack(root, args.pr, report["commit"],
+                                                              pr["headRefOid"]):
+                        # After a repair push the tracked PR's CI is observed at its new head;
+                        # say why not when GitHub shows another head than the one checked.
+                        if pr["headRefOid"] != report["commit"]:
+                            print(f"factory: GitHub shows head {pr['headRefOid']} for {args.pr},"
+                                  f" not {report['commit']}; PR tracking is unchanged",
+                                  file=sys.stderr)
                     print(json.dumps(dict(report, evidence=str(path)), indent=2))
                     return 0 if report["status"] == "consistent" else 1
             elif args.action == "capture":
@@ -1640,6 +1678,9 @@ def main() -> int:
                 ]
                 doc["seats"] = {role: seat_status(root, role)
                                 for role in ("validator", "orchestrator")}
+                lifecycle = importlib.import_module("harness.run_lifecycle")
+                if (ci := lifecycle.observed_green(root)) is not None:
+                    doc["pr_checks_observation"] = ci
                 print(status_summary(root, doc) if args.summary else json.dumps(doc, indent=2))
         return 0
     except (ValueError, OSError, RuntimeError) as error:

@@ -14,7 +14,7 @@ from pathlib import Path
 
 import pytest
 
-from harness import run_record
+from harness import run_lifecycle, run_record
 
 _RUN = subprocess.run  # tests below replace subprocess.run; reading a launcher is not a seat
 
@@ -128,7 +128,12 @@ def launch(tmp_path, monkeypatch):
 def test_startup_pins_exact_inputs_and_uses_only_two_coordinators(launch):
     root, repository, _, capture, invocation, _ = launch
     before = (root / "harness.json").read_bytes()
+    started_at = time.time()
     calls = capture()
+    # A full start supersedes any earlier watcher, and idle is counted from it.
+    assert run_lifecycle.current_generation(root)
+    assert run_lifecycle._last_activity(root, {"observed_at": "2026-12-04T20:39:21+00:00"}) >= int(
+        started_at)
     record = json.loads(before)
     assert (root / "TASK.md").read_bytes() == b"Keep this exact task.\n"
     assert (root / "harness.json").read_bytes() == before
@@ -244,7 +249,11 @@ def test_agy_orchestrator_observes_another_review_until_inbox_polling_stops(laun
 def test_codex_orchestrator_keeps_the_regular_observer_prompt(launch, monkeypatch):
     _, _, _, capture, _, execute = launch
     monkeypatch.setenv("FACTORY_ORCHESTRATOR_AGENT", "codex")
-    prompt = execute(capture(), "orchestrator")["argv"][-1]
+    calls = capture()
+    prompt = execute(calls, "orchestrator")["argv"][-1]
+    # Stopping the inbox closes the run: only the Validator is told to.
+    assert "inbox_wake.py stop" not in prompt and "never stop it yourself" in prompt
+    assert "inbox_wake.py stop" in execute(calls, "validator")["argv"][-1]
     assert "--observe --wait-seconds 30" in prompt
     assert "--until-inbox-stopped" not in prompt
     assert ("retain and pass the returned cursors to the next call. Keep observing and acting "
@@ -366,6 +375,43 @@ def test_ollama_coordinator_requires_named_model_before_launch(launch, monkeypat
     monkeypatch.setenv("FACTORY_VALIDATOR_AGENT", "ollama")
     with pytest.raises(ValueError, match="explicit installed model"):
         capture()
+
+
+@pytest.mark.parametrize("validator", ["kickoff", "claude"])
+def test_restart_preserves_legacy_completion_briefs_and_session(launch, monkeypatch, validator):
+    root, _, binary, capture, invocation, _ = launch
+    (binary / "claude").write_text((binary / "codex").read_text())
+    (binary / "claude").chmod(0o755)
+    monkeypatch.setenv("FACTORY_VALIDATOR_AGENT", validator)
+    monkeypatch.setenv("FACTORY_ORCHESTRATOR_AGENT", "claude")
+    capture()
+    brief = "BRIEF.md" if validator == "kickoff" else "initial-prompt.txt"
+    files = [root / "validator" / brief, root / "orchestrator/initial-prompt.txt"]
+    start = "Remain in this conversation until the Validator completes the task. "
+    end = "Use relevant Kindex history"
+    tools = Path(run_record.__file__).resolve().parent
+    # Byte-level compatibility tripwire for the retained pre-change completion text.
+    # This verifies startup custody, not whether a model follows the instruction.
+    legacy = (
+        start + f"At completion run {sys.executable} {tools}/inbox_wake.py stop "
+        f"--root {root} to stop inbox polling. "
+    )
+    for path in files:
+        text = path.read_text()
+        assert start in text, f"{path}: missing the retained completion sentence"
+        first = text.index(start)
+        last = text.index(end, first)
+        path.write_text(text[:first] + legacy + text[last:])
+    retained = [path.read_bytes() for path in files]
+    session = "b03c1ff2-5793-4c3f-bac6-3dd968938160"
+    (root / "orchestrator-session-id").write_text(session)
+    if validator == "claude":
+        (root / "validator-session-id").write_text(session)
+    calls = capture()
+    for role in ("orchestrator", "validator") if validator == "claude" else ("orchestrator",):
+        _, _, command = invocation(calls, role)
+        assert command[command.index("--resume") + 1] == session
+    assert [path.read_bytes() for path in files] == retained
 
 
 def test_kickoff_validator_gets_private_brief_without_duplicate_process(launch, monkeypatch):

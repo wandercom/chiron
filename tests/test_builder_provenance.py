@@ -17,7 +17,7 @@ from pathlib import Path
 
 import pytest
 
-from harness import role_inputs, run_record, validate_candidate
+from harness import role_inputs, run_lifecycle, run_record, validate_candidate
 from tests.test_coordinator_startup import launch as launch
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -304,3 +304,9 @@ def test_provenance_cli_prints_expected_then_retains_actual_report_and_notice(bu
     assert failed_fetch.returncode != 0
     new_reports = set((root / "provenance").glob("*.json")) - before_failure
     assert all(json.loads(path.read_text())["status"] != "consistent" for path in new_reports)
+    # After a repair push, a check of the PR at its new head, named any way, re-tracks it there.
+    run_lifecycle.track(root, url, doc["resolved_commit"], ())
+    gh.write_text(gh.read_text().replace(doc["resolved_commit"], candidate))
+    subprocess.run([*command, "--repo", str(repo), "--commit", "HEAD", "--pr", url],
+                   env=environment, text=True, capture_output=True, timeout=15)
+    assert run_record.read_json(root / run_lifecycle.TRACK)["head"] == candidate

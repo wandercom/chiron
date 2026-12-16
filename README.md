@@ -299,21 +299,49 @@ Commit-only checks explicitly report `pr_verification: not-checked`; provider fa
 Recheck after artifact changes;
 this attributes the builder, independently of the product version being released.
 
-For new runs, the host stops the run's own processes when its registered Validator
-exits or when GitHub verifies required checks on its tracked published PR head.
-A Validator exit before green records incomplete; CI green does not mean the Validator
-accepted the work. No checkout or evidence is deleted by shutdown. When a run's own
-Validator seat exits early (a crash, a killed tmux server), `factory resume` starts the
-run again and keeps the earlier stop record beside it; a kickoff Validator, a deliberate
-close and CI green stay final. A run must use the
-Factory PR publishing command to track its exact head. If GitHub cannot show the PR is
-clean, including when unrelated branch rules block it, CI does not trigger shutdown.
-For repos without a protected check set, publish with one `--shutdown-check
-WORKFLOW/CHECK` per check in the complete expected set (use `/CHECK` for an
-unaffiliated commit status). With explicit checks, unconfigured jobs and review
-state don't count, and an absent, duplicate, skipped, or pending expected check
-cannot trigger shutdown. A complete explicit set can still be checked if the PR
-merged between polls; the merge itself does not count as green. The terminal receipt and diagnostic log stay under the run root.
+Green CI on a tracked published PR head does not stop the run. A green check may
+still report findings. The Validator addresses applicable reviews and reports the exact
+candidate's verdict separately. The run stops in these cases.
+
+- The Validator closes it with `harness/inbox_wake.py stop --root RUN_ROOT`. The
+  Orchestrator is told never to run that command.
+- A native Validator's process exits or a bound kickoff conversation exits.
+- The tracked PR merges.
+- CI has gone green, the run has had 24 hours without recorded activity and the
+  native Validator appears idle. Messages to either coordinator, Orchestrator reviews,
+  Validator turn events, lane messages, turns or exits, validation, PR re-tracking
+  and a full start or resume reset the clock.
+
+A kickoff run never retires for idling. It stays up until the Validator closes it,
+its bound conversation exits or its PR merges.
+
+Claude Code's journal must show no open turn or pending question. A missing, unreadable
+or inconclusive journal keeps the run up. If Claude resumes on its own after `Stop`,
+the watcher sees no work until the next event.
+Other native Validators count as idle only while their inbox wait
+(`dispatcher.py --inbox validator`) runs, even in the background while they work.
+The journal and the wait are the best signs available, but neither proves idleness.
+Any native run can stop mid-turn after 24 quiet hours.
+
+A Validator exit or an idle stop records an incomplete host outcome, not an acceptance verdict.
+`factory resume` reopens a native run in either case and keeps the old stop record.
+A close, a merged PR, any kickoff stop and an older CI-green stop are final. Each full start
+retires the previous start's watcher, so a watcher left over from before a crash never stops
+the resumed run; a start refused because the run is still live changes nothing. A watcher
+started by an earlier Factory version does not know this, so let such a run end before
+resuming it with this one. No checkout or evidence is deleted by shutdown.
+
+Use Factory's PR publishing command to track the exact head. After a repair push,
+`run_record.py provenance --pr URL --commit REV` re-tracks the same PR at the head GitHub
+shows, when `REV` names that commit; otherwise it says so and leaves the tracking as it was. `factory status RUN --summary` reports the last successful CI observation for the
+current tracking record, with a timestamp; it is not a live GitHub status or a Validator
+verdict. After a successful observation the watcher only reads the PR's head and state:
+a merge stops the run, and a new head drops the old head's observation. For repos without a
+protected check set, publish with one `--ci-check WORKFLOW/CHECK` per expected check (use
+`/CHECK` for an unaffiliated commit status). The old `--shutdown-check` spelling remains an
+alias. With explicit checks, unconfigured jobs and reviews are not evaluated; an absent,
+duplicate, skipped or pending expected check is not green. A merge by itself does not count
+as green. The observation, terminal receipt and diagnostic log stay under the run root.
 
 Inspect storage before deciding what to reclaim:
 

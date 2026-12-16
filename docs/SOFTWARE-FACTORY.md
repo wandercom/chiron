@@ -172,14 +172,23 @@ native receipt, not completion, validation or approval. Pending/uncertain writes
 same ID; they are not replayed as new requests. Native process/session identity is checked on
 all delivery attempts. The worker does not restart a dead seat.
 
-Use `python harness/inbox_wake.py status --root RUN_ROOT` for delivery state and
-`python harness/inbox_wake.py stop --root RUN_ROOT` when
-the run is complete. That stop is also what ends an Antigravity Orchestrator's dispatcher loop:
+Use `python harness/inbox_wake.py status --root RUN_ROOT` for delivery state. The Validator
+alone runs `python harness/inbox_wake.py stop --root RUN_ROOT` when
+the run is complete: the stop closes the run. That stop is also what ends an Antigravity Orchestrator's dispatcher loop:
 it keeps polling for further reviews until then, so a run abandoned before the stop leaves it
 polling until its session is closed. For a kickoff Validator the command also retires
 the run without terminating the external conversation. An explicitly bound host Validator's
 process exit also retires its run. A desktop or remote conversation without a verifiable local
 binding must use the explicit command; the harness cannot observe its exit.
+After reporting its exact-candidate verdict, a Validator closes the run with
+`harness/inbox_wake.py stop`; the host observes that close or a native process exit, not
+product acceptance. GitHub checks are dated observations. A merged PR ends the run.
+A kickoff run never retires for idling. After green CI a native run can also end after
+24 hours without recorded activity. Claude Code's journal must show no open turn or
+pending question. If Claude resumes on its own after `Stop`, the watcher sees no work
+until the next event. For other native Validators the watcher requires a live inbox wait,
+which can run in the background during work. The journal and the wait are the best signs
+available, but neither proves idleness. A run can stop mid-turn. `factory resume` reopens it.
 
 For intentional host replacement of a bound kickoff Validator, run
 `python harness/seat_supervisor.py prepare-validator-rebind --root RUN_ROOT --session RUN_ID`

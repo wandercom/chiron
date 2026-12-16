@@ -69,7 +69,81 @@ def test_green_requires_exact_head_and_complete_checks(tmp_path, monkeypatch, fi
     assert bool(run_lifecycle.green(tmp_path)) == should_stop
 
 
-@pytest.mark.parametrize("trigger", ["exit", "green", "merged"])
+@pytest.mark.parametrize("corruption", ["timestamp", "checks", "verdict", "head"])
+def test_corrupt_ci_observation_cannot_mask_new_poll(tmp_path, corruption):
+    run_lifecycle.track(tmp_path, URL, HEAD, ("Verify/CI",))
+    observed = {
+        "pr": run_record.read_json(tmp_path / run_lifecycle.TRACK),
+        "checks": [{"workflow": "Verify", "name": "CI", "state": "SUCCESS"}],
+        "observed_at": "2026-12-11T02:00:00+00:00",
+        "acceptance": "not-evaluated",
+    }
+    run_lifecycle.store(tmp_path / run_lifecycle.CI_OBSERVATION, observed)
+    assert run_lifecycle.observed_green(tmp_path) == observed
+    if corruption == "timestamp":
+        observed["observed_at"] = "invalid timestamp"
+    elif corruption == "checks":
+        observed["checks"] = [{"name": "other", "state": "SUCCESS"}]
+    elif corruption == "verdict":
+        observed["acceptance"] = "accepted"
+    else:
+        observed["pr"]["head"] = "b" * 40
+    run_lifecycle.store(tmp_path / run_lifecycle.CI_OBSERVATION, observed)
+    assert run_lifecycle.observed_green(tmp_path) is None
+
+
+def test_tracking_replacement_clears_observation_but_body_only_edit_keeps_it(tmp_path):
+    expected = ("Verify/CI",)
+    run_lifecycle.track(tmp_path, URL, HEAD, expected)
+    observation = tmp_path / run_lifecycle.CI_OBSERVATION
+    record = {
+        "pr": run_record.read_json(tmp_path / run_lifecycle.TRACK),
+        "checks": [{"workflow": "Verify", "name": "CI", "state": "SUCCESS"}],
+        "observed_at": "2026-12-11T02:00:00+00:00",
+        "acceptance": "not-evaluated",
+    }
+    run_lifecycle.store(observation, record)
+    run_lifecycle.track(tmp_path, URL, HEAD, preserve_checks=True)
+    assert run_lifecycle.observed_green(tmp_path) == record
+    for new_head, new_checks in (
+        ("b" * 40, expected),
+        (HEAD, ("Verify/replacement",)),
+    ):
+        run_lifecycle.track(tmp_path, URL, new_head, new_checks)
+        assert not observation.exists()
+        assert run_lifecycle.observed_green(tmp_path) is None
+        # Re-tracking the original tuple must not restore its old observation.
+        run_lifecycle.track(tmp_path, URL, HEAD, expected)
+        assert run_lifecycle.observed_green(tmp_path) is None
+        run_lifecycle.store(observation, record)
+
+
+@pytest.mark.parametrize("symlink", [False, True])
+def test_retrack_can_replace_unreadable_prior_without_inheriting_checks(tmp_path, symlink):
+    old = tmp_path / run_lifecycle.TRACK
+    observation = tmp_path / run_lifecycle.CI_OBSERVATION
+    outside = tmp_path / "outside"
+    outside.write_text("untouched")
+    if symlink:
+        old.symlink_to(outside)
+    else:
+        old.write_text("not valid JSON")
+    observation.write_text("stale observation")
+    with pytest.raises((ValueError, OSError)):
+        run_lifecycle.track(tmp_path, URL, HEAD, preserve_checks=True)
+    assert observation.exists()
+    assert old.is_symlink() == symlink
+
+    run_lifecycle.track(tmp_path, URL, HEAD, ("Verify/CI",), preserve_checks=True)
+    assert not old.is_symlink()
+    assert run_record.read_json(old) == {"url": URL, "head": HEAD, "expected_checks": ["Verify/CI"]}
+    assert not observation.exists()
+    assert outside.read_text() == "untouched"
+
+
+@pytest.mark.parametrize("trigger", [
+    "exit", "green", "merged", "close", "idle", "superseded", "refused",
+])
 def test_terminal_stops_only_its_registered_run(tmp_path, monkeypatch, trigger):
     if not shutil.which("tmux"):
         pytest.skip("tmux unavailable")
@@ -103,8 +177,10 @@ def test_terminal_stops_only_its_registered_run(tmp_path, monkeypatch, trigger):
     def watcher():
         import threading
 
-        done = threading.Thread(target=run_lifecycle.watch, args=(first,),
-                                kwargs={"interval": 0.08, "ci_interval": 0.08}, daemon=True)
+        done = threading.Thread(target=run_lifecycle.watch, args=(first,), kwargs={
+            "interval": 0.08, "ci_interval": 0.08, "generation": generation,
+            "idle_s": 1.5 if trigger == "idle" else run_lifecycle.IDLE_AFTER_GREEN_S,
+        }, daemon=True)
         done.start()
         return done
 
@@ -131,12 +207,14 @@ def test_terminal_stops_only_its_registered_run(tmp_path, monkeypatch, trigger):
         }))
         (first / "evidence").write_text("keep")
         green_ready = tmp_path / "green"
+        remote_head = tmp_path / "head"
+        remote_head.write_text(HEAD)
         bin_dir = tmp_path / "fake"
         bin_dir.mkdir()
         gh = bin_dir / "gh"
         gh_polled = tmp_path / "polled"
         view_pattern = json.dumps({
-            "headRefOid": HEAD, "isDraft": False, "mergeStateStatus": "%s", "state": "%s",
+            "headRefOid": "%s", "isDraft": False, "mergeStateStatus": "%s", "state": "%s",
         }) + "\n"
         checks_pattern = json.dumps([
             {"name": "verify", "workflow": "CI", "state": "%s"},
@@ -147,13 +225,18 @@ def test_terminal_stops_only_its_registered_run(tmp_path, monkeypatch, trigger):
             + ("state=MERGED; merge=UNKNOWN; " if trigger == "merged"
                else "state=OPEN; merge=CLEAN; ")
             + "result=SUCCESS; else state=OPEN; merge=BLOCKED; result=PENDING; fi\n"
-            + f'if [ "$2" = view ]; then printf {shlex.quote(view_pattern)} "$merge" "$state"; '
-            + f"else touch {shlex.quote(str(gh_polled))}; "
+            + f'if [ "$2" = view ]; then printf {shlex.quote(view_pattern)} '
+            + f'"$(cat {shlex.quote(str(remote_head))})" "$merge" "$state"; '
+            + f"else echo check >> {shlex.quote(str(gh_polled))}; "
             + f'printf {shlex.quote(checks_pattern)} "$result"; fi\n'
         )
         gh.chmod(0o700)
         monkeypatch.setenv("PATH", str(bin_dir) + os.pathsep + os.environ["PATH"])
         run_lifecycle.track(first, URL, HEAD, ("CI/verify",) if trigger == "merged" else ())
+        if trigger == "idle":
+            run_lifecycle.record_validator_mode(first, "claude")
+            (first / "validator-native-events.jsonl").write_text('{"event":"Stop"}\n')
+        generation = run_lifecycle.begin_generation(first)
         monitor = watcher()
         if trigger == "merged":
             wait_until(gh_polled.is_file)
@@ -168,18 +251,68 @@ def test_terminal_stops_only_its_registered_run(tmp_path, monkeypatch, trigger):
                     return record
             return None
 
+        if trigger == "refused":
+            # A resume refused because the run is live leaves its watcher in charge: the
+            # Validator's later close still retires the run.
+            with pytest.raises(ValueError, match="session already exists"):
+                run_record.start(runs, first.name)
+            assert run_lifecycle.current_generation(first) == generation
         # A concurrent validation may still hold storage custody. It cannot veto
         # a terminal transition, although it would prevent storage compaction.
         with run_storage_lock(first, shared=True):
-            if trigger == "exit":
+            if trigger == "superseded":
+                # A resume after a crash: the new start's generation retires this watcher,
+                # which must not read its own Validator's exit as the new run's.
+                run_lifecycle.begin_generation(first)
                 os.kill(v, 15)
-            else:
+                monitor.join(timeout=4)
+                assert not monitor.is_alive()
+                assert not (first / run_lifecycle.TERMINAL).exists()
+                assert window(doc, f"{first.name}:coder") == c
+                return
+            if trigger in ("green", "idle", "merged"):
                 green_ready.touch()
+            if trigger in ("green", "idle"):
+                observed = wait_until(lambda: run_lifecycle.observed_green(first))
+                assert observed["pr"]["head"] == HEAD
+                assert observed["acceptance"] == "not-evaluated"
+                assert not (first / run_lifecycle.TERMINAL).exists()
+                active = lane_watchdog.process_snapshot()
+                assert active is not None and run_lifecycle._alive(identity, active)
+                assert c in active and not active[c]["state"].startswith("Z")
+                polls = gh_polled.read_text().splitlines()
+                time.sleep(0.25)
+                assert gh_polled.read_text().splitlines() == polls
+                assert run_lifecycle.observed_green(first) == observed
 
+            if trigger == "green":
+                # A repair push after review: the old head's green leaves status before
+                # anyone re-tracks, and the provenance re-track observes the new head.
+                next_head = "b" * 40
+                green_ready.unlink()
+                remote_head.write_text(next_head)
+                wait_until(lambda: run_lifecycle.observed_green(first) is None)
+                assert run_lifecycle.retrack(first, URL, next_head, next_head)
+                assert not (first / run_lifecycle.TERMINAL).exists()
+                green_ready.touch()
+                corrected = wait_until(lambda: run_lifecycle.observed_green(first))
+                assert corrected["pr"]["head"] == next_head
+                assert stopped() is None
+                assert window(doc, f"{first.name}:coder") == c
+                assert window(doc, f"{first.name}:validator") == v
+            if trigger in ("close", "refused"):
+                importlib.import_module("harness.inbox_wake").stop(first)
+            if trigger in ("exit", "green"):
+                os.kill(v, 15)
             report = wait_until(stopped)
         monitor.join(timeout=2)
         assert not monitor.is_alive()
-        assert report["outcome"] == ("incomplete" if trigger == "exit" else "ci-green")
+        assert (report["reason"], report["outcome"]) == {
+            "merged": ("pr-merged", "pr-merged"),
+            "close": ("validator-closed", "incomplete"),
+            "refused": ("validator-closed", "incomplete"),
+            "idle": ("idle-after-ci-green", "incomplete"),
+        }.get(trigger, ("validator-exited", "incomplete"))
         assert tmux(doc, "has-session", "-t", f"={first.name}").returncode != 0
         assert tmux(sibling, "has-session", "-t", f"={other.name}").returncode == 0
         table = lane_watchdog.process_snapshot()
@@ -456,21 +589,33 @@ def test_pr_body_edit_keeps_explicit_checks(tmp_path):
     ]
 
 
-@pytest.mark.parametrize("terminal, kickoff, reopens", [
-    ({"reason": "validator-exited", "outcome": "incomplete", "teardown": "stopped"}, False, True),
-    ({"reason": "validator-exited", "outcome": "incomplete", "teardown": "stopped"}, True, False),
-    ({"reason": "validator-closed", "outcome": "incomplete", "teardown": "stopped"}, True, False),
-    ({"reason": "validator-exited", "outcome": "incomplete", "teardown": "pending"}, False, False),
+EXITED = {"reason": "validator-exited", "outcome": "incomplete", "teardown": "stopped"}
+
+
+@pytest.mark.parametrize("terminal, kickoff, reopens, inbox_stopped", [
+    (EXITED, False, True, False),
+    (EXITED, True, False, False),
+    # The inbox stop is a close: a resume would start an inbox worker that exits at once.
+    (EXITED, False, False, True),
+    ({"reason": "validator-closed", "outcome": "incomplete", "teardown": "stopped"}, True, False,
+     True),
+    ({"reason": "validator-exited", "outcome": "incomplete", "teardown": "pending"}, False, False,
+     False),
     ({"reason": "required-checks-green", "outcome": "ci-green", "teardown": "stopped"},
-     False, False),
+     False, False, False),
+    ({"reason": "idle-after-ci-green", "outcome": "incomplete", "teardown": "stopped"}, False,
+     True, False),
+    ({"reason": "pr-merged", "outcome": "pr-merged", "teardown": "stopped"}, False, False, False),
 ])
-def test_resume_reopens_only_a_native_validator_exit(tmp_path, monkeypatch, terminal, kickoff,
-                                                     reopens):
-    from harness import seat_supervisor
+def test_resume_reopens_only_a_run_nobody_closed(tmp_path, monkeypatch, terminal, kickoff,
+                                                 reopens, inbox_stopped):
+    from harness import inbox_wake, seat_supervisor
 
     runs = tmp_path / "runs"
     root = runs / "r1"
     root.mkdir(parents=True)
+    if inbox_stopped:
+        inbox_wake.stop(root)
     record = {**terminal, "observed_at": "2026-12-04T20:39:21.880639+00:00",
               "evidence": {}, "owned": []}
     monkeypatch.setattr(seat_supervisor, "kickoff_validator", lambda _root: kickoff)
@@ -488,3 +633,101 @@ def test_resume_reopens_only_a_native_validator_exit(tmp_path, monkeypatch, term
     kept = sorted(root.glob("lifecycle-terminal.reopened-*.json"))
     assert started == (["r1", "r1"] if reopens else [])
     assert [json.loads(path.read_text()) for path in kept] == ([record, record] if reopens else [])
+
+
+def test_retrack_follows_only_the_tracked_pr_to_the_head_github_shows(tmp_path):
+    root = tmp_path / "run"
+    root.mkdir()
+    run_lifecycle.track(root, URL, HEAD, ("CI/verify",))
+    moved = "c" * 40
+    assert not run_lifecycle.retrack(root, URL.replace("17", "18"), moved, moved)
+    assert not run_lifecycle.retrack(root, URL, moved, "d" * 40)
+    assert run_lifecycle.retrack(root, URL, moved, moved)
+    assert json.loads((root / run_lifecycle.TRACK).read_text()) == {
+        "url": URL, "head": moved, "expected_checks": ["CI/verify"]}
+    (root / run_lifecycle.TERMINAL).write_text("{}")
+    assert not run_lifecycle.retrack(root, URL, HEAD, HEAD)
+
+
+def test_idle_counts_lane_work_and_a_native_inbox_wait_but_never_kickoff(tmp_path):
+    import datetime as dt
+    import sys
+    from unittest.mock import patch
+
+    from harness import inbox_wake
+
+    repo = tmp_path / "project"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(["git", "-C", str(repo), "-c", "user.name=Test", "-c",
+                    "user.email=t@example.test", "commit", "-q", "--allow-empty", "-m", "base"],
+                   check=True)
+    root = run_record.create(tmp_path / "runs", "quiet", repo, b"Retire only an idle run.")
+    run_lifecycle.track(root, URL, HEAD, ())
+    run_lifecycle.record_validator_mode(root, "codex")
+    (root / "validator").mkdir(mode=0o700)  # As a start creates it.
+    old = time.time() - 7200
+    for path in [root, *root.rglob("*")]:
+        os.utime(path, (old, old))
+    tracked = run_record.read_json(root / run_lifecycle.TRACK)
+    observed = {"observed_at": dt.datetime.fromtimestamp(old, dt.UTC).isoformat()}
+
+    def idle():
+        return run_lifecycle._idle(root, tracked, observed, 3600)
+
+    assert idle() is None  # Outside its inbox wait a Codex Validator may be at work.
+    checkout = Path(__file__).resolve().parents[1]
+    wait = subprocess.Popen(
+        [sys.executable, str(checkout / "harness/dispatcher.py"), "--run", "quiet", "--root",
+         str(root), "--observe", "--inbox", "validator", "--wait-seconds", "60",
+         "--until-inbox-stopped"],
+        env={**os.environ, "PYTHONPATH": str(checkout), "FACTORY_SYSTEM_ONE_PROFILE": "0"},
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        wait_until(lambda: (root / run_lifecycle.INBOX_WAIT).exists())
+        assert idle()[0] == "idle-after-ci-green"
+        lane = root / "tmux-lanes" / "coder-launch.jsonl"
+        lane.parent.mkdir(exist_ok=True)
+        lane.write_text("{}\n")  # The Validator sends a lane follow-up work.
+        assert idle() is None
+        os.utime(lane, (old, old))
+        mode = root / run_lifecycle.VALIDATOR_MODE
+        mode.write_text("[]")
+        assert idle() is None
+        mode.write_text('{"agent":"kickoff"}')
+        assert idle() is None
+        mode.unlink()
+        task = root / "harness.json"
+        run_lifecycle.store(task, {**run_record.read_json(task), "validator_agent": "kickoff"})
+        # A missing mode alone makes _waiting return False. Exercise the kickoff check itself.
+        with patch.object(run_lifecycle, "_waiting", return_value=True):
+            assert idle() is None
+        inbox_wake.stop(root)
+        assert wait.wait(timeout=10) == 0
+    finally:
+        wait.kill()
+    assert not (root / run_lifecycle.INBOX_WAIT).exists()
+
+
+TURN = '{"event":"SessionStart"}\n{"event":"UserPromptSubmit"}\n'
+ASK = '{"event":"Notification","notification_type":"permission_prompt"}\n'
+IDLE = '{"event":"Notification","notification_type":"idle_prompt"}\n'
+
+
+@pytest.mark.parametrize("journal, waiting", [
+    (None, False), (ASK, False), (TURN, False),
+    (TURN + '{"event":"SessionStart","source":"compact"}\n', False),
+    (TURN + ASK, False),
+    (TURN + '{"event":"Stop"}\n', True),
+    (TURN + IDLE, True),
+    (TURN + '{"event":"SessionEnd"}\n', True),
+    (TURN + '{"event":"SessionStart"}\n', True),
+    ('{"event":"Stop"}\n' + ASK, False),
+    ('{"event":"Stop"}\n' + ASK + IDLE, True),
+    ('{"event":"Stop"}\n{', False),
+])
+def test_claude_waits_only_between_recorded_turns(tmp_path, journal, waiting):
+    run_lifecycle.record_validator_mode(tmp_path, "claude")
+    if journal is not None:
+        (tmp_path / "validator-native-events.jsonl").write_text(journal)
+    assert run_lifecycle._waiting(tmp_path) is waiting
