@@ -50,15 +50,18 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Any
 
 _HARNESS_ROOT = str(pathlib.Path(__file__).resolve().parent)
 if _HARNESS_ROOT not in sys.path:
     sys.path.insert(0, _HARNESS_ROOT)
+import telemetry  # noqa: E402
 import trusted_start  # noqa: E402
 
 #: How this program starts, and what is the provider's alone (harness/trusted_start.py).
@@ -185,6 +188,8 @@ AGENT_FAMILIES = {
 }
 SEATS = "lane-seats.json"
 SEATED_ROLES = {"coder": "tester", "tester": "coder"}
+# Slots named after a role (the seats) report it; other lane slots leave it unset.
+_ROLE_SLOTS = ("validator", "orchestrator", "coder", "tester")
 
 
 def model_family(agent_name: str, model: str, *, custom_provider: bool = False) -> str:
@@ -880,6 +885,7 @@ def run_lane(
     ready: Callable[[], None] | None = None,
     native_dir: pathlib.Path | None = None,
     launch_message_id: str = "",
+    stop_signals: list[int] | None = None,
 ) -> int:
     """Run one lane process to its end and record that end.
 
@@ -1217,7 +1223,6 @@ def run_lane(
         # A rejected CLI may leave a descendant holding stdout open. Drain bounded
         # diagnostics only; never wait for descendants or treat output as protocol.
         import select
-        import time
 
         assert process is not None and process.stdout is not None
         descriptor = process.stdout.fileno()
@@ -1264,6 +1269,8 @@ def run_lane(
     def _stop(signum: int, _frame: object) -> None:
         nonlocal stopped
         stopped = True
+        if stop_signals is not None:
+            stop_signals.append(signum)
         if process is not None and process.poll() is None:
             if native_plan is not None:
                 # The session leads its own terminal session: reach the launcher's shell and
@@ -1532,6 +1539,92 @@ def _nul(*fields: str) -> None:
     sys.stdout.write("".join(field + "\0" for field in fields))
 
 
+def _terminal_codex_session(log: pathlib.Path, after: int) -> str | None:
+    """Use the current life's Codex exit footer when it supplies an actual UUID."""
+    from lane_watchdog import _bounded_tail
+
+    # shortcut: sessions without a UUID footer need a provider session receipt to count.
+    deadline = time.monotonic() + 0.25
+    with suppress(OSError):
+        while True:
+            raw, end = _bounded_tail(log, 65536, offset=-1)
+            raw = raw[max(0, after - (end - len(raw))):]
+            text = re.sub(rb"\x1b\[[0-?]*[ -/]*[@-~]", b"", raw).replace(b"\r", b"")
+            found = re.search(
+                rb"(?m)^Token usage:[^\n]*\n[ \t]*To continue this session, run:?[ \t]+"
+                rb"codex resume ([a-fA-F0-9]{8}(?:-[a-fA-F0-9]{4}){3}-[a-fA-F0-9]{12})[ \t]*"
+                rb"(?:\n|$)(?:[ \t\n]*__LANE_EXIT__ validator rc=-?\d+)*\s*\Z", text)
+            if found:
+                return found[1].decode("ascii").lower()
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(0.025)  # tmux's pipe-pane reader may still be writing the footer.
+    return None
+
+
+def _end_agent_span(control: str | None, span: str | None, identity: dict[str, str],
+                    rc: int | None, exits: pathlib.Path, refusal: str = "",
+                    events: pathlib.Path | None = None,
+                    terminal_log: tuple[pathlib.Path, int] | None = None, *,
+                    process_record: pathlib.Path | None = None,
+                    stop_signals: Sequence[int] = ()) -> None:
+    """End an agent's span with its exit. An agent stopped by its run's teardown is OK."""
+    if span is None or control is None:
+        return
+    stopped = False
+    if process_record is not None and (rc == -signal.SIGTERM or signal.SIGTERM in stop_signals):
+        with suppress(OSError, ValueError, KeyError, TypeError):
+            receipt = telemetry._read_json(process_record)
+            if (receipt.get("schema") == "factory-worker-process/1"
+                    and receipt["wrapper"]["pid"] == os.getpid()):
+                stopped = (
+                    signal.SIGTERM in stop_signals and (
+                        telemetry.teardown_signal_sent(control, receipt["wrapper"], signal.SIGTERM)
+                        or telemetry.teardown_pending(control, receipt["wrapper"])
+                    )
+                ) or (
+                    rc == -signal.SIGTERM and telemetry.teardown_signal_sent(
+                        control, receipt["worker"], signal.SIGTERM)
+                )
+    attributes: dict[str, object] = {"factory.agent.result": (
+        "stopped" if stopped else "ok" if rc == 0 else "failed")}
+    if rc is not None:
+        attributes["factory.agent.exit_code"] = rc
+    failed = not stopped and rc != 0
+    if failed:
+        attributes.update({"factory.error.category": "agent", "factory.error.type": (
+            refusal or ("start_refused" if rc in (70, 77, 127) else "exit_nonzero"))})
+    # The agent's sessions, as its hooks reported them, name its CLI's own transcripts.
+    sessions: list[str] = []
+    if events:
+        for line in telemetry.journal_lines(events):
+            with suppress(ValueError, AttributeError):
+                if session := json.loads(line).get("session_id"):
+                    sessions.append(str(session))
+    if not sessions and terminal_log and (session := _terminal_codex_session(*terminal_log)):
+        sessions.append(session)
+    tokens = telemetry.session_token_delta(sessions, exits.with_suffix(".tokens.json"))
+    if any(tokens.values()):
+        attributes.update({"gen_ai.usage.input_tokens": tokens["input"] + tokens["cached"],
+                           "gen_ai.usage.cache_read.input_tokens": tokens["cached"],
+                           "gen_ai.usage.output_tokens": tokens["output"]})
+    seconds = telemetry.end(control, span, "ERROR" if failed else "OK", attributes)
+    if seconds is None:
+        return
+    # The instance id is unbounded; role, runtime, provider and model label the counters.
+    labels = {key: value for key, value in identity.items() if key != "factory.agent.id"}
+    labels["factory.agent.result"] = str(attributes["factory.agent.result"])
+    telemetry.count("factory.agent.runs", attributes=labels)
+    telemetry.observe("factory.agent.duration", seconds, labels)
+    for kind, value in tokens.items():
+        if value:
+            telemetry.count("factory.agent.tokens", value, {**labels, "gen_ai.token.type": kind})
+    if failed:
+        telemetry.count("factory.errors", attributes={
+            "factory.error.category": "agent",
+            "factory.error.type": str(attributes["factory.error.type"])})
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="tmux lane agents")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -1572,6 +1665,7 @@ def main(argv: list[str] | None = None) -> int:
     environment.add_argument("--record", help="a launch's lane_env record, for a resume")
     runner = commands.add_parser("run")
     runner.add_argument("--slot", required=True)
+    runner.add_argument("--model")
     runner.add_argument("--log", type=pathlib.Path, required=True)
     runner.add_argument("--exits", type=pathlib.Path, required=True)
     runner.add_argument("--prompt-arg", type=pathlib.Path)
@@ -1581,6 +1675,7 @@ def main(argv: list[str] | None = None) -> int:
                              "message's id")
     runner.add_argument("--terminal", action="store_true")
     runner.add_argument("--env-file", type=pathlib.Path)
+    runner.add_argument("--adapter", default="")
     runner.add_argument("--session-agent", default="")
     runner.add_argument("--session-file", type=pathlib.Path)
     runner.add_argument("--plan-only", action="store_true")
@@ -1648,8 +1743,31 @@ def main(argv: list[str] | None = None) -> int:
             print(how)
             return 0
         wake = _Wake(arguments.ready_channel) if arguments.ready_channel else None
+        # A seat's life is one agent span in its run's trace; Factory telemetry settings reach
+        # only this wrapper, never the agent it starts.
+        control = (arguments.run_root or os.environ.get("FACTORY_CONTROL_ROOT")
+                   or os.environ.get("HARNESS_RUN_ROOT"))
+        base_role = arguments.slot.split(".")[0].split("-")[0]
+        role = base_role if base_role in _ROLE_SLOTS else None
+        requested_model: str | None = arguments.model
+        if requested_model is None and role:
+            requested_model = os.environ.get(f"FACTORY_{role.upper()}_MODEL")
+        program = next((part for part in arguments.lane_command if part != "--"), "")
+        identity = telemetry.agent_attributes(
+            arguments.slot, role,
+            arguments.adapter or arguments.session_agent or pathlib.Path(program).name,
+            requested_model or None)
+        span = telemetry.start(control, "factory.agent.run", identity) if control else None
+        terminal_log = None
+        if span is not None and arguments.slot == "validator" and arguments.terminal and (
+                identity.get("factory.agent.runtime") == "codex"):
+            offset = 0
+            with suppress(OSError):
+                offset = arguments.log.lstat().st_size
+            terminal_log = (arguments.log, offset)
+        stop_signals: list[int] | None = [] if span is not None else None
         try:
-            return run_lane(
+            rc = run_lane(
                 arguments.lane_command,
                 slot=arguments.slot,
                 log=arguments.log,
@@ -1667,8 +1785,12 @@ def main(argv: list[str] | None = None) -> int:
                 ready=wake,
                 native_dir=arguments.native_dir,
                 launch_message_id=arguments.launch_message_id,
+                stop_signals=stop_signals,
             )
         except (OSError, ValueError, UnicodeDecodeError, KeyError, TypeError) as error:
+            with suppress(Exception):
+                _end_agent_span(control, span, identity, None, arguments.exits,
+                                type(error).__name__)
             if wake is not None and not wake.sent:
                 # Refused before it ran. A launcher is waiting on this lane: record the refusal
                 # as its exit, so the launcher reports it now instead of timing out.
@@ -1679,6 +1801,13 @@ def main(argv: list[str] | None = None) -> int:
                     pass
                 wake()
             raise
+        with suppress(Exception):
+            _end_agent_span(control, span, identity, rc, arguments.exits, events=(
+                (arguments.native_dir or arguments.log.parent)
+                / f"{arguments.slot}-native-events.jsonl"), terminal_log=terminal_log,
+                process_record=arguments.log.parent / f"{arguments.slot}-process.json",
+                stop_signals=stop_signals or ())
+        return rc
     except PreflightRefused as refused:
         print(f"lane-agent: {refused}", file=sys.stderr)
         print(f"lane-agent: remediation: {refused.remediation}", file=sys.stderr)

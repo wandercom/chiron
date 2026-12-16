@@ -42,6 +42,7 @@ from tests.otel_observe import (
     metric_posts,
     open_records,
     require_exporter,
+    reset_process_telemetry,
     run_python,
     span_attributes,
     span_strings,
@@ -851,8 +852,9 @@ def test_resume_path_closes_a_killed_span(tmp_path: Path, monkeypatch: pytest.Mo
     ``close_abandoned``. The resume fixture is the terminal record the existing
     resume path already requires: outcome incomplete, reason validator-exited,
     teardown stopped.
-    Falsifier: after a successful resume the open record is still there, or no
-    abandoned span was exported.
+    Falsifier: after a successful resume the killed record is still there, a span
+    other than the resumed run's own root span is open, or no abandoned span was
+    exported.
     Fidelity: real ``run_record.start`` with stub tmux and agent binaries on PATH.
     """
 
@@ -866,6 +868,9 @@ def test_resume_path_closes_a_killed_span(tmp_path: Path, monkeypatch: pytest.Mo
         "FACTORY_OTEL_HEADERS": f"{HEADER}={SENTINEL}",
     }
     apply_env(monkeypatch, extra)
+    # Configuration is resolved once per process. Clear it before start, and
+    # record the cleared values so teardown does not put a previous decision back.
+    reset_process_telemetry(monkeypatch)
     proc = None
     root = None
     try:
@@ -878,7 +883,7 @@ def test_resume_path_closes_a_killed_span(tmp_path: Path, monkeypatch: pytest.Mo
             "FACTORY_OTEL_USER_ID": USER_ID,
             "FACTORY_OTEL_HEADERS": f"{HEADER}={SENTINEL}",
         })
-        assert len(open_records(root)) == 1
+        [killed] = open_records(root)
         _kill(proc)
         proc = None
         (root / "lifecycle-terminal.json").write_text(json.dumps({
@@ -895,8 +900,14 @@ def test_resume_path_closes_a_killed_span(tmp_path: Path, monkeypatch: pytest.Mo
         assert len(spans) == 1
         assert spans[0].status.code == STATUS_ERROR
         assert span_attributes(spans[0]).get("factory.error.type") == "abandoned"
-        assert open_records(root) == []
+        # The killed span is gone; the resumed run's own root span is open while it runs.
+        assert not killed.exists()
+        assert [json.loads(path.read_text())["name"] for path in open_records(root)] == [
+            "factory.orchestrator.run"]
     finally:
+        # Shut the client down while this test still holds it. monkeypatch
+        # then restores the cleared cache instead of the client it replaced.
+        reset_process_telemetry()
         receiver.stop()
         if proc is not None and proc.poll() is None:
             _kill(proc)

@@ -881,17 +881,8 @@ def last_lane_line(log: Path) -> str:
 
 # gh reads these before its own keyring; a user signed in only through them keeps that sign-in.
 GITHUB_ENV = ("GH_TOKEN", "GITHUB_TOKEN", "GH_HOST")
-OTEL_ENV = ("FACTORY_OTEL", "FACTORY_OTEL_ENDPOINT", "FACTORY_OTEL_HEADERS",
-            "FACTORY_OTEL_USER_ID")
-# What tmux may carry. Never a header value: a tmux server keeps the argv of the client that
-# started it, -e values included, for its whole life, and any local process can read it.
-# Seats and lanes read headers from ~/.harness/secrets/FACTORY_OTEL_HEADERS instead.
-TMUX_OTEL_ENV = ("FACTORY_OTEL", "FACTORY_OTEL_ENDPOINT", "FACTORY_OTEL_USER_ID")
+RUN_OTEL_ENV = ("FACTORY_OTEL", "FACTORY_OTEL_ENDPOINT", "FACTORY_OTEL_USER_ID")
 
-
-def _telemetry_on() -> bool:
-    return bool(os.environ.get("FACTORY_OTEL_ENDPOINT", "").strip()) and os.environ.get(
-        "FACTORY_OTEL") != "off"
 # Certificate-trust paths, not secrets; harness/run_context.sh lists the same for lanes.
 CA_ENV = ("NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_BUNDLE",
           "CURL_CA_BUNDLE", "NIX_SSL_CERT_FILE")
@@ -1016,16 +1007,30 @@ def start(runs: Path, run: str, only: str = "") -> None:
     from factory_runtime.storage import run_storage_lock
 
     root = run_root(runs, run)
-    with run_storage_lock(root), run_storage_lock(root, lifecycle=True):
-        if only:
-            if os.path.lexists(root / "lifecycle-terminal.json"):
-                raise ValueError(f"run {run} has finished; nothing is restarted")
-        elif importlib.import_module("harness.run_lifecycle").reopen_incomplete(root):
-            print(f"Factory {run}: resuming a run its Validator left incomplete", file=sys.stderr)
-        _start_locked(runs, run, only)
+    recovery: list[Callable[[], None]] = []
+    try:
+        with run_storage_lock(root), run_storage_lock(root, lifecycle=True):
+            resumed = False
+            if only:
+                if os.path.lexists(root / "lifecycle-terminal.json"):
+                    raise ValueError(f"run {run} has finished; nothing is restarted")
+            else:
+                resumed = importlib.import_module("harness.run_lifecycle").reopen_incomplete(root)
+            if resumed:
+                print(f"Factory {run}: resuming a run its Validator left incomplete",
+                      file=sys.stderr)
+            _start_locked(runs, run, only, reopened=resumed, defer_recovery=recovery.append)
+    finally:
+        # The seats are already started (or the attempt torn down). Release both run locks
+        # before any recovery request to the collector.
+        for export in recovery:
+            export()
 
 
-def _start_locked(runs: Path, run: str, only: str = "") -> None:
+def _start_locked(
+    runs: Path, run: str, only: str = "", *, reopened: bool = False,
+    defer_recovery: Callable[[Callable[[], None]], None] | None = None,
+) -> None:
     import importlib
     import shutil
     import subprocess
@@ -1055,17 +1060,15 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
     tmux_env = _without_otel()
     if socket_directory:
         tmux_env["TMUX_TMPDIR"] = socket_directory
-    otel = {key: os.environ[key] for key in TMUX_OTEL_ENV
-            if key in os.environ} if _telemetry_on() else {}
-    if otel and "FACTORY_OTEL_HEADERS" in os.environ:
-        print("Factory telemetry: FACTORY_OTEL_HEADERS from the environment reaches only this "
-              "process; seats and lanes read ~/.harness/secrets/FACTORY_OTEL_HEADERS",
+    telemetry = importlib.import_module("harness.telemetry")
+    endpoint = os.environ.get("FACTORY_OTEL_ENDPOINT", "").strip()
+    otel = {}
+    if os.environ.get("FACTORY_OTEL") != "off" and endpoint and telemetry.valid_endpoint(endpoint):
+        otel = {key: os.environ[key] for key in RUN_OTEL_ENV if key in os.environ}
+    if "FACTORY_OTEL_ENDPOINT" in otel and "FACTORY_OTEL_HEADERS" in os.environ:
+        print("Factory telemetry: FACTORY_OTEL_HEADERS from the environment reaches only the "
+              "starting process; seats and lanes read ~/.harness/secrets/FACTORY_OTEL_HEADERS",
               file=sys.stderr)
-    otel_args = [arg for key, value in otel.items() for arg in ("-e", f"{key}={value}")]
-    # Keep header values out of the command retained by tmux for each pane.
-    clean_env = ["env", "-i"]
-    if otel:
-        clean_env = ["env", "-S", "-i " + " ".join(f"{key}=${{{key}}}" for key in otel)]
     socket_env = ["env", f"TMUX_TMPDIR={socket_directory}"] if socket_directory else []
     retry = shlex.join([sys.executable, str(tools / "run_record.py"), "start",
                         "--runs", str(root.parent), "--run", run,
@@ -1107,13 +1110,12 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
                 f"the previous {role} is still stopping ({named}) after "
                 f"{lane_watchdog.PREVIOUS_OWNER_WAIT_S:g}s; nothing was started and it was not "
                 f"signalled. Retry once it has ended, with: {retry}")
-    if os.path.isdir(root / "telemetry" / "open"):
-        try:
-            telemetry = importlib.import_module("harness.telemetry")
-        except ImportError:
-            pass
-        else:
-            telemetry.close_abandoned(root)
+    if not only and "FACTORY_OTEL_ENDPOINT" not in otel:
+        # Decide from this invocation before any read of a possibly stale run record.
+        telemetry.enabled()
+        telemetry.clear_run_context(root)
+    # A restarted seat joins a live run: its other seats' open spans are not abandoned.
+    abandoned = not only and telemetry.close_abandoned(root, defer=defer_recovery)
     billing = os.environ.get("FACTORY_SEAT_BILLING", "plan")
     if billing not in {"plan", "metered"}:
         raise ValueError("FACTORY_SEAT_BILLING must be plan or metered")
@@ -1341,6 +1343,7 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
         for assigned_role, settings in choices.items():
             for field, value in settings.items():
                 env[f"FACTORY_{assigned_role.upper()}_{field.upper()}"] = value
+        env.update(otel)
         channel = f"factory-ready-{role}-{secrets.token_hex(8)}"
         exits = root / f"{role}-exits.jsonl"
         wrapper = [
@@ -1349,6 +1352,8 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
             "run",
             "--slot",
             role,
+            "--adapter",
+            agent,
             *(["--persistent", "--run-root", str(root), "--session-agent", agent,
                "--session-file", str(root / f"{role}-session-id"),
                "--prompt-arg", str(prompt_file), "--plan-only"]
@@ -1372,15 +1377,14 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
         pipe = shlex.join([*socket_env, *tmux, "pipe-pane", "-O", "-t"])
         pipe += ' "$TMUX_PANE" ' + shlex.quote(capture)
         # tmux takes a command of at most ~16 KB, and a long operator PATH, the prompt and a
-        # seat's settings exceed it. The command goes in a launcher file made for this attempt;
-        # credentials stay on the short tmux command, as before, and never reach the disk.
+        # seat's settings exceed it. The launcher carries the seat's non-secret settings.
+        # GitHub credentials still use the short tmux command.
         secrets_here = [key for key in GITHUB_ENV if key in env]
         launcher = directory / f"launch-{channel}.sh"
-        write_new(launcher, ("#!/bin/sh\nexec " + " ".join(
-            [shlex.join(clean_env),
-             *(shlex.quote(f"{k}={v}") for k, v in env.items() if k not in secrets_here),
+        write_new(launcher, os.fsencode("#!/bin/sh\nexec env -i " + " ".join(
+            [*(shlex.quote(f"{k}={v}") for k, v in env.items() if k not in secrets_here),
              *(f'${{{key}+"{key}=${key}"}}' for key in secrets_here),
-             shlex.join(wrapper)]) + "\n").encode())
+             shlex.join(wrapper)]) + "\n"))
         start = shlex.join(["env", *(f"{key}={env[key]}" for key in secrets_here),
                             "/bin/sh", str(launcher)])
         commands.append((role, channel, exits.stat().st_size if exits.exists() else 0,
@@ -1392,28 +1396,47 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
                     f"{last_lane_line(root / f'{role}-lane.log')}")
         return ""
 
+    # One trace per run; each seat's start is a child span, ended once the seat registers.
+    # A restarted seat joins the run's existing trace: it opens no second root.
+    if not only:
+        if not reopened:
+            importlib.import_module("harness.inbox_wake").reset_stop(root)
+        reporting = telemetry.enabled(root)
+        telemetry.start(root, "factory.orchestrator.run", {
+            "factory.run.id": run, "factory.session.id": run, "factory.session.root_run_id": run,
+            "factory.task.id": str(doc.get("task_digest", "")),
+            # Naming the repository runs git: only when the run reports.
+            **({"factory.repository": telemetry.repository_name(doc.get("repository") or root)}
+               if reporting else {}),
+        }, root=True)
+        telemetry.count("factory.runs", attributes={"factory.run.event": "started"})
+    def startup_failure(error: BaseException) -> dict[str, str]:
+        return {"factory.error.category": "orchestrator",
+                "factory.error.type": ("seat_start_failed" if isinstance(
+                    error, (SeatStartFailed, subprocess.CalledProcessError))
+                    else type(error).__name__)}
+
     # A restarted seat joins the live session; only a whole start creates (and on failure ends) one.
     created = bool(only)
+    span = None
     try:
-        for role, _, _, shell_command in commands:
+        for role, channel, before, shell_command in commands:
             args = (
                 ["new-session", "-d", "-s", run]
                 if not created
                 else ["new-window", "-d", "-t", f"={run}"]
             )
-            # new-session -e seeds its session environment; only the first pane needs it.
-            clear_otel = [arg for key in otel for arg in (
-                ";", "set-environment", "-u", "-t", f"={run}", key,
-            )] if not created else []
+            launch_ns = time.time_ns()
             subprocess.run(
-                [*tmux, *args, "-n", role, "-c", doc["repository"], *otel_args, shell_command,
-                 *clear_otel],
+                [*tmux, *args, "-n", role, "-c", doc["repository"], shell_command],
                 check=True, env=tmux_env
             )
+            span = telemetry.start(root, "factory.agent.spawn", {
+                **telemetry.agent_attributes(role, role, selected[role], choices[role]["model"]),
+                "factory.agent.sandbox": os.environ.get("FACTORY_LANE_SANDBOX", "on"),
+            }, start_ns=launch_ns)
             created = True
-        # A window can outlive its seat: the wrapper stops an agent whose process it cannot
-        # record. Each seat signals once it registers or ends, and its exits journal says which.
-        for role, channel, before, _ in commands:
+            # Finish this seat's registration before starting the next launch.
             try:
                 waited = subprocess.run([*tmux, "wait-for", channel], capture_output=True,
                                         text=True, timeout=SEAT_REGISTRATION_SECONDS, env=tmux_env)
@@ -1426,6 +1449,8 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
                 raise SeatStartFailed(seat)
             if waited.returncode:
                 raise SeatStartFailed(f"the {role} did not register: {waited.stderr.strip()}")
+            telemetry.end(root, span)
+            span = None
         if any(agent == "claude" for agent in selected.values()):
             wake = shlex.join([*(socket_env or ["env"]), f"FACTORY_TMUX={tmux[0]}",
                                sys.executable, str(tools / "inbox_wake.py"),
@@ -1446,8 +1471,9 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
         if (root / "orchestrator-process.json").is_file():
             lifecycle_env = {key: os.environ[key] for key in (
                 "HOME", "USER", "PATH", "LANG", "LC_ALL", "TMPDIR", "XDG_CONFIG_HOME",
-                "GH_CONFIG_DIR", *GITHUB_ENV, *CA_ENV, *OTEL_ENV,
+                "GH_CONFIG_DIR", *GITHUB_ENV, *CA_ENV,
             ) if key in os.environ}
+            lifecycle_env.update(otel)
             lifecycle_env.update(FACTORY_TMUX=tmux[0], PYTHONPATH=str(home))
             fd = os.open(root / "lifecycle.log", os.O_CREAT | os.O_APPEND | os.O_WRONLY
                          | os.O_NOFOLLOW, 0o600)
@@ -1468,8 +1494,16 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
         print(f"Factory {run}: {shlex.join(hint)}")
         if selected["validator"] == "kickoff":
             print(f"Existing Validator: read {root}/validator/BRIEF.md")
+        if reopened or abandoned:
+            telemetry.record_retry(root, "validator-exited" if reopened else "abandoned")
     except BaseException as error:
+        failure = startup_failure(error)
+        telemetry.end(root, span, "ERROR", failure)
+        if not only:
+            lifecycle._report(root, {"outcome": "start-failed", "reason": "start-failed"},
+                              failure=failure)
         if only:
+            telemetry.count("factory.errors", attributes=failure)
             # Never the live session the lanes work in: only the window this attempt opened.
             subprocess.run([*tmux, "kill-window", "-t", f"={run}:={only}"],
                            capture_output=True, env=tmux_env)

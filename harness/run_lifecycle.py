@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import functools
 import hashlib
 import importlib
 import json
@@ -12,6 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -25,6 +27,7 @@ TRACK = "lifecycle-pr.json"
 VALIDATOR_MODE = "validator-mode.json"
 PR_URL = re.compile(r"https://github\.com/[^/]+/[^/]+/pull/[1-9][0-9]*")
 SHA = re.compile(r"[0-9a-f]{40}")
+REVIEW_VERDICTS = {"on_track", "redirect", "repair"}
 
 
 def store(path: Path, data: dict[str, Any]) -> None:
@@ -74,6 +77,7 @@ def reopen_incomplete(root: Path) -> bool:
             os.link(path, kept)  # never overwrites an earlier reopened record
         except FileExistsError:
             continue
+        importlib.import_module("harness.inbox_wake").reset_stop(root)
         path.unlink()
         return True
     raise ValueError("too many reopened lifecycle records for this run")
@@ -245,9 +249,12 @@ def _owned(root: Path, doc: dict[str, Any],
 
 def _retire(root: Path, doc: dict[str, Any], terminal: dict[str, Any]) -> None:
     owned = terminal.get("owned", [])
+    telemetry = importlib.import_module("harness.telemetry")
     for signum, grace in ((signal.SIGTERM, 12.0), (signal.SIGKILL, 3.0)):
         for identity in reversed(owned):
-            lane_watchdog.signal_identity(identity, signum)
+            lane_watchdog.signal_identity(
+                identity, signum, send=functools.partial(telemetry.send_teardown_signal,
+                                                        root, identity))
         deadline = time.monotonic() + grace
         while True:
             table = lane_watchdog.process_snapshot()
@@ -368,6 +375,78 @@ def _tell(root: Path, doc: dict[str, Any], text: str) -> None:
                        wait_s=run_record.SUPERVISOR_WAIT_S)
 
 
+def _review_journal(root: Path) -> list[dict[str, Any]] | None:
+    dialogue = importlib.import_module("harness.lane_dialogue")
+    directory = root / "dialogue"
+    if root.is_symlink() or directory.is_symlink():
+        return None
+    try:
+        # A concurrent partial append can leave this optional snapshot unavailable.
+        return dialogue._read(directory / "journal.jsonl")
+    except (OSError, ValueError, dialogue.LaneDialogueError):
+        return None
+
+
+def review_cursor(root: Path) -> int | None:
+    """Snapshot the append-only journal before this run life starts delivering reviews."""
+    rows = _review_journal(root)
+    return len(rows) if rows is not None else None
+
+
+def _delivered_reviews(root: Path, after: int | None) -> list[tuple[str, str]]:
+    if after is None:
+        return []
+    rows = _review_journal(root) or []
+    planned = {row["message_id"]: row for row in rows
+               if row.get("record_type") == "message-planned"
+               and row.get("message_kind") == "progress-review"
+               and isinstance(row.get("message_id"), str)}
+    verdicts = []
+    for delivery in rows[after:]:
+        message_id = delivery.get("message_id")
+        if (delivery.get("record_type") == "message-delivered" and isinstance(message_id, str)
+                and (row := planned.pop(message_id, None)) is not None):
+            found = re.search(r"(?m)^FACTORY_REVIEW verdict=(\S+)", str(row.get("text")))
+            verdict = found.group(1).lower() if found else "unknown"
+            verdicts.append((str(row.get("lane")).split(".")[0].split("-")[0],
+                             verdict if verdict in REVIEW_VERDICTS else "unknown"))
+    return verdicts
+
+
+def _report(root: Path, terminal: dict[str, Any], *, failure: dict[str, str] | None = None) -> None:
+    """Record a terminal outcome once, whether startup or the watcher ended the run."""
+    telemetry = importlib.import_module("harness.telemetry")
+    if not telemetry.enabled(root):
+        return
+    outcome, reason = str(terminal.get("outcome")), str(terminal.get("reason"))
+    if reason in {"validator-exited", "validator-closed"}:
+        inbox = importlib.import_module("harness.inbox_wake")
+        with suppress(OSError, ValueError):
+            if inbox.stopped(root):
+                outcome, reason = "success", "validator-closed"
+    attributes: dict[str, Any] = {"factory.run.outcome": outcome, "factory.run.reason": reason}
+    # A Validator that closes its inbox finished the task; one that exited left it unfinished.
+    if reason == "validator-exited":
+        failure = {"factory.error.category": "agent", "factory.error.type": reason}
+        attributes["factory.error.retryable"] = True
+    if failure:
+        attributes.update(failure)
+    # Each Validator review sent to a lane is one review round trip.
+    verdicts = _delivered_reviews(root, telemetry.run_review_cursor(root))
+    attributes["factory.run.review_rounds"] = len(verdicts)
+    seconds = telemetry.end_run(root, "ERROR" if failure else "OK", attributes)
+    if seconds is not None:
+        labels = {"factory.run.outcome": outcome}
+        telemetry.count("factory.runs", attributes={"factory.run.event": "ended", **labels})
+        telemetry.observe("factory.run.duration", seconds, labels)
+        telemetry.observe_count("factory.run.review_rounds", len(verdicts), labels)
+        for lane, verdict in verdicts:
+            telemetry.count("factory.reviews", attributes={
+                "factory.agent.role": lane, "factory.review.verdict": verdict})
+        if failure:
+            telemetry.count("factory.errors", attributes=failure)
+
+
 def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> None:
     root, doc = run_record.load(root.parent, root.name)
     # Read the startup binding once. A replaced/reused process never becomes this Validator.
@@ -380,14 +459,19 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
         orchestrator = {"exits": (root / "orchestrator-exits.jsonl").stat().st_size}
     except OSError:
         orchestrator = {"exits": 0}
-    next_ci = 0.0
+    next_ci = next_beat = 0.0
+    telemetry = importlib.import_module("harness.telemetry")
     while True:
         try:
+            if time.monotonic() >= next_beat:
+                telemetry.heartbeat(root)
+                next_beat = time.monotonic() + 60
             if (root / TERMINAL).exists():
                 with run_storage_lock(root, lifecycle=True):
                     terminal = run_record.read_json(root / TERMINAL)
                     if terminal["teardown"] != "stopped":
                         _retire(root, doc, terminal)
+                    _report(root, terminal)
                     return
             # The run's tmux session going away while the run is unfinished stops every seat
             # and lane at once, and nothing writes to any inbox (some processes may outlive it).
@@ -451,6 +535,7 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
                         }
                         store(root / TERMINAL, terminal)
                         _retire(root, doc, terminal)
+                        _report(root, terminal)
                         return
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
             # Status stays pending. An observation failure never turns into success.

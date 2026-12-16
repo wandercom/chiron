@@ -1,8 +1,10 @@
 """Process plumbing for the OpenTelemetry client: who receives the settings, and what is recorded.
 
-A7 and A8 do not need ``harness.telemetry`` itself. On this baseline the forwarding
-assertions fail because the launched processes do not receive ``FACTORY_OTEL_*`` yet.
-That failure is the negative control.
+The seat contract is the process environment and the tmux command, not the launch
+mechanism. With telemetry on, every seat wrapper and the lifecycle watcher receive
+FACTORY_OTEL, FACTORY_OTEL_ENDPOINT and FACTORY_OTEL_USER_ID. A header set only in
+the starter's environment does not reach a seat, a tmux command, or any file under
+the run root. With telemetry off, no OTEL plumbing reaches the seats.
 """
 
 from __future__ import annotations
@@ -14,24 +16,22 @@ from pathlib import Path
 
 import pytest
 
-from harness import run_record
 from tests.otel_observe import (
     OTEL_KEYS,
     STATUS_ERROR,
     STATUS_OK,
     Loopback,
-    apply_env,
     assert_resource,
     base_env,
     coordinator_layout,
     install_window_observer,
     metric_posts,
+    observe_coordinator_start,
     pane_environments,
     span_attributes,
     stop_watchers,
     trace_posts,
     value_matches,
-    watcher_commands,
 )
 from tests.test_harness_scripts import HARNESS
 from tests.test_lane_controls import Lanes, _stub
@@ -54,57 +54,51 @@ def _assert_tmux_received(env: dict[str, str], expected: dict[str, str]) -> None
     assert "FACTORY_OTEL_HEADERS" not in env
 
 
+def _assert_header_absent(argv_log: Path, header: str, root: Path) -> None:
+    """The header value is absent from every tmux argv and every run file."""
+
+    text = argv_log.read_text(encoding="utf-8") if argv_log.is_file() else ""
+    assert header not in text
+    for path in _files(root):
+        assert header.encode() not in path.read_bytes(), path
+
+
 def test_otel_settings_reach_seat_wrappers_and_the_lifecycle_watcher(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """A7. Seat wrappers get three settings through tmux; the lifecycle watcher gets all four.
+    """Seat wrappers and the lifecycle watcher receive the three telemetry settings.
 
-    Oracle: stated. Each seat wrapper's process environment, and the environment of
-    the ``harness.run_lifecycle`` process that start launches, contain the four
-    values. The wrapper environment is the one tmux would give that window after the
-    window command runs, not the text of the tmux command. The watcher's live
-    environment is read from ``/proc/<pid>/environ`` when that file exists, and
-    otherwise from ``ps eww -p``. The process list is read at unlimited width, so
-    the lifecycle command is not cut off at the terminal width.
-    Falsifier: a seat wrapper or the watcher is started without one of the four values.
-    Fidelity: real ``run_record.start``, a tmux stand-in that executes the window
-    command, and the real watcher process. The watcher is stopped before the test returns.
+    Oracle: stated. Each seat wrapper and the watcher receive FACTORY_OTEL, the
+    endpoint and the user id. FACTORY_OTEL_HEADERS set only on the starter is not
+    in a seat's environment, a tmux command, or any file under the run root.
+    Falsifier: a seat wrapper is started with FACTORY_OTEL unset, a delivered value
+    differs, or the header value appears in a seat, a tmux argv, or a run file.
+    Fidelity: real ``run_record.start``. The tmux stand-in executes the window and
+    records the wrapper environment; it is not the assertion. The watcher's command
+    line is read while that process is still alive.
     """
 
-    layout = coordinator_layout(tmp_path)
-    expected = {
+    delivered = {
         "FACTORY_OTEL": "auto",
         "FACTORY_OTEL_ENDPOINT": "http://127.0.0.1:9",
-        "FACTORY_OTEL_HEADERS": "X-Seat=seat-secret",
         "FACTORY_OTEL_USER_ID": PLUMBING_USER,
     }
-    root = None
-    apply_env(monkeypatch, {**layout["env"], **expected})
-    # A dead previous owner lets start reach the watcher launch. The receipt is the
-    # schema ``await_previous_owner`` already accepts; the pids are not alive.
-    try:
-        root = run_record.create(
-            layout["runs"], "otel", layout["repo"], b"Forward telemetry settings.\n")
-        (root / "orchestrator-process.json").write_text(json.dumps({
-            "schema": "factory-worker-process/1",
-            "slot": "orchestrator",
-            "status": "exited",
-            "wrapper": {"pid": 2_000_000_001, "started": "not-running"},
-            "worker": {"pid": 2_000_000_002, "started": "not-running"},
-        }), encoding="utf-8")
-        run_record.start(layout["runs"], "otel")
-        panes = pane_environments(layout["pane_log"])
-        for role in ("validator", "orchestrator"):
-            assert role in panes, f"{role} wrapper environment was not observed"
-            _assert_tmux_received(panes[role], expected)
-        watchers = watcher_commands(root)
-        assert watchers, "lifecycle watcher was not started"
-        for _pid, command in watchers:
-            for key, value in expected.items():
-                assert f"{key}={value}" in command
-    finally:
-        if root is not None:
-            stop_watchers(root)
+    header = "X-Seat=seat-secret"
+    observed = observe_coordinator_start(
+        tmp_path, monkeypatch, {**delivered, "FACTORY_OTEL_HEADERS": header})
+    root = observed["root"]
+    assert isinstance(root, Path)
+    panes = observed["panes"]
+    for role in ("validator", "orchestrator"):
+        assert role in panes, f"{role} wrapper environment was not observed"
+        _assert_received(panes[role], delivered)
+        assert "FACTORY_OTEL_HEADERS" not in panes[role]
+    _assert_header_absent(observed["argv_log"], header, root)
+    watchers = observed["watchers"]
+    assert watchers, "lifecycle watcher was not started"
+    for _pid, command in watchers:
+        for key, value in delivered.items():
+            assert f"{key}={value}" in command
 
 
 def test_agent_process_does_not_receive_otel_settings(tmp_path: Path) -> None:
@@ -362,10 +356,11 @@ def test_header_and_install_id_do_not_appear_in_run_artifacts(tmp_path: Path) ->
     """A8. A header value and the install-id path stay out of run records and logs.
 
     Oracle: stated. After a ``factory run`` with telemetry on, the sentinel header
-    value and the install-id path are absent from the run directory, the log file,
-    and the CLI output (the FACTORY_LOG stream included). The receiver saw the
-    header, so telemetry was actually on; a run that never exported cannot pass.
-    Falsifier: the sentinel or the install-id path shows up in any of those bytes.
+    value is absent from every run file, launcher files included, and from the log
+    and the CLI output (the FACTORY_LOG stream included). The install-id path is
+    absent from every run file and from the log and the streams. The receiver saw
+    the header, so telemetry was actually on; a run that never exported cannot pass.
+    Falsifier: the sentinel or the install-id path shows up in any run file or stream.
     Fidelity: real files written by ``factory run``. The scan is exact bytes, not a phrase list.
     """
 
@@ -412,24 +407,42 @@ def _files(root: Path) -> list[Path]:
 
 
 
-def test_telemetry_off_adds_no_tmux_plumbing(monkeypatch: pytest.MonkeyPatch) -> None:
-    """With telemetry off, nothing is added: no -e (tmux before 3.2 rejects it), no env -S.
+@pytest.mark.parametrize(
+    ("mode", "endpoint"),
+    [("off", "http://127.0.0.1:9"), ("auto", None)],
+    ids=["off-with-endpoint", "auto-without-endpoint"],
+)
+def test_telemetry_off_reaches_seats_with_no_otel_plumbing(
+    mode: str, endpoint: str | None, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """With telemetry off, no FACTORY_OTEL* value reaches a seat or a tmux command.
 
-    Oracle: ``FACTORY_OTEL=off`` or no endpoint gives the lane prefix ``exec env -i`` and no
-    tmux pairs, and ``run_record`` sees telemetry off, whatever other settings are set.
+    Oracle: stated. ``FACTORY_OTEL=off`` with an endpoint, and ``FACTORY_OTEL=auto``
+    with no endpoint, each leave every seat wrapper without those variables even
+    when a header and a user id are set beside them. They are also absent from the
+    tmux argv and from the seat launcher files.
+    Falsifier: a seat process environment, a tmux argument, or a launcher file
+    contains FACTORY_OTEL.
+    Fidelity: real ``run_record.start`` and the tmux stand-in that runs the window.
     """
 
-    settings = {"FACTORY_OTEL_HEADERS": f"X-Off={SENTINEL}", "FACTORY_OTEL_USER_ID": "u"}
-    for case in ({"FACTORY_OTEL": "off", "FACTORY_OTEL_ENDPOINT": "http://127.0.0.1:9"},
-                 {"FACTORY_OTEL": "auto"}):
-        env = {"PATH": "/usr/bin:/bin", **settings, **case}
-        shown = subprocess.run(
-            ["bash", "-c", f"source {HARNESS / 'run_context.sh'}; factory_otel_env; "
-             "printf '%s|%s' \"${#FACTORY_OTEL_TMUX_ENV[@]}\" \"$FACTORY_OTEL_ENV_PREFIX\""],
-            env=env, capture_output=True, text=True, check=True)
-        assert shown.stdout == "0|exec env -i", (case, shown.stdout, shown.stderr)
-        for key in ("FACTORY_OTEL", "FACTORY_OTEL_ENDPOINT"):
-            monkeypatch.delenv(key, raising=False)
-        for key, value in case.items():
-            monkeypatch.setenv(key, value)
-        assert not run_record._telemetry_on()
+    header = f"X-Off={SENTINEL}"
+    settings = {
+        "FACTORY_OTEL": mode,
+        "FACTORY_OTEL_HEADERS": header,
+        "FACTORY_OTEL_USER_ID": "user-off",
+    }
+    if endpoint is not None:
+        settings["FACTORY_OTEL_ENDPOINT"] = endpoint
+    observed = observe_coordinator_start(tmp_path, monkeypatch, settings)
+    root = observed["root"]
+    assert isinstance(root, Path)
+    for role in ("validator", "orchestrator"):
+        assert role in observed["panes"], f"{role} wrapper environment was not observed"
+        leaked = [key for key in observed["panes"][role] if key.startswith("FACTORY_OTEL")]
+        assert leaked == [], (role, leaked)
+    text = observed["argv_log"].read_text(encoding="utf-8")
+    assert "FACTORY_OTEL" not in text
+    assert header not in text
+    for path in root.glob("*/launch-*.sh"):
+        assert b"FACTORY_OTEL" not in path.read_bytes()

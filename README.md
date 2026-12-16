@@ -65,14 +65,20 @@ See [the reporting contract](docs/SOFTWARE-FACTORY.md#defaults-forward-progress-
 
 Factory sends no OpenTelemetry data by default. Install the optional dependencies with
 `pip install 'factory-core[otel]'` in the Python environment that runs Factory.
-Telemetry requires tmux 3.2 or later when an endpoint is configured.
+Forwarding telemetry settings to author lanes from a configured environment requires
+tmux 3.2 or later.
 
 - `FACTORY_OTEL_ENDPOINT` enables OTLP over HTTP and sets the base URL, such as
   `https://otel.example.com`. Factory appends `/v1/traces` and `/v1/metrics`.
+- `~/.harness/secrets/FACTORY_OTEL_ENDPOINT` contains the operator's collector base URL.
+  When an author lane starts from a cleared shell in a telemetry-enabled run, this URL
+  takes precedence over the run's recorded endpoint and authorizes sending headers.
+  The file alone does not enable telemetry.
 - `FACTORY_OTEL_HEADERS` supplies request headers as `k=v,k2=v2` with URL-encoded values.
-  When unset, Factory reads the same format from `~/.harness/secrets/FACTORY_OTEL_HEADERS`.
-  Seats and lanes always read that file: a header value never passes through tmux, whose
-  server keeps its arguments readable by every local process. Ambient
+  The environment value applies to the starting process. Seats, author lanes, and the
+  lifecycle watcher read the same format from `~/.harness/secrets/FACTORY_OTEL_HEADERS`
+  when their collector URL matches the operator's endpoint. Header values stay out of
+  run files and tmux commands. Ambient
   `OTEL_EXPORTER_OTLP_*HEADERS` are never sent.
 - An endpoint with a user name or password in it is refused.
 - `FACTORY_OTEL_USER_ID` supplies the `factory.user.id` resource attribute. When unset or blank,
@@ -83,6 +89,26 @@ Telemetry requires tmux 3.2 or later when an endpoint is configured.
 When enabled, `factory run` exports an invocation count and a span with trace and span IDs,
 timing, the command name, exit code and success or failure status. Both signals identify the
 Factory service, build version and revision, and the configured or generated user ID.
+Each run is also one trace. Its root span, `factory.orchestrator.run`, ends with the run's
+outcome. Child spans cover each coordinator seat's start (`factory.agent.spawn`) and life
+(`factory.agent.run`, with runtime, provider, model and exit code) and each coder or tester
+lane's life, and a resume (`factory.retry`). Lanes started from an agent's cleared shell
+use the user ID from `telemetry/trace.json`. With no operator endpoint file, they send data
+to the recorded endpoint without custom headers. Resuming with telemetry disabled
+retires those recorded settings. A span left open by a killed run is exported
+as `abandoned` when the run resumes with telemetry enabled.
+
+Counters `factory.runs`, `factory.agent.runs`, `factory.errors` and
+`factory.agent.abandoned`, and the duration histograms `factory.run.duration` and
+`factory.agent.duration`, carry the Factory version and user ID but no run or agent ID.
+Run-scoped counters also carry `factory.repository`, which uses the hosted origin's
+owner/name or the repository folder name for a local or missing origin.
+
+`factory.agent.tokens` counts newly recorded input, cached and output tokens from
+Codex and Claude Code transcripts. `factory.reviews` counts delivered Validator progress
+reviews by lane role and verdict. `factory.run.review_rounds` records the number of these
+deliveries per run life as a histogram and on the root span.
+
 Telemetry payloads exclude prompts, file contents and secrets. Export headers travel only as
 HTTP request headers.
 
