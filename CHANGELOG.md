@@ -24,6 +24,8 @@ public API is still pre-1.0.
 - Factory can send its own OpenTelemetry spans and counters over OTLP/HTTP. Telemetry is off
   by default and requires `FACTORY_OTEL_ENDPOINT`. See [Optional telemetry](README.md#optional-telemetry)
   for the `FACTORY_OTEL_*` settings and the optional `factory-core[otel]` extra.
+- On macOS, Factory links new runs directories to a `<name>.noindex` sibling so Spotlight
+  skips the run files. Existing runs keep their original paths.
 
 ### Fixed
 

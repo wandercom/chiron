@@ -315,6 +315,16 @@ state don't count, and an absent, duplicate, skipped, or pending expected check
 cannot trigger shutdown. A complete explicit set can still be checked if the PR
 merged between polls; the merge itself does not count as green. The terminal receipt and diagnostic log stay under the run root.
 
+On macOS, Factory keeps new runs out of Spotlight by linking the configured runs
+path (`.factory/runs`, `FACTORY_RUNS_DIR` or `--runs`) to a sibling `<name>.noindex`
+directory. Existing runs keep their physical paths because tmux sockets, prompts
+and contracts depend on those paths. If cleanup or archiving leaves only plain
+files in the runs directory, the next run creation moves that directory and
+links it. Factory preserves existing symlinks, paths inside a `.noindex` directory
+and directories that would collide with a sibling. `factory init` ignores both
+names in `.factory/.gitignore`. Creating the link also extends an existing
+Factory ignore file that lists the runs directory.
+
 Inspect storage before deciding what to reclaim:
 
 ```sh

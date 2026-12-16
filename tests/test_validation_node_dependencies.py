@@ -155,7 +155,7 @@ def test_a_repository_without_a_node_lockfile_keeps_its_candidate_in_the_run(tmp
     run_record.create(runs, "task", repository, b"Check")
     code, result, _ = _check(runs, repository, commit, "true")
     assert code == 0
-    assert Path(result["candidate_path"]).is_relative_to(runs)
+    assert Path(result["candidate_path"]).is_relative_to(runs.resolve())
 
 
 def test_ignored_generated_code_comes_with_a_reused_install_but_nothing_else(tmp_path):

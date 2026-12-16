@@ -187,7 +187,7 @@ def test_cursor_agent_lane_runs_native_terminal_preserving_operator_settings(
     assert row["cli_contract"] == "cursor-agent-native-terminal-v1"
     assert row["auth_preflight"] == "cursor-agent-status"
     watch = dict(row["watch"])
-    assert Path(watch.pop("runs_dir")).name == "runs"
+    assert Path(watch.pop("runs_dir")) == lanes.root.resolve().parent
     # A plan lane does not get automatic review pauses.
     assert watch == {"read_allowance_s": 900, "stall_window_s": 1200, "poll_s": 30,
                      "wrap_s": 0, "review_every_s": 0, "review_wait_s": 900}
@@ -1444,7 +1444,8 @@ def test_qualify_mode_launches_a_wall_capped_probe_slot(tmp_path: Path) -> None:
     assert row["mode"] == "qualify" and row["slot"] == "tester.qualify-grok"
     assert row["caps"]["wall_cap_s"] == 1800  # a probe is always wall-capped
     assert row["qualify"]["first_commit_s"] == 900 and row["qualify"]["min_commits"] == 1
-    assert row["qualify"]["ledger"] == str(lanes.root.parent / "lane-qualifications.jsonl")
+    ledger = lanes.root.resolve().parent / "lane-qualifications.jsonl"
+    assert row["qualify"]["ledger"] == str(ledger)
 
 
 # -- 6. one Coder and one Tester, each one long-lived session (founder, 2026-10-20) ---------
@@ -1550,7 +1551,7 @@ def test_a_coder_prompt_carries_its_clock_and_its_review_cadence(
     assert "coder_doctrine" not in row
     assert row["testing_standard"] is None
     assert row["watch"]["wrap_s"] == 300 and row["watch"]["review_every_s"] == 0
-    assert row["watch"]["runs_dir"] == str(lanes.root.parent)
+    assert row["watch"]["runs_dir"] == str(lanes.root.resolve().parent)
     # What the watcher needs to deliver the wrap-up itself, owner-only.
     delivery = lanes.root / "tmux-lanes" / "coder-delivery.env"
     assert delivery.stat().st_mode & 0o777 == 0o600
