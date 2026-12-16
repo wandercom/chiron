@@ -1,4 +1,4 @@
-"""Retire one run after Validator exit or exact-head required GitHub checks."""
+"""Retire one run on Validator exit, an explicit time limit or exact-head required checks."""
 from __future__ import annotations
 
 import datetime as dt
@@ -270,14 +270,19 @@ def _retire(root: Path, doc: dict[str, Any], terminal: dict[str, Any]) -> None:
     table = lane_watchdog.process_snapshot()
     if table is None or any(_alive(p, table) for p in [*owned, *_owned(root, doc, table)]):
         raise ValueError("run process exit not verified")
+    if terminal["reason"] == "time-limit":
+        # A kickoff conversation is external. End its wait without signalling its process.
+        importlib.import_module("harness.inbox_wake").stop(root)
     store(root / TERMINAL, {**terminal, "teardown": "stopped"})
 
 
-def _validator_terminal(
-    root: Path, kickoff: bool, native: dict[str, Any] | None,
+def _terminal_trigger(
+    root: Path, doc: dict[str, Any], kickoff: bool, native: dict[str, Any] | None,
     table: dict[int, dict[str, Any]],
 ) -> tuple[str, dict[str, Any]] | None:
     """Call under lifecycle custody so a handoff cannot race a terminal decision."""
+    if run_record.seconds_left(doc) == 0:
+        return "time-limit", {"deadline_at": doc["deadline_at"]}
     if not kickoff:
         return ("validator-exited", {"validator": native}) if (
             native is not None and not _alive(native, table)
@@ -418,7 +423,7 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
                     table, [p for p in observed if _alive(p, table)] + current,
                 )
                 with run_storage_lock(root, lifecycle=True):
-                    finishing = _validator_terminal(root, kickoff, validator, table)
+                    finishing = _terminal_trigger(root, doc, kickoff, validator, table)
                 ci_evidence = None
                 if finishing is None and time.monotonic() >= next_ci and (root / TRACK).is_file():
                     ci_evidence = green(root)
@@ -430,7 +435,7 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
                         table = lane_watchdog.process_snapshot()
                         if table is None:
                             continue
-                        finishing = _validator_terminal(root, kickoff, validator, table)
+                        finishing = _terminal_trigger(root, doc, kickoff, validator, table)
                         if finishing is not None:
                             reason, evidence = finishing
                             outcome = "incomplete"

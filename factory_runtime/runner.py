@@ -377,6 +377,7 @@ class CodexRunnerAdapter:
                 *common,
                 "-",
             )
+        codex_args: tuple[str, ...]
         codex_args = ("exec", "resume", *common) if session_id else ("exec", *common)
         if not session_id:
             codex_args = (*codex_args, "--sandbox", "read-only")

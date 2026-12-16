@@ -55,6 +55,8 @@ def _parser() -> argparse.ArgumentParser:
                           "else .factory/runs in the current directory)")
     ordinary.add_argument("--log")
     ordinary.add_argument("--budget", type=float)
+    ordinary.add_argument("--max-minutes", type=int,
+                          help="stop the run's own processes after this many elapsed minutes")
     attach = commands.add_parser("attach", help="open a run's private tmux session")
     attach.add_argument("run")
     attach.add_argument("--runs", help="runs directory (default: $FACTORY_RUNS_DIR, "
@@ -687,8 +689,8 @@ def main(argv: list[str] | None = None) -> int:
             runs = arguments.runs or os.environ.get("FACTORY_RUNS_DIR") or ".factory/runs"
             command = ["bash", str(script), arguments.run, arguments.task,
                        "--repo", arguments.repo, "--runs", runs]
-            for key in ("log", "budget"):
-                value = getattr(arguments, key)
+            for key in ("log", "budget", "max-minutes"):
+                value = getattr(arguments, key.replace("-", "_"))
                 if value is not None:
                     command.extend([f"--{key}", str(value)])
             # Selects the public CLI in run_record's printed hint only.

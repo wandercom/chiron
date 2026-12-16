@@ -355,6 +355,7 @@ def validate(
     disposable_candidate: bool = False,
 ) -> tuple[int, Path]:
     root, task = load(runs, run)
+    _record.require_time_remaining(task)
     if not command:
         raise ValueError("supply the actual project test command after --")
     if timeout is not None and timeout <= 0:
@@ -487,6 +488,14 @@ def validate(
                         raise OSError("temporary pnpm home is inside a pnpm workspace")
                     pnpm_home = str(Path(temporary_pnpm_home).resolve())
                 env["PNPM_HOME"] = pnpm_home
+                # Materializing a candidate can use up the run's remaining time.
+                remaining = _record.require_time_remaining(task)
+                run_limited = remaining is not None and (timeout is None or remaining < timeout)
+                if run_limited:
+                    timeout = remaining
+            except ValueError as error:
+                code, unavailable = 70, True
+                result["error"] = str(error)
             except OSError as error:
                 # Factory's own setup failed before the check command was launched: recorded
                 # like the other Factory-side failures it could not get past, never as a status
@@ -523,7 +532,8 @@ def validate(
                         child.wait()
                         code = 124
                         timed_out = True
-                        result["error"] = "test command timed out"
+                        result["error"] = ("run time limit reached during check" if run_limited
+                                           else "test command timed out")
         finally:
             if temporary_pnpm_home is not None:
                 shutil.rmtree(temporary_pnpm_home, ignore_errors=True)

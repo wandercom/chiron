@@ -98,6 +98,28 @@ Every role retrieves relevant Kindex context when authorized. Author memory rema
 private, with curated common context; a shared live graph must not leak one author's
 work to the other. Retrieval receipts are not an execution prerequisite.
 
+### Run time limit
+
+```sh
+factory run first-case task.md --repo /path/to/project --max-minutes 60
+```
+
+`--max-minutes` is optional on both `factory run` and `harness/factory.sh`. A positive
+whole number sets one UTC deadline at run creation. It includes startup, waits and
+retries. Resuming keeps that deadline. Without the option there is no run time
+limit. It works on a subscription and alongside metered author reservations.
+Elapsed minutes measure neither total agent time nor dollars spent.
+
+Leave time to commit and hand off work. At expiry the harness refuses new starts,
+author launches, candidate checks and PR writes. A candidate check uses the shorter
+of its own timeout and the time left after preparation. A check that cannot start
+in time is recorded as unavailable. On its next successful check the lifecycle
+watcher retires the run's own processes, retains the files and records
+`time-limit` and `incomplete` in `lifecycle-terminal.json`. Polling, in-flight checks
+and safe shutdown take time. External processes, including a kickoff conversation,
+stay outside that boundary. Its inbox wait ends. Inspect the retained work before
+starting a new run.
+
 ### Custom agent entrypoints
 
 [`FACTORY_AGENT_BIN`](../README.md#custom-agent-entrypoints) selects executable

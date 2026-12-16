@@ -1,6 +1,7 @@
 """Terminal outcome and process scope through real, disposable tmux sessions."""
 from __future__ import annotations
 
+import datetime as dt
 import importlib
 import json
 import os
@@ -14,6 +15,7 @@ import pytest
 
 from factory_runtime.storage import run_storage_lock
 from harness import lane_watchdog, run_lifecycle, run_record
+from tests.test_validation_failure_paths import task as task
 
 BASE = Path(__file__).resolve().parents[1]
 URL = "https://github.com/example/project/pull/17"
@@ -69,7 +71,7 @@ def test_green_requires_exact_head_and_complete_checks(tmp_path, monkeypatch, fi
     assert bool(run_lifecycle.green(tmp_path)) == should_stop
 
 
-@pytest.mark.parametrize("trigger", ["exit", "green", "merged"])
+@pytest.mark.parametrize("trigger", ["exit", "green", "merged", "limit"])
 def test_terminal_stops_only_its_registered_run(tmp_path, monkeypatch, trigger):
     if not shutil.which("tmux"):
         pytest.skip("tmux unavailable")
@@ -85,7 +87,8 @@ def test_terminal_stops_only_its_registered_run(tmp_path, monkeypatch, trigger):
     runs = tmp_path / "runs"
     # Preserve the normal short tmux socket parent, not pytest's long fixture path.
     monkeypatch.setenv("TMUX_TMPDIR", "/tmp")
-    first = run_record.create(runs, "watched", repo, task.read_bytes())
+    options = {"max_minutes": 60} if trigger == "limit" else {}
+    first = run_record.create(runs, "watched", repo, task.read_bytes(), **options)
     other = run_record.create(runs, "unrelated", repo, task.read_bytes())
     _, doc = run_record.load(runs, first.name)
     _, sibling = run_record.load(runs, other.name)
@@ -173,13 +176,21 @@ def test_terminal_stops_only_its_registered_run(tmp_path, monkeypatch, trigger):
         with run_storage_lock(first, shared=True):
             if trigger == "exit":
                 os.kill(v, 15)
+            elif trigger == "limit":
+                deadline = dt.datetime.fromisoformat(doc["created_at"]) + dt.timedelta(hours=1)
+                monkeypatch.setattr(run_record, "utc_now", lambda: deadline)
             else:
                 green_ready.touch()
 
             report = wait_until(stopped)
         monitor.join(timeout=2)
         assert not monitor.is_alive()
-        assert report["outcome"] == ("incomplete" if trigger == "exit" else "ci-green")
+        assert report["outcome"] == ("incomplete" if trigger in {"exit", "limit"} else "ci-green")
+        if trigger == "limit":
+            assert report["reason"] == "time-limit"
+            assert report["evidence"]["deadline_at"] == deadline.isoformat()
+            with pytest.raises(ValueError):
+                run_record.start(runs, first.name)
         assert tmux(doc, "has-session", "-t", f"={first.name}").returncode != 0
         assert tmux(sibling, "has-session", "-t", f"={other.name}").returncode == 0
         table = lane_watchdog.process_snapshot()
@@ -192,7 +203,7 @@ def test_terminal_stops_only_its_registered_run(tmp_path, monkeypatch, trigger):
         tmux(sibling, "kill-session", "-t", f"={other.name}")
 
 
-@pytest.mark.parametrize("trigger", ["close", "exit", "handoff", "expired-handoff"])
+@pytest.mark.parametrize("trigger", ["close", "exit", "handoff", "expired-handoff", "limit"])
 def test_kickoff_teardown_and_handoff(tmp_path, monkeypatch, trigger):
     import signal
     import threading
@@ -209,7 +220,8 @@ def test_kickoff_teardown_and_handoff(tmp_path, monkeypatch, trigger):
         ["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=t@example.test",
          "commit", "-q", "--allow-empty", "-m", "base"], check=True,
     )
-    root = run_record.create(tmp_path / "runs", "watched", repo, b"kickoff acceptance")
+    root = run_record.create(tmp_path / "runs", "watched", repo, b"kickoff acceptance",
+                             max_minutes=10 if trigger == "limit" else None)
     outside = run_record.create(tmp_path / "runs", "outside", repo, b"external seat")
     _, doc = run_record.load(root.parent, root.name)
     _, external_doc = run_record.load(outside.parent, outside.name)
@@ -258,6 +270,9 @@ def test_kickoff_teardown_and_handoff(tmp_path, monkeypatch, trigger):
         runner.start()
         if trigger == "close":
             inbox_wake.stop(root)
+        elif trigger == "limit":
+            deadline = dt.datetime.fromisoformat(doc["deadline_at"])
+            monkeypatch.setattr(run_record, "utc_now", lambda: deadline)
         else:
             os.kill(old["pid"], signal.SIGTERM)
         if trigger == "handoff":
@@ -285,12 +300,14 @@ def test_kickoff_teardown_and_handoff(tmp_path, monkeypatch, trigger):
             seat_supervisor._store(path, {**json.loads(path.read_text()),
                                          "expires_at": "2000-01-01T00:00:00+00:00"})
         record = wait_until(terminal)
-        expected = "validator-closed" if trigger == "close" else "validator-exited"
+        expected = {"close": "validator-closed", "limit": "time-limit"}.get(
+            trigger, "validator-exited")
         assert record["reason"] == expected
         assert record["outcome"] == "incomplete"
         assert tmux(external_doc, "list-sessions", "-F", "#{session_name}") == "outside"
         assert old not in record["owned"]
-        if trigger == "close":
+        if trigger in {"close", "limit"}:
+            assert inbox_wake.stopped(root)
             assert lane_watchdog.process_snapshot()[old["pid"]]["started"] == old["started"]
         runner.join(timeout=5)
         inbox = root / "validator/inbox.jsonl"
@@ -464,13 +481,11 @@ def test_pr_body_edit_keeps_explicit_checks(tmp_path):
     ({"reason": "required-checks-green", "outcome": "ci-green", "teardown": "stopped"},
      False, False),
 ])
-def test_resume_reopens_only_a_native_validator_exit(tmp_path, monkeypatch, terminal, kickoff,
-                                                     reopens):
+def test_resume_reopens_only_a_native_validator_exit(task, monkeypatch, terminal, kickoff, reopens):
     from harness import seat_supervisor
 
-    runs = tmp_path / "runs"
-    root = runs / "r1"
-    root.mkdir(parents=True)
+    runs, _, repo, _ = task
+    root = run_record.create(runs, "r1", repo, b"resume test")
     record = {**terminal, "observed_at": "2026-12-04T20:39:21.880639+00:00",
               "evidence": {}, "owned": []}
     monkeypatch.setattr(seat_supervisor, "kickoff_validator", lambda _root: kickoff)
