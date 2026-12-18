@@ -178,6 +178,30 @@ def reopen(root: Path) -> Path | None:
     raise ValueError("too many resumed inbox stop records")
 
 
+def lease_wait(root: Path, recipient: str, seconds: float) -> None:
+    """Record that this process waits on the recipient's inbox until `seconds` from now.
+
+    Only a kickoff Validator, which nothing can wake, is checked against it
+    (run_lifecycle._kickoff_unattended). Best effort: a lease not written only risks a
+    notice to the human."""
+    try:
+        store(folder(root) / f"{recipient}-wait.json",
+              {"pid": os.getpid(), "until": time.time() + seconds})
+    except (OSError, ValueError):
+        pass
+
+
+def waiting(root: Path, recipient: str, table: dict[int, dict]) -> bool:
+    """Whether a wait leased by lease_wait is still running, per a process snapshot."""
+    try:
+        lease = read(folder(root) / f"{recipient}-wait.json")
+    except (OSError, ValueError):
+        return False
+    row = table.get(lease.get("pid"))  # type: ignore[arg-type]
+    return (row is not None and not row["state"].startswith("Z")
+            and time.time() <= float(lease.get("until", 0)) + 5)
+
+
 def stopped(root: Path) -> bool:
     """Whether inbox polling was explicitly stopped. Read-only: creates nothing."""
     if root.is_symlink():

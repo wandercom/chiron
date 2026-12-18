@@ -1102,6 +1102,10 @@ def main() -> None:
     if args.until_inbox_stopped:
         from inbox_wake import stopped as inbox_stopped
     deadline = time.monotonic() + args.wait_seconds
+    if args.inbox:
+        from inbox_wake import lease_wait
+
+        lease_wait(root, args.inbox, args.wait_seconds)
     while True:
         result = observe(root, previous, args.inbox)
         stopped = args.until_inbox_stopped and inbox_stopped(root)

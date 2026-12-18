@@ -488,3 +488,55 @@ def test_resume_reopens_only_a_native_validator_exit(tmp_path, monkeypatch, term
     kept = sorted(root.glob("lifecycle-terminal.reopened-*.json"))
     assert started == (["r1", "r1"] if reopens else [])
     assert [json.loads(path.read_text()) for path in kept] == ([record, record] if reopens else [])
+
+
+def test_a_kickoff_validator_not_waiting_on_new_events_is_flagged_to_its_human(
+        tmp_path, monkeypatch):
+    # PLAT-5399: a Tester's turn-end and waiting notices sat unread for two hours after the
+    # kickoff Validator's conversation ended its turn without a dispatcher wait.
+    from harness import inbox_wake
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=t@example.test",
+         "commit", "-q", "--allow-empty", "-m", "base"], check=True,
+    )
+    root = run_record.create(tmp_path / "runs", "unattended", repo, b"kickoff task")
+    clock, told = [1000.0], []
+    monkeypatch.setattr(run_lifecycle.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(run_lifecycle, "_notify", told.append)
+    table = {os.getpid(): {"state": "S"}}
+    state: dict = {}
+
+    def check(after_s=0.0, event=False):
+        clock[0] += after_s
+        if event:
+            run_record.message(root, "validator", "host", "FACTORY_LANE_TURN_ENDED tester",
+                               log=os.devnull)
+        run_lifecycle._kickoff_unattended(root, state, table)
+
+    check()  # the baseline: events from before the watcher are not counted
+    # While a dispatcher wait runs, new events are its to deliver.
+    inbox_wake.lease_wait(root, "validator", 3600)
+    check(10, event=True)
+    check(run_lifecycle.UNATTENDED_S + 60)
+    assert told == []
+    # The wait ended and its turn with it: an event that then arrives is told once, late.
+    (root / "inbox-wake/validator-wait.json").unlink()
+    check(10, event=True)
+    check(run_lifecycle.UNATTENDED_S - 20)
+    assert told == []
+    check(30)
+    check(60, event=True)
+    assert len(told) == 1 and "Run unattended: 1 Validator inbox event(s)" in told[0]
+    check(run_lifecycle.UNATTENDED_AGAIN_S)  # again, hourly, while it lasts
+    assert len(told) == 2
+    # A new wait resets it; a stopped inbox is the run's end, never flagged.
+    inbox_wake.lease_wait(root, "validator", 60)
+    check(10)
+    (root / "inbox-wake/validator-wait.json").unlink()
+    inbox_wake.stop(root)
+    check(run_lifecycle.UNATTENDED_AGAIN_S * 2, event=True)
+    assert len(told) == 2

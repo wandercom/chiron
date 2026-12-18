@@ -7,6 +7,7 @@ import importlib
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -368,6 +369,60 @@ def _tell(root: Path, doc: dict[str, Any], text: str) -> None:
                        wait_s=run_record.SUPERVISOR_WAIT_S)
 
 
+#: How long Validator inbox events may sit with no wait running before the human is told, and
+#: how often again while that lasts. Longer than a Validator's usual action between waits.
+UNATTENDED_S = 15 * 60
+UNATTENDED_AGAIN_S = 60 * 60
+
+
+def _kickoff_unattended(root: Path, state: dict[str, Any],
+                        table: dict[int, dict[str, Any]]) -> None:
+    """Tell the human when a kickoff Validator's inbox gains events while it waits on none.
+
+    Nothing can wake a conversation outside the run: it hears of a lane's turn end, question
+    or stall only through its own dispatcher wait. When its turn ends without one, those
+    notices sat unread (PLAT-5399, 2026-12-17: a Tester idle two hours). The person who owns
+    the conversation is the only one who can continue it, so they get a desktop notice."""
+    inbox = importlib.import_module("harness.inbox_wake")
+    if inbox.stopped(root):
+        return
+    count = len(inbox.events(root, "validator"))
+    if state.get("seen") is None or inbox.waiting(root, "validator", table):
+        state.update(seen=count, since=None, told=None)
+        return
+    if count <= state["seen"]:
+        return
+    now = time.monotonic()
+    since = state["since"] = state.get("since") or now
+    if now - since < UNATTENDED_S or (
+            state.get("told") is not None and now - state["told"] < UNATTENDED_AGAIN_S):
+        return
+    state["told"] = now
+    minutes = int((now - since) // 60)
+    text = (f"Run {root.name}: {count - state['seen']} Validator inbox event(s) waiting "
+            f"{minutes} min, and your Validator conversation is not waiting for them. "
+            "Ask it to continue the run.")
+    print(f"lifecycle: FACTORY_VALIDATOR_UNATTENDED {text}", flush=True)
+    _notify(text)
+
+
+def _notify(text: str) -> None:
+    """A desktop notice, best effort: the lifecycle log line above is the record."""
+    if sys.platform == "darwin":
+        # argv, never interpolation, so the text cannot become AppleScript.
+        command = ["/usr/bin/osascript", "-e", "on run argv", "-e",
+                   "display notification (item 1 of argv) with title \"Factory\"",
+                   "-e", "end run", text]
+    elif shutil.which("notify-send"):
+        command = ["notify-send", "Factory", text]
+    else:
+        return
+    try:
+        subprocess.run(command, capture_output=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        pass
+
+
 def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> None:
     root, doc = run_record.load(root.parent, root.name)
     # Read the startup binding once. A replaced/reused process never becomes this Validator.
@@ -376,6 +431,7 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
     kickoff = supervisor.kickoff_validator(root)
     observed: list[dict[str, Any]] = []
     seen = told = False
+    unattended: dict[str, Any] = {}
     try:
         orchestrator = {"exits": (root / "orchestrator-exits.jsonl").stat().st_size}
     except OSError:
@@ -417,6 +473,12 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
                 observed = lane_watchdog.process_tree(
                     table, [p for p in observed if _alive(p, table)] + current,
                 )
+                if kickoff and current:
+                    try:
+                        _kickoff_unattended(root, unattended, table)
+                    except (OSError, ValueError) as error:
+                        print(f"lifecycle: unattended check: {error}", file=sys.stderr,
+                              flush=True)
                 with run_storage_lock(root, lifecycle=True):
                     finishing = _validator_terminal(root, kickoff, validator, table)
                 ci_evidence = None
