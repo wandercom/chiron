@@ -720,6 +720,37 @@ def test_a_resumed_run_wakes_its_seats_despite_an_earlier_completion_stop(launch
     assert not (root / "inbox-wake/stop.resumed-1.json").exists()
 
 
+@pytest.mark.parametrize("newer", [False, True])
+def test_a_resume_that_fails_to_start_leaves_the_earlier_stop_in_place(launch, monkeypatch,
+                                                                       newer):
+    # PLAT-5549: a failed whole start must not leave the inbox reopened with no seat running.
+    from harness import inbox_wake
+    root, _, _, capture, _, _ = launch
+    inbox_wake.stop(root)
+
+    def fails(role):
+        if newer:  # a stop written during the attempt is the one that stays
+            (root / "inbox-wake/stop.json").write_text('{"stopped": true, "newer": true}')
+        with open(root / f"{role}-exits.jsonl", "a") as exits:
+            exits.write(json.dumps({"rc": 1, "slot": role}) + "\n")
+
+    calls = _seats(monkeypatch, on_wait=fails)
+    with pytest.raises(ValueError, match="stopped during startup"):
+        run_record.start(root.parent, "task")
+    assert any("kill-session" in c for c in calls)
+    assert inbox_wake.stopped(root)
+    kept = list((root / "inbox-wake").glob("stop.resumed-*.json"))
+    if newer:
+        assert json.loads((root / "inbox-wake/stop.json").read_text())["newer"] is True
+        assert [k.name for k in kept] == ["stop.resumed-0.json"]
+        (root / "inbox-wake/stop.json").write_text('{"stopped": true}')
+    else:
+        assert kept == []
+    # The retry that succeeds reopens it and wakes its seats.
+    capture()
+    assert not inbox_wake.stopped(root)
+
+
 @pytest.mark.parametrize("recorded", ["mode", "legacy"])
 def test_a_kickoff_validators_stop_stays_its_close_on_resume(launch, monkeypatch, recorded):
     from harness import inbox_wake

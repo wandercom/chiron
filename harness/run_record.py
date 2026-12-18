@@ -1399,6 +1399,7 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
     # would keep the new ones from ever being woken (and end an agy Orchestrator's loop), so
     # once nothing can refuse the start it moves aside, kept. A kickoff Validator's stop is its
     # close, which stays final.
+    kept = None
     if not only and not kickoff:
         if kept := importlib.import_module("harness.inbox_wake").reopen(root):
             print(f"Factory {run}: inbox polling resumes; the earlier stop is kept as "
@@ -1487,6 +1488,9 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
         elif created:
             subprocess.run([*tmux, "kill-session", "-t", f"={run}"],
                            capture_output=True, env=tmux_env)
+        if kept:
+            # No seat of this attempt runs: the run stays as stopped as it was before it.
+            importlib.import_module("harness.inbox_wake").restore(root, kept)
         if created and isinstance(error, subprocess.CalledProcessError):
             # A first window whose seat already exited took the session with it, so the next
             # window failed for want of one: report the seat, not tmux's exit status.
