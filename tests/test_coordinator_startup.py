@@ -786,61 +786,35 @@ def test_a_session_that_outlives_a_failed_resume_keeps_its_inbox_open(launch, mo
     assert (root / "inbox-wake/stop.resumed-0.json").exists()
 
 
-def test_an_interrupt_while_tmux_creates_the_session_is_still_rolled_back(launch, monkeypatch):
-    # The session may exist before tmux reports it: it is this attempt's, and is closed and
-    # checked before the earlier stop goes back.
+def test_a_session_this_start_cannot_prove_it_made_is_left_running(launch, monkeypatch, capsys):
+    # tmux may have made it before an interrupt, or refused it as a duplicate someone else
+    # made: never closed by name, and the earlier stop stays aside while it runs.
     from harness import inbox_wake
     root, _, _, _, _, _ = launch
-    inbox_wake.stop(root)
-    calls = _seats(monkeypatch)
-    seats = subprocess.run
-    alive: list = []
+    for failure in (KeyboardInterrupt(), subprocess.CalledProcessError(1, ["tmux"])):
+        inbox_wake.stop(root)
+        for kept in (root / "inbox-wake").glob("stop.resumed-*.json"):
+            kept.unlink()
+        calls = _seats(monkeypatch)
+        seats = subprocess.run
+        made: list = []
 
-    def interrupted(argv, **kwargs):
-        if "new-session" in argv:
-            alive.append(True)
-            raise KeyboardInterrupt
-        if "kill-session" in argv:
-            alive.clear()
-        if "has-session" in argv:
-            calls.append(argv)
-            return subprocess.CompletedProcess(argv, 0 if alive else 1, "",
-                                               "" if alive else "can't find session: task")
-        return seats(argv, **kwargs)
+        def uncertain(argv, failure=failure, made=made, seats=seats, **kwargs):
+            if "new-session" in argv:
+                made.append(True)
+                raise failure
+            if "has-session" in argv and made:
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            return seats(argv, **kwargs)
 
-    monkeypatch.setattr(subprocess, "run", interrupted)
-    with pytest.raises(KeyboardInterrupt):
-        run_record.start(root.parent, "task")
-    assert any("kill-session" in c for c in calls)
-    assert inbox_wake.stopped(root)
-    assert not list((root / "inbox-wake").glob("stop.resumed-*.json"))
-
-
-def test_an_interrupted_start_whose_session_survives_keeps_the_stop_aside(launch, monkeypatch,
-                                                                         capsys):
-    from harness import inbox_wake
-    root, _, _, _, _, _ = launch
-    inbox_wake.stop(root)
-    _seats(monkeypatch)
-    seats = subprocess.run
-
-    made: list = []
-
-    def interrupted(argv, **kwargs):
-        if "new-session" in argv:
-            made.append(True)
-            raise KeyboardInterrupt
-        if "has-session" in argv and made:  # kill-session did not take it down
-            return subprocess.CompletedProcess(argv, 0, "", "")
-        return seats(argv, **kwargs)
-
-    monkeypatch.setattr(subprocess, "run", interrupted)
-    with pytest.raises(KeyboardInterrupt):
-        run_record.start(root.parent, "task")
-    assert not inbox_wake.stopped(root)
-    assert (root / "inbox-wake/stop.resumed-0.json").exists()
-    printed = capsys.readouterr().err
-    assert "is still running; close it with `env TMUX_TMPDIR=" in printed
+        monkeypatch.setattr(subprocess, "run", uncertain)
+        with pytest.raises((KeyboardInterrupt, ValueError)):
+            run_record.start(root.parent, "task")
+        assert not any("kill-session" in c for c in calls)
+        assert not inbox_wake.stopped(root)
+        assert (root / "inbox-wake/stop.resumed-0.json").exists()
+        assert "is still running; close it with `env TMUX_TMPDIR=" in capsys.readouterr().err
+        (root / "inbox-wake/stop.resumed-0.json").rename(root / "inbox-wake/stop.json")
 
 
 def test_a_resume_whose_first_session_is_refused_keeps_the_exact_earlier_stop(launch,

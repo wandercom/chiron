@@ -1485,9 +1485,10 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
     except BaseException as error:
         unrestored = ""
         close = shlex.join([*socket_env, *tmux, "kill-session", "-t", f"={run}"])
-        # Only a session this attempt made is ended: one tmux refused to create (a duplicate
-        # that appeared after the checks above) is someone else's.
-        ours = created or (creating and not isinstance(error, subprocess.CalledProcessError))
+        # Only a session this attempt is known to have made is ended. One tmux refused (a
+        # duplicate that appeared after the checks above), or one an interrupt left unconfirmed,
+        # may be someone else's: it is left running, and reported.
+        ours = created
         state = "absent"
         try:
             if only:
@@ -1498,7 +1499,7 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
                 subprocess.run([*tmux, "kill-session", "-t", f"={run}"],
                                capture_output=True, env=tmux_env)
         finally:
-            if ours and not only:
+            if not only and (ours or creating):
                 state = _session_state(tmux, run, tmux_env)
             # No seat of this attempt runs: the run stays as stopped as it was before it. A
             # session that outlived cleanup, or one that cannot be checked, keeps its seats'
