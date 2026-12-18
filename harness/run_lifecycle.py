@@ -386,10 +386,14 @@ def _kickoff_unattended(root: Path, state: dict[str, Any],
     inbox = importlib.import_module("harness.inbox_wake")
     if inbox.stopped(root):
         return
-    count = len(inbox.events(root, "validator"))
-    if state.get("seen") is None or inbox.waiting(root, "validator", table):
+    # Counted before the lease is read: a record written after this count is judged next time.
+    count = inbox.count(root, "validator")
+    live, returned = inbox.attended(root, "validator", table)
+    if state.get("seen") is None or live:
         state.update(seen=count, since=None, told=None)
         return
+    if returned > state["seen"]:  # a wait that came and went between checks took these
+        state.update(seen=returned, since=None, told=None)
     if count <= state["seen"]:
         return
     now = time.monotonic()
@@ -417,9 +421,10 @@ def _notify(text: str) -> None:
         command = ["notify-send", "Factory", text]
     else:
         return
-    try:
-        subprocess.run(command, capture_output=True, timeout=10)
-    except (OSError, subprocess.SubprocessError):
+    try:  # never waited for: a hung desktop service must not hold up teardown checks
+        subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
         pass
 
 
@@ -473,7 +478,7 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
                 observed = lane_watchdog.process_tree(
                     table, [p for p in observed if _alive(p, table)] + current,
                 )
-                if kickoff and current:
+                if kickoff:
                     try:
                         _kickoff_unattended(root, unattended, table)
                     except (OSError, ValueError) as error:

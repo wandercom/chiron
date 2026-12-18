@@ -178,28 +178,44 @@ def reopen(root: Path) -> Path | None:
     raise ValueError("too many resumed inbox stop records")
 
 
+def count(root: Path, recipient: str) -> int:
+    """Complete records in the sources events() reads, unparsed: cheap, and never refused."""
+    total = 0
+    for path in [root / recipient / "inbox.jsonl", *(root / "tmux-lanes").glob("*-exits.jsonl")]:
+        try:
+            with path.open("rb") as stream:
+                while chunk := stream.read(1 << 20):
+                    total += chunk.count(b"\n")
+        except FileNotFoundError:
+            continue
+    return total
+
+
 def lease_wait(root: Path, recipient: str, seconds: float) -> None:
-    """Record that this process waits on the recipient's inbox until `seconds` from now.
+    """Record that this process waits on the recipient's inbox for `seconds` (0 when it has
+    returned), with the records present: a wait returns every one of them it had not yet.
 
     Only a kickoff Validator, which nothing can wake, is checked against it
     (run_lifecycle._kickoff_unattended). Best effort: a lease not written only risks a
     notice to the human."""
     try:
-        store(folder(root) / f"{recipient}-wait.json",
-              {"pid": os.getpid(), "until": time.time() + seconds})
+        store(folder(root) / f"{recipient}-wait.json", {
+            "pid": os.getpid(), "until": time.time() + seconds, "count": count(root, recipient)})
     except (OSError, ValueError):
         pass
 
 
-def waiting(root: Path, recipient: str, table: dict[int, dict]) -> bool:
-    """Whether a wait leased by lease_wait is still running, per a process snapshot."""
+def attended(root: Path, recipient: str, table: dict[int, dict]) -> tuple[bool, int]:
+    """Whether a wait leased by lease_wait still runs, per a process snapshot, and how many
+    records its last lease saw. An unreadable lease is no wait."""
     try:
         lease = read(folder(root) / f"{recipient}-wait.json")
-    except (OSError, ValueError):
-        return False
-    row = table.get(lease.get("pid"))  # type: ignore[arg-type]
-    return (row is not None and not row["state"].startswith("Z")
-            and time.time() <= float(lease.get("until", 0)) + 5)
+        row = table.get(int(lease["pid"]))
+        live = (row is not None and not row["state"].startswith("Z")
+                and time.time() <= float(lease["until"]) + 5)
+        return live, int(lease["count"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return False, 0
 
 
 def stopped(root: Path) -> bool:

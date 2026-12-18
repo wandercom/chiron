@@ -1102,7 +1102,7 @@ def main() -> None:
     if args.until_inbox_stopped:
         from inbox_wake import stopped as inbox_stopped
     deadline = time.monotonic() + args.wait_seconds
-    if args.inbox:
+    if args.inbox == "validator":
         from inbox_wake import lease_wait
 
         lease_wait(root, args.inbox, args.wait_seconds)
@@ -1121,6 +1121,8 @@ def main() -> None:
                 # Raw exception/provider text may contain private inputs or credentials.
                 result["system_one"] = dict(status="unavailable", reason="screening-unavailable")
             print(json.dumps(result))
+            if args.inbox == "validator":
+                lease_wait(root, args.inbox, 0)
             return
         time.sleep(min(1, max(0, deadline - time.monotonic())))
 
