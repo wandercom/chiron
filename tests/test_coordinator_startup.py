@@ -83,7 +83,9 @@ def launch(tmp_path, monkeypatch):
             calls.append(argv)
             if fail_start and "new-session" in argv:
                 raise subprocess.CalledProcessError(1, argv)
-            return subprocess.CompletedProcess(argv, 1 if "has-session" in argv else 0)
+            if "has-session" in argv:
+                return subprocess.CompletedProcess(argv, 1, "", "can't find session: task")
+            return subprocess.CompletedProcess(argv, 0)
 
         with monkeypatch.context() as isolated:
             isolated.setattr(subprocess, "run", tmux_only)
@@ -645,7 +647,9 @@ def _seats(monkeypatch, on_wait=lambda role: None):
         calls.append(argv)
         if "wait-for" in argv:
             on_wait(argv[-1].split("-")[2])  # factory-ready-<role>-<nonce>
-        return subprocess.CompletedProcess(argv, 1 if "has-session" in argv else 0, "", "")
+        if "has-session" in argv:
+            return subprocess.CompletedProcess(argv, 1, "", "can't find session: task")
+        return subprocess.CompletedProcess(argv, 0, "", "")
 
     monkeypatch.setattr(subprocess, "run", tmux)
     return calls
@@ -774,11 +778,43 @@ def test_a_session_that_outlives_a_failed_resume_keeps_its_inbox_open(launch, mo
         return seats(argv, **kwargs)
 
     monkeypatch.setattr(subprocess, "run", survives)
-    with pytest.raises(ValueError, match="outlived cleanup, so its inbox stays open") as failed:
+    with pytest.raises(ValueError, match="session is still running; close it with") as failed:
         run_record.start(root.parent, "task")
+    assert "TMUX_TMPDIR=" in str(failed.value) and "Its inbox stays open" in str(failed.value)
     assert str(failed.value).rstrip().endswith("--run task")  # the retry command stays last
     assert not inbox_wake.stopped(root)
     assert (root / "inbox-wake/stop.resumed-0.json").exists()
+
+
+def test_a_session_this_start_cannot_prove_it_made_is_left_running(launch, monkeypatch, capsys):
+    # tmux may have made it before an interrupt, or refused it as a duplicate someone else
+    # made: never closed by name, and the earlier stop stays aside while it runs.
+    from harness import inbox_wake
+    root, _, _, _, _, _ = launch
+    for failure in (KeyboardInterrupt(), subprocess.CalledProcessError(1, ["tmux"])):
+        inbox_wake.stop(root)
+        for kept in (root / "inbox-wake").glob("stop.resumed-*.json"):
+            kept.unlink()
+        calls = _seats(monkeypatch)
+        seats = subprocess.run
+        made: list = []
+
+        def uncertain(argv, failure=failure, made=made, seats=seats, **kwargs):
+            if "new-session" in argv:
+                made.append(True)
+                raise failure
+            if "has-session" in argv and made:
+                return subprocess.CompletedProcess(argv, 0, "", "")
+            return seats(argv, **kwargs)
+
+        monkeypatch.setattr(subprocess, "run", uncertain)
+        with pytest.raises((KeyboardInterrupt, ValueError)):
+            run_record.start(root.parent, "task")
+        assert not any("kill-session" in c for c in calls)
+        assert not inbox_wake.stopped(root)
+        assert (root / "inbox-wake/stop.resumed-0.json").exists()
+        assert "is still running; close it with `env TMUX_TMPDIR=" in capsys.readouterr().err
+        (root / "inbox-wake/stop.resumed-0.json").rename(root / "inbox-wake/stop.json")
 
 
 def test_a_resume_whose_first_session_is_refused_keeps_the_exact_earlier_stop(launch,
@@ -799,7 +835,7 @@ def test_a_resume_whose_first_session_is_refused_keeps_the_exact_earlier_stop(la
     monkeypatch.setattr(subprocess, "run", refused)
     with pytest.raises(ValueError, match="startup failed with exit 1"):
         run_record.start(root.parent, "task")
-    assert not any("kill-session" in c for c in calls)  # no session was created
+    assert not any("kill-session" in c for c in calls)  # tmux refused it: not this attempt's
     assert (root / "inbox-wake/stop.json").read_bytes() == original
     assert not list((root / "inbox-wake").glob("stop.resumed-*.json"))
     assert inbox_wake.stopped(root)
@@ -891,8 +927,8 @@ def test_a_seat_that_stops_during_startup_fails_the_start_and_can_be_retried(
                        "lane-agent: env started as pid 4242, but the lane failed"):
         run_record.start(root.parent, "task")
     _, record = run_record.load(root.parent, "task")
-    assert calls[-1] == [str(Path(os.environ["PATH"].split(os.pathsep)[0]) / "tmux"),
-                         "-L", record["tmux_socket"], "kill-session", "-t", "=task"]
+    assert [str(Path(os.environ["PATH"].split(os.pathsep)[0]) / "tmux"),
+            "-L", record["tmux_socket"], "kill-session", "-t", "=task"] in calls[-2:]
     assert " attach -t task" not in capsys.readouterr().out
     notice = json.loads((root / "validator/inbox.jsonl").read_text())
     retry = shlex.join([sys.executable, str(Path(run_record.__file__).resolve()), "start",
@@ -929,7 +965,9 @@ def test_a_seat_that_never_registers_fails_the_start(launch, monkeypatch):
         calls.append(argv)
         if "wait-for" in argv:
             raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
-        return subprocess.CompletedProcess(argv, 1 if "has-session" in argv else 0, "", "")
+        if "has-session" in argv:
+            return subprocess.CompletedProcess(argv, 1, "", "can't find session: task")
+        return subprocess.CompletedProcess(argv, 0, "", "")
 
     monkeypatch.setattr(subprocess, "run", hung)
     with pytest.raises(ValueError, match="the validator did not register within 30 seconds"):
@@ -989,7 +1027,9 @@ def test_a_first_seat_that_closes_the_session_is_reported_by_name(launch, monkey
             with open(root / "validator-exits.jsonl", "a") as exits:
                 exits.write('{"rc":127,"slot":"validator"}\n')
             raise subprocess.CalledProcessError(1, argv)
-        return subprocess.CompletedProcess(argv, 1 if "has-session" in argv else 0, "", "")
+        if "has-session" in argv:
+            return subprocess.CompletedProcess(argv, 1, "", "can't find session: task")
+        return subprocess.CompletedProcess(argv, 0, "", "")
 
     monkeypatch.setattr(subprocess, "run", tmux)
     with pytest.raises(ValueError, match="the validator stopped during startup; "

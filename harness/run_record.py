@@ -1402,6 +1402,7 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
     kept = None
     # A restarted seat joins the live session; only a whole start creates (and on failure ends) one.
     created = bool(only)
+    creating = False  # tmux may make the session before an interrupt reaches us
     try:
         if not only and not kickoff:
             if kept := importlib.import_module("harness.inbox_wake").reopen(root):
@@ -1417,6 +1418,7 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
             clear_otel = [arg for key in otel for arg in (
                 ";", "set-environment", "-u", "-t", f"={run}", key,
             )] if not created else []
+            creating = not created
             subprocess.run(
                 [*tmux, *args, "-n", role, "-c", doc["repository"], *otel_args, shell_command,
                  *clear_otel],
@@ -1482,23 +1484,32 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
             print(f"Existing Validator: read {root}/validator/BRIEF.md")
     except BaseException as error:
         unrestored = ""
+        close = shlex.join([*socket_env, *tmux, "kill-session", "-t", f"={run}"])
+        # Only a session this attempt is known to have made is ended. One tmux refused (a
+        # duplicate that appeared after the checks above), or one an interrupt left unconfirmed,
+        # may be someone else's: it is left running, and reported.
+        ours = created
+        state = "absent"
         try:
             if only:
                 # Never the live session the lanes work in: only the window this attempt opened.
                 subprocess.run([*tmux, "kill-window", "-t", f"={run}:={only}"],
                                capture_output=True, env=tmux_env)
-            elif created:
+            elif ours:
                 subprocess.run([*tmux, "kill-session", "-t", f"={run}"],
                                capture_output=True, env=tmux_env)
         finally:
-            # No seat of this attempt runs: the run stays as stopped as it was before it,
-            # whatever the cleanup above did. A session that outlived its cleanup keeps its
-            # seats' polling, and the stop stays aside, kept.
-            if kept and created and subprocess.run(
-                    [*tmux, "has-session", "-t", f"={run}"], capture_output=True,
-                    env=tmux_env).returncode == 0:
-                unrestored = (f"The run's session outlived cleanup, so its inbox stays open; "
-                              f"the earlier stop is kept as inbox-wake/{kept.name}. ")
+            if not only and (ours or creating):
+                state = _session_state(tmux, run, tmux_env)
+            # No seat of this attempt runs: the run stays as stopped as it was before it. A
+            # session that outlived cleanup, or one that cannot be checked, keeps its seats'
+            # polling, and the stop stays aside, kept.
+            if state != "absent":
+                how = "is still running" if state == "live" else "could not be checked"
+                unrestored = (
+                    f"The run's tmux session {how}; close it with `{close}` before retrying. "
+                    + (f"Its inbox stays open; the earlier stop is kept as "
+                       f"inbox-wake/{kept.name}. " if kept else ""))
                 print(f"Factory {run}: {unrestored}", file=sys.stderr)
             elif kept:
                 try:
@@ -1521,13 +1532,29 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
             notice = (
                 f"Coordinator startup failed {cause}. {unrestored}"
                 + (f"The {only} window was closed; the run's session and lanes are untouched"
-                   if only else "The run's tmux session is closed")
+                   if only else "The run's tmux session is not running" if state == "absent"
+                   else "Nothing else was changed")
                 + f" and its task inputs are preserved; correct the cause, then retry{where} "
                 f"with: {retry}"
             )
             message(root, "validator", "host", notice, log=doc["log"])
             raise ValueError(notice) from None
         raise
+
+
+def _session_state(tmux: list[str], run: str, env: dict[str, str]) -> str:
+    """"live", "absent" (tmux says so), or "unknown" (it could not be asked)."""
+    import subprocess
+
+    try:
+        shown = subprocess.run([*tmux, "has-session", "-t", f"={run}"], capture_output=True,
+                               text=True, env=env, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    if shown.returncode == 0:
+        return "live"
+    gone = ("can't find session", "no server running", "No such file or directory")
+    return "absent" if any(sign in (shown.stderr or "") for sign in gone) else "unknown"
 
 
 def main() -> int:
