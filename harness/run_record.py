@@ -1400,13 +1400,13 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
     # once nothing can refuse the start it moves aside, kept. A kickoff Validator's stop is its
     # close, which stays final.
     kept = None
-    if not only and not kickoff:
-        if kept := importlib.import_module("harness.inbox_wake").reopen(root):
-            print(f"Factory {run}: inbox polling resumes; the earlier stop is kept as "
-                  f"inbox-wake/{kept.name}", file=sys.stderr)
     # A restarted seat joins the live session; only a whole start creates (and on failure ends) one.
     created = bool(only)
     try:
+        if not only and not kickoff:
+            if kept := importlib.import_module("harness.inbox_wake").reopen(root):
+                print(f"Factory {run}: inbox polling resumes; the earlier stop is kept as "
+                      f"inbox-wake/{kept.name}", file=sys.stderr)
         for role, _, _, shell_command in commands:
             args = (
                 ["new-session", "-d", "-s", run]
@@ -1481,16 +1481,25 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
         if selected["validator"] == "kickoff":
             print(f"Existing Validator: read {root}/validator/BRIEF.md")
     except BaseException as error:
-        if only:
-            # Never the live session the lanes work in: only the window this attempt opened.
-            subprocess.run([*tmux, "kill-window", "-t", f"={run}:={only}"],
-                           capture_output=True, env=tmux_env)
-        elif created:
-            subprocess.run([*tmux, "kill-session", "-t", f"={run}"],
-                           capture_output=True, env=tmux_env)
-        if kept:
-            # No seat of this attempt runs: the run stays as stopped as it was before it.
-            importlib.import_module("harness.inbox_wake").restore(root, kept)
+        unrestored = ""
+        try:
+            if only:
+                # Never the live session the lanes work in: only the window this attempt opened.
+                subprocess.run([*tmux, "kill-window", "-t", f"={run}:={only}"],
+                               capture_output=True, env=tmux_env)
+            elif created:
+                subprocess.run([*tmux, "kill-session", "-t", f"={run}"],
+                               capture_output=True, env=tmux_env)
+        finally:
+            # No seat of this attempt runs: the run stays as stopped as it was before it,
+            # whatever the cleanup above did.
+            if kept:
+                try:
+                    importlib.import_module("harness.inbox_wake").restore(root, kept)
+                except (OSError, ValueError) as restore_error:
+                    unrestored = (f" The earlier inbox stop could not be put back "
+                                  f"({restore_error}); it is kept as inbox-wake/{kept.name}.")
+                    print(f"Factory {run}:{unrestored}", file=sys.stderr)
         if created and isinstance(error, subprocess.CalledProcessError):
             # A first window whose seat already exited took the session with it, so the next
             # window failed for want of one: report the seat, not tmux's exit status.
@@ -1507,7 +1516,7 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
                 + (f"The {only} window was closed; the run's session and lanes are untouched"
                    if only else "The run's tmux session is closed")
                 + f" and its task inputs are preserved; correct the cause, then retry{where} "
-                f"with: {retry}"
+                f"with: {retry}{unrestored}"
             )
             message(root, "validator", "host", notice, log=doc["log"])
             raise ValueError(notice) from None
