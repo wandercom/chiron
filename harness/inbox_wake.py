@@ -178,47 +178,68 @@ def reopen(root: Path) -> Path | None:
     raise ValueError("too many resumed inbox stop records")
 
 
-def count(root: Path, recipient: str) -> int:
-    """Complete records in the sources events() reads, unparsed, opened as safely."""
+def _sources(root: Path, recipient: str) -> list[Path]:
+    # The sources dispatcher.observe reads for an inbox wait, named as its cursors name them.
+    return [root / recipient / "inbox.jsonl", *(root / "tmux-lanes").glob("*-exits.jsonl")]
+
+
+def hand_off(root: Path, recipient: str, cursors: dict) -> None:
+    """Record that an inbox wait's output handed back everything before its cursors.
+
+    Only a kickoff Validator's handoffs are recorded and read (run_lifecycle._kickoff_unattended):
+    nothing else can tell when that outside conversation has received its notices."""
+    path = folder(root) / f"{recipient}-handoff.json"
+    # A background wait and a foreground poll may hand off at once: merge under a lock.
+    fd = os.open(folder(root) / f"{recipient}-handoff.lock",
+                 os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            done = read(path) if path.exists() else {}
+        except (OSError, ValueError):
+            done = {}
+        for source in _sources(root, recipient):
+            name = source.relative_to(root).as_posix()
+            cursor, prior = cursors.get(name), done.get(name)
+            if not isinstance(cursor, dict) or not isinstance(cursor.get("offset"), int):
+                continue
+            if (not isinstance(prior, dict) or prior.get("identity") != cursor.get("identity")
+                    or not isinstance(prior.get("offset"), int)
+                    or cursor["offset"] > prior["offset"]):
+                done[name] = {"identity": cursor.get("identity"), "offset": cursor["offset"]}
+        store(path, done)
+    finally:
+        os.close(fd)
+
+
+def unhanded(root: Path, recipient: str) -> int:
+    """Complete records no inbox wait has handed back, per hand_off. Opened like events()."""
     import stat
 
+    try:
+        done = read(folder(root) / f"{recipient}-handoff.json")
+    except (OSError, ValueError):
+        done = {}  # none yet, or unreadable: nothing was handed off, so every record counts
     total = 0
-    for path in [root / recipient / "inbox.jsonl", *(root / "tmux-lanes").glob("*-exits.jsonl")]:
+    for path in _sources(root, recipient):
         try:
             fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except FileNotFoundError:
             continue
         with os.fdopen(fd, "rb") as stream:
-            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode):
                 raise ValueError("event journal is not regular")
+            prior = done.get(path.relative_to(root).as_posix())
+            offset = 0
+            if (isinstance(prior, dict) and prior.get("identity") == [info.st_dev, info.st_ino]
+                    and isinstance(prior.get("offset"), int)
+                    and 0 <= prior["offset"] <= info.st_size):
+                offset = prior["offset"]
+            stream.seek(offset)
             while chunk := stream.read(1 << 20):
                 total += chunk.count(b"\n")
     return total
-
-
-def lease_wait(root: Path, recipient: str, seconds: float) -> None:
-    """Record that this process waits on the recipient's inbox for up to `seconds`.
-
-    Only a kickoff Validator, which nothing can wake, is checked against it
-    (run_lifecycle._kickoff_unattended). Best effort: a lease not written only risks a
-    notice to the human."""
-    try:
-        store(folder(root) / f"{recipient}-wait.json",
-              {"pid": os.getpid(), "until": time.time() + seconds})
-    except (OSError, ValueError):
-        pass
-
-
-def waiting(root: Path, recipient: str, table: dict[int, dict]) -> bool:
-    """Whether a wait leased by lease_wait still runs, per a process snapshot. An unreadable
-    lease is no wait."""
-    try:
-        lease = read(folder(root) / f"{recipient}-wait.json")
-        row = table.get(int(lease["pid"]))
-        return (row is not None and not row["state"].startswith("Z")
-                and time.time() <= float(lease["until"]) + 5)
-    except (OSError, ValueError, KeyError, TypeError, OverflowError):
-        return False
 
 
 def stopped(root: Path) -> bool:

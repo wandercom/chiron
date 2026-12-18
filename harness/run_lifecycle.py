@@ -375,24 +375,21 @@ UNATTENDED_S = 15 * 60
 UNATTENDED_AGAIN_S = 60 * 60
 
 
-def _kickoff_unattended(root: Path, state: dict[str, Any],
-                        table: dict[int, dict[str, Any]], *, final: bool = False) -> None:
-    """Tell the human when a kickoff Validator's inbox gains events while it waits on none.
+def _kickoff_unattended(root: Path, state: dict[str, Any], *, final: bool = False) -> None:
+    """Tell the human when a kickoff Validator leaves inbox records unhanded for long.
 
     Nothing can wake a conversation outside the run: it hears of a lane's turn end, question
-    or stall only through its own dispatcher wait. When its turn ends without one, those
-    notices sat unread (PLAT-5399, 2026-12-17: a Tester idle two hours). The person who owns
-    the conversation is the only one who can continue it, so they get a desktop notice."""
+    or stall only through its own dispatcher wait, which records what it handed back
+    (inbox_wake.hand_off). When its turn ends with no wait running, notices sit unread
+    (PLAT-5399, 2026-12-17: a Tester idle two hours). Pending work is what no wait has handed
+    back, durable across this watcher's restarts and a wait that ends before delivering. The
+    person who owns the conversation is the only one who can continue it: a desktop notice."""
     inbox = importlib.import_module("harness.inbox_wake")
     if inbox.stopped(root):
         return
-    # Counted before the lease is read: a live wait then returns every record counted, and
-    # one written after the count is judged at the next check.
-    count = inbox.count(root, "validator")
-    if state.get("seen") is None or inbox.waiting(root, "validator", table):
-        state.update(seen=count, since=None, told=None)
-        return
-    if count <= state["seen"]:
+    pending = inbox.unhanded(root, "validator")
+    if not pending:
+        state.update(since=None, told=None)
         return
     now = time.monotonic()
     since = state["since"] = state.get("since") or now
@@ -402,8 +399,8 @@ def _kickoff_unattended(root: Path, state: dict[str, Any],
         return
     state["told"] = now
     minutes = int((now - since) // 60)
-    text = (f"Run {root.name}: {count - state['seen']} Validator inbox event(s) waiting "
-            f"{minutes} min, and your Validator conversation is not waiting for them. "
+    text = (f"Run {root.name}: {pending} Validator inbox event(s) waiting "
+            f"{minutes} min, and your Validator conversation has not received them. "
             "Ask it to continue the run.")
     print(f"lifecycle: FACTORY_VALIDATOR_UNATTENDED {text}", flush=True)
     _notify(text)
@@ -475,7 +472,7 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
                 if not current and not observed and validator is None:
                     if kickoff:
                         try:
-                            _kickoff_unattended(root, unattended, table, final=True)
+                            _kickoff_unattended(root, unattended, final=True)
                         except (OSError, ValueError) as error:
                             print(f"lifecycle: unattended check: {error}", file=sys.stderr,
                                   flush=True)
@@ -485,7 +482,7 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
                 )
                 if kickoff:
                     try:
-                        _kickoff_unattended(root, unattended, table)
+                        _kickoff_unattended(root, unattended)
                     except (OSError, ValueError) as error:
                         print(f"lifecycle: unattended check: {error}", file=sys.stderr,
                               flush=True)

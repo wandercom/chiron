@@ -490,10 +490,11 @@ def test_resume_reopens_only_a_native_validator_exit(tmp_path, monkeypatch, term
     assert [json.loads(path.read_text()) for path in kept] == ([record, record] if reopens else [])
 
 
-def test_a_kickoff_validator_not_waiting_on_new_events_is_flagged_to_its_human(
-        tmp_path, monkeypatch):
+def test_a_kickoff_validators_unreceived_notices_are_flagged_to_its_human(tmp_path, monkeypatch):
     # PLAT-5399: a Tester's turn-end and waiting notices sat unread for two hours after the
     # kickoff Validator's conversation ended its turn without a dispatcher wait.
+    import sys
+
     from harness import inbox_wake
 
     repo = tmp_path / "repo"
@@ -504,45 +505,55 @@ def test_a_kickoff_validator_not_waiting_on_new_events_is_flagged_to_its_human(
          "commit", "-q", "--allow-empty", "-m", "base"], check=True,
     )
     root = run_record.create(tmp_path / "runs", "unattended", repo, b"kickoff task")
+    run_lifecycle.record_validator_mode(root, "kickoff")
     clock, told = [1000.0], []
     monkeypatch.setattr(run_lifecycle.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(run_lifecycle, "_notify", told.append)
-    table = {os.getpid(): {"state": "S"}}
     state: dict = {}
 
-    def check(after_s=0.0, event=False):
-        clock[0] += after_s
-        if event:
-            run_record.message(root, "validator", "host", "FACTORY_LANE_TURN_ENDED tester",
-                               log=os.devnull)
-        run_lifecycle._kickoff_unattended(root, state, table)
+    def notice(text="FACTORY_LANE_TURN_ENDED tester"):
+        run_record.message(root, "validator", "host", text, log=os.devnull)
 
-    check()  # the baseline: events from before the watcher are not counted
-    # While a dispatcher wait runs, new events are its to deliver.
-    inbox_wake.lease_wait(root, "validator", 3600)
-    check(10, event=True)
-    check(run_lifecycle.UNATTENDED_S + 60)
+    def wait():  # the Validator's own wait, which hands back what it prints
+        out = subprocess.run(
+            [sys.executable, str(BASE / "harness/dispatcher.py"), "--run", root.name,
+             "--root", str(root), "--observe", "--inbox", "validator", "--until-inbox-stopped",
+             "--after", "{}", "--wait-seconds", "0"], capture_output=True, text=True, check=True)
+        return json.loads(out.stdout)
+
+    def check(after_s=0.0, **kw):
+        clock[0] += after_s
+        run_lifecycle._kickoff_unattended(root, state, **kw)
+
+    # Work from before the watcher started is still pending: a restart forgets nothing.
+    notice()
+    check()
+    check(run_lifecycle.UNATTENDED_S - 1)
     assert told == []
-    # The wait ended and its turn with it: an event that then arrives is told once, late.
-    (root / "inbox-wake/validator-wait.json").unlink()
-    check(10, event=True)
-    check(run_lifecycle.UNATTENDED_S - 20)
-    assert told == []
-    check(30)
-    check(60, event=True)
+    check(1)
     assert len(told) == 1 and "Run unattended: 1 Validator inbox event(s)" in told[0]
     check(run_lifecycle.UNATTENDED_AGAIN_S)  # again, hourly, while it lasts
     assert len(told) == 2
-    # A new wait resets it. The watcher's last check, its run gone, tells at once.
-    inbox_wake.lease_wait(root, "validator", 60)
-    check(10)
-    (root / "inbox-wake/validator-wait.json").unlink()
-    check(5, event=True)
-    run_lifecycle._kickoff_unattended(root, state, table, final=True)
-    assert len(told) == 3
-    # A malformed lease is no wait, never a crash; a stopped inbox is the run's end.
-    (root / "inbox-wake/validator-wait.json").write_text('{"pid": 1, "until": 1e999}')
-    check(5)
+    # A wait that hands it back resolves it; nothing more is told.
+    assert "FACTORY_LANE_TURN_ENDED" in wait()["entries"][0]["text"]
+    check(run_lifecycle.UNATTENDED_AGAIN_S * 2)
+    assert len(told) == 2
+    # A wait that ends before handing back (no handoff recorded) leaves the work pending,
+    # with no later traffic needed.
+    notice("FACTORY_LANE_WAITING tester")
+    (root / "inbox-wake/validator-handoff.json").rename(root / "inbox-wake/kept.json")
+    state.clear()  # and the watcher restarts
+    check()
+    check(run_lifecycle.UNATTENDED_S)
+    assert len(told) == 3 and "2 Validator inbox event(s)" in told[2]
+    (root / "inbox-wake/kept.json").rename(root / "inbox-wake/validator-handoff.json")
+    # The watcher's last check, its run gone, tells at once.
+    check(run_lifecycle.UNATTENDED_AGAIN_S)
+    assert len(told) == 4
+    state.clear()
+    check(final=True)
+    assert len(told) == 5
+    # A stopped inbox is the run's end, never flagged.
     inbox_wake.stop(root)
-    check(run_lifecycle.UNATTENDED_AGAIN_S * 2, event=True)
-    assert len(told) == 3
+    check(run_lifecycle.UNATTENDED_AGAIN_S * 2)
+    assert len(told) == 5
