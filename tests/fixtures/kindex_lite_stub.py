@@ -12,6 +12,10 @@ import json
 import pathlib
 import sys
 
+if "--help" in sys.argv:
+    print("kindex-lite [--repo PATH]")
+    raise SystemExit(0)
+
 config = json.loads((pathlib.Path(sys.argv[0]).parent / "stub-config.json").read_text())
 repo = sys.argv[sys.argv.index("--repo") + 1]
 scope = {"ok": True, "repo": repo, "data_dir": f"{repo}/.kin/local/kindex", "graph": "project",

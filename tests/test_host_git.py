@@ -104,7 +104,9 @@ def test_a_planted_hook_does_not_run_when_the_host_commits(tmp_path: Path) -> No
     assert not marker.exists()
 
 
-def test_an_ext_remote_is_refused_even_when_the_repository_allows_it(tmp_path: Path) -> None:
+def test_host_git_refuses_remote_and_cold_private_clone_without_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     repository, _ = committed_repository(tmp_path, {"a.txt": "a\n"})
     marker = tmp_path / "transport-ran"
     transport = tmp_path / "transport.sh"
@@ -112,10 +114,21 @@ def test_an_ext_remote_is_refused_even_when_the_repository_allows_it(tmp_path: P
     transport.chmod(0o755)
     git(repository, "config", "protocol.ext.allow", "always")
     git(repository, "remote", "add", "origin", f"ext::{transport}")
+    monkeypatch.setenv("GITHUB_TOKEN", "SYNTHETIC_SECRET_MUST_NOT_REACH_GIT")
+    seen: list[tuple[list[str], dict[str, str]]] = []
+
+    def recording_runner(arguments, **kwargs):
+        seen.append((list(arguments), dict(kwargs["env"])))
+        return subprocess.run(arguments, **kwargs)
 
     with pytest.raises(HostGitError, match="ls-remote failed"):
-        run_host_git(repository, ("ls-remote", "origin"))
+        run_host_git(repository, ("ls-remote", "origin"), runner=recording_runner)
 
+    with pytest.raises(HostGitError, match="git rev-parse failed"):
+        resolve_commit_tree(repository, "1" * 40, runner=recording_runner)
+
+    assert seen and all("fetch" not in arguments for arguments, _ in seen)
+    assert all("GITHUB_TOKEN" not in environment for _, environment in seen)
     assert not marker.exists()
 
 
