@@ -701,6 +701,42 @@ def test_a_restarted_claude_orchestrator_gets_its_inbox_wake_back_once(launch, m
         assert [c[c.index("-n") + 1] for c in calls if "new-window" in c] == opened
 
 
+def test_a_resumed_run_wakes_its_seats_despite_an_earlier_completion_stop(launch, monkeypatch):
+    # chiron#196: a stop left by an earlier seat kept a resumed run's Validator from being woken.
+    from harness import inbox_wake
+
+    root, _, _, capture, _, _ = launch
+    inbox_wake.stop(root)
+    capture()
+    assert not inbox_wake.stopped(root)
+    assert json.loads((root / "inbox-wake/stop.resumed-0.json").read_text()) == {"stopped": True}
+    # Nothing moves for a start that is refused or that restarts only the Orchestrator.
+    inbox_wake.stop(root)
+    _live_run(monkeypatch)
+    with pytest.raises(ValueError, match="run session already exists"):
+        run_record.start(root.parent, "task")
+    run_record.start(root.parent, "task", "orchestrator")
+    assert inbox_wake.stopped(root)
+    assert not (root / "inbox-wake/stop.resumed-1.json").exists()
+
+
+@pytest.mark.parametrize("recorded", ["mode", "legacy"])
+def test_a_kickoff_validators_stop_stays_its_close_on_resume(launch, monkeypatch, recorded):
+    from harness import inbox_wake
+
+    root, _, _, capture, _, _ = launch
+    if recorded == "mode":
+        monkeypatch.setenv("FACTORY_VALIDATOR_AGENT", "kickoff")
+    else:  # a run recorded before validator-mode.json, resumed with the default selection
+        metadata = json.loads((root / "harness.json").read_text())
+        (root / "harness.json").write_text(json.dumps({**metadata, "validator_agent": "kickoff"}))
+    inbox_wake.stop(root)
+    capture()
+    capture()  # again, after the first start pinned its selection
+    assert inbox_wake.stopped(root)
+    assert not list((root / "inbox-wake").glob("stop.resumed-*.json"))
+
+
 def test_a_restarted_orchestrator_that_fails_closes_only_its_window(launch, monkeypatch):
     root, _, _, _, _, _ = launch
 

@@ -159,6 +159,25 @@ def stop(root: Path) -> None:
     store(folder(root) / "stop.json", {"stopped": True})
 
 
+def reopen(root: Path) -> Path | None:
+    """Move an earlier stop aside, kept as evidence, so a restarted run's seats are woken again.
+
+    Returns the kept record, or None when polling was never stopped. One rename, so a stop
+    written meanwhile is either the one kept or stays in place; never overwrites a kept one."""
+    base = folder(root)
+    stop = base / "stop.json"
+    for attempt in range(1000):
+        kept = base / f"stop.resumed-{attempt}.json"
+        if os.path.lexists(kept):
+            continue
+        try:
+            os.rename(stop, kept)
+        except FileNotFoundError:
+            return None
+        return kept
+    raise ValueError("too many resumed inbox stop records")
+
+
 def stopped(root: Path) -> bool:
     """Whether inbox polling was explicitly stopped. Read-only: creates nothing."""
     if root.is_symlink():

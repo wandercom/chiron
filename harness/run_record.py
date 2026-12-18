@@ -1126,6 +1126,9 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
     selected = {role: choices[role]["agent"] for role in ("validator", "orchestrator")}
     # The task record stays immutable; startup records the actual selected adapter separately.
     lifecycle = importlib.import_module("harness.run_lifecycle")
+    # A run recorded before validator-mode.json names its kickoff Validator only in harness.json.
+    kickoff = ("kickoff" in (selected["validator"], doc.get("validator_agent"))
+               or importlib.import_module("harness.seat_supervisor").kickoff_validator(root))
     lifecycle.record_validator_mode(root, selected["validator"])
     commands = []
     for role, agent in selected.items():
@@ -1392,6 +1395,14 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
                     f"{last_lane_line(root / f'{role}-lane.log')}")
         return ""
 
+    # A restarted run's seats wait on their inbox. A stop an earlier seat left at completion
+    # would keep the new ones from ever being woken (and end an agy Orchestrator's loop), so
+    # once nothing can refuse the start it moves aside, kept. A kickoff Validator's stop is its
+    # close, which stays final.
+    if not only and not kickoff:
+        if kept := importlib.import_module("harness.inbox_wake").reopen(root):
+            print(f"Factory {run}: inbox polling resumes; the earlier stop is kept as "
+                  f"inbox-wake/{kept.name}", file=sys.stderr)
     # A restarted seat joins the live session; only a whole start creates (and on failure ends) one.
     created = bool(only)
     try:
