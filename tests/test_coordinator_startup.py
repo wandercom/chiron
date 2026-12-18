@@ -720,6 +720,91 @@ def test_a_resumed_run_wakes_its_seats_despite_an_earlier_completion_stop(launch
     assert not (root / "inbox-wake/stop.resumed-1.json").exists()
 
 
+@pytest.mark.parametrize("newer", [False, True])
+def test_a_resume_that_fails_to_start_leaves_the_earlier_stop_in_place(launch, monkeypatch,
+                                                                       newer):
+    # PLAT-5549: a failed whole start must not leave the inbox reopened with no seat running.
+    from harness import inbox_wake
+    root, _, _, capture, _, _ = launch
+    inbox_wake.stop(root)
+
+    def fails(role):
+        if newer:  # a stop written during the attempt is the one that stays
+            (root / "inbox-wake/stop.json").write_text('{"stopped": true, "newer": true}')
+        with open(root / f"{role}-exits.jsonl", "a") as exits:
+            exits.write(json.dumps({"rc": 1, "slot": role}) + "\n")
+
+    calls = _seats(monkeypatch, on_wait=fails)
+    with pytest.raises(ValueError, match="stopped during startup"):
+        run_record.start(root.parent, "task")
+    assert any("kill-session" in c for c in calls)
+    assert inbox_wake.stopped(root)
+    kept = list((root / "inbox-wake").glob("stop.resumed-*.json"))
+    if newer:
+        assert json.loads((root / "inbox-wake/stop.json").read_text())["newer"] is True
+        assert [k.name for k in kept] == ["stop.resumed-0.json"]
+        (root / "inbox-wake/stop.json").write_text('{"stopped": true}')
+    else:
+        assert kept == []
+    # The retry that succeeds reopens it and wakes its seats.
+    capture()
+    assert not inbox_wake.stopped(root)
+
+
+def test_a_session_that_outlives_a_failed_resume_keeps_its_inbox_open(launch, monkeypatch):
+    # Its seats may still run: the earlier stop stays aside, kept, and the notice says so.
+    from harness import inbox_wake
+    root, _, _, _, _, _ = launch
+    inbox_wake.stop(root)
+
+    def fails(role):
+        with open(root / f"{role}-exits.jsonl", "a") as exits:
+            exits.write(json.dumps({"rc": 1, "slot": role}) + "\n")
+
+    calls = _seats(monkeypatch, on_wait=fails)
+    seats = subprocess.run
+    started: list = []
+
+    def survives(argv, **kwargs):
+        if "new-session" in argv:
+            started.append(True)
+        if "has-session" in argv and started:  # kill-session did not take it down
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        return seats(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", survives)
+    with pytest.raises(ValueError, match="outlived cleanup, so its inbox stays open") as failed:
+        run_record.start(root.parent, "task")
+    assert str(failed.value).rstrip().endswith("--run task")  # the retry command stays last
+    assert not inbox_wake.stopped(root)
+    assert (root / "inbox-wake/stop.resumed-0.json").exists()
+
+
+def test_a_resume_whose_first_session_is_refused_keeps_the_exact_earlier_stop(launch,
+                                                                              monkeypatch):
+    from harness import inbox_wake
+    root, _, _, _, _, _ = launch
+    (root / "inbox-wake").mkdir(mode=0o700, exist_ok=True)
+    original = b'{"stopped": true, "by": "orchestrator at completion"}'
+    (root / "inbox-wake/stop.json").write_bytes(original)
+    calls = _seats(monkeypatch)
+    seats = subprocess.run
+
+    def refused(argv, **kwargs):
+        if "new-session" in argv:
+            raise subprocess.CalledProcessError(1, argv)
+        return seats(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", refused)
+    with pytest.raises(ValueError, match="startup failed with exit 1"):
+        run_record.start(root.parent, "task")
+    assert not any("kill-session" in c for c in calls)  # no session was created
+    assert (root / "inbox-wake/stop.json").read_bytes() == original
+    assert not list((root / "inbox-wake").glob("stop.resumed-*.json"))
+    assert inbox_wake.stopped(root)
+
+
 @pytest.mark.parametrize("recorded", ["mode", "legacy"])
 def test_a_kickoff_validators_stop_stays_its_close_on_resume(launch, monkeypatch, recorded):
     from harness import inbox_wake
