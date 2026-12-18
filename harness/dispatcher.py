@@ -1104,8 +1104,15 @@ def main() -> None:
     deadline = time.monotonic() + args.wait_seconds
     if args.inbox == "validator":
         from inbox_wake import lease_wait
+        from seat_supervisor import SupervisorError, kickoff_validator
 
-        lease_wait(root, args.inbox, args.wait_seconds)
+        # Only a kickoff Validator, which nothing else can wake, is watched for its waits.
+        try:
+            kickoff = kickoff_validator(root)
+        except (SupervisorError, OSError, ValueError):
+            kickoff = False  # the wait itself never depends on it
+        if kickoff:
+            lease_wait(root, args.inbox, args.wait_seconds)
     while True:
         result = observe(root, previous, args.inbox)
         stopped = args.until_inbox_stopped and inbox_stopped(root)
@@ -1121,8 +1128,6 @@ def main() -> None:
                 # Raw exception/provider text may contain private inputs or credentials.
                 result["system_one"] = dict(status="unavailable", reason="screening-unavailable")
             print(json.dumps(result))
-            if args.inbox == "validator":
-                lease_wait(root, args.inbox, 0)
             return
         time.sleep(min(1, max(0, deadline - time.monotonic())))
 

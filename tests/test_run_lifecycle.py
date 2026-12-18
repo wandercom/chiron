@@ -518,14 +518,6 @@ def test_a_kickoff_validator_not_waiting_on_new_events_is_flagged_to_its_human(
         run_lifecycle._kickoff_unattended(root, state, table)
 
     check()  # the baseline: events from before the watcher are not counted
-    # A wait that returned a notice and exited between two checks took it: nothing to tell.
-    check(5, event=True)
-    inbox_wake.lease_wait(root, "validator", 0)
-    table_now = dict(table)
-    table.clear()  # its process is gone by the next check
-    check(run_lifecycle.UNATTENDED_S + 60)
-    table.update(table_now)
-    assert told == []
     # While a dispatcher wait runs, new events are its to deliver.
     inbox_wake.lease_wait(root, "validator", 3600)
     check(10, event=True)
@@ -541,10 +533,16 @@ def test_a_kickoff_validator_not_waiting_on_new_events_is_flagged_to_its_human(
     assert len(told) == 1 and "Run unattended: 1 Validator inbox event(s)" in told[0]
     check(run_lifecycle.UNATTENDED_AGAIN_S)  # again, hourly, while it lasts
     assert len(told) == 2
-    # A new wait resets it; a stopped inbox is the run's end, never flagged.
+    # A new wait resets it. The watcher's last check, its run gone, tells at once.
     inbox_wake.lease_wait(root, "validator", 60)
     check(10)
     (root / "inbox-wake/validator-wait.json").unlink()
+    check(5, event=True)
+    run_lifecycle._kickoff_unattended(root, state, table, final=True)
+    assert len(told) == 3
+    # A malformed lease is no wait, never a crash; a stopped inbox is the run's end.
+    (root / "inbox-wake/validator-wait.json").write_text('{"pid": 1, "until": 1e999}')
+    check(5)
     inbox_wake.stop(root)
     check(run_lifecycle.UNATTENDED_AGAIN_S * 2, event=True)
-    assert len(told) == 2
+    assert len(told) == 3

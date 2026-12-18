@@ -179,43 +179,46 @@ def reopen(root: Path) -> Path | None:
 
 
 def count(root: Path, recipient: str) -> int:
-    """Complete records in the sources events() reads, unparsed: cheap, and never refused."""
+    """Complete records in the sources events() reads, unparsed, opened as safely."""
+    import stat
+
     total = 0
     for path in [root / recipient / "inbox.jsonl", *(root / "tmux-lanes").glob("*-exits.jsonl")]:
         try:
-            with path.open("rb") as stream:
-                while chunk := stream.read(1 << 20):
-                    total += chunk.count(b"\n")
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
         except FileNotFoundError:
             continue
+        with os.fdopen(fd, "rb") as stream:
+            if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                raise ValueError("event journal is not regular")
+            while chunk := stream.read(1 << 20):
+                total += chunk.count(b"\n")
     return total
 
 
 def lease_wait(root: Path, recipient: str, seconds: float) -> None:
-    """Record that this process waits on the recipient's inbox for `seconds` (0 when it has
-    returned), with the records present: a wait returns every one of them it had not yet.
+    """Record that this process waits on the recipient's inbox for up to `seconds`.
 
     Only a kickoff Validator, which nothing can wake, is checked against it
     (run_lifecycle._kickoff_unattended). Best effort: a lease not written only risks a
     notice to the human."""
     try:
-        store(folder(root) / f"{recipient}-wait.json", {
-            "pid": os.getpid(), "until": time.time() + seconds, "count": count(root, recipient)})
+        store(folder(root) / f"{recipient}-wait.json",
+              {"pid": os.getpid(), "until": time.time() + seconds})
     except (OSError, ValueError):
         pass
 
 
-def attended(root: Path, recipient: str, table: dict[int, dict]) -> tuple[bool, int]:
-    """Whether a wait leased by lease_wait still runs, per a process snapshot, and how many
-    records its last lease saw. An unreadable lease is no wait."""
+def waiting(root: Path, recipient: str, table: dict[int, dict]) -> bool:
+    """Whether a wait leased by lease_wait still runs, per a process snapshot. An unreadable
+    lease is no wait."""
     try:
         lease = read(folder(root) / f"{recipient}-wait.json")
         row = table.get(int(lease["pid"]))
-        live = (row is not None and not row["state"].startswith("Z")
+        return (row is not None and not row["state"].startswith("Z")
                 and time.time() <= float(lease["until"]) + 5)
-        return live, int(lease["count"])
-    except (OSError, ValueError, KeyError, TypeError):
-        return False, 0
+    except (OSError, ValueError, KeyError, TypeError, OverflowError):
+        return False
 
 
 def stopped(root: Path) -> bool:

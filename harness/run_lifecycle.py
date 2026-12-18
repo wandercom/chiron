@@ -376,7 +376,7 @@ UNATTENDED_AGAIN_S = 60 * 60
 
 
 def _kickoff_unattended(root: Path, state: dict[str, Any],
-                        table: dict[int, dict[str, Any]]) -> None:
+                        table: dict[int, dict[str, Any]], *, final: bool = False) -> None:
     """Tell the human when a kickoff Validator's inbox gains events while it waits on none.
 
     Nothing can wake a conversation outside the run: it hears of a lane's turn end, question
@@ -386,20 +386,19 @@ def _kickoff_unattended(root: Path, state: dict[str, Any],
     inbox = importlib.import_module("harness.inbox_wake")
     if inbox.stopped(root):
         return
-    # Counted before the lease is read: a record written after this count is judged next time.
+    # Counted before the lease is read: a live wait then returns every record counted, and
+    # one written after the count is judged at the next check.
     count = inbox.count(root, "validator")
-    live, returned = inbox.attended(root, "validator", table)
-    if state.get("seen") is None or live:
+    if state.get("seen") is None or inbox.waiting(root, "validator", table):
         state.update(seen=count, since=None, told=None)
         return
-    if returned > state["seen"]:  # a wait that came and went between checks took these
-        state.update(seen=returned, since=None, told=None)
     if count <= state["seen"]:
         return
     now = time.monotonic()
     since = state["since"] = state.get("since") or now
-    if now - since < UNATTENDED_S or (
-            state.get("told") is not None and now - state["told"] < UNATTENDED_AGAIN_S):
+    # The watcher's last check, its run gone, cannot wait out the delay.
+    if not final and (now - since < UNATTENDED_S or (
+            state.get("told") is not None and now - state["told"] < UNATTENDED_AGAIN_S)):
         return
     state["told"] = now
     minutes = int((now - since) // 60)
@@ -474,6 +473,12 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
             if table is not None:
                 current = _owned(root, doc, table)
                 if not current and not observed and validator is None:
+                    if kickoff:
+                        try:
+                            _kickoff_unattended(root, unattended, table, final=True)
+                        except (OSError, ValueError) as error:
+                            print(f"lifecycle: unattended check: {error}", file=sys.stderr,
+                                  flush=True)
                     return
                 observed = lane_watchdog.process_tree(
                     table, [p for p in observed if _alive(p, table)] + current,
