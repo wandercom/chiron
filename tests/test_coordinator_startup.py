@@ -751,6 +751,36 @@ def test_a_resume_that_fails_to_start_leaves_the_earlier_stop_in_place(launch, m
     assert not inbox_wake.stopped(root)
 
 
+def test_a_session_that_outlives_a_failed_resume_keeps_its_inbox_open(launch, monkeypatch):
+    # Its seats may still run: the earlier stop stays aside, kept, and the notice says so.
+    from harness import inbox_wake
+    root, _, _, _, _, _ = launch
+    inbox_wake.stop(root)
+
+    def fails(role):
+        with open(root / f"{role}-exits.jsonl", "a") as exits:
+            exits.write(json.dumps({"rc": 1, "slot": role}) + "\n")
+
+    calls = _seats(monkeypatch, on_wait=fails)
+    seats = subprocess.run
+    started: list = []
+
+    def survives(argv, **kwargs):
+        if "new-session" in argv:
+            started.append(True)
+        if "has-session" in argv and started:  # kill-session did not take it down
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0, "", "")
+        return seats(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", survives)
+    with pytest.raises(ValueError, match="outlived cleanup, so its inbox stays open") as failed:
+        run_record.start(root.parent, "task")
+    assert str(failed.value).rstrip().endswith("--run task")  # the retry command stays last
+    assert not inbox_wake.stopped(root)
+    assert (root / "inbox-wake/stop.resumed-0.json").exists()
+
+
 def test_a_resume_whose_first_session_is_refused_keeps_the_exact_earlier_stop(launch,
                                                                               monkeypatch):
     from harness import inbox_wake

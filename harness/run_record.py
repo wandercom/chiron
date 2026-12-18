@@ -1492,14 +1492,21 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
                                capture_output=True, env=tmux_env)
         finally:
             # No seat of this attempt runs: the run stays as stopped as it was before it,
-            # whatever the cleanup above did.
-            if kept:
+            # whatever the cleanup above did. A session that outlived its cleanup keeps its
+            # seats' polling, and the stop stays aside, kept.
+            if kept and created and subprocess.run(
+                    [*tmux, "has-session", "-t", f"={run}"], capture_output=True,
+                    env=tmux_env).returncode == 0:
+                unrestored = (f"The run's session outlived cleanup, so its inbox stays open; "
+                              f"the earlier stop is kept as inbox-wake/{kept.name}. ")
+                print(f"Factory {run}: {unrestored}", file=sys.stderr)
+            elif kept:
                 try:
                     importlib.import_module("harness.inbox_wake").restore(root, kept)
                 except (OSError, ValueError) as restore_error:
-                    unrestored = (f" The earlier inbox stop could not be put back "
-                                  f"({restore_error}); it is kept as inbox-wake/{kept.name}.")
-                    print(f"Factory {run}:{unrestored}", file=sys.stderr)
+                    unrestored = (f"The earlier inbox stop could not be put back "
+                                  f"({restore_error}); it is kept as inbox-wake/{kept.name}. ")
+                    print(f"Factory {run}: {unrestored}", file=sys.stderr)
         if created and isinstance(error, subprocess.CalledProcessError):
             # A first window whose seat already exited took the session with it, so the next
             # window failed for want of one: report the seat, not tmux's exit status.
@@ -1512,11 +1519,11 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
             where = (" from a shell outside the macOS sandbox this one runs in, which the run's "
                      "tmux server and every seat inherited," if confined else "")
             notice = (
-                f"Coordinator startup failed {cause}. "
+                f"Coordinator startup failed {cause}. {unrestored}"
                 + (f"The {only} window was closed; the run's session and lanes are untouched"
                    if only else "The run's tmux session is closed")
                 + f" and its task inputs are preserved; correct the cause, then retry{where} "
-                f"with: {retry}{unrestored}"
+                f"with: {retry}"
             )
             message(root, "validator", "host", notice, log=doc["log"])
             raise ValueError(notice) from None
