@@ -242,6 +242,19 @@ def unhanded(root: Path, recipient: str) -> int:
     return total
 
 
+def restore(root: Path, kept: Path) -> bool:
+    """Put back a stop reopen() moved aside, for a start that then failed.
+
+    False when a newer stop was written meanwhile: it stays, and the kept one remains as
+    evidence. A link never replaces an existing stop."""
+    try:
+        os.link(kept, folder(root) / "stop.json", follow_symlinks=False)
+    except FileExistsError:
+        return False
+    kept.unlink()
+    return True
+
+
 def stopped(root: Path) -> bool:
     """Whether inbox polling was explicitly stopped. Read-only: creates nothing."""
     if root.is_symlink():
