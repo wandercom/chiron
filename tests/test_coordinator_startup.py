@@ -776,9 +776,39 @@ def test_a_session_that_outlives_a_failed_resume_keeps_its_inbox_open(launch, mo
     monkeypatch.setattr(subprocess, "run", survives)
     with pytest.raises(ValueError, match="outlived cleanup, so its inbox stays open") as failed:
         run_record.start(root.parent, "task")
+    assert "session is still running; close it with" in str(failed.value)
     assert str(failed.value).rstrip().endswith("--run task")  # the retry command stays last
     assert not inbox_wake.stopped(root)
     assert (root / "inbox-wake/stop.resumed-0.json").exists()
+
+
+def test_an_interrupt_while_tmux_creates_the_session_is_still_rolled_back(launch, monkeypatch):
+    # The session may exist before tmux reports it: it is this attempt's, and is closed and
+    # checked before the earlier stop goes back.
+    from harness import inbox_wake
+    root, _, _, _, _, _ = launch
+    inbox_wake.stop(root)
+    calls = _seats(monkeypatch)
+    seats = subprocess.run
+    alive: list = []
+
+    def interrupted(argv, **kwargs):
+        if "new-session" in argv:
+            alive.append(True)
+            raise KeyboardInterrupt
+        if "kill-session" in argv:
+            alive.clear()
+        if "has-session" in argv:
+            calls.append(argv)
+            return subprocess.CompletedProcess(argv, 0 if alive else 1, "", "")
+        return seats(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", interrupted)
+    with pytest.raises(KeyboardInterrupt):
+        run_record.start(root.parent, "task")
+    assert any("kill-session" in c for c in calls)
+    assert inbox_wake.stopped(root)
+    assert not list((root / "inbox-wake").glob("stop.resumed-*.json"))
 
 
 def test_a_resume_whose_first_session_is_refused_keeps_the_exact_earlier_stop(launch,
@@ -788,7 +818,7 @@ def test_a_resume_whose_first_session_is_refused_keeps_the_exact_earlier_stop(la
     (root / "inbox-wake").mkdir(mode=0o700, exist_ok=True)
     original = b'{"stopped": true, "by": "orchestrator at completion"}'
     (root / "inbox-wake/stop.json").write_bytes(original)
-    calls = _seats(monkeypatch)
+    _seats(monkeypatch)
     seats = subprocess.run
 
     def refused(argv, **kwargs):
@@ -799,7 +829,6 @@ def test_a_resume_whose_first_session_is_refused_keeps_the_exact_earlier_stop(la
     monkeypatch.setattr(subprocess, "run", refused)
     with pytest.raises(ValueError, match="startup failed with exit 1"):
         run_record.start(root.parent, "task")
-    assert not any("kill-session" in c for c in calls)  # no session was created
     assert (root / "inbox-wake/stop.json").read_bytes() == original
     assert not list((root / "inbox-wake").glob("stop.resumed-*.json"))
     assert inbox_wake.stopped(root)
@@ -891,8 +920,8 @@ def test_a_seat_that_stops_during_startup_fails_the_start_and_can_be_retried(
                        "lane-agent: env started as pid 4242, but the lane failed"):
         run_record.start(root.parent, "task")
     _, record = run_record.load(root.parent, "task")
-    assert calls[-1] == [str(Path(os.environ["PATH"].split(os.pathsep)[0]) / "tmux"),
-                         "-L", record["tmux_socket"], "kill-session", "-t", "=task"]
+    assert [str(Path(os.environ["PATH"].split(os.pathsep)[0]) / "tmux"),
+            "-L", record["tmux_socket"], "kill-session", "-t", "=task"] in calls[-2:]
     assert " attach -t task" not in capsys.readouterr().out
     notice = json.loads((root / "validator/inbox.jsonl").read_text())
     retry = shlex.join([sys.executable, str(Path(run_record.__file__).resolve()), "start",

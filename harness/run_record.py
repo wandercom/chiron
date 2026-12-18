@@ -1487,16 +1487,19 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
                 # Never the live session the lanes work in: only the window this attempt opened.
                 subprocess.run([*tmux, "kill-window", "-t", f"={run}:={only}"],
                                capture_output=True, env=tmux_env)
-            elif created:
+            else:
+                # A whole start refused any existing session, so one here is this attempt's,
+                # even one tmux made before an interrupt reached us.
                 subprocess.run([*tmux, "kill-session", "-t", f"={run}"],
                                capture_output=True, env=tmux_env)
         finally:
             # No seat of this attempt runs: the run stays as stopped as it was before it,
             # whatever the cleanup above did. A session that outlived its cleanup keeps its
             # seats' polling, and the stop stays aside, kept.
-            if kept and created and subprocess.run(
-                    [*tmux, "has-session", "-t", f"={run}"], capture_output=True,
-                    env=tmux_env).returncode == 0:
+            survived = not only and subprocess.run(
+                [*tmux, "has-session", "-t", f"={run}"], capture_output=True,
+                env=tmux_env).returncode == 0
+            if kept and survived:
                 unrestored = (f"The run's session outlived cleanup, so its inbox stays open; "
                               f"the earlier stop is kept as inbox-wake/{kept.name}. ")
                 print(f"Factory {run}: {unrestored}", file=sys.stderr)
@@ -1521,7 +1524,10 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
             notice = (
                 f"Coordinator startup failed {cause}. {unrestored}"
                 + (f"The {only} window was closed; the run's session and lanes are untouched"
-                   if only else "The run's tmux session is closed")
+                   if only else
+                   f"The run's tmux session is still running; close it with "
+                   f"`{shlex.join([*tmux, 'kill-session', '-t', f'={run}'])}` before retrying,"
+                   if survived else "The run's tmux session is closed")
                 + f" and its task inputs are preserved; correct the cause, then retry{where} "
                 f"with: {retry}"
             )
