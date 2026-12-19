@@ -7,6 +7,7 @@ import importlib
 import json
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -368,6 +369,61 @@ def _tell(root: Path, doc: dict[str, Any], text: str) -> None:
                        wait_s=run_record.SUPERVISOR_WAIT_S)
 
 
+#: How long Validator inbox events may sit with no wait running before the human is told, and
+#: how often again while that lasts. Longer than a Validator's usual action between waits.
+UNATTENDED_S = 15 * 60
+UNATTENDED_AGAIN_S = 60 * 60
+
+
+def _kickoff_unattended(root: Path, state: dict[str, Any], *, final: bool = False) -> None:
+    """Tell the human when a kickoff Validator leaves inbox records unhanded for long.
+
+    Nothing can wake a conversation outside the run: it hears of a lane's turn end, question
+    or stall only through its own dispatcher wait, which records what it handed back
+    (inbox_wake.hand_off). When its turn ends with no wait running, notices sit unread
+    (PLAT-5399, 2026-12-17: a Tester idle two hours). Pending work is what no wait has handed
+    back, durable across this watcher's restarts and a wait that ends before delivering. The
+    person who owns the conversation is the only one who can continue it: a desktop notice."""
+    inbox = importlib.import_module("harness.inbox_wake")
+    if inbox.stopped(root):
+        return
+    pending = inbox.unhanded(root, "validator")
+    if not pending:
+        state.update(since=None, told=None)
+        return
+    now = time.monotonic()
+    since = state["since"] = state.get("since") or now
+    # The watcher's last check, its run gone, cannot wait out the delay.
+    if not final and (now - since < UNATTENDED_S or (
+            state.get("told") is not None and now - state["told"] < UNATTENDED_AGAIN_S)):
+        return
+    state["told"] = now
+    minutes = int((now - since) // 60)
+    text = (f"Run {root.name}: {pending} Validator inbox event(s) waiting "
+            f"{minutes} min, and your Validator conversation has not received them. "
+            "Ask it to continue the run.")
+    print(f"lifecycle: FACTORY_VALIDATOR_UNATTENDED {text}", flush=True)
+    _notify(text)
+
+
+def _notify(text: str) -> None:
+    """A desktop notice, best effort: the lifecycle log line above is the record."""
+    if sys.platform == "darwin":
+        # argv, never interpolation, so the text cannot become AppleScript.
+        command = ["/usr/bin/osascript", "-e", "on run argv", "-e",
+                   "display notification (item 1 of argv) with title \"Factory\"",
+                   "-e", "end run", text]
+    elif shutil.which("notify-send"):
+        command = ["notify-send", "Factory", text]
+    else:
+        return
+    try:  # never waited for: a hung desktop service must not hold up teardown checks
+        subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        pass
+
+
 def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> None:
     root, doc = run_record.load(root.parent, root.name)
     # Read the startup binding once. A replaced/reused process never becomes this Validator.
@@ -376,6 +432,7 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
     kickoff = supervisor.kickoff_validator(root)
     observed: list[dict[str, Any]] = []
     seen = told = False
+    unattended: dict[str, Any] = {}
     try:
         orchestrator = {"exits": (root / "orchestrator-exits.jsonl").stat().st_size}
     except OSError:
@@ -413,10 +470,22 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
             if table is not None:
                 current = _owned(root, doc, table)
                 if not current and not observed and validator is None:
+                    if kickoff:
+                        try:
+                            _kickoff_unattended(root, unattended, final=True)
+                        except (OSError, ValueError) as error:
+                            print(f"lifecycle: unattended check: {error}", file=sys.stderr,
+                                  flush=True)
                     return
                 observed = lane_watchdog.process_tree(
                     table, [p for p in observed if _alive(p, table)] + current,
                 )
+                if kickoff:
+                    try:
+                        _kickoff_unattended(root, unattended)
+                    except (OSError, ValueError) as error:
+                        print(f"lifecycle: unattended check: {error}", file=sys.stderr,
+                              flush=True)
                 with run_storage_lock(root, lifecycle=True):
                     finishing = _validator_terminal(root, kickoff, validator, table)
                 ci_evidence = None

@@ -1102,6 +1102,15 @@ def main() -> None:
     if args.until_inbox_stopped:
         from inbox_wake import stopped as inbox_stopped
     deadline = time.monotonic() + args.wait_seconds
+    kickoff = False
+    if args.inbox == "validator":
+        from seat_supervisor import SupervisorError, kickoff_validator
+
+        # Only a kickoff Validator, which nothing else can wake, has its handoffs recorded.
+        try:
+            kickoff = kickoff_validator(root)
+        except (SupervisorError, OSError, ValueError):
+            pass  # the wait itself never depends on it
     while True:
         result = observe(root, previous, args.inbox)
         stopped = args.until_inbox_stopped and inbox_stopped(root)
@@ -1116,7 +1125,14 @@ def main() -> None:
                 # Advisory context/storage failures never suppress the observed activity.
                 # Raw exception/provider text may contain private inputs or credentials.
                 result["system_one"] = dict(status="unavailable", reason="screening-unavailable")
-            print(json.dumps(result))
+            print(json.dumps(result), flush=True)
+            if kickoff:
+                from inbox_wake import hand_off
+
+                try:  # only after the output is written; a miss only risks a notice
+                    hand_off(root, args.inbox, result["cursors"])
+                except (OSError, ValueError):
+                    pass
             return
         time.sleep(min(1, max(0, deadline - time.monotonic())))
 
