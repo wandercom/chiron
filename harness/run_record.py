@@ -201,6 +201,7 @@ def create(
     socket_dir = Path(os.environ.get("TMUX_TMPDIR") or "/tmp").resolve()
     record = dict(
         dash_instruction=dash_status.SCHEMA,
+        dash_reporting_instance=secrets.token_hex(24),
         factory_version=build_identity(),
         system_one_profile=settings.system_one_profile(),
         schema_version=SCHEMA,
@@ -1085,6 +1086,27 @@ def _select_dispatch(root: Path, only: str, *, synthetic: bool = False) -> Contr
     return controller
 
 
+def _require_restart_window(tmux: list[str], run: str, only: str, env: dict[str, str]) -> None:
+    """Observe the exact retained server and window, without creating either."""
+    import subprocess
+
+    state = _session_state(tmux, run, env)
+    if state == "absent":
+        raise ValueError(f"run {run}'s session is gone; restart the whole run with "
+                         f"`factory resume {run}`")
+    if state != "live":
+        raise ValueError(f"run {run}'s session could not be read; nothing was started")
+    try:
+        windows = subprocess.run([*tmux, "list-windows", "-t", f"={run}", "-F", "#W"],
+                                 capture_output=True, text=True, env=env, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        raise ValueError(f"run {run}'s windows could not be read; nothing was started") from None
+    if windows.returncode:
+        raise ValueError(f"run {run}'s windows could not be read; nothing was started")
+    if only in windows.stdout.splitlines():
+        raise ValueError(f"run {run} still has its {only} window; nothing was started")
+
+
 def start(runs: Path, run: str, only: str = "", *,
           capacity: Broker | None = None) -> Decision | None:
     """Start a run's coordinators, or with ``only`` just that one seat again, in the run's live
@@ -1104,6 +1126,7 @@ def start(runs: Path, run: str, only: str = "", *,
     from factory_runtime.storage import run_storage_lock
 
     root = run_root(runs, run)
+    guard: Callable[[], None] | None = None
     with run_storage_lock(root), run_storage_lock(root, lifecycle=True):
         controller = _select_dispatch(root, only)
         if controller is None:
@@ -1113,9 +1136,20 @@ def start(runs: Path, run: str, only: str = "", *,
                       file=sys.stderr)
             _start_locked(runs, run, only)
             return None
-    # The controller reacquires both locks before spending a generation and again
-    # for receipt, lifecycle reopen, launch and observation. No lock spans MCP I/O.
-    with controller.dispatch():
+        if only:
+            tmux = tmux_command(controller.doc)
+            env = _without_otel()
+            if directory := controller.doc.get("tmux_tmpdir"):
+                env["TMUX_TMPDIR"] = directory
+
+            def check_window() -> None:
+                _require_restart_window(tmux, run, only, env)
+
+            check_window()
+            guard = check_window
+    # Recheck under the controller's locks just before spending the generation
+    # and at launch. An eligibility loss after claim is held, not retried.
+    with controller.dispatch(guard=guard):
         print(controller.owner.declaration, flush=True)
         _start_locked(runs, run, only, dispatch=controller)
     return None
@@ -1171,21 +1205,10 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
     retry = shlex.join([sys.executable, str(tools / "run_record.py"), "start",
                         "--runs", str(root.parent), "--run", run,
                         *(["--seat", only] if only else [])])
-    live = subprocess.run([*tmux, "has-session", "-t", f"={run}"],
-                          capture_output=True, env=tmux_env).returncode == 0
     if only:
-        # Only into the run's own live session, and never beside a window of that seat.
-        if not live:
-            raise ValueError(f"run {run}'s session is gone; restart the whole run with "
-                             f"`factory resume {run}`")
-        windows = subprocess.run([*tmux, "list-windows", "-t", f"={run}", "-F", "#W"],
-                                 capture_output=True, text=True, env=tmux_env)
-        if windows.returncode:
-            raise ValueError(f"run {run}'s windows could not be read "
-                             f"({windows.stderr.strip()}); nothing was started")
-        if only in windows.stdout.split():
-            raise ValueError(f"run {run} still has its {only} window; nothing was started")
-    elif live:
+        _require_restart_window(tmux, run, only, tmux_env)
+    elif subprocess.run([*tmux, "has-session", "-t", f"={run}"],
+                        capture_output=True, env=tmux_env).returncode == 0:
         raise ValueError("run session already exists; existing sessions are never replaced")
     # A seat's earlier life may still be stopping although its tmux session is gone: a wrapper
     # that was signalled waits for its program and writes its exit record last. Below, a seat
@@ -1291,7 +1314,10 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
         )
         if doc.get("dash_instruction") == dash_status.SCHEMA:
             prompt += f" Script {tools}/dash_status.py, run directory {root}. "
-            prompt += dash_status.instruction(run, role, binding=doc.get("dash_admission"))
+            prompt += dash_status.instruction(
+                run, role, binding=doc.get("dash_admission"),
+                instance=dash_status.reporting_instance(doc),
+            )
         # Old runs retain their exact initial prompt; upgrading must not break resume.
         if dispatch is not None:
             prompt += " " + dispatch.owner.declaration
@@ -1836,6 +1862,8 @@ def main() -> int:
             else:
                 try:
                     doc["dash"] = dash_status.status(root)
+                except dash_status.LedgerBusy:
+                    doc["dash"] = {"error": "reporting-unavailable"}
                 except (OSError, ValueError):
                     # Optional reporting must never hide the authoritative run status.
                     doc["dash"] = {"error": "unreadable"}

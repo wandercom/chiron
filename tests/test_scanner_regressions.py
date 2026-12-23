@@ -1,0 +1,365 @@
+"""Regression authority: pinned source evidence must not invent changes or bytes.
+
+These public maintenance tests run after acceptance. They are not the independent
+Factory oracle. The inputs are synthetic Git trees or inert source, never a live
+repository, target program, deployed service, or provider.
+"""
+
+import argparse
+import json
+from collections.abc import Mapping
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from factory_core.arch_lexer import edges
+from factory_core.manifest import digest_bytes
+from factory_core.refactor_policy import Refusal, projection
+from factory_runtime.git_snapshot import ObjectSnapshot
+from factory_runtime.mutation_policy import MutationPolicy
+from factory_runtime.refactor_objects import load_tree
+from factory_runtime.refactor_plan import compile_plan
+from factory_runtime.refactor_scan import advisory
+from factory_runtime.refactor_scan import architecture as refactor_architecture
+from factory_runtime.review_lenses import architecture, portfolio
+from factory_runtime.review_mutations import mutations
+from factory_runtime.review_objects import read_pair
+from factory_runtime.review_policy import Authority
+from factory_runtime.review_scope import ReviewScope
+from tests.arch_scan_support import commit_all, git_text, init_repo, tree_id, write_files
+
+_OLD = "src/ui/entry.ts"
+_NEW = "src/ui/renamed.ts"
+_DB = "src/db/store.ts"
+_DEPENDENCY = 'import "../db/store";\n'
+_POLICY: dict[str, Any] = {
+    "architecture": {
+        "schema": "factory-arch-policy/1",
+        "revision": "fixture",
+        "rules": [{
+            "id": "ui-to-store",
+            "kind": "forbidden-dependency",
+            "from": ["src/ui/"],
+            "to": ["src/db/"],
+            "to_packages": [],
+        }],
+    },
+    "owners": [{"prefix": "src/", "owner": "fixture-owner"}],
+}
+_BUDGET = 160 * 1024
+
+
+@dataclass(frozen=True)
+class _Repo:
+    path: Path
+    home: Path
+
+    def pair(
+        self, before: Mapping[str, str | bytes], after: Mapping[str, str | bytes]
+    ) -> tuple[str, str]:
+        write_files(self.path, before)
+        base = commit_all(self.path, "before", home=self.home)
+        for p in before.keys() - after.keys():
+            (self.path / p).unlink()
+        write_files(self.path, after)
+        head = commit_all(self.path, "after", home=self.home)
+        return base, head
+
+    def snapshot(self, commit: str) -> ObjectSnapshot:
+        return load_tree(self.path, commit, tree_id(self.path, commit, home=self.home))
+
+    def scope(self, base: str, head: str, *paths: str) -> ReviewScope:
+        _, before, after = read_pair(self.path, base, base, head)
+        return ReviewScope.read(paths, before, after)
+
+
+@pytest.fixture
+def repo(tmp_path: Path) -> _Repo:
+    path = tmp_path / "repo"
+    init_repo(path, home=tmp_path)
+    return _Repo(path, tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("before", "after", "status"),
+    [
+        ('"unfinished', _DEPENDENCY, "coverage_lost"),
+        (_DEPENDENCY + '"unfinished', _DEPENDENCY * 2, "coverage_lost"),
+        ("export const x = 1;\n", _DEPENDENCY, "new"),
+    ],
+    ids=["repair-is-not-new", "repair-is-not-worse", "clean-baseline-new-edge"],
+)
+def test_native_diff_needs_a_baseline_that_can_disprove_the_edge(
+    repo: _Repo, before: str, after: str, status: str,
+) -> None:
+    target = "export const value = 1;\n"
+    base, head = repo.pair({_OLD: before, _DB: target}, {_OLD: after, _DB: target})
+    report = refactor_architecture(base, repo.snapshot(base), repo.snapshot(head), _POLICY)
+    summary = report["architecture"]["summary"]
+    assert summary[status] == 1
+    assert sum(summary.values()) == 1
+
+
+def test_native_diff_does_not_call_a_move_from_unreadable_source_new(repo: _Repo) -> None:
+    target = "export const value = 1;\n"
+    b, h = repo.pair({_OLD: '"unfinished', _DB: target}, {_NEW: _DEPENDENCY, _DB: target})
+    summary = refactor_architecture(b, repo.snapshot(b), repo.snapshot(h), _POLICY)[
+        "architecture"
+    ]["summary"]
+    assert summary["rename_ambiguous"] == 1 and not summary["new"] and not summary["worsened"]
+
+
+@pytest.mark.parametrize(
+    ("data", "expected"),
+    [
+        (
+            b'if (ready(check())) /require("not-a-call")/.test(text); require("actual");',
+            [("require", "actual")],
+        ),
+        (b'const length = object.if(x) / require("actual");', [("require", "actual")]),
+        (
+            b'import("actual", {with: {type: "json"}});',
+            [("dynamic-import", "actual")],
+        ),
+        (b'import(moduleName, {with: {type: "json"}});', [("dynamic-specifier", None)]),
+        (b'import("actual", {with: {type: "json"});', [("dynamic-specifier", None)]),
+        ('require("a\u2028b\u2029c");'.encode(), [("require", "a\u2028b\u2029c")]),
+        ('if (ready) /a\u2028require("not-a-call")/.test(text);'.encode(), [("unparseable", None)]),
+    ],
+    ids=[
+        "control-header-regex", "expression-division", "bounded-import-options",
+        "computed-specifier", "unbalanced-options", "unicode-string", "unicode-regex",
+    ],
+)
+def test_lexical_edges_preserve_literal_boundaries(
+    data: bytes, expected: list[tuple[str, str | None]],
+) -> None:
+    assert [(kind, spec) for kind, spec, _ in edges(data, tsx=False)] == expected
+
+
+@pytest.mark.parametrize(
+    ("first", "second", "expected"),
+    [
+        ('write( /* layout */ "right" );', 'write(\n"left"\n);', "uncertain"),
+        ('write("right");', 'write("left");', "uncertain"),
+        ('write( /* layout */ "left" );', 'write(\n"right"\n);', "history"),
+        ('write("left"); write("third");', 'write("right");', "findings"),
+    ],
+    ids=["formatted-swap", "exact-swap", "formatting-in-place", "real-increase"],
+)
+def test_mutation_moves_compare_tokens_without_changing_evidence(
+    repo: _Repo, first: str, second: str, expected: str,
+) -> None:
+    def module(a: str, b: str) -> str:
+        return (
+            'import { write } from "fixture-store";\n'
+            f"function first() {{ {a} }}\nfunction second() {{ {b} }}\n"
+        )
+
+    old = module('write("left");', 'write("right");')
+    new = module(first, second)
+    b, h = repo.pair({_OLD: old}, {_OLD: new})
+    policy = {
+        "schema": "factory-mutation-policy/2",
+        "revision": "fixture",
+        "call_grammar": "nested-explicit/1",
+        "owners": _POLICY["owners"],
+        "rules": [{
+            "id": "fixture-write",
+            "kind": "direct-foreign-mutation",
+            "from": ["src/ui/"],
+            "owner": "store",
+            "module": "fixture-store",
+            "export": "write",
+            "arity": 1,
+        }],
+    }
+    report = mutations(
+        repo.scope(b, h, _OLD), MutationPolicy(policy, {"projection_digest": "fixture"})
+    )
+    if expected == "uncertain":
+        assert len(report["uncertain"]) == 2
+        assert {row["reason"] for row in report["uncertain"]} == {"scope-ambiguous"}
+        assert not report["findings"] and not report["history"]
+    elif expected == "history":
+        assert [row["status"] for row in report["history"]] == ["inherited", "inherited"]
+        assert not report["uncertain"] and not report["findings"]
+    else:
+        row, = report["findings"]
+        assert row["status"] == "worsened" and row["head"]["count"] == 2
+        assert not report["uncertain"]
+    for row in report[expected]:
+        for label, data in (("base", old.encode()), ("head", new.encode())):
+            for witness in row[label]["occurrences"]:
+                call = witness["call"]
+                span = call["span"]
+                actual = data[span["start_byte"] : span["end_byte"]]
+                assert actual.startswith(b"write(")
+                assert call["span_sha256"] == digest_bytes(actual)
+
+
+@pytest.mark.parametrize(("path", "eligible"), [(_OLD, False), (_NEW, True)])
+def test_move_history_follows_either_selection_but_repairs_only_selected_head(
+    repo: _Repo, path: str, eligible: bool,
+) -> None:
+    target = "export const value = 1;\n"
+    base, head = repo.pair({_OLD: _DEPENDENCY, _DB: target}, {_NEW: _DEPENDENCY, _DB: target})
+    authority = Authority(_POLICY, projection(_POLICY), {})
+    report = architecture(base, repo.scope(base, head, path), authority)
+    row, = report["history"]
+    assert row["status"] == "inherited"
+    assert row["base"]["source"]["path"] == _OLD and row["head"]["source"]["path"] == _NEW
+    repairs = portfolio(report, {"leads": []})
+    assert [r["evidence_id"] for r in repairs] == ([row["id"]] if eligible else [])
+
+
+@pytest.mark.parametrize("same_path_gap", [False, True])
+def test_unchanged_partial_sibling_is_not_a_retirement_veto(
+    repo: _Repo, same_path_gap: bool,
+) -> None:
+    fixed = "import(computed);\n" if same_path_gap else "export const local = 3;\n"
+    common = {_DB: "export const value = 1;\n", "src/ui/helper.ts": "import(computed);\n"}
+    b, h = repo.pair({_OLD: _DEPENDENCY, **common}, {_OLD: fixed, **common})
+    report = architecture(b, repo.scope(b, h, _OLD), Authority(_POLICY, projection(_POLICY), {}))
+    if same_path_gap:
+        assert not report["history"]
+        assert [r["status"] for r in report["uncertain"]] == ["unknown"]
+    else:
+        assert [r["status"] for r in report["history"]] == ["resolved"]
+        assert not report["uncertain"]
+
+
+def test_plan_prepare_ref_is_exact_even_after_same_tree_advance(repo: _Repo) -> None:
+    b, h = repo.pair({"a.py": "data = 0\n"}, {"a.py": "data = 1\n"})
+    ref = git_text(repo.path, ["symbolic-ref", "HEAD"], home=repo.home)
+    args = argparse.Namespace(
+        repo=repo.path.resolve(), repo_id="fixture", ref=ref, base=b, head=h,
+        expect_merge_base=b, path=["a.py"], expect_patch="a" * 64,
+        owner_policy_sha256="b" * 64, owner_policy=repo.home / "absent-policy.json",
+    )
+    # A live ref reaches the deliberate missing-policy sentinel. The stale ref may not.
+    with pytest.raises(Refusal, match="^policy-digest-mismatch$"):
+        compile_plan(args, {})
+    moved = commit_all(repo.path, "same tree, different commit", home=repo.home)
+    assert moved != h and repo.snapshot(moved).tree == repo.snapshot(h).tree
+    with pytest.raises(Refusal, match="^stale-head$"):
+        compile_plan(args, {})
+    git_text(repo.path, ["update-ref", "-d", ref], home=repo.home)
+    with pytest.raises(Refusal, match="^stale-head$"):
+        compile_plan(args, {})
+
+
+def test_base_only_selection_proves_absence_without_hiding_an_eligible_patch(repo: _Repo) -> None:
+    baseline = "def check(value):\n    return True\n"
+    proposed = (
+        "def check(value):\n    if value:\n        return True\n    else:\n        return False\n"
+    )
+    b, h = repo.pair({"old.py": "gone = True\n", "keep.py": baseline}, {"keep.py": proposed})
+    before, after = repo.snapshot(b), repo.snapshot(h)
+    report = advisory(repo.path, b, ["old.py", "keep.py"], before, after)
+    candidate, = report["patch_candidates"]
+    assert candidate["path"] == "keep.py"
+    scope = report["snapshots"]["head"]["scope"]
+    assert scope["files_scanned"] == 1
+    absent, = scope["proven_absent"]
+    assert absent["path"] == "old.py" and absent["status"] == "absent"
+    with pytest.raises(Refusal, match="^incomplete-scope$"):
+        advisory(repo.path, b, ["absent.py", "keep.py"], before, after)
+
+
+def _closure_policy(base: str, root: str) -> dict:
+    return {
+        **_POLICY, "effective_merge_base": base,
+        "architecture": {**_POLICY["architecture"], "rules": []},
+        "reachability": {
+            "paths": ["src/"], "entrypoints": [root],
+            "resolver": "literal-relative-accepted-arch-lexer",
+            "public_external_entrypoints": "none",
+        },
+    }
+
+
+def test_empty_owner_rule_scope_does_not_hide_reachability_uncertainty(repo: _Repo) -> None:
+    source = "src/tool.ts"
+    b, h = repo.pair({source: "export const x = 1;\n"}, {source: "import(computed);\n"})
+    before, after = repo.snapshot(b), repo.snapshot(h)
+    policy = _closure_policy(b, source)
+    control = refactor_architecture(b, before, before, policy)
+    result = refactor_architecture(b, before, after, policy)
+    assert control["owner_drift"]["status"] == result["owner_drift"]["status"] == "no-new-findings"
+    assert control["reachability"]["status"] == "complete"
+    assert result["reachability"]["status"] == "unknown"
+    unrelated = refactor_architecture(
+        b, before, after, {**policy, "architecture": _POLICY["architecture"]}
+    )
+    assert unrelated["owner_drift"]["status"] == "no-new-findings"
+    applicable = {
+        **_POLICY["architecture"],
+        "rules": [{**_POLICY["architecture"]["rules"][0], "from": ["src/"]}],
+    }
+    matching = refactor_architecture(b, before, after, {**policy, "architecture": applicable})
+    assert matching["owner_drift"]["status"] == "unknown"
+
+
+def _chain(size: int) -> dict[str, str]:
+    paths = ["src/root.ts", *(f"src/part_{i:03}_{'x' * 48}.ts" for i in range(1, size))]
+    files = {
+        path: f'import "./{Path(child).stem}";\n'
+        for path, child in zip(paths, paths[1:], strict=False)
+    }
+    return {**files, paths[-1]: "export const tip = true;\n"}
+
+
+def test_graph_budget_applies_to_full_witness_envelope(repo: _Repo) -> None:
+    # The 84-node pair fit before classification/witnesses (about 147 KiB of JSON),
+    # so a guard on only the unclassified graph cannot pass this control.
+    b, h = repo.pair(_chain(12), _chain(84))
+    before, after = repo.snapshot(b), repo.snapshot(h)
+    policy = _closure_policy(b, "src/root.ts")
+    complete = refactor_architecture(b, before, before, policy)["reachability"]
+    assert complete["status"] == "complete"
+    assert len(json.dumps(complete).encode()) <= _BUDGET
+    assert all(
+        row["status"] == "reachable" and row["witness"]
+        for row in complete["snapshots"]["head"]["nodes"]
+    )
+    large_policy = _closure_policy(h, "src/root.ts")
+    large = refactor_architecture(h, after, after, large_policy)["reachability"]
+    assert large["status"] == "unknown" and large["reason"] == "graph-receipt-limit"
+    assert not {"snapshots", "gained", "lost"}.intersection(large)
+
+
+def test_python_bom_keeps_original_first_line_spans(repo: _Repo) -> None:
+    raw = b"\xef\xbb\xbfdef test_shape(): assert True\n"
+    plain = raw[3:]
+    b, h = repo.pair({}, {"test_bom.py": raw, "test_plain.py": plain})
+    before, after = repo.snapshot(b), repo.snapshot(h)
+    report = advisory(repo.path, b, ["test_bom.py", "test_plain.py"], before, after)
+    scope = report["snapshots"]["head"]["scope"]
+    assert scope["files_scanned"] == 2 and not scope["unknowns"]
+    proof, = [r for r in report["test_evidence"] if r["path"] == "test_bom.py"]
+    span = proof["span"]
+    first_line = plain.rstrip(b"\n")
+    assert raw[span["start_byte"] : span["end_byte"]] == first_line
+    assert proof["span_sha256"] == digest_bytes(first_line)
+
+
+def test_python_cookie_requires_actual_preamble_placement(repo: _Repo) -> None:
+    files = {
+        "lookalike.py": b"item = 1\n# coding: latin-1\n",
+        "declared.py": b"#!/usr/bin/env python3\n# coding: latin-1\n",
+    }
+    b, h = repo.pair(files, files)
+    before, after = repo.snapshot(b), repo.snapshot(h)
+    report = advisory(repo.path, b, ["lookalike.py"], before, after)
+    assert report["snapshots"]["head"]["scope"]["files_scanned"] == 1
+    with pytest.raises(Refusal, match="^incomplete-scope$"):
+        advisory(repo.path, b, ["declared.py"], before, after)
+
+
+def test_python_bom_does_not_admit_code_that_fails_compilation(repo: _Repo) -> None:
+    b, h = repo.pair({}, {"invalid.py": b"\xef\xbb\xbfbreak\n"})
+    with pytest.raises(Refusal, match="^incomplete-scope$"):
+        advisory(repo.path, b, ["invalid.py"], repo.snapshot(b), repo.snapshot(h))

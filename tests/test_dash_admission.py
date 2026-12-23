@@ -802,3 +802,55 @@ def test_unrelated_event_does_not_displace_a_durable_receipt(lab, monkeypatch):
         "dash-dispatch-attempt", "dash-process-start",
     ]
     assert lab.launches == ["validator", "orchestrator"] and len(lab.calls) == 3
+
+
+@pytest.mark.parametrize("case", ["absent", "unreadable", "duplicate", "window-read-failed"])
+def test_restart_preflight_preserves_unspent_generation(lab, monkeypatch, case):
+    lab.create()
+    lab.start()
+    lab.live = case != "absent"
+    lab.grant(2, "orchestrator")
+    lab.row.update(status="queued", version=7)
+    before = lab.snapshot()
+    counts = (len(lab.connections), len(lab.calls), len(lab.launches))
+
+    def ineligible(argv, **kw):
+        if argv[3] == "has-session" and case == "unreadable":
+            return subprocess.CompletedProcess(argv, 1, "", "server inaccessible")
+        if argv[3] == "list-windows":
+            if case == "duplicate":
+                return subprocess.CompletedProcess(argv, 0, "orchestrator\n", "")
+            if case == "window-read-failed":
+                return subprocess.CompletedProcess(argv, 1, "", "unknown window list")
+        return lab.tmux(argv, **kw)
+
+    monkeypatch.setattr(subprocess, "run", ineligible)
+    with pytest.raises(ValueError, match="session is gone|could not be read|still has its"):
+        lab.start("orchestrator")
+    assert (len(lab.connections), len(lab.calls), len(lab.launches)) == counts
+    assert lab.snapshot() == before
+    assert (lab.row["status"], lab.row["version"]) == ("queued", 7)
+
+
+def test_seat_disappearance_after_claim_is_held_without_second_start(lab):
+    lab.create()
+    lab.start()
+    lab.live = True
+    lab.grant(2, "orchestrator")
+    lab.row.update(status="queued", version=7)
+    before = tuple(lab.launches)
+    count = len(lab.calls)
+
+    def disappear(tool, reply):
+        if tool == "update_task":
+            lab.live = False
+
+    lab.respond = disappear
+    with pytest.raises(dash_client.DashError, match="inspect task and processes"):
+        lab.start("orchestrator")
+    assert tuple(lab.launches) == before
+    assert [kind for kind, _ in lab.calls[count:]].count("update_task") == 1
+    assert lab.events()[-1]["kind"] == "dash-unknown"
+    with pytest.raises(dash_client.DashError, match="prior attempt unresolved"):
+        lab.start("orchestrator")
+    assert tuple(lab.launches) == before

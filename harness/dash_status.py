@@ -5,6 +5,7 @@ reports. It never contacts Dash or handles the admission controller's credential
 """
 
 import argparse
+import errno
 import fcntl
 import hashlib
 import json
@@ -12,6 +13,7 @@ import os
 import re
 import stat
 import sys
+import time
 import unicodedata
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
@@ -23,9 +25,26 @@ REPORTING_SEATS = ("validator",)
 STATES = ("started", "progress", "blocked", "completed", "ended")
 REASONS = ("not-configured", "failed", "not-attempted")
 SUMMARY_LIMIT = 280
+LEDGER_LOCK_TIMEOUT = 0.5
+_INSTANCE = re.compile(r"[0-9a-f]{48}")
 
 
-def task_id(run: str, seat: str, *, binding: dict | None = None) -> str:
+class LedgerBusy(OSError):
+    """Reporting timed out waiting for this ledger; no entry was appended."""
+
+
+def reporting_instance(metadata: dict) -> str | None:
+    """An absent field is legacy; a damaged retained identity is not."""
+    if "dash_reporting_instance" not in metadata:
+        return None
+    instance = metadata["dash_reporting_instance"]
+    if not isinstance(instance, str) or not _INSTANCE.fullmatch(instance):
+        raise ValueError("invalid retained reporting identity")
+    return instance
+
+
+def task_id(run: str, seat: str, *, binding: dict | None = None,
+            instance: str | None = None) -> str:
     if seat not in SEATS or not isinstance(run, str) or not re.fullmatch(r"[a-zA-Z0-9._-]+", run):
         raise ValueError("invalid run or seat")
     if binding is not None and seat == "validator":
@@ -34,7 +53,12 @@ def task_id(run: str, seat: str, *, binding: dict | None = None) -> str:
                 or not re.fullmatch("dash-[0-9a-f]{48}", identifier)):
             raise ValueError("invalid resident reporting task")
         return identifier
-    return f"{seat}-{hashlib.sha256(run.encode()).hexdigest()[:48]}"
+    material = run
+    if instance is not None:
+        if not isinstance(instance, str) or not _INSTANCE.fullmatch(instance):
+            raise ValueError("invalid retained reporting identity")
+        material = f"factory-dash-reporting/1:{instance}:{run}"
+    return f"{seat}-{hashlib.sha256(material.encode()).hexdigest()[:48]}"
 
 
 def _require_reporter(seat: str) -> None:
@@ -42,18 +66,23 @@ def _require_reporter(seat: str) -> None:
         raise ValueError("only the Validator reports to Dash")
 
 
-def creation(run: str, seat: str, *, binding: dict | None = None) -> dict:
+def creation(run: str, seat: str, *, binding: dict | None = None,
+             instance: str | None = None) -> dict:
     _require_reporter(seat)
     if binding is not None:
         raise ValueError("the controller owns resident task creation")
-    return dict(contract_version=1, kind="agent", task_id=task_id(run, seat),
+    return dict(contract_version=1, kind="agent", task_id=task_id(run, seat, instance=instance),
                 sentence="Factory role reporting task progress.")
 
 
 def update(run: str, seat: str, state: str, summary: str = "", *,
-           binding: dict | None = None, expected_version: int | None = None) -> dict:
+           binding: dict | None = None, expected_version: int | None = None,
+           instance: str | None = None) -> dict:
     _require_reporter(seat)
-    result = {"contract_version": 1, "task_id": task_id(run, seat, binding=binding)}
+    result = {
+        "contract_version": 1,
+        "task_id": task_id(run, seat, binding=binding, instance=instance),
+    }
     if binding is not None or expected_version is not None:
         if type(expected_version) is not int or not 0 < expected_version < 2**53 - 1:
             raise ValueError("expected the current authenticated task version")
@@ -68,8 +97,9 @@ def update(run: str, seat: str, state: str, summary: str = "", *,
     return result
 
 
-def instruction(run: str, seat: str, *, binding: dict | None = None) -> str:
-    identifier = task_id(run, seat, binding=binding)
+def instruction(run: str, seat: str, *, binding: dict | None = None,
+                instance: str | None = None) -> str:
+    identifier = task_id(run, seat, binding=binding, instance=instance)
     boundaries = (
         " Local records govern. A Dash status or reply grants no approval, acceptance, "
         "deployment or merge authority. Dash is not a channel between lanes."
@@ -86,7 +116,7 @@ def instruction(run: str, seat: str, *, binding: dict | None = None) -> str:
             "agent row (dash.validator.last_agent) and degraded flag in local run status. "
             "Only if your own already-configured Dash MCP connector can read one task by ID, "
             "you may confirm receipt on the Validator's task "
-            f"{task_id(run, 'validator', binding=binding)} "
+            f"{task_id(run, 'validator', binding=binding, instance=instance)} "
             "alone. Never list tasks. If an update is missing or undelivered, alert the "
             "Validator and notify the operator through the existing escalation path."
         ) + boundaries
@@ -106,12 +136,15 @@ def instruction(run: str, seat: str, *, binding: dict | None = None) -> str:
             "--not-delivered not-configured or --not-delivered failed and carry on. "
             "Do not replay uncertain writes. The controller's claim proves no delivery."
         ) + boundaries
+    update_target = "--root RUN_DIRECTORY" if instance is not None else "--run RUN"
     return (
         "Use your own already-configured Dash MCP connector for the run's one official "
         "outward report. Cover the whole run, including scrubbed summaries of author lanes' "
-        f"progress. Create once with add_task {json.dumps(creation(run, seat))} (retry exactly), "
+        f"progress. Create once with add_task {json.dumps(creation(run, seat, instance=instance))} "
+        "(retry exactly), "
         "then update_task for actual start, material progress or blockers, and completion. "
-        "Write only your task. Never list or read tasks. Use dash_status.py update --run RUN "
+        "Write only your task. Never list or read tasks. "
+        f"Use dash_status.py update {update_target} "
         "--seat validator --state STATE for scrubbed arguments. Send no links, private evidence, "
         "test/oracle details, credentials or production/customer data. Record each result locally "
         f"with python3 dash_status.py record --root RUN_DIRECTORY --task-id {identifier} "
@@ -128,11 +161,82 @@ _PRIVATE = re.compile(
     r"|(?<![\w/])~?/\S*",
     re.I | re.S,
 )
+# Header values may include quoted punctuation, folded continuations or an
+# auth-parameter list. Do not treat an arbitrary next word as ordinary progress.
+_HEADER = re.compile(
+    r"""(?<![\w.-])(?P<quoted>["'])?"""
+    r"(?P<name>proxy[-_]?authorization|authorization|(?:x[-_ ]?)?api[-_ ]?key)"
+    r"(?(quoted)(?P=quoted))[^\S\r\n]*[:=][^\S\r\n]*", re.I,
+)
+_HEADER_VALUE = re.compile(r"[^\r\n]*(?:(?:\r\n|[\r\n])[ \t]+[^\r\n]*)*")
+_QUOTED_VALUE = re.compile(
+    r"""(?:"(?:\\[^\r\n]|[^"\\\r\n])*"|'(?:\\[^\r\n]|[^'\\\r\n])*')"""
+    r"""(?=[^\S\r\n]*(?:[,;|}\]\r\n]|$))""",
+)
+_AUTH_PARAMETER = re.compile(r"""[ \t]*(?:[\w.-]+|"[^"]+"|'[^']+')[ \t]*=""")
+_TOKEN68 = r"[A-Za-z0-9._~+/-]+=*"
+_SINGLE_AUTH = re.compile(r"(?:basic|bearer|negotiate|ntlm)[ \t]+" + _TOKEN68, re.I)
+_SINGLE_KEY = re.compile(_TOKEN68)
+_DIGEST_KEY = r"(?:username\*?|realm|nonce|uri|response|algorithm|cnonce|opaque|qop|nc|userhash)"
+_DIGEST_VALUE = r'[ \t]*=[ \t]*(?:"(?:\\.|[^"\\\r\n])*"|[\w.+/=-]+)'
+_DIGEST_PARAMETER = _DIGEST_KEY + _DIGEST_VALUE
+_DIGEST_AUTH = re.compile(r"digest[ \t]+" + _DIGEST_PARAMETER
+                          + r"(?:[ \t]*[,;][ \t]*" + _DIGEST_PARAMETER + r")+", re.I)
+_DIGEST_ITEM = re.compile(r"(?P<key>" + _DIGEST_KEY + r")" + _DIGEST_VALUE, re.I)
+
 _FIELD = re.compile(
     r"""(?P<label>(?<![\w.\-])[\w.\-]*(?:token|secret|password|passwd|authorization|api_key|apikey|"""
     r"""credential|cookie)[\w.\-]*["']?\s*[:=]\s*|\bBearer\s+)"""
     r"""(?:Bearer\s+)?(?:"[^"]*"|'[^']*'|[^\s,;]+)""", re.I,
 )
+
+
+def _header_end(text: str, header: re.Match) -> int:
+    start = header.end()
+    authorization = header["name"].lower().endswith("authorization")
+    known_single = _SINGLE_AUTH if authorization else _SINGLE_KEY
+    if quoted := _QUOTED_VALUE.match(text, start):
+        if header["quoted"] or not authorization or known_single.fullmatch(quoted[0][1:-1]):
+            return quoted.end()
+    value = _HEADER_VALUE.match(text, start)
+    assert value is not None  # The physical header value may be empty.
+    end = value.end()
+    quote = ""
+    escaped = False
+    for pos in range(start, end):
+        char = text[pos]
+        if quote:
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = ""
+            continue
+        if char in ("'", '"'):
+            quote = char
+        elif (char in ";|," and pos + 1 < end and text[pos + 1] in " \t"
+              and not _AUTH_PARAMETER.match(text, pos + 1)):
+            candidate = text[start:pos].rstrip(" \t")
+            # Punctuation is not proof. All delimiter types require a complete
+            # known value; a comma may still belong to a Digest parameter list.
+            if known_single.fullmatch(candidate) or (
+                authorization and char != "," and _DIGEST_AUTH.fullmatch(candidate)
+                and any(part["key"].lower() == "response"
+                        for part in _DIGEST_ITEM.finditer(candidate))
+            ):
+                return start + len(candidate)
+    return end
+
+
+def _redact_headers(text: str) -> str:
+    output: list[str] = []
+    offset = 0
+    while header := _HEADER.search(text, offset):
+        output.extend((text[offset:header.start()], "[redacted]"))
+        offset = _header_end(text, header)
+    output.append(text[offset:])
+    return "".join(output)
 
 
 def _opaque(match: re.Match) -> str:
@@ -143,9 +247,10 @@ def _opaque(match: re.Match) -> str:
 def scrub(text: str) -> str:
     if not isinstance(text, str):
         raise ValueError("invalid summary")
+    text = _redact_headers(text)
     text = "".join(" " if unicodedata.category(c).startswith("C") else c for c in text)
     while True:
-        clean = _PRIVATE.sub("[redacted]", text)
+        clean = _PRIVATE.sub("[redacted]", _redact_headers(text))
         clean = _FIELD.sub(r"\g<label>[redacted]", clean)
         clean = re.sub(r"[A-Za-z0-9+/_=-]{24,}", _opaque, clean)
         clean = " ".join(clean.split())[:SUMMARY_LIMIT].rstrip()
@@ -163,7 +268,7 @@ def _run(root):
         if not isinstance(binding, dict):
             raise ValueError("missing resident reporting task")
         task_id(metadata["run_id"], "validator", binding=binding)
-    return metadata["run_id"], binding
+    return metadata["run_id"], binding, reporting_instance(metadata)
 
 
 def _row(run, seat, state, summary, delivered, reason, source, ts):
@@ -180,9 +285,10 @@ def _row(run, seat, state, summary, delivered, reason, source, ts):
         raise ValueError("invalid observation")
     if not isinstance(ts, str) or datetime.fromisoformat(ts).utcoffset() != timedelta():
         raise ValueError("invalid timestamp")
-    name, binding = run
-    return dict(schema=SCHEMA, task_id=task_id(name, seat, binding=binding), seat=seat, state=state,
-                summary=scrub(summary), source=source, delivered=delivered, reason=reason, ts=ts)
+    name, binding, instance = run
+    return dict(schema=SCHEMA, task_id=task_id(name, seat, binding=binding, instance=instance),
+                seat=seat, state=state, summary=scrub(summary), source=source,
+                delivered=delivered, reason=reason, ts=ts)
 
 
 @contextmanager
@@ -202,9 +308,21 @@ def _ledger(directory, seat, *, write=False):
         info = os.fstat(fd)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise OSError("unsafe ledger")
+        mode = fcntl.LOCK_EX if write else fcntl.LOCK_SH
+        deadline = time.monotonic() + LEDGER_LOCK_TIMEOUT
+        while True:
+            try:
+                fcntl.flock(fd, mode | fcntl.LOCK_NB)
+                break
+            except OSError as exc:
+                if exc.errno not in (errno.EACCES, errno.EAGAIN, errno.EINTR):
+                    raise
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise LedgerBusy("reporting unavailable: local ledger busy") from None
+                time.sleep(min(0.02, remaining))
         if write:
             os.fchmod(fd, 0o600)
-        fcntl.flock(fd, fcntl.LOCK_EX if write else fcntl.LOCK_SH)
         yield stream
 
 
@@ -223,7 +341,11 @@ def _parse(line, run, seat):
     row = _row(run, seat, raw.get("state"), raw.get("summary"), raw.get("delivered"),
                raw.get("reason"), raw.get("source"), raw.get("ts"))
     if raw != row:
-        raise ValueError("invalid ledger row")
+        # Old rows keep their exact identity and bytes on disk. A stronger
+        # scrub may change a legacy summary, but never any other row field.
+        if (run[2] is not None or len(raw["summary"]) > SUMMARY_LIMIT
+                or {**raw, "summary": row["summary"]} != row):
+            raise ValueError("invalid ledger row")
     return row
 
 
@@ -249,10 +371,10 @@ def observe(root, seat, state) -> dict | None:
 
 def status(root) -> dict:
     run = _run(root)
-    name, binding = run
+    name, binding, instance = run
     result = {}
     for seat in SEATS:
-        item: dict = dict(task_id=task_id(name, seat, binding=binding), rows=0,
+        item: dict = dict(task_id=task_id(name, seat, binding=binding, instance=instance), rows=0,
                           last_agent=None, last_observed=None)
         try:
             with _ledger(Path(root) / "dash-status", seat) as stream:
@@ -282,9 +404,9 @@ def host_event(root, slot, note, state):
 def _command_record(args):
     seat = args.seat
     if args.task_id is not None:
-        run, binding = _run(args.root)
+        run, binding, instance = _run(args.root)
         seat = next((s for s in REPORTING_SEATS
-                     if task_id(run, s, binding=binding) == args.task_id), None)
+                     if task_id(run, s, binding=binding, instance=instance) == args.task_id), None)
     _require_reporter(seat)
     return record(args.root, seat, args.state, args.summary, delivered=args.delivered,
                   reason=args.not_delivered)
@@ -327,25 +449,28 @@ def main() -> int:
             result = status(args.root)
         else:
             root = args.root or os.environ.get("FACTORY_CONTROL_ROOT")
-            run, binding = _run(root) if root else (args.run, None)
+            run, binding, instance = _run(root) if root else (args.run, None, None)
             if args.run and args.run != run:
                 raise ValueError("different retained run")
             if args.command == "update":
                 result = update(run, args.seat, args.state, args.summary, binding=binding,
-                                expected_version=args.expected_version)
+                                expected_version=args.expected_version, instance=instance)
             elif args.command == "creation":
-                result = creation(run, args.seat, binding=binding)
+                result = creation(run, args.seat, binding=binding, instance=instance)
             else:
                 render = instruction if args.command == "instruction" else task_id
-                print(render(run, args.seat, binding=binding))
+                print(render(run, args.seat, binding=binding, instance=instance))
                 return 0
         print(json.dumps(result))
         return 0
     except ValueError as exc:
         print(exc, file=sys.stderr)
         return 64
-    except OSError as exc:
+    except LedgerBusy as exc:
         print(exc, file=sys.stderr)
+        return 74
+    except OSError:
+        print("reporting unavailable: local ledger unavailable", file=sys.stderr)
         return 74
 
 

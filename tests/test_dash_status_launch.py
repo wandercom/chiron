@@ -155,8 +155,8 @@ def _coordinator_prompt(root: Path, role: str) -> str:
     raise AssertionError(f"no retained launch input for {role}")
 
 
-def _creation_json_texts(run: str) -> tuple[str, str]:
-    payload = dash_status.creation(run, "validator")
+def _creation_json_texts(run: str, instance: str) -> tuple[str, str]:
+    payload = dash_status.creation(run, "validator", instance=instance)
     return json.dumps(payload), json.dumps(payload, separators=(",", ":"))
 
 
@@ -172,13 +172,14 @@ def test_coordinator_launch_inputs_carry_only_that_seat_instruction(started_run)
     root, _, _, capture, _ = started_run
     calls = capture()
     run = _run_id(root)
-    ids = {seat: dash_status.task_id(run, seat) for seat in SEATS}
-    spaced, compact = _creation_json_texts(run)
+    instance = json.loads((root / "harness.json").read_text())["dash_reporting_instance"]
+    ids = {seat: dash_status.task_id(run, seat, instance=instance) for seat in SEATS}
+    spaced, compact = _creation_json_texts(run, instance)
     blob = "\n".join(" ".join(call) for call in calls)
     _assert_no_factory_dash_variable(blob)
     for role in ("validator", "orchestrator"):
         text = _coordinator_prompt(root, role)
-        expected = dash_status.instruction(run, role)
+        expected = dash_status.instruction(run, role, instance=instance)
         assert expected in text
         _assert_no_factory_dash_variable(text)
         launchers = list((root / role).glob("launch-*.sh"))
@@ -209,7 +210,8 @@ def test_kickoff_validator_brief_carries_only_its_instruction(
     capture()
     run = _run_id(root)
     brief = (root / "validator" / "BRIEF.md").read_text(encoding="utf-8")
-    assert dash_status.instruction(run, "validator") in brief
+    instance = json.loads((root / "harness.json").read_text())["dash_reporting_instance"]
+    assert dash_status.instruction(run, "validator", instance=instance) in brief
     _assert_no_factory_dash_variable(brief)
     for seat in SEATS:
         if seat != "validator":

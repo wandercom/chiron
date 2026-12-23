@@ -446,3 +446,52 @@ def test_non_validator_status_has_no_agent_row_and_is_not_degraded(
         handle.write(json.dumps(planted) + "\n")
     with pytest.raises(ValueError):
         dash_status.status(root)
+
+
+def test_contended_reporting_is_bounded_and_retry_appends_once(tmp_path, monkeypatch):
+    import fcntl
+
+    root = write_run_root(tmp_path / "held")
+    dash_status.record(root, "validator", "started", delivered=True)
+    ledger = seat_log(root, "validator")
+    expected = ledger.read_bytes()
+    monkeypatch.setattr(dash_status, "LEDGER_LOCK_TIMEOUT", 0.04)
+    notices = []
+    with ledger.open("rb") as holder:
+        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        with pytest.raises(dash_status.LedgerBusy, match="reporting unavailable"):
+            dash_status.status(root)
+        with pytest.raises(dash_status.LedgerBusy, match="reporting unavailable"):
+            dash_status.record(root, "validator", "progress", delivered=True)
+        dash_status.host_event(root, "validator", notices.append, "started")
+        assert len(notices) == 1 and b"local ledger unavailable" in notices[0]
+        assert ledger.read_bytes() == expected
+    dash_status.record(root, "validator", "progress", delivered=True)
+    assert ledger.read_bytes().startswith(expected)
+    assert dash_status.status(root)["validator"]["rows"] == 2
+
+
+def test_new_retained_runs_with_same_basename_have_separate_reporting_ids(tmp_path, monkeypatch):
+    from harness import run_record
+
+    monkeypatch.setenv("FACTORY_REQUIRE_DASH", "0")
+    repo = tmp_path / "repo"
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run([
+        "git", "-C", str(repo), "-c", "user.name=Fixture", "-c",
+        "user.email=fixture@example.invalid", "commit", "-q", "--allow-empty", "-m", "fixture",
+    ], check=True)
+    left, right = [
+        run_record.create(tmp_path / name, "same", repo, b"synthetic reporting")
+        for name in ("left", "right")
+    ]
+    ids = []
+    for root in (left, right):
+        instance = json.loads((root / "harness.json").read_text())["dash_reporting_instance"]
+        creation = dash_status.creation("same", "validator", instance=instance)
+        update = dash_status.update("same", "validator", "started", instance=instance)
+        row = dash_status.record(root, "validator", "started", delivered=True)
+        assert creation["task_id"] == update["task_id"] == row["task_id"]
+        assert dash_status.status(root)["validator"]["task_id"] == row["task_id"]
+        ids.append(row["task_id"])
+    assert len(set([*ids, dash_status.task_id("same", "validator")])) == 3

@@ -93,3 +93,61 @@ def test_scrub_enforces_the_summary_limit_and_is_idempotent() -> None:
     once = dash_status.scrub(mixed)
     assert dash_status.scrub(once) == once
     assert FAKE_URL not in once and FAKE_EMAIL not in once and FAKE_PATH not in once
+
+
+@pytest.mark.parametrize("private_header", [
+    "Authorization: Basic fixtureAlphabetOnly",
+    "pRoXy-AuThOrIzAtIoN: Digest user=fixtureName, response=fixtureReply",
+    "Authorization: FixtureScheme fixtureOpaque trailingFixturePart",
+    "Authorization:\r\n\tBasic fixtureFolded",
+    "X-API-Key: fixtureHyphen",
+    "X_API_KEY=fixtureUnderscore",
+    '"XApiKey": "fixtureQuoted"',
+])
+def test_authentication_headers_are_removed_before_update(private_header):
+    raw = f"Validation advanced\n{private_header}\nTests remain queued"
+    update = dash_status.update("fixture", "validator", "progress", raw)["progress"]
+    row = dash_status.scrub(raw)
+    assert row == update == "Validation advanced [redacted] Tests remain queued"
+    assert dash_status.scrub(row) == row
+
+
+@pytest.mark.parametrize("separator", ["; ", " | ", ", "])
+def test_header_scrub_preserves_explicit_progress_separator(separator):
+    summary = f"started Authorization: Basic fixtureCredential{separator}remaining tests queued"
+    expected = f"started [redacted]{separator}remaining tests queued"
+    assert dash_status.scrub(summary) == expected
+    assert dash_status.scrub(expected) == expected
+
+
+def test_header_scrub_retains_only_progress_after_full_auth_parameter_list():
+    summary = ('Started Authorization: Digest username="fixture; faux progress", '
+               'response=fixtureSecret; nonce=fixtureContinuation; tests queued')
+    expected = "Started [redacted]; tests queued"
+    assert dash_status.scrub(summary) == expected
+    assert dash_status.update("fixture", "validator", "progress", summary)["progress"] == expected
+
+
+def test_header_scrub_does_not_release_ambiguous_opaque_suffix():
+    summary = "Started Authorization: Fixture fixtureFirst fixtureSecond, fixtureThird"
+    assert dash_status.scrub(summary) == "Started [redacted]"
+
+
+@pytest.mark.parametrize("separator", ["; ", " | ", ", "])
+def test_unknown_auth_scheme_does_not_release_opaque_delimited_continuation(separator):
+    raw = f"Started Authorization: Fixture fixtureFirst{separator}fixtureContinuation"
+    expected = "Started [redacted]"
+    assert dash_status.scrub(raw) == expected
+    assert dash_status.update("fixture", "validator", "progress", raw)["progress"] == expected
+
+
+def test_explicit_quoted_header_scalar_can_keep_structured_benign_neighbor():
+    raw = '{"Authorization": "Basic fixtureSecret", "status": "tests queued"}'
+    result = dash_status.scrub(raw)
+    assert 'tests queued' in result and 'fixtureSecret' not in result
+    assert dash_status.scrub(result) == result
+
+
+def test_incomplete_digest_does_not_claim_closed_parameter_boundary():
+    raw = 'Started Authorization: Digest username="fixture response=fake", nonce=sample | opaque'
+    assert dash_status.scrub(raw) == "Started [redacted]"
