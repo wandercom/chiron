@@ -1328,6 +1328,7 @@ def _coordinator_executable(role: str, program: str, agent_bin: str, doc: dict) 
 
 def _coordinator_readiness(
     root: Path, doc: dict, only: str = "", declaration: str = "", *, required: bool = False,
+    binding: tuple[str, ...] = (),
 ) -> _CoordinatorReadiness:
     """Resolve exact local coordinator inputs without starting native clients."""
     choices = _coordinator_choices()
@@ -1347,7 +1348,34 @@ def _coordinator_readiness(
             # A human-held Validator has no local program to probe or launch.
             continue
         if agent == "claude":
-            sessions[role] = _coordinator_session(root, role)
+            session = _coordinator_session(root, role)
+            lane = (importlib.import_module("harness.persistent_lane") if __package__
+                    else importlib.import_module("persistent_lane"))
+            try:
+                lane.retained(root, role, session or "")
+            except (OSError, ValueError):
+                if role not in binding or session is not None:
+                    raise ValueError(
+                        "retained coordinator delivery record conflicts with session",
+                    ) from None
+                # A just-launched native seat can publish its marker and receive
+                # input between our two reads. Only that expected transition may
+                # be retried, and it must name the conversation in the receipt.
+                session = _coordinator_session(root, role)
+                try:
+                    confirmed = session is not None and (
+                        lane.retained(root, role, session).get("session_id") == session
+                    )
+                except (OSError, ValueError):
+                    confirmed = False
+                if not confirmed:
+                    raise ValueError(
+                        "retained coordinator delivery record conflicts with session",
+                    ) from None
+            if role in binding and session is not None:
+                if _coordinator_session(root, role) != session:
+                    raise ValueError("selected coordinator session changed")
+            sessions[role] = session
         argv = (
             agents.harness(agent).persistent_turn(
                 model=model, effort=effort, cwd=Path(doc["repository"]),
@@ -1367,17 +1395,22 @@ def _check_coordinator_readiness(
 ) -> None:
     current = _coordinator_readiness(
         root, doc, only, expected.declaration, required=expected.required or materialized,
+        binding=tuple(role for role in launched
+                      if role in expected.sessions and expected.sessions[role] is None),
     )
-    # A newly launched native client may legitimately choose its own conversation.
-    # Its prior retained conversation, if any, cannot change.
-    sessions = {
-        role: expected.sessions[role]
-        if role in launched and role in expected.sessions and expected.sessions[role] is None
-        else session
-        for role, session in current.sessions.items()
+    # A newly launched client may choose its conversation. The first observed id
+    # becomes retained immediately; later observations cannot lose or replace it.
+    newly_bound = {
+        role: session for role, session in current.sessions.items()
+        if role in launched and role in expected.sessions
+        and expected.sessions[role] is None and session is not None
     }
-    if current._replace(required=expected.required, sessions=sessions) != expected:
+    retained_sessions = {**expected.sessions, **newly_bound}
+    if current._replace(required=expected.required) != expected._replace(
+        sessions=retained_sessions,
+    ):
         raise ValueError("selected coordinator inputs changed; nothing new was started")
+    expected.sessions.update(newly_bound)
 
 
 def start(runs: Path, run: str, only: str = "", *,

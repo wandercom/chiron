@@ -1550,3 +1550,106 @@ def test_native_restart_uses_unchanged_selected_resume_identity(lab, monkeypatch
     assert ("55555555-5555-4555-8555-555555555555" in launcher.read_text()) == recorded
     assert lab.events()[-1]["kind"] == "dash-process-start"
     assert lab.events()[-1]["generation"] == 2
+
+
+@pytest.mark.parametrize("marker", ["missing", "different"])
+def test_selected_native_delivery_custody_refuses_before_claim(lab, monkeypatch, marker):
+    session = _native_restart_fixture(lab, monkeypatch)
+    retained = "66666666-6666-4666-8666-666666666666"
+    if marker == "different":
+        session.write_text("77777777-7777-4777-8777-777777777777\n")
+    delivery = lab.root / "orchestrator-persistent.json"
+    delivery.write_text(json.dumps({
+        "schema": "factory-persistent-lane/2", "slot": "orchestrator",
+        "transport": "native-terminal", "session_id": retained,
+        "session_started": True,
+        "deliveries": {"initial": {"state": "observed", "message_id": "initial"}},
+    }))
+    before = lab.snapshot()
+    calls, launches, watchers = list(lab.calls), list(lab.launches), list(lab.watchers)
+    with pytest.raises(dash_client.DashError):
+        lab.start("orchestrator")
+    assert lab.snapshot() == before
+    assert (lab.calls, lab.launches, lab.watchers) == (calls, launches, watchers)
+    session.write_text(retained + "\n")
+    lab.start("orchestrator")
+    assert lab.events()[-1]["kind"] == "dash-process-start"
+    assert lab.events()[-1]["generation"] == 2
+
+
+def test_unstarted_native_delivery_history_does_not_forbid_new_session(lab, monkeypatch):
+    session = _native_restart_fixture(lab, monkeypatch)
+    assert not session.exists()
+    (lab.root / "orchestrator-persistent.json").write_text(json.dumps({
+        "schema": "factory-persistent-lane/2", "slot": "orchestrator",
+        "transport": "native-terminal", "session_id": "66666666-6666-4666-8666-666666666666",
+        "session_started": False,
+        "deliveries": {"initial": {"state": "queued", "message_id": "initial"}},
+    }))
+    lab.start("orchestrator")
+    assert lab.events()[-1]["kind"] == "dash-process-start"
+
+
+@pytest.mark.parametrize("mutation", ["remove", "replace", "unchanged"])
+def test_first_observed_native_session_marker_pins_through_registration(lab, monkeypatch, mutation):
+    _selected_coordinators(lab)
+    monkeypatch.setenv("FACTORY_VALIDATOR_AGENT", "claude")
+    lab.create()
+    marker = lab.root / "validator-session-id"
+    first = "88888888-8888-4888-8888-888888888888"
+    assert not marker.exists()
+
+    def native_registered():
+        if lab.launches == ["validator"]:
+            marker.write_text(first + "\n")
+        elif lab.launches == ["validator", "orchestrator"]:
+            if mutation == "remove":
+                marker.unlink()
+            elif mutation == "replace":
+                marker.write_text("99999999-9999-4999-8999-999999999999\n")
+
+    lab.launch = native_registered
+    if mutation == "unchanged":
+        lab.start()
+        assert lab.events()[-1]["kind"] == "dash-process-start"
+        assert marker.read_text() == first + "\n"
+    else:
+        with pytest.raises(dash_client.DashError):
+            lab.start()
+        assert lab.launches == ["validator", "orchestrator"]
+        assert lab.events()[-1]["kind"] in {"dash-held", "dash-unknown"}
+        assert not any(event["kind"] == "dash-process-start" for event in lab.events())
+        assert not lab.watchers
+
+
+def test_fresh_session_publication_between_readiness_inputs_is_valid(lab, monkeypatch):
+    _selected_coordinators(lab)
+    monkeypatch.setenv("FACTORY_VALIDATOR_AGENT", "claude")
+    lab.create()
+    marker = lab.root / "validator-session-id"
+    retained = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+    original = run_record._coordinator_session
+    published = []
+
+    def observe(root, slot):
+        result = original(root, slot)
+        if (lab.launches == ["validator"] and slot == "validator"
+                and result is None and not published):
+            # This already-launched seat's native hook publishes its complete ID
+            # and its first delivery before the parent's next independent read.
+            marker.write_text(retained + "\n")
+            (lab.root / "validator-persistent.json").write_text(json.dumps({
+                "schema": "factory-persistent-lane/2", "slot": "validator",
+                "transport": "native-terminal", "session_id": retained,
+                "session_started": True,
+                "deliveries": {"initial": {"state": "observed", "message_id": "initial"}},
+            }))
+            published.append(True)
+        return result
+
+    monkeypatch.setattr(run_record, "_coordinator_session", observe)
+    lab.start()
+    assert published
+    assert marker.read_text() == retained + "\n"
+    assert lab.launches[:2] == ["validator", "orchestrator"]
+    assert lab.events()[-1]["kind"] == "dash-process-start"

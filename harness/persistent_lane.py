@@ -74,6 +74,39 @@ def store(path: pathlib.Path, value: dict) -> None:
             os.unlink(temporary)
 
 
+def publish_session_id(path: pathlib.Path, value: str) -> None:
+    """Publish a complete session marker exactly once, never replacing another."""
+    if path.is_symlink():
+        raise ValueError("symlinked session file")
+    if not os.path.lexists(path):
+        fd, temporary = tempfile.mkstemp(prefix=".session-id-", dir=path.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(value + "\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            try:
+                os.link(temporary, path)
+            except FileExistsError:
+                # A concurrent publisher must have retained this same conversation.
+                pass
+            else:
+                directory = os.open(path.parent, os.O_RDONLY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+        finally:
+            os.unlink(temporary)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("retained conversation changed")
+        data = stream.read(4097)
+        if len(data) > 4096 or data.decode("utf-8").strip() != value:
+            raise ValueError("retained conversation changed")
+
+
 def state_path(root: pathlib.Path, slot: str) -> pathlib.Path:
     if slot in {"validator", "orchestrator"}:
         if root.is_symlink():
@@ -290,14 +323,7 @@ def run(
         if state["session_id"] and state["session_id"] != value:
             raise ValueError("native conversation changed")
         state["session_id"] = value
-        if session_file.is_symlink():
-            raise ValueError("symlinked session file")
-        if session_file.exists() and session_file.read_text().strip() != value:
-            raise ValueError("retained conversation changed")
-        if not session_file.exists():
-            fd = os.open(session_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "w") as stream:
-                stream.write(value + "\n")
+        publish_session_id(session_file, value)
 
     def send(text):
         write_frame(agents.persistent_input(agent, text, native_id))
@@ -1200,17 +1226,11 @@ def run_terminal(
             state["session_started"] = True
             state["phase"] = "started"
             ready_at = time.monotonic() + native_session.SETTLE_S
-            if not session_file.exists():
-                fd = os.open(session_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                with os.fdopen(fd, "w") as stream:
-                    stream.write(session_id + "\n")
+            publish_session_id(session_file, session_id)
         if kind == "SessionStart":
             if not state["session_started"]:
                 state["session_started"] = True
-                if not session_file.exists():
-                    fd = os.open(session_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                    with os.fdopen(fd, "w") as stream:
-                        stream.write(session_id + "\n")
+                publish_session_id(session_file, session_id)
                 note((json.dumps({"type": "native-session-start", "session_id": session_id,
                                   "source": "native-session-start-hook"}) + "\n").encode())
             if state["phase"] == "starting":
