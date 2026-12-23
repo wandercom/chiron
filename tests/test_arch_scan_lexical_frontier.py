@@ -246,3 +246,30 @@ def test_known_restricted_label_or_line_boundary_preserves_real_anchor(
     offset = data.index(b'"real"')
     assert found[2]["start_byte"] == offset
     assert found[2]["end_byte"] == offset + len(b'"real"')
+
+
+@pytest.mark.parametrize("source", [
+    'require: while (state) { break require\n("inert"); }',
+    'require: while (state) { continue require /* line\nbreak */ (value); }',
+    'require: while (state) { break require; ("inert"); }',
+    'class C { #require(value) {} run() { this.#require("inert"); this.#require?.(value); } }',
+    'class C { #import(value) {} run() { this.#import(value); this.#import?.("inert"); } }',
+    'const o = {}; o.require("inert"); o?.import(value); o["require"]("inert");',
+    'require: while (state) { break\nrequire\n("real"); }',
+])
+def test_loader_names_in_private_members_or_restricted_labels(source):
+    if not source.endswith('require\n("real"); }'):
+        source += '\nrequire\n("real");'
+    data = source.encode()
+    found, = edges(data, tsx=False)
+    assert found[:2] == ("require", "real")
+    offset = data.index(b'"real"')
+    assert found[2]["start_byte"] == offset
+    assert found[2]["end_byte"] == offset + len(b'"real"')
+
+
+def test_real_nonliteral_import_next_to_private_member_remains_gap():
+    data = b'class C { #import(x) {} run() { this.#import(x); import(target); } }'
+    found, = edges(data, tsx=False)
+    assert found[:2] == ("dynamic-specifier", None)
+    assert data[found[2]["start_byte"]:found[2]["end_byte"]] == b"target"

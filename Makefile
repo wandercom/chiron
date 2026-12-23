@@ -158,10 +158,12 @@ PYTEST_ARGS ?=
 test: check-python ## run the pytest suite
 	env -u TYPESAFE_API_KEY -u JMC_JEV_API_KEY -u FACTORY_SYSTEM_ONE_PROFILE $(PY) -m pytest $(PYTEST_ARGS) tests/
 
-test-isolation: check-python ## prove enforced Coder/Tester separation on macOS
+test-isolation: check-python ## prove enforced Coder/Tester separation and refactor scratch isolation on macOS
 	@$(PY) -c 'import platform, sys; sys.exit(0 if platform.system() == "Darwin" else 1)' || \
 		(echo "enforced isolation proof requires macOS Seatbelt" >&2; exit 1)
-	$(PY) -m pytest -m isolation_integration tests/test_isolated_build_loop.py
+	@test -x /usr/bin/sandbox-exec || (echo "macOS Seatbelt executable is unavailable" >&2; exit 1)
+	$(PY) -m pytest -m isolation_integration \
+		tests/test_isolated_build_loop.py tests/test_refactor_scratch_verification.py
 
 tessera: ## fetch and build the pinned Tessera into .tools/ (needs git and cargo)
 	@[ -d "$(TESSERA_DIR)/.git" ] || git clone --quiet "https://github.com/$(TESSERA_REPOSITORY).git" "$(TESSERA_DIR)"

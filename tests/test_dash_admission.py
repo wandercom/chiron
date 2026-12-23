@@ -1024,3 +1024,82 @@ def test_whole_run_post_claim_executable_loss_is_held_and_cannot_fall_back(
     with pytest.raises(dash_client.DashError, match="prior attempt unresolved"):
         lab.start()
     assert not lab.launches
+
+
+@pytest.mark.parametrize("fault", ["missing", "billing", "unsupported", "resources"])
+def test_selected_seat_static_readiness_preserves_grant(lab, monkeypatch, fault):
+    _selected_coordinators(lab)
+    lab.create()
+    lab.start()
+    lab.live = True
+    lab.grant(2, "orchestrator")
+    lab.row.update(status="queued", version=7)
+    before = lab.snapshot()
+    counts = (len(lab.calls), len(lab.launches), len(lab.watchers))
+    which = shutil.which
+    with monkeypatch.context() as local:
+        if fault == "missing":
+            local.setattr(shutil, "which", lambda name: None if name == "muse" else which(name))
+            message = "orchestrator executable is unavailable"
+        elif fault == "billing":
+            local.setenv("FACTORY_SEAT_BILLING", "metered")
+            message = "resident coordination uses the signed-in plan"
+        elif fault == "unsupported":
+            local.setenv("FACTORY_ORCHESTRATOR_AGENT", "not-a-native-fixture")
+            message = "no resident CLI adapter"
+        else:
+            local.setenv("FACTORY_HOME", "")
+            message = "FACTORY_HOME is empty"
+        with pytest.raises(dash_client.DashError, match=message):
+            lab.start("orchestrator")
+    assert lab.snapshot() == before
+    assert (len(lab.calls), len(lab.launches), len(lab.watchers)) == counts
+    assert (lab.row["status"], lab.row["version"]) == ("queued", 7)
+    # Only the selected seat is a launch prerequisite.
+    monkeypatch.setattr(shutil, "which", lambda name: None if name == "codex" else which(name))
+    lab.start("orchestrator")
+    assert lab.launches == ["validator", "orchestrator", "orchestrator"]
+    assert lab.events()[-1]["generation"] == 2
+    assert (lab.row["status"], lab.row["version"]) == ("in_progress", 8)
+    with pytest.raises(dash_client.DashError, match="generation already spent"):
+        lab.start("orchestrator")
+    assert lab.launches == ["validator", "orchestrator", "orchestrator"]
+
+
+def test_whole_run_empty_resources_do_not_spend_grant(lab, monkeypatch):
+    _selected_coordinators(lab)
+    lab.create()
+    before = lab.snapshot()
+    with monkeypatch.context() as local:
+        local.setenv("FACTORY_HOME", "")
+        with pytest.raises(dash_client.DashError, match="FACTORY_HOME is empty"):
+            lab.start()
+    assert lab.snapshot() == before and not lab.calls and not lab.launches
+    lab.start()
+    _assert_one_exact_attempt(lab)
+
+
+@pytest.mark.parametrize("only", ["", "orchestrator"])
+def test_resources_disappearing_after_claim_stay_spent(lab, monkeypatch, only):
+    _selected_coordinators(lab)
+    lab.create()
+    if only:
+        lab.start()
+        lab.live = True
+        lab.grant(2, only)
+        lab.row.update(status="queued", version=7)
+    launches = list(lab.launches)
+
+    def changed(tool, _reply):
+        if tool == "update_task":
+            monkeypatch.setenv("FACTORY_HOME", "")
+
+    lab.respond = changed
+    with pytest.raises(dash_client.DashError, match="inspect task and processes"):
+        lab.start(only)
+    assert lab.launches == launches
+    assert lab.events()[-1]["kind"] == "dash-unknown"
+    monkeypatch.delenv("FACTORY_HOME")
+    with pytest.raises(dash_client.DashError, match="prior attempt unresolved"):
+        lab.start(only)
+    assert lab.launches == launches

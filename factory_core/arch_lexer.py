@@ -293,10 +293,30 @@ def _import_options(tokens: list[_Token], ends: dict[int, int], start: int) -> b
     return True
 
 
-def _calls(tokens: list[_Token]) -> Iterator[tuple[str, _Token]]:
+def _non_loader_name(data: bytes, tokens: list[_Token], i: int) -> bool:
+    """Recognize only the private name or a proven restricted label reference."""
+    if i == 0:
+        return False
+    previous, current = tokens[i - 1:i + 1]
+    if previous.raw == b"#" and previous.start + 1 == current.start:
+        return True
+    if previous.raw not in _RESTRICTED or (i >= 2 and tokens[i - 2].raw in (b".", b"#")):
+        return False
+    following = tokens[i + 1]
+    return (
+        not _LINE.search(data, previous.start + len(previous.raw), current.start)
+        and (
+            following.raw in (b";", b"}", b"")
+            or _LINE.search(data, current.start + len(current.raw), following.start) is not None
+        )
+    )
+
+
+def _calls(data: bytes, tokens: list[_Token]) -> Iterator[tuple[str, _Token]]:
     ends = None
     for i, t in enumerate(tokens):
-        if t.raw not in (b"require", b"import", b"export") or tokens[i - 1].raw == b".":
+        if (t.raw not in (b"require", b"import", b"export")
+                or tokens[i - 1].raw == b"." or _non_loader_name(data, tokens, i)):
             continue
         if tokens[i + 1].raw == b"(" and t.raw != b"export":
             arg = tokens[i + 2]
@@ -347,7 +367,7 @@ def edges(data: bytes, *, tsx: bool) -> Iterator[tuple[str, str | None, dict[str
     except RecursionError:
         failure = tokens[-1].start if tokens else 0
     tokens.extend([_Token(b"", len(data))] * 6)
-    for kind, t in _calls(tokens):
+    for kind, t in _calls(data, tokens):
         try:
             if kind == "unparseable" and failure is not None:
                 continue
@@ -388,6 +408,8 @@ def literal_edges_complete(data: bytes, *, tsx: bool, specifiers: dict[int, str]
             if tokens[i + 1].start not in specifiers:
                 return False
         if raw not in (b"require", b"import", b"export"):
+            continue
+        if _non_loader_name(data, tokens, i):
             continue
         if tokens[i - 1].raw == b".":
             return False

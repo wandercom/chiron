@@ -1120,6 +1120,7 @@ class _CoordinatorReadiness(NamedTuple):
     choices: dict[str, dict[str, str]]
     agent_bin: str
     custom_claude: bool
+    resources: Path
     # The selected invocation path and its resolved local target are both significant.
     executables: dict[str, tuple[str, str, str]]
 
@@ -1152,14 +1153,15 @@ def _coordinator_executable(role: str, program: str, agent_bin: str, doc: dict) 
     return str(Path(executable).absolute())
 
 
-def _whole_run_readiness(root: Path, doc: dict) -> _CoordinatorReadiness:
+def _coordinator_readiness(root: Path, doc: dict, only: str = "") -> _CoordinatorReadiness:
     """Resolve exact local coordinator inputs without starting native clients."""
     choices = _coordinator_choices()
+    resources = resource_home()
     agent_bin, custom_claude = retained_agent_bin(doc)
     agents = (importlib.import_module("harness.agents") if __package__
               else importlib.import_module("agents"))
     executables = {}
-    for role in ("validator", "orchestrator"):
+    for role in ((only,) if only else ("validator", "orchestrator")):
         chosen = choices[role]
         agent, model, effort = (chosen[k] for k in ("agent", "model", "effort"))
         if role == "validator" and agent == "kickoff":
@@ -1173,13 +1175,13 @@ def _whole_run_readiness(root: Path, doc: dict) -> _CoordinatorReadiness:
         program = argv[0]
         path = _coordinator_executable(role, program, agent_bin, doc)
         executables[role] = (program, path, str(Path(path).resolve()))
-    return _CoordinatorReadiness(choices, agent_bin, custom_claude, executables)
+    return _CoordinatorReadiness(choices, agent_bin, custom_claude, resources, executables)
 
 
 def _check_coordinator_readiness(
-    root: Path, doc: dict, expected: _CoordinatorReadiness,
+    root: Path, doc: dict, expected: _CoordinatorReadiness, only: str = "",
 ) -> None:
-    if _whole_run_readiness(root, doc) != expected:
+    if _coordinator_readiness(root, doc, only) != expected:
         raise ValueError("selected coordinator inputs changed; nothing new was started")
 
 
@@ -1219,36 +1221,34 @@ def start(runs: Path, run: str, only: str = "", *,
             env["TMUX_TMPDIR"] = directory
 
         if only:
-            def check_window() -> None:
-                _require_restart_window(tmux, run, only, env)
+            # Keep the existing zero-connection refusal for invalid restart windows.
+            _require_restart_window(tmux, run, only, env)
 
-            check_window()
-            guard = check_window
-        else:
-            def check_new_session() -> None:
-                nonlocal readiness
-                refusal = importlib.import_module("harness.dash_policy").DashError
+        def check_eligibility() -> None:
+            nonlocal readiness
+            refusal = importlib.import_module("harness.dash_policy").DashError
 
-                if time.time() >= controller.operation["identity_expires_at"]:
-                    raise refusal("expired prelaunch proof")
-                try:
-                    if tmux_command(controller.doc) != tmux:
-                        raise ValueError("configured tmux changed; nothing was started")
+            if time.time() >= controller.operation["identity_expires_at"]:
+                raise refusal("expired prelaunch proof")
+            try:
+                if tmux_command(controller.doc) != tmux:
+                    raise ValueError("configured tmux changed; nothing was started")
+                if only:
+                    _require_restart_window(tmux, run, only, env)
+                else:
                     _require_new_session(tmux, run, env)
-                    if readiness is None:
-                        readiness = _whole_run_readiness(root, controller.doc)
-                    else:
-                        _check_coordinator_readiness(root, controller.doc, readiness)
-                except (OSError, RuntimeError, ValueError) as error:
-                    # Before this attempt's fence there is nothing to reconcile.
-                    # Once fenced, the normal interrupted-dispatch path holds it.
-                    if controller.state.get("operation_id") == controller.operation["operation_id"]:
-                        raise
-                    raise refusal(str(error)) from None
+                if readiness is None:
+                    readiness = _coordinator_readiness(root, controller.doc, only)
+                else:
+                    _check_coordinator_readiness(root, controller.doc, readiness, only)
+            except (OSError, RuntimeError, ValueError) as error:
+                # Before this attempt's fence there is nothing to reconcile.
+                # Once fenced, the normal interrupted-dispatch path holds it.
+                if controller.state.get("operation_id") == controller.operation["operation_id"]:
+                    raise
+                raise refusal(str(error)) from None
 
-            # The controller calls this under its locks after identifying the
-            # principal, before fencing the attempt or writing to Dash.
-            guard = check_new_session
+        guard = check_eligibility
     # Recheck under the controller's locks just before spending the generation
     # and at launch. An eligibility loss after claim is held, not retried.
     with controller.dispatch(guard=guard):
@@ -1271,7 +1271,7 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
     if _dash_required(root, doc):
         if dispatch is None or dispatch.root != root or dispatch.only != only:
             raise ValueError("Dash admission held: missing dispatch proof")
-        if not only and readiness is None:
+        if readiness is None:
             raise ValueError("Dash admission held: missing coordinator readiness")
         dispatch.require_dispatch()
     # A warning, not a refusal: stub seats in tests run anywhere. Real agents in a sandbox fail
@@ -1282,7 +1282,7 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
               "server and every seat inherit; start runs from a shell outside it", file=sys.stderr)
     tools = Path(__file__).resolve().parent
     home = tools.parent
-    resources = resource_home()
+    resources = readiness.resources if readiness else resource_home()
     agent_bin, custom_claude = (
         (readiness.agent_bin, readiness.custom_claude) if readiness else retained_agent_bin(doc)
     )
@@ -1656,7 +1656,7 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
             # The first pane creates the session and releases the absence guard;
             # both exact executable selections must still hold for every pane.
             if readiness is not None:
-                _check_coordinator_readiness(root, doc, readiness)
+                _check_coordinator_readiness(root, doc, readiness, only)
             args = (
                 ["new-session", "-d", "-s", run]
                 if not created

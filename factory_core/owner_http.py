@@ -178,7 +178,10 @@ def _shorthand(node: Node, data: bytes) -> list[Node]:
             leaf.type != "Identifier" or leaf.children or leaf.flags or leaf.kind
             or leaf.span != node.span for leaf in (key, value)
         )
-        or not valid_name(key.raw(data).decode(), binding=True)
+        # The positively typed shorthand value is an IdentifierReference,
+        # not a declaration. Strict module syntax already validated it.
+        or not (valid_name(key.raw(data).decode(), binding=True)
+                or key.raw(data) in (b"arguments", b"eval"))
     ):
         raise Unsupported("comparison-uncertain")
     return [key, value]
@@ -257,7 +260,13 @@ class Module:
             if node.type in ("Identifier", "JSXIdentifier") and not _inert_name(node):
                 name = node.raw(self.data).decode()
                 if name == "eval":
-                    raise Unsupported("dynamic-scope")
+                    # An exact shorthand reference is not an eval invocation.
+                    parent = node.parent
+                    if not (
+                        parent and node.role == "value" and parent.type == "Property"
+                        and "shorthand" in parent.flags and node in _shorthand(parent, self.data)
+                    ):
+                        raise Unsupported("dynamic-scope")
                 self.names[name].append(node)
                 if binding := _declaration(node):
                     self.declarations[name].append(binding)

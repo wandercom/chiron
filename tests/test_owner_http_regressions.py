@@ -188,6 +188,8 @@ def test_receiver_checks_other_declared_methods_without_emitting_out_of_scope_ru
     ),
     ("\x60${id}\x60", "\x60${id /* formatting */}\x60", "\x60${slug}\x60"),
     ("{id}", "{ /* cover */ id }", "{ id: id }"),
+    ("{arguments}", "{ /* cover */ arguments }", "{ arguments: arguments }"),
+    ("{eval}", "{ /* cover */ eval }", "{ eval: id }"),
 ])
 @pytest.mark.parametrize("variant", ["trivia", "exchange", "different"])
 def test_http_projected_literal_and_shorthand_comparison_is_exact(
@@ -223,3 +225,13 @@ def test_http_projected_literal_and_shorthand_comparison_is_exact(
         assert witness["span_sha256"] == digest_bytes(body)
         actual.append(body.decode())
     assert set(actual) == {f'client.post("/orders", {arg})' for arg in expected}
+
+
+@pytest.mark.parametrize("expression", ['eval(code)', '{eval: eval}'])
+def test_unqualified_eval_outside_proven_shorthand_keeps_scope_guard(parser, expression):
+    data = (
+        _NAMED + '\nfunction check(code) { client.post("/orders", ' + expression + '); }'
+    ).encode()
+    source = Source("src/route.ts", "fixture-blob", data)
+    with pytest.raises(Unsupported, match="dynamic-scope"):
+        Module(source, parser.parse(".ts", data))

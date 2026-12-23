@@ -213,16 +213,21 @@ def advisory_report(
         if objects is None:
             raise ValueError("advisory-scan: complete inventory requires verified objects")
         before, after = objects
-        for root in paths:
-            parts = root.split("/")
-            if (
-                before.entries((root,))
-                and not after.entries((root,))
-                and not any("/".join(parts[:i]) in after.objects for i in range(1, len(parts)))
-            ):
-                # The refactor caller admits only complete verified trees, including the
-                # measured in-memory scratch tree. Never synthesize readable source.
-                head.absent[root] = dict(status="absent", component=root, tree=after.tree)
+        # Both trees are complete and verified, including a measured scratch tree.
+        # Record a root present on only one side without inventing source on the other.
+        for present, opposing, missing in ((before, after, head), (after, before, base)):
+            for root in paths:
+                parts = root.split("/")
+                if (
+                    present.entries((root,))
+                    and not opposing.entries((root,))
+                    and not any(
+                        "/".join(parts[:i]) in opposing.objects for i in range(1, len(parts))
+                    )
+                ):
+                    missing.absent.setdefault(
+                        root, dict(status="absent", component=root, tree=opposing.tree),
+                    )
 
     limit = _LIMITS["results"]
     reports = compare(base.bodies, head.bodies, set(base.gaps), limit)

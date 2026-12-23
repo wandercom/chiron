@@ -505,10 +505,12 @@ def _refactor_request(repo: _Repo, base: str, head: str, capsys: pytest.CaptureF
     policy_path.write_bytes(policy_bytes)
     ref = git_text(repo.path, ["symbolic-ref", "HEAD"], home=repo.home)
 
-    def request(selector: str, status: int) -> dict[str, Any]:
+    def request(selector: str | tuple[str, ...], status: int) -> dict[str, Any]:
+        selectors = (selector,) if isinstance(selector, str) else selector
+        path_flags = [word for path in selectors for word in ("--path", path)]
         assert main([
             "refactor-candidate", *pins, "--repo-id", "fixture", "--ref", ref,
-            "--path", selector, "--expect-merge-base", base, "--expect-patch", patch["digest"],
+            *path_flags, "--expect-merge-base", base, "--expect-patch", patch["digest"],
             "--owner-policy", str(policy_path), "--owner-policy-sha256", digest_bytes(policy_bytes),
         ]) == status
         result = json.loads(capsys.readouterr().out)
@@ -599,3 +601,69 @@ def test_refactor_cli_unclassified_regular_leaf_remains_incomplete(
     assert request(_HELPER, 0)["status"] == "plan"
     refused = request("aux", 2)
     assert refused["reason"] == "incomplete-scope" and "plan" not in refused
+
+
+@pytest.mark.parametrize("added", [True, False], ids=["added", "removed"])
+def test_refactor_verified_docs_root_absence_is_symmetric(
+    repo: _Repo, capsys: pytest.CaptureFixture, added: bool,
+) -> None:
+    docs = {
+        "notes/reference/README": "An inert overview.\n",
+        "notes/reference/guide.md": "# A guide\n",
+        "notes/reference/appendix.rst": "An inert appendix.\n",
+    }
+    root = "notes/reference"
+    b, h = repo.pair(
+        {_HELPER: _SIMPLE, **({} if added else docs)},
+        {_HELPER: _BRANCH, **(docs if added else {})},
+    )
+    request = _refactor_request(repo, b, h, capsys)
+    baseline = request(_HELPER, 0)
+    selected = request((_HELPER, root), 0)
+    assert selected["plan"]["paths"] == [_HELPER, root]
+    assert selected["plan_digest"] == digest_obj(selected["plan"])
+    assert selected["plan"]["evidence_digest"] == digest_obj(selected["evidence"])
+    assert selected["plan_digest"] != baseline["plan_digest"]
+    assert selected["plan"]["patch"] == baseline["plan"]["patch"]
+    assert selected["plan"]["delta"] == baseline["plan"]["delta"]
+    assert selected["plan"]["delta"]["path"] == _HELPER
+
+    present, absent = ("head", "base") if added else ("base", "head")
+    present_tree = repo.snapshot(h if added else b)
+    absent_tree = repo.snapshot(b if added else h)
+    scopes = selected["evidence"]["advisory"]["snapshots"]
+    assert scopes[present]["scope"]["non_source"] == [
+        dict(path=path, status="not-source", blob=present_tree.objects[path])
+        for path in sorted(docs)
+    ]
+    assert scopes[absent]["scope"]["proven_absent"] == [
+        dict(path=root, status="absent", component=root, tree=absent_tree.tree),
+    ]
+    assert "non_source" not in scopes[absent]["scope"]
+    for side in (present, absent):
+        assert scopes[side]["scope"]["files_scanned"] == 1
+        assert scopes[side]["scope"]["excluded_files"] == 0
+        assert scopes[side]["scope"]["unmatched_paths"] == []
+    assert request((root,), 2)["reason"] == "incomplete-scope"
+    assert request((_HELPER, "notes/missing"), 2)["reason"] == "incomplete-scope"
+    assert git_text(repo.path, ["status", "--porcelain=v1"], home=repo.home) == ""
+
+
+@pytest.mark.parametrize("case", ["ancestor-file", "unsupported-format", "nonregular"])
+def test_mixed_refactor_does_not_waive_unavailable_root(
+    repo: _Repo, capsys: pytest.CaptureFixture, case: str,
+) -> None:
+    root = "notes/reference"
+    before: dict[str, str | bytes] = {_HELPER: _SIMPLE}
+    after: dict[str, str | bytes] = {_HELPER: _BRANCH, root + "/guide.md": "known prose\n"}
+    if case == "ancestor-file":
+        before["notes"] = "a regular file, not a directory\n"
+    elif case == "unsupported-format":
+        after[root + "/opaque.unknown"] = "unclassified\n"
+    b, h = repo.pair(before, after)
+    if case == "nonregular":
+        (repo.path / root / "symbolic.md").symlink_to("guide.md")
+        h = commit_all(repo.path, "nonregular doc leaf", home=repo.home)
+    packet = _refactor_request(repo, b, h, capsys)((_HELPER, root), 2)
+    assert packet["reason"] == "incomplete-scope" and "plan" not in packet
+    assert git_text(repo.path, ["status", "--porcelain=v1"], home=repo.home) == ""
