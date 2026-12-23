@@ -877,6 +877,77 @@ def retained(root: pathlib.Path, slot: str, session_id: str) -> dict:
         f"first message. Resume {earlier}, or remove the record deliberately")
 
 
+
+def delivery_witness(prior: dict) -> dict:
+    """Retain only the immutable delivery identity and monotonic state, never prompt text."""
+    if not prior:
+        return {}
+    return {
+        "session_id": prior["session_id"],
+        "deliveries": {
+            identifier: {key: record[key] for key in
+                         ("state", "message_id", "token", "typed_sha256", "thread_id")
+                         if key in record}
+            for identifier, record in prior["deliveries"].items()
+        },
+    }
+
+
+def delivery_progress(previous: dict, current: dict) -> bool:
+    """A durable receipt may advance, but it cannot disappear or become replayable."""
+    if not previous:
+        return True
+    if not current or previous["session_id"] != current["session_id"]:
+        return False
+    transitions = {
+        "queued": {"submitted", "unknown", "observed", "acknowledged"},
+        "submitted": {"unknown", "observed", "acknowledged"},
+        "unknown": {"observed", "acknowledged"},
+    }
+    for identifier, record in previous["deliveries"].items():
+        latest = current["deliveries"].get(identifier)
+        if latest is None:
+            return False
+        before, after = record["state"], latest["state"]
+        if before != after and after not in transitions.get(before, set()):
+            return False
+        if any(key in record and record[key] != latest.get(key)
+               for key in ("message_id", "token", "typed_sha256", "thread_id")):
+            return False
+    return True
+
+
+def require_delivery_progress(previous: dict, current: dict) -> None:
+    if not delivery_progress(previous, current):
+        raise ValueError("retained coordinator delivery proof changed or disappeared")
+
+
+def read_coordinator_handoff(root: pathlib.Path, slot: str, path: pathlib.Path,
+                             digest: str) -> dict:
+    """Read the exact bounded private handoff, including proof of its lane binding."""
+    if (slot not in {"validator", "orchestrator"} or path.parent != root / slot
+            or path.parent.is_symlink() or root.is_symlink()
+            or not re.fullmatch(r"handoff-factory-ready-[a-z]+-[0-9a-f]{16}\.json", path.name)
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+        raise ValueError("invalid coordinator native handoff path")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o077 or info.st_size > LIMIT):
+            raise ValueError("invalid coordinator native handoff file")
+        raw = stream.read(LIMIT + 1)
+    if len(raw) > LIMIT or hashlib.sha256(raw).hexdigest() != digest:
+        raise ValueError("coordinator native handoff changed")
+    value = json.loads(raw)
+    if (not isinstance(value, dict) or value.get("schema") != "factory-native-handoff/1"
+            or value.get("root") != str(root.resolve()) or value.get("slot") != slot
+            or not isinstance(value.get("delivery"), dict)
+            or not (value.get("session_id") is None or isinstance(value.get("session_id"), str))):
+        raise ValueError("invalid coordinator native handoff binding")
+    return value
+
+
 def run_terminal(
     terminal,
     *,
@@ -897,6 +968,7 @@ def run_terminal(
     queue_command=None,
     queue_env=None,
     reports_on_take=False,
+    expected_delivery=None,
 ) -> int:
     """Own one native terminal session until its actual exit.
 
@@ -1026,6 +1098,8 @@ def run_terminal(
     deliveries: dict = {}
     carried = {"stop_reports": 0, "prompt_reports": 0, "reported_active_s": 0.0}
     prior = retained(root, slot, session_id)
+    if expected_delivery is not None:
+        require_delivery_progress(expected_delivery, prior)
     if prior:
         for identifier, record in prior["deliveries"].items():
             # A receipt stands. Only typing that no report ever followed is unknown;

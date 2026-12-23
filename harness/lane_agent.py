@@ -880,6 +880,8 @@ def run_lane(
     ready: Callable[[], None] | None = None,
     native_dir: pathlib.Path | None = None,
     launch_message_id: str = "",
+    coordinator_proof: pathlib.Path | None = None,
+    coordinator_proof_sha: str = "",
 ) -> int:
     """Run one lane process to its end and record that end.
 
@@ -918,6 +920,11 @@ def run_lane(
                        or run_root is None or session_file is None or prompt is None):
         raise ValueError("persistent mode requires Claude/Agy, run root, session file and prompt")
     native = persistent and session_agent in NATIVE_TERMINAL_AGENTS
+    if (coordinator_proof is not None or coordinator_proof_sha) and not (
+            coordinator_proof is not None and coordinator_proof_sha and native
+            and session_agent == "claude" and plan_only
+            and slot in {"validator", "orchestrator"}):
+        raise ValueError("native coordinator proof requires its own plan-only coordinator seat")
     if launch_message_id and not (native and chosen is not None
                                   and chosen.dialect in ("codex", "cursor", "muse", "agy")):
         # Never dropped quietly: only these take the message that restarts a session at
@@ -976,13 +983,22 @@ def run_lane(
         raise ValueError(f"{session_agent} runs only as a resident native terminal session; "
                          "print mode is never used")
     native_plan = None
+    expected_delivery = None
     if native:
         import native_session
 
         assert run_root is not None
         try:
             found = shutil.which(argv[0], path=child_env.get("PATH"))
-            if session_agent == "claude":
+            handoff = None
+            if coordinator_proof is not None:
+                import persistent_lane
+
+                handoff = persistent_lane.read_coordinator_handoff(
+                    run_root, slot, coordinator_proof, coordinator_proof_sha,
+                )
+                launcher = native_session.retained_launcher(handoff.get("launcher"))
+            elif session_agent == "claude":
                 launcher = native_session.resolve_launcher(child_env, executable=argv[0])
             elif not found:
                 raise ValueError(f"{argv[0]} is not on PATH")
@@ -1075,6 +1091,15 @@ def run_lane(
             import persistent_lane
 
             prior = persistent_lane.retained(run_root, slot, native_plan.session_id)
+            if handoff is not None:
+                retained_session = handoff["session_id"]
+                if retained_session is not None and retained_session != native_plan.session_id:
+                    raise ValueError("retained coordinator session changed in native handoff")
+                persistent_lane.require_delivery_progress(handoff["delivery"], prior)
+                # The wrapper may spend additional time creating and registering
+                # the terminal. Preserve this last observed witness through that
+                # gap instead of reinterpreting an absent record as new input.
+                expected_delivery = persistent_lane.delivery_witness(prior)
             restarting = (native_plan.launched or {}).get("message_id")
             earlier = (prior.get("deliveries") or {}).get(restarting) if restarting else None
             if earlier is not None and earlier.get("state") != "queued":
@@ -1316,6 +1341,8 @@ def run_lane(
                     # Cursor reports a typed message as soon as it takes it, even into its
                     # follow-up queue, so a long silence after the Enter means it never did.
                     reports_on_take=chosen is not None and chosen.dialect == "cursor",
+                    **(dict(expected_delivery=expected_delivery)
+                       if expected_delivery is not None else {}),
                     **(dict(bind_by_mark=True, queue_env=child_env,
                             queue_command=functools.partial(
                                 native_session.codex_queue, native_plan.launcher.path))
@@ -1591,6 +1618,8 @@ def main(argv: list[str] | None = None) -> int:
                              "journal live (default: beside --log)")
     runner.add_argument("--boundary-record", type=json.loads, default=None)
     runner.add_argument("--boundary-role", choices=("coder", "tester"), default="")
+    runner.add_argument("--coordinator-proof", type=pathlib.Path)
+    runner.add_argument("--coordinator-proof-sha", default="")
     runner.add_argument("--ready-channel", default="",
                         help="tmux wait-for channel signalled once the lane registers or ends")
     runner.add_argument("lane_command", nargs=argparse.REMAINDER)
@@ -1667,6 +1696,8 @@ def main(argv: list[str] | None = None) -> int:
                 ready=wake,
                 native_dir=arguments.native_dir,
                 launch_message_id=arguments.launch_message_id,
+                coordinator_proof=arguments.coordinator_proof,
+                coordinator_proof_sha=arguments.coordinator_proof_sha,
             )
         except (OSError, ValueError, UnicodeDecodeError, KeyError, TypeError) as error:
             if wake is not None and not wake.sent:

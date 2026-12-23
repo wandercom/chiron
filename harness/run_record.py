@@ -1298,6 +1298,8 @@ class _CoordinatorReadiness(NamedTuple):
     sessions: dict[str, str | None]
     deliveries: dict[str, dict]
     launchers: dict[str, tuple[str, ...]]
+    probe_cache: dict[tuple, str]
+    remaining: Callable[[], float]
 
 
 def _coordinator_choices() -> dict[str, dict[str, str]]:
@@ -1328,49 +1330,44 @@ def _coordinator_executable(role: str, program: str, agent_bin: str, doc: dict) 
     return str(Path(executable).absolute())
 
 
-def _coordinator_launcher(program: str, agent_bin: str, custom_claude: bool) -> tuple[str, ...]:
-    """Use the native lane's actual launcher selection, without running the launcher."""
+def _coordinator_launcher(program: str, agent_bin: str, custom_claude: bool,
+                          cwd: Path, remaining: Callable[[], float],
+                          probe_cache: dict[tuple, str]) -> tuple[str, ...]:
+    """Discover a launcher in its seat context, once per equivalent login-shell probe."""
     native = (importlib.import_module("harness.native_session") if __package__
               else importlib.import_module("native_session"))
+    # These are the same non-secret launcher inputs the coordinator receives. No
+    # credentials, provider routing or telemetry are needed to identify a shell name.
     env = {name: os.environ[name] for name in (
-        "HOME", "PATH", "SHELL", "FACTORY_CLAUDE_LAUNCHER",
+        "HOME", "USER", "PATH", "TMPDIR", "TERM", "SHELL", "LANG",
+        "CODEX_HOME", "CLAUDE_CONFIG_DIR", "FACTORY_CLAUDE_LAUNCHER",
+        "FACTORY_OPERATOR_PATH",
     ) if name in os.environ}
+    env["TERM"] = (env["TERM"] if env.get("TERM") not in {None, "", "dumb"}
+                   else "xterm-256color")
     if agent_bin:
         env["PATH"] = os.pathsep.join((agent_bin, env.get("PATH", os.defpath)))
     if custom_claude:
         env["FACTORY_CLAUDE_LAUNCHER"] = "claude"
-    launcher = native.resolve_launcher(env, executable=program)
+    timeout = min(30.0, remaining())
+    if timeout <= 0:
+        raise ValueError("expired prelaunch proof")
+    launcher = native.resolve_launcher(env, executable=program, cwd=cwd,
+                                       timeout=timeout, shell_kinds=probe_cache)
+    if remaining() <= 0:
+        raise ValueError("expired prelaunch proof")
     path = launcher.path or launcher.shell
-    return (launcher.name, launcher.via, path, str(Path(path).resolve()))
-
-
-def _delivery_progress(previous: dict, current: dict) -> bool:
-    """A durable receipt may advance, but it cannot disappear or become replayable."""
-    if not previous:
-        return True
-    if not current or previous["session_id"] != current["session_id"]:
-        return False
-    transitions = {
-        "queued": {"submitted", "unknown", "observed", "acknowledged"},
-        "submitted": {"unknown", "observed", "acknowledged"},
-        "unknown": {"observed", "acknowledged"},
-    }
-    for identifier, record in previous["deliveries"].items():
-        latest = current["deliveries"].get(identifier)
-        if latest is None:
-            return False
-        before, after = record["state"], latest["state"]
-        if before != after and after not in transitions.get(before, set()):
-            return False
-        if any(key in record and record[key] != latest.get(key)
-               for key in ("message_id", "token", "typed_sha256", "thread_id")):
-            return False
-    return True
+    # Bind the inputs even when a different environment would resolve to the
+    # same path. Rechecks still resolve PATH/executable/symlink locally, but
+    # cannot repeatedly source a profile for the same frozen selection.
+    context = hashlib.sha256(json.dumps([str(cwd), env], sort_keys=True).encode()).hexdigest()
+    return (launcher.name, launcher.via, path, str(Path(path).resolve()), context)
 
 
 def _coordinator_readiness(
     root: Path, doc: dict, only: str = "", declaration: str = "", *, required: bool = False,
-    binding: tuple[str, ...] = (),
+    binding: tuple[str, ...] = (), probe_cache: dict[tuple, str] | None = None,
+    remaining: Callable[[], float] = lambda: 30.0,
 ) -> _CoordinatorReadiness:
     """Resolve exact local coordinator inputs without starting native clients."""
     choices = _coordinator_choices()
@@ -1384,6 +1381,8 @@ def _coordinator_readiness(
     sessions = {}
     deliveries = {}
     launchers = {}
+    if probe_cache is None:
+        probe_cache = {}
     for role in ((only,) if only else ("validator", "orchestrator")):
         chosen = choices[role]
         agent, model, effort = (chosen[k] for k in ("agent", "model", "effort"))
@@ -1433,13 +1432,15 @@ def _coordinator_readiness(
                 path = _coordinator_executable(role, program, agent_bin, doc)
             except ValueError:
                 path = program
-            launchers[role] = _coordinator_launcher(path, agent_bin, custom_claude)
+            launchers[role] = _coordinator_launcher(
+                path, agent_bin, custom_claude, Path(doc["repository"]), remaining, probe_cache,
+            )
         else:
             path = _coordinator_executable(role, program, agent_bin, doc)
         executables[role] = (program, path, str(Path(path).resolve()))
     return _CoordinatorReadiness(
         choices, agent_bin, custom_claude, resources, declaration, required, executables, sessions,
-        deliveries, launchers,
+        deliveries, launchers, probe_cache, remaining,
     )
 
 
@@ -1451,6 +1452,7 @@ def _check_coordinator_readiness(
         root, doc, only, expected.declaration, required=expected.required or materialized,
         binding=tuple(role for role in launched
                       if role in expected.sessions and expected.sessions[role] is None),
+        probe_cache=expected.probe_cache, remaining=expected.remaining,
     )
     # A newly launched client may choose its conversation. The first observed id
     # becomes retained immediately; later observations cannot lose or replace it.
@@ -1463,9 +1465,10 @@ def _check_coordinator_readiness(
     if (current._replace(required=expected.required, deliveries=expected.deliveries)
             != expected._replace(sessions=retained_sessions)):
         raise ValueError("selected coordinator inputs changed; nothing new was started")
+    lane = (importlib.import_module("harness.persistent_lane") if __package__
+            else importlib.import_module("persistent_lane"))
     for role, prior in expected.deliveries.items():
-        if not _delivery_progress(prior, current.deliveries[role]):
-            raise ValueError("retained coordinator delivery proof changed or disappeared")
+        lane.require_delivery_progress(prior, current.deliveries[role])
     expected.sessions.update(newly_bound)
     expected.deliveries.update(current.deliveries)
 
@@ -1509,6 +1512,13 @@ def start(runs: Path, run: str, only: str = "", *,
             # Keep the existing zero-connection refusal for invalid restart windows.
             _require_restart_window(tmux, run, only, env)
 
+        def budget() -> float:
+            wall = min(controller.operation["identity_expires_at"],
+                       controller.grant["expires_at"]) - time.time()
+            if controller.proof_deadline:
+                return min(wall, controller.proof_deadline - time.monotonic())
+            return wall
+
         def check_eligibility() -> None:
             nonlocal readiness
             refusal = importlib.import_module("harness.dash_policy").DashError
@@ -1527,7 +1537,7 @@ def start(runs: Path, run: str, only: str = "", *,
                         root, controller.doc, only, controller.owner.declaration,
                         # A higher authorized generation follows a confirmed start.
                         # Freeze this fact even while the claim updates local state.
-                        required=controller.operation["generation"] > 1,
+                        required=controller.operation["generation"] > 1, remaining=budget,
                     )
                 else:
                     _check_coordinator_readiness(root, controller.doc, readiness, only)
@@ -1651,6 +1661,9 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
     else:
         lifecycle.record_validator_mode(root, selected["validator"])
     commands = []
+    # Scripts are emitted only once the final role-specific dispatch guard has
+    # completed. Its retained delivery witness travels to the actual consumer.
+    launch_files: dict[str, tuple[Path, list[str], list[str], list[str], Path | None]] = {}
     for role, agent in selected.items():
         if only and role != only:
             continue
@@ -1750,11 +1763,6 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
                                            env.get("PATH", os.defpath)))
         if custom_claude:
             env["FACTORY_CLAUDE_LAUNCHER"] = "claude"
-        if native_stream and readiness is not None:
-            name, via, path, _ = readiness.launchers[role]
-            env["FACTORY_CLAUDE_LAUNCHER"] = path if via == "executable" else name
-            if via == "login-shell":
-                env["SHELL"] = path
         if socket_directory:
             env["TMUX_TMPDIR"] = socket_directory
         # The Validator opens authorized pull requests; gh auth held only in the environment
@@ -1786,6 +1794,8 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
             for field, value in settings.items():
                 env[f"FACTORY_{assigned_role.upper()}_{field.upper()}"] = value
         channel = f"factory-ready-{role}-{secrets.token_hex(8)}"
+        handoff = (directory / f"handoff-{channel}.json"
+                   if native_stream and readiness is not None else None)
         exits = root / f"{role}-exits.jsonl"
         wrapper = [
             sys.executable,
@@ -1803,8 +1813,6 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
             str(exits),
             "--ready-channel",
             channel,
-            "--",
-            *argv,
         ]
         capture = shlex.join([
             sys.executable, str(tools / "run_record.py"), "capture",
@@ -1820,11 +1828,10 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
         # credentials stay on the short tmux command, as before, and never reach the disk.
         secrets_here = [key for key in GITHUB_ENV if key in env]
         launcher = directory / f"launch-{channel}.sh"
-        write_new(launcher, ("#!/bin/sh\nexec " + " ".join(
-            [shlex.join(clean_env),
-             *(shlex.quote(f"{k}={v}") for k, v in env.items() if k not in secrets_here),
-             *(f'${{{key}+"{key}=${key}"}}' for key in secrets_here),
-             shlex.join(wrapper)]) + "\n").encode())
+        prefix = [shlex.join(clean_env),
+                  *(shlex.quote(f"{k}={v}") for k, v in env.items() if k not in secrets_here),
+                  *(f'${{{key}+"{key}=${key}"}}' for key in secrets_here)]
+        launch_files[role] = (launcher, prefix, wrapper, argv, handoff)
         start = shlex.join(["env", *(f"{key}={env[key]}" for key in secrets_here),
                             "/bin/sh", str(launcher)])
         commands.append((role, channel, exits.stat().st_size if exits.exists() else 0,
@@ -1874,6 +1881,28 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
             )] if not created else []
             if dispatch is not None:
                 dispatch.require_dispatch(role)
+            launcher, prefix, wrapper, argv, handoff = launch_files[role]
+            if handoff is not None:
+                assert readiness is not None
+                lane = (importlib.import_module("harness.persistent_lane") if __package__
+                        else importlib.import_module("persistent_lane"))
+                raw = json.dumps({
+                    "schema": "factory-native-handoff/1",
+                    "root": str(root.resolve()), "slot": role,
+                    "session_id": readiness.sessions[role],
+                    "launcher": list(readiness.launchers[role][:4]),
+                    "delivery": lane.delivery_witness(readiness.deliveries[role]),
+                }, sort_keys=True, separators=(",", ":")).encode()
+                if len(raw) > lane.LIMIT:
+                    raise ValueError("coordinator native handoff exceeds retained record bound")
+                write_new(handoff, raw)
+                wrapper = [*wrapper, "--coordinator-proof", str(handoff),
+                           "--coordinator-proof-sha", hashlib.sha256(raw).hexdigest()]
+            write_new(launcher, ("#!/bin/sh\nexec " + " ".join(
+                [*prefix, shlex.join([*wrapper, "--", *argv])]) + "\n").encode())
+            # Manifest and script creation must not stretch the authenticated deadline.
+            if readiness is not None and readiness.remaining() <= 0:
+                raise ValueError("expired prelaunch proof")
             creating = not created
             subprocess.run(
                 [*tmux, *args, "-n", role, "-c", doc["repository"], *otel_args, shell_command,

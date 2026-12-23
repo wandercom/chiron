@@ -143,21 +143,25 @@ _KIND_SCRIPT = (
 CLAUDE_PROGRAM = "claude"
 
 
-def _shell_kind(shell: str, name: str, environ: Mapping[str, str], timeout: float) -> str:
+def _shell_kind(shell: str, name: str, environ: Mapping[str, str], timeout: float,
+                cwd: pathlib.Path | None = None) -> str:
     """``function``, ``alias`` or ``""`` for ``name`` in the operator's login shell."""
 
     try:
         probe = subprocess.run(
             [shell, "-l", "-c", _KIND_SCRIPT, name], env=dict(environ),
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            timeout=timeout, check=False)
-    except (OSError, subprocess.TimeoutExpired):
+            timeout=timeout, check=False, cwd=cwd)
+    except subprocess.TimeoutExpired:
+        raise ValueError("native launcher discovery exceeded its time budget") from None
+    except OSError:
         return ""
     return {0: "function", 3: "alias"}.get(probe.returncode, "")
 
 
 def resolve_launcher(environ: Mapping[str, str], *, executable: str = CLAUDE_PROGRAM,
-                     timeout: float = 30.0) -> Launcher:
+                     timeout: float = 30.0, cwd: pathlib.Path | None = None,
+                     shell_kinds: dict[tuple, str] | None = None) -> Launcher:
     """Choose the launcher. A named one that cannot be run is an error, never a substitute.
 
     A launcher is an executable on PATH or a function the login shell defines. A shell alias
@@ -169,18 +173,30 @@ def resolve_launcher(environ: Mapping[str, str], *, executable: str = CLAUDE_PRO
     ``FACTORY_CLAUDE_LAUNCHER`` is the operator's explicit choice and always applies.
     """
 
-    named = environ.get(LAUNCHER_ENV, "").strip()
+    raw = environ.get(LAUNCHER_ENV, "")
+    named = raw if pathlib.Path(raw).is_absolute() else raw.strip()
     wanted = named or DEFAULT_LAUNCHER
-    if not re.fullmatch(r"[A-Za-z0-9_./-]+", wanted):
+    # Absolute paths are literal executable names, never shell command text.
+    # In particular, a resolved PATH entry may contain spaces or plus signs.
+    literal = pathlib.Path(wanted).is_absolute() and all(ord(ch) >= 32 and ord(ch) != 127
+                                                        for ch in wanted)
+    if not literal and not re.fullmatch(r"[A-Za-z0-9_./-]+", wanted):
         raise ValueError(f"{LAUNCHER_ENV} must be one command name or path, not {wanted!r}")
     # Resolution depends on the environment it was given and nothing else: never this
     # process's own PATH (shutil.which would fall back to it), and never a login shell
     # unless that environment says whose it is. A lane's or seat's environment always
     # carries both; a caller that passes neither gets only what is on the default path.
     search = environ.get("PATH") or os.defpath
+    if cwd is not None:
+        search = os.pathsep.join(str(cwd / part) if not pathlib.Path(part).is_absolute() else part
+                                 for part in search.split(os.pathsep))
+
+    def which(name: str) -> str | None:
+        return shutil.which(str(cwd / name) if cwd is not None and "/" in name
+                            and not pathlib.Path(name).is_absolute() else name, path=search)
 
     def direct() -> Launcher:
-        own = shutil.which(executable, path=search)
+        own = which(executable)
         if not own:
             raise ValueError(f"{executable} is not on PATH")
         return Launcher(pathlib.Path(executable).name, "executable",
@@ -188,14 +204,23 @@ def resolve_launcher(environ: Mapping[str, str], *, executable: str = CLAUDE_PRO
 
     if not named and pathlib.Path(executable).name != CLAUDE_PROGRAM:
         return direct()
-    found = shutil.which(wanted, path=search)
+    found = which(wanted)
     if found:
         return Launcher(pathlib.Path(wanted).name, "executable",
                         path=str(pathlib.Path(found).absolute()))
     shell = environ.get("SHELL") or "/bin/sh"
     kind = ""
-    if "/" not in wanted and environ.get("HOME") and shutil.which(shell, path=search):
-        kind = _shell_kind(shell, wanted, environ, timeout)
+    if "/" not in wanted and environ.get("HOME") and (found_shell := which(shell)):
+        shell = str(pathlib.Path(found_shell).absolute())
+        key = (shell, wanted, str(cwd), tuple(sorted(environ.items())))
+        if shell_kinds is not None and key in shell_kinds:
+            kind = shell_kinds[key]
+        else:
+            if timeout <= 0:
+                raise ValueError("native launcher discovery exceeded its time budget")
+            kind = _shell_kind(shell, wanted, environ, timeout, cwd)
+            if shell_kinds is not None:
+                shell_kinds[key] = kind
     if kind == "function":
         return Launcher(wanted, "login-shell", shell=shell)
     if named:
@@ -206,6 +231,32 @@ def resolve_launcher(environ: Mapping[str, str], *, executable: str = CLAUDE_PRO
             f"{LAUNCHER_ENV}={named} is neither an executable on PATH nor a function the "
             f"login shell {shell} defines")
     return direct()
+
+
+def retained_launcher(selection: object) -> Launcher:
+    """Use a coordinator's literal selection without another login-shell probe.
+
+    A path must still be executable and resolve to the same target; a pinned
+    function uses the same absolute login shell and name, never a direct fallback.
+    """
+    if (not isinstance(selection, list) or len(selection) != 4
+            or not all(isinstance(part, str) for part in selection)):
+        raise ValueError("malformed retained native launcher")
+    name, via, path, resolved = selection
+    if (not name or via not in {"executable", "login-shell"}
+            or not pathlib.Path(path).is_absolute()
+            or not pathlib.Path(resolved).is_absolute()
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in path)
+            or not pathlib.Path(path).is_file() or not os.access(path, os.X_OK)
+            or str(pathlib.Path(path).resolve()) != resolved):
+        raise ValueError("retained native launcher changed")
+    if via == "login-shell":
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", name):
+            raise ValueError("malformed retained login-shell launcher")
+        return Launcher(name, via, shell=path)
+    if pathlib.Path(path).name != name:
+        raise ValueError("retained native executable name changed")
+    return Launcher(name, via, path=path)
 
 
 # -- arguments and hooks -------------------------------------------------------------------------
