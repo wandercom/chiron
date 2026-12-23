@@ -91,10 +91,10 @@ def pinned_files(
     repo: Path, base: Catalog, external: Path, expected: str, path: str, blob: str, anchor_pin: str
 ) -> tuple[bytes, Source]:
     """Read a host policy and its independently pinned regular merge-base object."""
-    # Also catch a host alias for the checkout followed by an outward link.
-    if any(parent.samefile(repo) for parent in external.absolute().parents):
-        raise Refusal("policy-inside-repository")
-    data = external_bytes(repo, external, expected, "policy-digest-mismatch")
+    data = external_bytes(
+        repo, external, expected, "policy-digest-mismatch",
+        inside_reason="policy-inside-repository",
+    )
     oid = base.objects.get(path)
     if not oid or oid != blob or oid not in base.contents:
         raise Refusal("anchor-mismatch")

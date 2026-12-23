@@ -363,3 +363,34 @@ def test_python_bom_does_not_admit_code_that_fails_compilation(repo: _Repo) -> N
     b, h = repo.pair({}, {"invalid.py": b"\xef\xbb\xbfbreak\n"})
     with pytest.raises(Refusal, match="^incomplete-scope$"):
         advisory(repo.path, b, ["invalid.py"], repo.snapshot(b), repo.snapshot(h))
+
+
+def test_owner_policy_pins_external_regular_file_and_base_anchor(repo: _Repo) -> None:
+    arch = _POLICY["architecture"]
+    raw = json.dumps(arch).encode()
+    anchor = "ARCHITECTURE.json"
+    base, head = repo.pair({anchor: raw}, {anchor: raw, "sample.txt": b"head"})
+    _, before, _ = read_pair(repo.path, base, base, head)
+    owner = repo.home / "policy.json"
+    owner.write_bytes(raw)
+    args = argparse.Namespace(
+        policy=owner, policy_sha256=digest_bytes(raw),
+        anchor_path=anchor, anchor_blob=before.objects[anchor], anchor_sha256=digest_bytes(raw),
+    )
+    verified = Authority.read(repo.path.resolve(), args, before)
+    assert verified.arch["rules"] == arch["rules"]
+    assert verified.evidence["anchor"]["commit"] == base
+
+    for path, refusal in (
+        (repo.path / anchor, "policy-inside-repository"),
+        (owner.with_name("linked-policy.json"), "policy-digest-mismatch"),
+    ):
+        if not path.exists():
+            path.symlink_to(owner)
+        args.policy = path
+        with pytest.raises(Refusal, match=f"^{refusal}$"):
+            Authority.read(repo.path.resolve(), args, before)
+    args.policy = owner
+    args.anchor_sha256 = "0" * 64
+    with pytest.raises(Refusal, match="^anchor-mismatch$"):
+        Authority.read(repo.path.resolve(), args, before)

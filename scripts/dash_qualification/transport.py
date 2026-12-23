@@ -1,18 +1,23 @@
 """Small bounded transports. Only stdout can supply a native result."""
 
+import ctypes
+import errno
 import json
 import os
 import select
+import signal
 import subprocess
+import sys
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import IO, Any
 
 from . import Evidence, Hold, decode, require
 
 LIMIT = 256 * 1024
+_PROC_PGRP_ONLY = 2  # Darwin sys/proc_info.h
 
 
 def remaining(deadline: float) -> float:
@@ -21,12 +26,110 @@ def remaining(deadline: float) -> float:
     return seconds
 
 
+def _darwin_only_unreaped_leader(pid: int) -> bool:
+    # libproc's PROC_PGRP_ONLY reports only the selected group, including
+    # zombies. A full or failed query proves nothing. Never enumerate other groups.
+    proc_listpids = ctypes.CDLL(None, use_errno=True).proc_listpids
+    proc_listpids.argtypes = (ctypes.c_uint32, ctypes.c_uint32, ctypes.c_void_p, ctypes.c_int)
+    proc_listpids.restype = ctypes.c_int
+    members = (ctypes.c_int * 8)()
+    count = proc_listpids(_PROC_PGRP_ONLY, pid, members, ctypes.sizeof(members))
+    return count == ctypes.sizeof(ctypes.c_int) and members[0] == pid
+
+
+class OwnedProcess:
+    """Keep the detached group pinned by the unreaped leader until after the signal."""
+
+    def __init__(self, proc: subprocess.Popen[bytes]):
+        self._proc = proc
+        self.pid = proc.pid
+        self.stdin, self.stdout, self.stderr = proc.stdin, proc.stdout, proc.stderr
+        self._released = False
+        self._lost = False
+
+    @property
+    def returncode(self) -> int | None:
+        return self._proc.returncode
+
+    def _exit_ready(self, timeout: float) -> bool:
+        if self.returncode is not None:
+            return True
+        if sys.platform == "darwin":
+            # NOTE_EXIT is non-reaping. ESRCH while adding the filter can mean
+            # the exclusively owned leader already exited and is still unreaped.
+            with closing(select.kqueue()) as queue:
+                flags = select.KQ_EV_ADD | select.KQ_EV_ONESHOT
+                note = select.kevent(
+                    self.pid, filter=select.KQ_FILTER_PROC, flags=flags, fflags=select.KQ_NOTE_EXIT
+                )
+                events = queue.control([note], 1, timeout)
+                if not events:
+                    return False
+                event = events[0]
+                if event.flags & select.KQ_EV_ERROR:
+                    if event.data == errno.ESRCH:
+                        return True
+                    raise Hold("process_exit_unconfirmed")
+                require(bool(event.fflags & select.KQ_NOTE_EXIT), "process_exit_unconfirmed")
+                return True
+        deadline = time.monotonic() + timeout
+        while True:
+            try:
+                if os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOWAIT | os.WNOHANG) is not None:
+                    return True
+            except ChildProcessError:
+                self._lost = True
+                raise Hold("process_ownership_lost") from None
+            budget = deadline - time.monotonic()
+            if budget <= 0:
+                return False
+            time.sleep(min(0.01, budget))
+
+    def exited(self) -> bool:
+        return self._exit_ready(0)
+
+    def wait(self, timeout: float) -> int:
+        require(self._exit_ready(timeout), "timeout")
+        return self.release()
+
+    def release(self) -> int:
+        if self._released:
+            require(self.returncode is not None, "process_ownership_lost")
+            returncode = self.returncode
+            assert returncode is not None
+            return returncode
+        self._released = True
+        require(not self._lost and self.returncode is None, "process_ownership_lost")
+        try:
+            os.killpg(self.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        except PermissionError:
+            # Darwin rejects a group signal if its only member is the retained
+            # zombie. Prove that exact state or refuse; do not retry by numeric
+            # group ID after reaping, even for apparently benign errors.
+            if not (
+                sys.platform == "darwin"
+                and self.exited()
+                and _darwin_only_unreaped_leader(self.pid)
+            ):
+                raise Hold("process_group_unconfirmed") from None
+        finally:
+            code = self._proc.wait(timeout=0.5)
+        return code
+
+
 @contextmanager
 def child(
     argv: list[str], work: Path, env: dict[str, str], deadline: float, *, rpc: bool = False
-) -> Iterator[subprocess.Popen[bytes]]:
+) -> Iterator[OwnedProcess]:
     remaining(deadline)
-    proc = subprocess.Popen(
+    require(
+        signal.getsignal(signal.SIGCHLD) is signal.SIG_DFL
+        and (sys.platform == "darwin" or hasattr(os, "waitid")),
+        "unsupported_process_lifecycle",
+    )
+    proc = OwnedProcess(subprocess.Popen(
         argv,
         cwd=work,
         env=env,
@@ -35,20 +138,20 @@ def child(
         stdin=subprocess.PIPE if rpc else subprocess.DEVNULL,
         stdout=subprocess.PIPE,
         stderr=subprocess.DEVNULL if rpc else subprocess.PIPE,
-    )
+    ))
     try:
         yield proc
     finally:
-        if proc.stdin:
-            proc.stdin.close()
         try:
-            proc.wait(timeout=0.3)
-        except subprocess.TimeoutExpired:
-            proc.kill()
-            proc.wait(timeout=0.5)
-        for stream in (proc.stdout, proc.stderr):
-            if stream:
-                stream.close()
+            if proc.stdin:
+                proc.stdin.close()
+        finally:
+            try:
+                proc.release()
+            finally:
+                for stream in (proc.stdout, proc.stderr):
+                    if stream:
+                        stream.close()
 
 
 def command(
@@ -93,12 +196,16 @@ class Rpc:
     def initialized(self) -> None:
         self._send({"method": "initialized", "params": {}})
 
-    def _read(self) -> dict[str, Any]:
+    def _read(self, *, finishing: bool = False) -> dict[str, Any] | None:
         while b"\n" not in self.buffer:
             ready, _, _ = select.select([self.reader], [], [], remaining(self.deadline))
             require(bool(ready), "timeout")
             chunk = os.read(self.reader.fileno(), 8192)
-            require(bool(chunk), "native_closed")
+            if not chunk:
+                if finishing:
+                    require(not self.buffer, "partial_native_frame")
+                    return None
+                raise Hold("native_closed")
             self.total += len(chunk)
             require(self.total <= LIMIT, "output_limit")
             self.buffer.extend(chunk)
@@ -110,6 +217,15 @@ class Rpc:
     def drain(self) -> None:
         while self.buffer or select.select([self.reader], [], [], 0)[0]:
             message = self._read()
+            if message is None or "method" not in message:
+                raise Hold("unsolicited_result")
+            self._notice(message)
+
+    def finish(self) -> None:
+        # EOF can provoke pending server requests. Never send another frame;
+        # drain the same strict decoder until a proved, complete stdout EOF.
+        self.writer.close()
+        while (message := self._read(finishing=True)) is not None:
             require("method" in message, "unsolicited_result")
             self._notice(message)
 
@@ -163,6 +279,8 @@ class Rpc:
     def result(self) -> dict[str, Any]:
         while True:
             msg = self._read()
+            if msg is None:
+                raise Hold("native_closed")
             if "method" in msg:
                 self._notice(msg)
                 continue

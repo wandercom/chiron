@@ -261,7 +261,8 @@ class Client:
             assert p.stdin and p.stdout
             rpc = Rpc(p.stdout, p.stdin, self.deadline, instance)
             yield rpc
-            rpc.drain()
+            rpc.finish()
+            p.wait(timeout=remaining(self.deadline))
         require(p.returncode == 0, "native_shutdown")
 
     def mcp_list(self, bearer: str) -> tuple[int, str, str]:

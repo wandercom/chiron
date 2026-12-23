@@ -41,8 +41,10 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import selectors
 import stat
 import subprocess
+import time
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
@@ -85,6 +87,10 @@ Runner = Callable[..., subprocess.CompletedProcess[bytes]]
 
 class HostGitError(RuntimeError):
     """Host Git could not read the repository without trusting what the agent wrote."""
+
+
+class HostGitOutputLimit(HostGitError):
+    """A bounded Git read exceeded its caller-owned stdout ceiling."""
 
 
 class _DirectoryLinkError(HostGitError):
@@ -158,15 +164,64 @@ def run_host_git(
         )
     except (OSError, subprocess.TimeoutExpired) as exc:
         raise HostGitError(f"git {_verb(arguments)} could not run: {exc}") from exc
-    if result.returncode != 0:
+    _check_exit(repository, arguments, result.returncode, result.stderr)
+    return result.stdout
+
+
+def _check_exit(
+    repository: str | Path, arguments: Sequence[str], code: int, stderr: bytes,
+) -> None:
+    if code != 0:
         detail = bounded_excerpt(
-            result.stderr.decode("utf-8", errors="replace").strip(), _MAX_ERROR_DETAIL_BYTES
+            stderr.decode("utf-8", errors="replace").strip(), _MAX_ERROR_DETAIL_BYTES
         )
         raise HostGitError(
             f"git {_verb(arguments)} failed in {repository}: "
-            f"{detail or f'exited {result.returncode} with no output'}"
+            f"{detail or f'exited {code} with no output'}"
         )
-    return result.stdout
+
+
+def run_host_git_bounded(
+    repository: str | Path, arguments: Sequence[str], *, max_bytes: int, timeout: float = 300,
+) -> bytes:
+    """Read closed Git stdout up to its ceiling; no bytes escape on timeout, failure or excess."""
+    if max_bytes < 0:
+        raise HostGitOutputLimit("Git output exceeded its byte ceiling")
+    command = ["git", "-C", os.fspath(repository), *arguments]
+    deadline = time.monotonic() + timeout
+    out, err = bytearray(), bytearray()
+    try:
+        with subprocess.Popen(
+            command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            env=_closed_environment(os.environ.get("PATH", os.defpath)),
+        ) as child, selectors.DefaultSelector() as streams:
+            try:
+                assert child.stdout is not None and child.stderr is not None
+                streams.register(child.stdout, selectors.EVENT_READ)
+                streams.register(child.stderr, selectors.EVENT_READ)
+                while streams.get_map():
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0:
+                        raise subprocess.TimeoutExpired(command, timeout)
+                    for key, _ in streams.select(remaining):
+                        if key.fileobj is child.stdout:
+                            chunk = os.read(key.fd, min(65536, max_bytes - len(out) + 1))
+                            if len(out) + len(chunk) > max_bytes:
+                                raise HostGitOutputLimit("Git output exceeded its byte ceiling")
+                            out.extend(chunk)
+                        else:
+                            chunk = os.read(key.fd, 65536)
+                            err.extend(chunk[: _MAX_ERROR_DETAIL_BYTES - len(err)])
+                        if not chunk:
+                            streams.unregister(key.fileobj)
+                code = child.wait(timeout=max(0, deadline - time.monotonic()))
+            finally:
+                if child.poll() is None:
+                    child.kill()
+        _check_exit(repository, arguments, code, bytes(err))
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise HostGitError(f"git {_verb(arguments)} could not run: {exc}") from exc
+    return bytes(out)
 
 
 def materialize_commit(

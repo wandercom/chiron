@@ -286,10 +286,14 @@ def handler_for(dash: Dash, host: str) -> type[BaseHTTPRequestHandler]:
             ):
                 self.send_error(400)
                 return
+            body = self.rfile.read(int(size))
+            if len(body) != int(size):
+                self.send_error(400)
+                return
             status, session, obj = dash.post(
                 self.headers.get("Authorization", ""),
                 self.headers.get("Mcp-Session-Id", ""),
-                self.rfile.read(int(size)),
+                body,
             )
             body = json.dumps(obj).encode() if obj is not None else b""
             self.send_response(status)

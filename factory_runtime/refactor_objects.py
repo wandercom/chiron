@@ -12,7 +12,11 @@ from factory_core.refactor_policy import Refusal, literal
 from factory_runtime.candidate_diff import _algorithm_for_oid, _git_object_id, _tree_object_id
 from factory_runtime.git_snapshot import ObjectSnapshot, blobs, inventory
 from factory_runtime.host_git import OBJECT_ID, HostGitError, run_host_git
-from factory_runtime.state_admission import read_stable_regular_bytes
+from factory_runtime.state_admission import (
+    StateAdmissionError,
+    external_parent,
+    read_stable_regular_bytes,
+)
 
 MAX_FILES = 4096
 MAX_BYTES = 16 * 1024 * 1024
@@ -26,22 +30,30 @@ def pin(value: str | None, reason: str) -> str:
     return "sha256:" + match[1]
 
 
-def external_bytes(repo: Path, path: Path, expected: str, reason: str) -> bytes:
+def external_bytes(
+    repo: Path, path: Path, expected: str, reason: str, *, inside_reason: str | None = None,
+) -> bytes:
     """A target-owned path or a link cannot supply its own review inputs."""
     try:
-        source = path.resolve(strict=True)
-        st = path.lstat()
-        if (
-            not stat.S_ISREG(st.st_mode)
-            or st.st_nlink != 1
-            or Path(os.path.abspath(path)).is_relative_to(repo)
-            or any(parent.samefile(repo) for parent in source.parents)
-        ):
-            raise Refusal(reason)
-        data = read_stable_regular_bytes(source, label="refactor input", max_bytes=131072)
-        if digest_bytes(data) != expected or not os.path.samestat(st, source.lstat()):
-            raise Refusal(reason)
-        return data
+        with external_parent(repo, path.parent) as parent:
+            st = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+                raise Refusal(reason)
+            data = read_stable_regular_bytes(
+                path.name, label="refactor input", max_bytes=131072, dir_fd=parent, expected=st,
+            )
+            after = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
+            if (
+                digest_bytes(data) != expected
+                or not os.path.samestat(st, after)
+                or st.st_ctime_ns != after.st_ctime_ns
+                or after.st_nlink != 1
+            ):
+                raise Refusal(reason)
+            return data
+    except StateAdmissionError as exc:
+        refusal = inside_reason if inside_reason and exc.code == "INSIDE_REPOSITORY" else reason
+        raise Refusal(refusal) from exc
     except (OSError, ValueError, RuntimeError) as exc:
         raise Refusal(reason) from exc
 

@@ -7,6 +7,7 @@ The native side here is scripted. HTTP handling, bearer checks, SQL and RPC fram
 
 import io
 import json
+import os
 import socket
 import sqlite3
 import sys
@@ -100,6 +101,7 @@ class Script:
         self.root, self.fault = root, fault
         self.requests, self.argv = [], []
         self.send = Rpc._send
+        self.shutdown_output = b""
 
     @contextmanager
     def listen(self, dash):
@@ -156,14 +158,33 @@ class Script:
     @contextmanager
     def child(self, argv, work, env, deadline, *, rpc):
         self.capture(argv, work, env)
-        left, right = socket.socketpair()
-        with left, right, left.makefile("rwb", 0) as stream, right.makefile("rwb", 0) as peer:
-            self.peer = peer
-            yield SimpleNamespace(stdin=stream, stdout=stream, returncode=0)
+        in_read, in_write = os.pipe()
+        out_read, out_write = os.pipe()
+        with (
+            os.fdopen(in_read, "rb", buffering=0) as peer_in,
+            os.fdopen(in_write, "wb", buffering=0) as stdin,
+            os.fdopen(out_read, "rb", buffering=0) as stdout,
+            os.fdopen(out_write, "wb", buffering=0) as peer_out,
+        ):
+            self.peer_in, self.peer_out = peer_in, peer_out
+
+            def close_stdin():
+                if stdin.closed:
+                    return
+                stdin.close()
+                self.shutdown_input = peer_in.read()
+                peer_out.write(self.shutdown_output)
+                peer_out.close()
+
+            writer = SimpleNamespace(fileno=stdin.fileno, close=close_stdin)
+            try:
+                yield SimpleNamespace(stdin=writer, stdout=stdout, returncode=0, wait=lambda **_: 0)
+            finally:
+                close_stdin()
 
     def exchange(self, transport, data):
         self.send(transport, data)
-        request = json.loads(self.peer.readline(4096))
+        request = json.loads(self.peer_in.readline(4096))
         self.requests.append(request)
         method, params = request["method"], request["params"]
         if method == "initialized":
@@ -234,7 +255,7 @@ class Script:
             msg = '{"id":1,"id":1,"result":{}}\n'
         if self.fault == "late_account" and method == "mcpServer/tool/call":
             msg += '{"method":"account/updated","params":{}}\n'
-        self.peer.write(msg.encode())
+        self.peer_out.write(msg.encode())
 
     def tool(self, params):
         adding = params["tool"] == "add_task"
@@ -380,6 +401,42 @@ class QualificationTests(unittest.TestCase):
             403,
         )
         self.assertFalse(r.server.add_received)
+
+    def test_inventory_native_shutdown_requires_complete_permitted_stdout(self):
+        for label, tail, expected in (
+            ("quiet", b"", Evidence.INVENTORY),
+            (
+                "complete permitted notice",
+                b'{"method":"thread/status/changed","params":{}}\n',
+                Evidence.INVENTORY,
+            ),
+            (
+                "native approval after stdin EOF",
+                b'{"id":74,"method":"mcpServer/elicitation/request","params":{}}\n',
+                Evidence.PENDING,
+            ),
+            (
+                "late unexpected native notice",
+                b'{"method":"unexpected/native","params":{}}\n',
+                Evidence.HELD,
+            ),
+            (
+                "partial native notice at stdout EOF",
+                b'{"method":"thread/status/changed"',
+                Evidence.HELD,
+            ),
+        ):
+            with self.subTest(case=label):
+                script = Script(self.root)
+                script.shutdown_output = tail
+                report = script.run()
+                self.assertEqual(report.evidence, expected)
+                self.assertEqual(script.shutdown_input, b"")
+                self.assertEqual(
+                    [m["method"] for m in script.requests],
+                    ["initialize", "initialized", "account/read", "mcpServerStatus/list"],
+                )
+                self.assertFalse(script.db_created or report.add_sent or report.server.inserted)
 
     def test_host_only_proof_uses_fresh_operation_and_same_stable_id(self):
         s = Script(self.root)

@@ -278,34 +278,33 @@ def test_local_write_failure_is_visible(
     home = synthetic_home(tmp_path, monkeypatch)
     root = write_run_root(tmp_path / "run")
     dash_status.record(root, "validator", "started", delivered=True)
-    seat_log(root, "validator").chmod(0o400)
-    (root / "dash-status").chmod(0o500)
-    try:
-        with pytest.raises(OSError):
-            dash_status.record(
-                root, "validator", "progress", "still working", delivered=True
-            )
-        result = _cli(
-            [
-                "record",
-                "--root",
-                str(root),
-                "--seat",
-                "validator",
-                "--state",
-                "progress",
-                "--summary",
-                "still working",
-                "--delivered",
-            ],
-            home,
+    ledger = seat_log(root, "validator")
+    retained = ledger.rename(ledger.with_suffix(".retained"))
+    original = retained.read_bytes()
+    ledger.mkdir()  # Opening a directory for append fails regardless of the effective UID.
+    with pytest.raises(IsADirectoryError):
+        dash_status.record(
+            root, "validator", "progress", "still working", delivered=True
         )
-        assert result.returncode not in (0, 64)
-        assert result.stderr
-    finally:
-        (root / "dash-status").chmod(0o700)
-        if seat_log(root, "validator").exists():
-            seat_log(root, "validator").chmod(0o600)
+    result = _cli(
+        [
+            "record",
+            "--root",
+            str(root),
+            "--seat",
+            "validator",
+            "--state",
+            "progress",
+            "--summary",
+            "still working",
+            "--delivered",
+        ],
+        home,
+    )
+    assert result.returncode == 74
+    assert result.stderr.strip() == "reporting unavailable: local ledger unavailable"
+    assert not result.stdout
+    assert retained.read_bytes() == original
 
 
 def test_status_is_read_only(tmp_path: Path) -> None:

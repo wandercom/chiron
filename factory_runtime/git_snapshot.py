@@ -4,7 +4,14 @@ from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
-from factory_runtime.host_git import OBJECT_ID, HostGitError, resolve_commit_tree, run_host_git
+from factory_runtime.host_git import (
+    OBJECT_ID,
+    HostGitError,
+    HostGitOutputLimit,
+    resolve_commit_tree,
+    run_host_git,
+    run_host_git_bounded,
+)
 
 
 @dataclass(frozen=True)
@@ -71,9 +78,13 @@ def _listing(
     command: tuple[str, ...] = ("ls-tree", flags, "--full-tree", tree)
     if paths:
         command = ("--literal-pathspecs", *command, "--", *paths)
-    listing = run_host_git(repo, command)
-    if max_bytes is not None and len(listing) > max_bytes:
-        raise ValueError("tree-too-large: narrow --path")
+    try:
+        listing = (
+            run_host_git(repo, command) if max_bytes is None
+            else run_host_git_bounded(repo, command, max_bytes=max_bytes)
+        )
+    except HostGitOutputLimit as exc:
+        raise ValueError("tree-too-large: narrow --path") from exc
     if listing and not listing.endswith(b"\0"):
         raise HostGitError("incomplete tree listing")
     for record in listing.split(b"\0"):

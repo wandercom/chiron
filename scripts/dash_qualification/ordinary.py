@@ -1,10 +1,13 @@
 """Opt-in ordinary Dash qualification. Only Codex can make a host-directed tool call."""
 
 import hashlib
+import io
 import json
 import re
-from http.client import HTTPConnection, HTTPException
+from collections.abc import Buffer
+from http.client import HTTPConnection, HTTPException, HTTPResponse
 from pathlib import Path
+from socket import socket
 from typing import Any, cast
 
 from . import (
@@ -77,9 +80,79 @@ def inventory_message(media: str, data: bytes) -> dict[str, Any]:
     return decode(data)
 
 
+class _DeadlineReader(io.RawIOBase):
+    """Recompute the shared deadline on every underlying read, including headers."""
+
+    def __init__(self, stream: socket, deadline: float):
+        super().__init__()
+        self.stream, self.deadline = stream, deadline
+        self.raw = stream.makefile("rb", buffering=0)
+        self.received = 0
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Buffer) -> int | None:
+        self.stream.settimeout(remaining(self.deadline))
+        count = self.raw.readinto(buffer)
+        remaining(self.deadline)
+        self.received += count or 0
+        require(self.received <= 2 * LIMIT, "output_limit")
+        return count
+
+    def close(self) -> None:
+        try:
+            self.raw.close()
+        finally:
+            super().close()
+
+
+_TOKEN = rb"[!#$%&'*+\-.^_`|~0-9A-Za-z]+"
+_QUOTED = rb'"(?:[\t\x20-\x21\x23-\x5b\x5d-\x7e\x80-\xff]|\\[\t\x20-\x7e\x80-\xff])*"'
+_CHUNK = re.compile(
+    rb"([0-9a-fA-F]{1,16})(?:[ \t]*;[ \t]*"
+    + _TOKEN + rb"(?:[ \t]*=[ \t]*(?:" + _TOKEN + rb"|" + _QUOTED + rb"))?)*"
+)
+_TRAILER = re.compile(_TOKEN + rb":[\t\x20-\x7e\x80-\xff]*")
+
+
+def _chunked_body(stream: io.BufferedReader) -> bytes:
+    body = bytearray()
+    while True:
+        line = stream.readline(8193)
+        size = _CHUNK.fullmatch(line[:-2]) if line.endswith(b"\r\n") else None
+        if size is None:
+            raise Hold("inventory_length")
+        length = int(size[1], 16)
+        require(length <= LIMIT - len(body), "output_limit")
+        if not length:
+            while (line := stream.readline(8193)) != b"\r\n":
+                require(
+                    line.endswith(b"\r\n") and _TRAILER.fullmatch(line[:-2]) is not None,
+                    "inventory_length",
+                )
+            return bytes(body)
+        content = stream.read(length)
+        require(len(content) == length and stream.read(2) == b"\r\n", "inventory_length")
+        body.extend(content)
+
+
 def host_inventory(endpoint: Endpoint, operation: str) -> dict[str, Any]:
     """Independent host observation for Claude. One authenticated POST, no redirect handler."""
     conn = HTTPConnection("127.0.0.1", endpoint.port, timeout=remaining(endpoint.deadline))
+    class Response(HTTPResponse):
+        def __init__(
+            self,
+            sock: socket,
+            debuglevel: int = 0,
+            method: str | None = None,
+            url: str | None = None,
+        ):
+            super().__init__(sock, debuglevel, method, url)
+            self.fp.close()
+            self.fp = io.BufferedReader(_DeadlineReader(sock, endpoint.deadline))
+
+    conn.response_class = Response
     request = {"jsonrpc": "2.0", "id": operation, "method": "tools/list", "params": {}}
     try:
         conn.connect()
@@ -121,21 +194,21 @@ def host_inventory(endpoint: Endpoint, operation: str) -> dict[str, Any]:
                 and (encoding is None or (length is None and encoding.lower() == "chunked")),
                 "inventory_length",
             )
-            data = bytearray()
-            while not response.isclosed():
-                stream.settimeout(remaining(endpoint.deadline))
-                chunk = response.read1(min(8192, LIMIT + 1 - len(data)))
-                if not chunk:
-                    break
-                data.extend(chunk)
+            # Use the same deadline-bound buffer as HTTPResponse's header parser.
+            # Its stock chunk reader does not validate the payload's delimiters.
+            if encoding is not None:
+                data = _chunked_body(response.fp)
+            else:
+                data = response.fp.read(int(length) if length is not None else LIMIT + 1)
                 require(len(data) <= LIMIT, "output_limit")
-            require(length is None or len(data) == int(length), "inventory_length")
+                require(length is None or len(data) == int(length), "inventory_length")
     except HTTPException:
         raise Hold("inventory_http") from None
     finally:
         conn.close()
+    remaining(endpoint.deadline)
     endpoint.verify()
-    msg = inventory_message(media[1], bytes(data))
+    msg = inventory_message(media[1], data)
     require(
         msg.keys() == {"jsonrpc", "id", "result"}
         and msg["jsonrpc"] == "2.0"

@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 from pathlib import Path
+from shlex import quote
 from typing import Any
 
+import pytest
+
+from factory_runtime.git_snapshot import inventory, probe_paths
 from tests.arch_scan_support import (
     assert_refusal,
     blob_id,
@@ -244,37 +248,29 @@ def test_hooks_filters_and_replace_refs_do_not_change_reported_blobs(
     following refs/replace so the attested blob is not the committed object.
     """
     home = _home(tmp_path)
-    repo, base, head = _repo(tmp_path, home)
+    repo, base, _ = _repo(tmp_path, home)
     policy, pin = _policy(tmp_path)
+    attributes = b"*.ts filter=fixture\n"
+    write_files(repo, {".gitattributes": attributes})
+    head = commit_all(repo, "pin attributes and original source", home=home)
     committed_blob = blob_id(repo, head, UI_FILE, home=home)
+    assert run_git(repo, ["show", f"{head}:.gitattributes"], home=home).stdout == attributes
+    assert run_git(repo, ["show", f"{head}:{UI_FILE}"], home=home).stdout == VIOLATION_SRC.encode()
 
-    hook = repo / ".git" / "hooks" / "post-checkout"
-    hook.write_text("#!/bin/sh\necho hooked > hook-ran\nexit 1\n", encoding="utf-8")
-    hook.chmod(0o755)
-    pre = repo / ".git" / "hooks" / "pre-commit"
-    pre.write_text("#!/bin/sh\necho hooked > hook-ran\nexit 1\n", encoding="utf-8")
-    pre.chmod(0o755)
-
-    write_files(repo, {".gitattributes": "*.ts filter=evil\n"})
-    run_git(
-        repo,
-        ["config", "filter.evil.clean", "sed s/db/xx/g"],
-        home=home,
-    )
-    run_git(
-        repo,
-        ["config", "filter.evil.smudge", "sed s/db/xx/g"],
-        home=home,
-    )
-    run_git(repo, ["config", "filter.evil.required", "true"], home=home)
-
-    decoy_parent = commit_all(repo, "add attributes only", home=home)
     write_files(repo, {UI_FILE: CLEAN_SRC})
     decoy = commit_all(repo, "clean decoy commit", home=home)
     run_git(repo, ["replace", head, decoy], home=home)
-    marker = repo / "hook-ran"
-    if marker.exists():
-        marker.unlink()
+
+    for name in ("post-checkout", "pre-commit"):
+        hook = repo / ".git" / "hooks" / name
+        hook.write_text("#!/bin/sh\necho hooked > hook-ran\nexit 1\n", encoding="utf-8")
+        hook.chmod(0o755)
+    driver = tmp_path / "inert-filter.sh"
+    driver.write_text("#!/bin/sh\necho filter > filter-ran\nsed s/db/xx/g\n", encoding="utf-8")
+    driver.chmod(0o755)
+    for phase in ("clean", "smudge"):
+        run_git(repo, ["config", f"filter.fixture.{phase}", quote(str(driver))], home=home)
+    run_git(repo, ["config", "filter.fixture.required", "true"], home=home)
 
     report = _scan_report(repo, home, base, head, policy, pin)
     ident = identity(
@@ -284,5 +280,33 @@ def test_hooks_filters_and_replace_refs_do_not_change_reported_blobs(
     assert _head_ui_blob(report) == committed_blob
     assert report["snapshots"]["head"]["commit"] == head
     assert not (repo / "hook-ran").exists()
-    # decoy_parent is unused except as history between head and decoy.
-    assert decoy_parent != head
+    assert not (repo / "filter-ran").exists()
+
+
+def test_git_tree_inventory_and_proofs_obey_literal_output_budgets(tmp_path: Path) -> None:
+    home = _home(tmp_path)
+    repo, _, _ = _repo(tmp_path, home)
+    name = "literal[1].txt"
+    write_files(repo, {name: b"pin", "literal1.txt": b"decoy"})
+    head = commit_all(repo, "literal tree paths", home=home)
+    tree = tree_id(repo, head, home=home)
+
+    def size(flags: str, path: str) -> int:
+        return len(run_git(
+            repo, ["--literal-pathspecs", "ls-tree", flags, "--full-tree", tree, "--", path],
+            home=home,
+        ).stdout)
+
+    cap = size("-rlz", name)
+    oid = blob_id(repo, head, name, home=home)
+    assert inventory(repo, tree, paths=(name,), max_bytes=cap) == {name: (oid, 3)}
+    with pytest.raises(ValueError, match="tree-too-large: narrow --path"):
+        inventory(repo, tree, paths=(name,), max_bytes=cap - 1)
+    with pytest.raises(ValueError, match="tree-too-large: narrow --path"):
+        inventory(repo, tree, max_bytes=cap)
+
+    proof_cap = size("-tz", name)
+    assert probe_paths(repo, tree, {name}, max_bytes=proof_cap)[name]["object"] == oid
+    with pytest.raises(ValueError, match="tree-too-large: narrow --path"):
+        probe_paths(repo, tree, {name}, max_bytes=proof_cap - 1)
+    assert probe_paths(repo, tree, {"absent.txt"}, max_bytes=0)["absent.txt"]["status"] == "absent"

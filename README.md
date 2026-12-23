@@ -244,9 +244,11 @@ Git objects only. It never runs the target or applies a patch. The separate
 * `clone_leads` matches undecorated top-level Python functions with the same
   signature and body AST apart from name and positions. Ordinary functions
   need three statements excluding the docstring. For JS/TS the existing
-  lexer locates named functions and block-bodied `const` arrows. Their form,
-  async flag and bytes from parameters through the body must match. There
-  is no JS parser, type resolution, JSX analysis or runtime test discovery.
+  lexer locates named functions and block-bodied `const` arrows with
+  nonempty bodies. Their form, async flag and bytes from parameters through
+  the body must match. An empty ordinary function is not a clone lead;
+  an empty supported literal test is still test evidence. There is no JS
+  parser, type resolution, JSX analysis or runtime test discovery.
 * `duplicate_test_leads` compares Python `test_*` functions and literal-label
   `test` or `it` block arrows, including inside supported `describe` calls.
   `test_evidence` separately identifies empty bodies, a sole `assert True`

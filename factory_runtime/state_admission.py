@@ -11,7 +11,9 @@ from __future__ import annotations
 import json
 import os
 import stat
-from collections.abc import Mapping
+from collections import deque
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -389,6 +391,47 @@ def state_dependency_delta(
     }
 
 
+@contextmanager
+def external_parent(repo: Path, directory: Path) -> Iterator[int]:
+    """Reject every route through the checkout, including links that lead back out."""
+    root = repo.lstat()
+    if not stat.S_ISDIR(root.st_mode):
+        raise ValueError
+    # Resolving the whole path first would hide intermediate repository directories.
+    # Bound link expansion and hold only the current directory between steps.
+    pending = deque(directory.absolute().parts)
+    budget = 256
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK
+    parent = None
+    try:
+        while pending:
+            if len(pending) > budget:
+                raise ValueError
+            budget -= 1
+            part = pending.popleft()
+            info = os.stat(part, dir_fd=parent, follow_symlinks=False)
+            if stat.S_ISLNK(info.st_mode):
+                target = Path(os.readlink(part, dir_fd=parent))
+                pending.extendleft(reversed(target.parts))
+                continue
+            if not stat.S_ISDIR(info.st_mode):
+                raise ValueError
+            if os.path.samestat(root, info):
+                raise StateAdmissionError("INSIDE_REPOSITORY", "input traverses target repository")
+            previous = parent
+            parent = os.open(part, flags, dir_fd=previous)
+            if previous is not None:
+                os.close(previous)
+            if not os.path.samestat(info, os.fstat(parent)):
+                raise ValueError
+        if parent is None:
+            raise ValueError
+        yield parent
+    finally:
+        if parent is not None:
+            os.close(parent)
+
+
 def read_stable_regular_bytes(
     path: str | Path,
     *,
@@ -490,6 +533,7 @@ __all__ = [
     "StateAdmissionError",
     "dependency_rule",
     "derive_state_capsule",
+    "external_parent",
     "profile_digest",
     "profile_document",
     "read_stable_regular_bytes",

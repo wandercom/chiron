@@ -4,16 +4,13 @@ import json
 import os
 import re
 import stat
-from collections import deque
-from collections.abc import Iterator
-from contextlib import contextmanager
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 
 from factory_core.manifest import digest_obj
 from factory_core.refactor_policy import document
-from factory_runtime.state_admission import read_stable_regular_bytes
+from factory_runtime.state_admission import external_parent, read_stable_regular_bytes
 
 _MAX_BYTES = 8192
 _UUID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}")
@@ -24,51 +21,12 @@ _HASHES = {"source_sha256", "metadata_sha256", "span_sha256"}
 _ENTRY = {"evidence_id", "node_id", "start_byte", "end_byte"} | _HASHES
 
 
-@contextmanager
-def _external_parent(repo: Path, directory: Path) -> Iterator[int]:
-    """Reject every route through the checkout, including links that lead back out."""
-    root = repo.lstat()
-    if not stat.S_ISDIR(root.st_mode):
-        raise ValueError
-    # Resolving the whole path first would hide intermediate repository directories.
-    # Bound link expansion and hold only the current directory between steps.
-    pending = deque(directory.absolute().parts)
-    budget = 256
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_NONBLOCK
-    parent = None
-    try:
-        while pending:
-            if len(pending) > budget:
-                raise ValueError
-            budget -= 1
-            part = pending.popleft()
-            info = os.stat(part, dir_fd=parent, follow_symlinks=False)
-            if stat.S_ISLNK(info.st_mode):
-                target = Path(os.readlink(part, dir_fd=parent))
-                pending.extendleft(reversed(target.parts))
-                continue
-            if not stat.S_ISDIR(info.st_mode) or os.path.samestat(root, info):
-                raise ValueError
-            previous = parent
-            parent = os.open(part, flags, dir_fd=previous)
-            if previous is not None:
-                os.close(previous)
-            if not os.path.samestat(info, os.fstat(parent)):
-                raise ValueError
-        if parent is None:
-            raise ValueError
-        yield parent
-    finally:
-        if parent is not None:
-            os.close(parent)
-
-
 def _read(repo: Path, name: str) -> bytes:
     """Bind the stable reader to an external directory and its single-link regular file."""
     if len(name) > 4096:
         raise ValueError
     path = Path(name)
-    with _external_parent(repo, path.parent) as parent_fd:
+    with external_parent(repo, path.parent) as parent_fd:
         info = os.lstat(name)
         if (
             not stat.S_ISREG(info.st_mode)
