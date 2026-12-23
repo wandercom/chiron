@@ -1296,6 +1296,8 @@ class _CoordinatorReadiness(NamedTuple):
     # The selected invocation path and its resolved local target are both significant.
     executables: dict[str, tuple[str, str, str]]
     sessions: dict[str, str | None]
+    deliveries: dict[str, dict]
+    launchers: dict[str, tuple[str, ...]]
 
 
 def _coordinator_choices() -> dict[str, dict[str, str]]:
@@ -1326,6 +1328,46 @@ def _coordinator_executable(role: str, program: str, agent_bin: str, doc: dict) 
     return str(Path(executable).absolute())
 
 
+def _coordinator_launcher(program: str, agent_bin: str, custom_claude: bool) -> tuple[str, ...]:
+    """Use the native lane's actual launcher selection, without running the launcher."""
+    native = (importlib.import_module("harness.native_session") if __package__
+              else importlib.import_module("native_session"))
+    env = {name: os.environ[name] for name in (
+        "HOME", "PATH", "SHELL", "FACTORY_CLAUDE_LAUNCHER",
+    ) if name in os.environ}
+    if agent_bin:
+        env["PATH"] = os.pathsep.join((agent_bin, env.get("PATH", os.defpath)))
+    if custom_claude:
+        env["FACTORY_CLAUDE_LAUNCHER"] = "claude"
+    launcher = native.resolve_launcher(env, executable=program)
+    path = launcher.path or launcher.shell
+    return (launcher.name, launcher.via, path, str(Path(path).resolve()))
+
+
+def _delivery_progress(previous: dict, current: dict) -> bool:
+    """A durable receipt may advance, but it cannot disappear or become replayable."""
+    if not previous:
+        return True
+    if not current or previous["session_id"] != current["session_id"]:
+        return False
+    transitions = {
+        "queued": {"submitted", "unknown", "observed", "acknowledged"},
+        "submitted": {"unknown", "observed", "acknowledged"},
+        "unknown": {"observed", "acknowledged"},
+    }
+    for identifier, record in previous["deliveries"].items():
+        latest = current["deliveries"].get(identifier)
+        if latest is None:
+            return False
+        before, after = record["state"], latest["state"]
+        if before != after and after not in transitions.get(before, set()):
+            return False
+        if any(key in record and record[key] != latest.get(key)
+               for key in ("message_id", "token", "typed_sha256", "thread_id")):
+            return False
+    return True
+
+
 def _coordinator_readiness(
     root: Path, doc: dict, only: str = "", declaration: str = "", *, required: bool = False,
     binding: tuple[str, ...] = (),
@@ -1340,6 +1382,8 @@ def _coordinator_readiness(
               else importlib.import_module("agents"))
     executables = {}
     sessions = {}
+    deliveries = {}
+    launchers = {}
     for role in ((only,) if only else ("validator", "orchestrator")):
         chosen = choices[role]
         agent, model, effort = (chosen[k] for k in ("agent", "model", "effort"))
@@ -1352,7 +1396,7 @@ def _coordinator_readiness(
             lane = (importlib.import_module("harness.persistent_lane") if __package__
                     else importlib.import_module("persistent_lane"))
             try:
-                lane.retained(root, role, session or "")
+                prior = lane.retained(root, role, session or "")
             except (OSError, ValueError):
                 if role not in binding or session is not None:
                     raise ValueError(
@@ -1363,9 +1407,8 @@ def _coordinator_readiness(
                 # be retried, and it must name the conversation in the receipt.
                 session = _coordinator_session(root, role)
                 try:
-                    confirmed = session is not None and (
-                        lane.retained(root, role, session).get("session_id") == session
-                    )
+                    prior = lane.retained(root, role, session or "")
+                    confirmed = session is not None and prior.get("session_id") == session
                 except (OSError, ValueError):
                     confirmed = False
                 if not confirmed:
@@ -1376,16 +1419,27 @@ def _coordinator_readiness(
                 if _coordinator_session(root, role) != session:
                     raise ValueError("selected coordinator session changed")
             sessions[role] = session
+            deliveries[role] = prior
         argv = (
             agents.harness(agent).persistent_turn(
                 model=model, effort=effort, cwd=Path(doc["repository"]),
             ).argv if agent == "claude" else resident_command(agent, model, effort, "", root)
         )
         program = argv[0]
-        path = _coordinator_executable(role, program, agent_bin, doc)
+        if agent == "claude":
+            # An explicit launcher or the default cl function may work without
+            # an independently discoverable claude program.
+            try:
+                path = _coordinator_executable(role, program, agent_bin, doc)
+            except ValueError:
+                path = program
+            launchers[role] = _coordinator_launcher(path, agent_bin, custom_claude)
+        else:
+            path = _coordinator_executable(role, program, agent_bin, doc)
         executables[role] = (program, path, str(Path(path).resolve()))
     return _CoordinatorReadiness(
         choices, agent_bin, custom_claude, resources, declaration, required, executables, sessions,
+        deliveries, launchers,
     )
 
 
@@ -1406,11 +1460,14 @@ def _check_coordinator_readiness(
         and expected.sessions[role] is None and session is not None
     }
     retained_sessions = {**expected.sessions, **newly_bound}
-    if current._replace(required=expected.required) != expected._replace(
-        sessions=retained_sessions,
-    ):
+    if (current._replace(required=expected.required, deliveries=expected.deliveries)
+            != expected._replace(sessions=retained_sessions)):
         raise ValueError("selected coordinator inputs changed; nothing new was started")
+    for role, prior in expected.deliveries.items():
+        if not _delivery_progress(prior, current.deliveries[role]):
+            raise ValueError("retained coordinator delivery proof changed or disappeared")
     expected.sessions.update(newly_bound)
+    expected.deliveries.update(current.deliveries)
 
 
 def start(runs: Path, run: str, only: str = "", *,
@@ -1693,6 +1750,11 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
                                            env.get("PATH", os.defpath)))
         if custom_claude:
             env["FACTORY_CLAUDE_LAUNCHER"] = "claude"
+        if native_stream and readiness is not None:
+            name, via, path, _ = readiness.launchers[role]
+            env["FACTORY_CLAUDE_LAUNCHER"] = path if via == "executable" else name
+            if via == "login-shell":
+                env["SHELL"] = path
         if socket_directory:
             env["TMUX_TMPDIR"] = socket_directory
         # The Validator opens authorized pull requests; gh auth held only in the environment

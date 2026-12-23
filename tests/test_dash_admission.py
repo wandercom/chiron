@@ -174,9 +174,15 @@ class Lab:
                       str(path).encode() if "--show-toplevel" in args else b"1" * 40)
         patch.setattr(version, "build_identity", lambda: {"name": "Factory", "version": "1"})
         patch.setattr(lane_watchdog, "process_snapshot", lambda: {})
-        patch.setattr(shutil, "which", lambda name: "/synthetic/" + name)
+        patch.setattr(shutil, "which", self.which)
         patch.setattr(subprocess, "run", self.tmux)
         patch.setattr(subprocess, "Popen", lambda argv, **kw: self.watchers.append(argv))
+
+    @staticmethod
+    def which(name, *, path=None):
+        if "/" in name:
+            return name if os.path.isfile(name) and os.access(name, os.X_OK) else None
+        return "/synthetic/" + name
 
     def connect(self, address, timeout, source):
         self.connections.append(address)
@@ -867,7 +873,7 @@ def test_whole_run_preflight_retries_the_same_unspent_grant(lab, monkeypatch, co
     before = lab.snapshot()
     with monkeypatch.context() as local:
         if condition == "missing":
-            local.setattr(shutil, "which", lambda name: None)
+            local.setattr(shutil, "which", lambda name, **kw: None)
         elif condition == "occupied":
             lab.live = True
         else:
@@ -955,7 +961,8 @@ def test_whole_run_static_prerequisites_do_not_spend_original_grant(
     which = shutil.which
     with monkeypatch.context() as local:
         if condition in {"codex", "muse"}:
-            local.setattr(shutil, "which", lambda name: None if name == condition else which(name))
+            local.setattr(shutil, "which",
+                          lambda name, **kw: None if name == condition else which(name, **kw))
         elif condition == "unsupported":
             local.setenv("FACTORY_ORCHESTRATOR_AGENT", "not-a-native-fixture")
         else:
@@ -1006,7 +1013,8 @@ def test_whole_run_post_claim_executable_loss_is_held_and_cannot_fall_back(
     def changed(tool, _reply):
         if tool == "update_task":
             monkeypatch.setattr(
-                shutil, "which", lambda name: next_path if name == "muse" else which(name),
+                shutil, "which",
+                lambda name, **kw: next_path if name == "muse" else which(name, **kw),
             )
 
     lab.respond = changed
@@ -1039,7 +1047,8 @@ def test_selected_seat_static_readiness_preserves_grant(lab, monkeypatch, fault)
     which = shutil.which
     with monkeypatch.context() as local:
         if fault == "missing":
-            local.setattr(shutil, "which", lambda name: None if name == "muse" else which(name))
+            local.setattr(shutil, "which",
+                          lambda name, **kw: None if name == "muse" else which(name, **kw))
             message = "orchestrator executable is unavailable"
         elif fault == "billing":
             local.setenv("FACTORY_SEAT_BILLING", "metered")
@@ -1056,7 +1065,8 @@ def test_selected_seat_static_readiness_preserves_grant(lab, monkeypatch, fault)
     assert (len(lab.calls), len(lab.launches), len(lab.watchers)) == counts
     assert (lab.row["status"], lab.row["version"]) == ("queued", 7)
     # Only the selected seat is a launch prerequisite.
-    monkeypatch.setattr(shutil, "which", lambda name: None if name == "codex" else which(name))
+    monkeypatch.setattr(shutil, "which",
+                        lambda name, **kw: None if name == "codex" else which(name, **kw))
     lab.start("orchestrator")
     assert lab.launches == ["validator", "orchestrator", "orchestrator"]
     assert lab.events()[-1]["generation"] == 2
@@ -1108,6 +1118,11 @@ def test_resources_disappearing_after_claim_stay_spent(lab, monkeypatch, only):
 @pytest.mark.parametrize("expiry", ["identity", "grant", "monotonic", "none"])
 @pytest.mark.parametrize("phase", ["first", "second", "restart"])
 def test_final_coordinator_readiness_does_not_extend_proof(lab, monkeypatch, phase, expiry):
+    # Model elapsed time explicitly from before setup, not from a live wall-clock
+    # sample after potentially slow fixture creation or previous pane registration.
+    wall, monotonic = 1_900_000_000.25, 100.0
+    monkeypatch.setattr(time, "time", lambda: wall)
+    monkeypatch.setattr(time, "monotonic", lambda: monotonic)
     _selected_coordinators(lab)
     lab.create()
     only = "orchestrator" if phase == "restart" else ""
@@ -1118,22 +1133,18 @@ def test_final_coordinator_readiness_does_not_extend_proof(lab, monkeypatch, pha
         lab.row.update(status="queued", version=7)
     previous = list(lab.launches)
     previous_calls = len(lab.calls)
-    wall, monotonic = time.time(), time.monotonic()
-    monkeypatch.setattr(time, "time", lambda: wall)
-    monkeypatch.setattr(time, "monotonic", lambda: monotonic)
     if expiry == "grant":
         path = lab.owner / "dispatch.json"
         grant = json.loads(path.read_text())
         write(path, {**grant, "expires_at": int(wall) + 5})
 
-    start_locked = run_record._start_locked
     check = run_record._check_coordinator_readiness
     def after_readiness(*args, **kwargs):
         nonlocal wall, monotonic
         check(*args, **kwargs)
         # Only the direct per-pane readiness check, not the guard's earlier
         # check, simulates the final readiness call consuming the proof.
-        if sys._getframe(1).f_code is not start_locked.__code__:
+        if not kwargs.get("materialized"):
             return
         if ((phase == "second" and lab.launches == ["validator"])
                 or (phase != "second" and lab.launches == previous)):
@@ -1302,7 +1313,8 @@ def test_restart_does_not_check_unrelated_validator_prompt_or_executable(lab, mo
     altered = b"unrelated synthetic annotation"
     prompt.write_bytes(altered)
     find = shutil.which
-    monkeypatch.setattr(shutil, "which", lambda name: None if name == "codex" else find(name))
+    monkeypatch.setattr(shutil, "which",
+                        lambda name, **kw: None if name == "codex" else find(name, **kw))
     lab.start("orchestrator")
     assert lab.launches == ["validator", "orchestrator", "orchestrator"]
     assert lab.events()[-1]["kind"] == "dash-process-start"
@@ -1653,3 +1665,94 @@ def test_fresh_session_publication_between_readiness_inputs_is_valid(lab, monkey
     assert marker.read_text() == retained + "\n"
     assert lab.launches[:2] == ["validator", "orchestrator"]
     assert lab.events()[-1]["kind"] == "dash-process-start"
+
+
+@pytest.mark.parametrize("mutation", ["remove", "regress", "unchanged", "progress"])
+def test_native_delivery_custody_survives_claim_boundary(lab, monkeypatch, mutation):
+    session = _native_restart_fixture(lab, monkeypatch)
+    retained = "66666666-6666-4666-8666-666666666666"
+    session.write_text(retained + "\n")
+    delivery = lab.root / "orchestrator-persistent.json"
+    prior_state = "submitted" if mutation == "progress" else "observed"
+    prior = {
+        "schema": "factory-persistent-lane/2", "slot": "orchestrator",
+        "transport": "native-terminal", "session_id": retained,
+        "session_started": True,
+        "deliveries": {"initial": {"state": prior_state, "message_id": "initial"}},
+    }
+    write(delivery, prior)
+    launches, watchers = list(lab.launches), list(lab.watchers)
+
+    def changed(tool, _reply):
+        if tool == "update_task":
+            if mutation == "remove":
+                delivery.unlink()
+            elif mutation in {"regress", "progress"}:
+                current_state = "queued" if mutation == "regress" else "observed"
+                write(delivery, {**prior, "deliveries": {
+                    "initial": {"state": current_state, "message_id": "initial"},
+                }})
+
+    lab.respond = changed
+    if mutation in {"remove", "regress"}:
+        with pytest.raises(dash_client.DashError):
+            lab.start("orchestrator")
+        assert lab.launches == launches and lab.watchers == watchers
+        assert lab.events()[-1]["kind"] in {"dash-held", "dash-unknown"}
+        assert lab.events()[-1]["generation"] == 2
+        write(delivery, prior)
+        with pytest.raises(dash_client.DashError, match="prior attempt unresolved"):
+            lab.start("orchestrator")
+        assert lab.launches == launches
+    else:
+        lab.start("orchestrator")
+        assert lab.launches[len(launches):].count("orchestrator") == 1
+        assert lab.events()[-1]["kind"] == "dash-process-start"
+        assert lab.events()[-1]["generation"] == 2
+
+
+@pytest.mark.parametrize("only", ["", "orchestrator"])
+def test_explicit_claude_launcher_missing_preserves_grant(lab, monkeypatch, tmp_path, only):
+    if only:
+        _native_restart_fixture(lab, monkeypatch)
+    else:
+        _selected_coordinators(lab)
+        monkeypatch.setenv("FACTORY_VALIDATOR_AGENT", "claude")
+        lab.create()
+    launcher = tmp_path / "explicit-claude-fixture"
+    monkeypatch.setenv("FACTORY_CLAUDE_LAUNCHER", str(launcher))
+    before = lab.snapshot()
+    calls, launches, watchers = list(lab.calls), list(lab.launches), list(lab.watchers)
+    with pytest.raises(dash_client.DashError):
+        lab.start(only)
+    assert lab.snapshot() == before
+    assert (lab.calls, lab.launches, lab.watchers) == (calls, launches, watchers)
+    launcher.write_text("#!/bin/sh\nexit 23\n")
+    launcher.chmod(0o700)
+    lab.start(only)
+    assert lab.launches[len(launches):].count(only or "validator") == 1
+    assert lab.events()[-1]["kind"] == "dash-process-start"
+
+
+def test_explicit_claude_launcher_disappears_after_claim(lab, monkeypatch, tmp_path):
+    _native_restart_fixture(lab, monkeypatch)
+    launcher = tmp_path / "explicit-claude-fixture"
+    launcher.write_text("#!/bin/sh\nexit 23\n")
+    launcher.chmod(0o700)
+    monkeypatch.setenv("FACTORY_CLAUDE_LAUNCHER", str(launcher))
+    launches, watchers = list(lab.launches), list(lab.watchers)
+
+    def changed(tool, _reply):
+        if tool == "update_task":
+            launcher.unlink()
+
+    lab.respond = changed
+    with pytest.raises(dash_client.DashError):
+        lab.start("orchestrator")
+    assert lab.launches == launches and lab.watchers == watchers
+    assert lab.events()[-1]["kind"] in {"dash-held", "dash-unknown"}
+    assert lab.events()[-1]["generation"] == 2
+    launcher.write_text("#!/bin/sh\nexit 23\n")
+    launcher.chmod(0o700)
+    with pytest.raises(dash_client.DashError, match="prior attempt unresolved"):
+        lab.start("orchestrator")
