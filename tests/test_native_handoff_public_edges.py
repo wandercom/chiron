@@ -69,6 +69,7 @@ def test_handoff_binds_delivery_witness_to_exact_file(tmp_path, status, monkeypa
     packet = {
         "schema": "factory-native-handoff/1", "root": str(tmp_path.resolve()),
         "slot": "orchestrator", "session_id": session, "delivery": witness,
+        "prompt_sha256": hashlib.sha256(b"fixture").hexdigest(),
     }
     path = directory / "handoff-factory-ready-orchestrator-0123456789abcdef.json"
     raw = json.dumps(packet).encode()

@@ -124,7 +124,10 @@ class Launcher:
             return [self.path, *arguments]
         # The login shell sources the operator's profile itself; this module never opens it.
         # Clear billing and telemetry variables after the profile and before the launcher.
-        script = "unset " + " ".join((*CLAUDE_API_ENV, *_OTEL_ENV)) + '; "$0" "$@"'
+        script = ("unset " + " ".join((*CLAUDE_API_ENV, *_OTEL_ENV))
+                  + "; " + _KIND_LOOKUP + ' case "$kind" in function|*": function") '
+                  + '"$0" "$@" ;; *) printf "%s\\n" "native launcher function changed" >&2; '
+                  + "exit 127 ;; esac")
         return [self.shell, "-l", "-c", script, self.name, *arguments]
 
     def record(self) -> dict[str, str]:
@@ -132,11 +135,14 @@ class Launcher:
 
 
 #: Asks the login shell what a name is. bash answers ``type -t``; zsh answers ``whence -w``.
-#: Exit 0: a function or a command file. Exit 3: an alias. Anything else: not defined, or a
+#: Exit 0: a function. Exit 3: an alias. Anything else: not defined, or a
 #: shell that can say neither (then only an executable on PATH can be the launcher).
+_KIND_LOOKUP = (
+    'kind=$(builtin type -t "$0" 2>/dev/null) || '
+    'kind=$(builtin whence -w "$0" 2>/dev/null) || kind=;'
+)
 _KIND_SCRIPT = (
-    'kind=$(type -t "$0" 2>/dev/null) || kind=$(whence -w "$0" 2>/dev/null) || kind=; '
-    'case "$kind" in function|file|*": function"|*": command"|*": hashed") exit 0 ;; '
+    _KIND_LOOKUP + ' case "$kind" in function|*": function") exit 0 ;; '
     'alias|*": alias") exit 3 ;; *) exit 1 ;; esac'
 )
 #: The program the default launcher may stand in for.

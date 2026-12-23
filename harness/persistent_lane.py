@@ -233,6 +233,15 @@ def request(
     input_id=None,
 ) -> dict:
     current = inspect(root, slot)
+    # A fresh hosted ACP process can be active before its SessionStart is
+    # reflected in the wrapper's public state. A caller that read the empty
+    # identity has no conversation to authorize. Report busy locally instead
+    # of sending an unauthenticated request or silently rebinding to the
+    # identity that may have appeared in the meantime.
+    if (thread == "" and action == "deliver" and current.get("transport") == TERMINAL
+            and current.get("agent") == "agy"):
+        return {"state": "busy", "message_id": identifier,
+                "reason": "the session has not published its conversation identity"}
     if current.get("session_id") != thread:
         raise ValueError("persistent conversation mismatch")
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
@@ -943,6 +952,8 @@ def read_coordinator_handoff(root: pathlib.Path, slot: str, path: pathlib.Path,
     if (not isinstance(value, dict) or value.get("schema") != "factory-native-handoff/1"
             or value.get("root") != str(root.resolve()) or value.get("slot") != slot
             or not isinstance(value.get("delivery"), dict)
+            or not isinstance(value.get("prompt_sha256"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", value["prompt_sha256"])
             or not (value.get("session_id") is None or isinstance(value.get("session_id"), str))):
         raise ValueError("invalid coordinator native handoff binding")
     return value

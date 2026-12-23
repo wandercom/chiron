@@ -191,6 +191,7 @@ class Controller:
         self.claim: dict[str, Any] = {}
         self.receipt: dict[str, Any] = {}
         self.proof_deadline = 0.0
+        self.preclaim_deadline = 0.0
         self.terminal: dict | None = None
         self.previous_workers: dict[str, dict] = {}
         self._synthetic_dispatch = False
@@ -320,6 +321,7 @@ class Controller:
         # A valid bearer digest says nothing about the authenticated principal. Refuse
         # before writing even a local attempt. Fence before the first mutating request.
         self.operation.update(session.identify())
+        self.preclaim_deadline = session.deadline
         with _locked(self.root):
             self._prelaunch()
             self._previous(stopped=True)

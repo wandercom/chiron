@@ -1299,6 +1299,7 @@ class _CoordinatorReadiness(NamedTuple):
     deliveries: dict[str, dict]
     launchers: dict[str, tuple[str, ...]]
     probe_cache: dict[tuple, str]
+    prompts: dict[str, str]
     remaining: Callable[[], float]
 
 
@@ -1330,25 +1331,95 @@ def _coordinator_executable(role: str, program: str, agent_bin: str, doc: dict) 
     return str(Path(executable).absolute())
 
 
+def _coordinator_seat_env(root: Path, doc: dict, resources: Path,
+                          choices: dict[str, dict[str, str]], agent: str,
+                          agent_bin: str, custom_claude: bool, *,
+                          seat_settings: str = "") -> dict[str, str]:
+    """Build the seat's shared non-secret invocation context, also used by discovery."""
+    agents = (importlib.import_module("harness.agents") if __package__
+              else importlib.import_module("agents"))
+    home = Path(__file__).resolve().parent.parent
+    tmux = tmux_command(doc)
+    socket_directory = doc.get("tmux_tmpdir")
+    agent_path = (os.pathsep.join((agent_bin, os.environ.get("PATH", os.defpath)))
+                  if agent_bin else None)
+    env = {
+        key: os.environ[key]
+        # TMUX_TMPDIR places the run's tmux socket; a seat without it reaches another server.
+        # CLAUDE_CONFIG_DIR and CODEX_HOME are the operator's agent profiles, and
+        # FACTORY_CLAUDE_LAUNCHER the command they start Claude Code with.
+        # FACTORY_OPERATOR_PATH reaches the Validator's endgame checks, never the seat's PATH.
+        for key in ("HOME", "USER", "PATH", "TMPDIR", "TMUX_TMPDIR", "TERM", "SHELL", "LANG",
+                    "CODEX_HOME", "CLAUDE_CONFIG_DIR", "FACTORY_CLAUDE_LAUNCHER",
+                    "FACTORY_OPERATOR_PATH")
+        if key in os.environ
+    }
+    # Certificate-trust paths (e.g. a TLS-inspecting network's CA bundle), opt-in only.
+    if os.environ.get("FACTORY_SEAT_TRUST") == "1":
+        env["FACTORY_SEAT_TRUST"] = "1"
+    if os.environ.get("FACTORY_PASS_CA_CERTS") == "1":
+        env["FACTORY_PASS_CA_CERTS"] = "1"
+        env.update({key: os.environ[key] for key in CA_ENV if os.environ.get(key)})
+    if agent_path is not None:
+        env["PATH"] = agent_path
+    if seat_settings:
+        # Its allow rules also accept `python3 <script>`; that must be this interpreter.
+        env["PATH"] = os.pathsep.join((str(Path(sys.executable).parent),
+                                       env.get("PATH", os.defpath)))
+    if custom_claude:
+        env["FACTORY_CLAUDE_LAUNCHER"] = "claude"
+    if socket_directory:
+        env["TMUX_TMPDIR"] = socket_directory
+    # Permission to source the profile reaches the trusted HTTP child; no key reaches seats.
+    if profile_for_run(doc):
+        env["FACTORY_SYSTEM_ONE_PROFILE"] = "1"
+    # Reuse the adapter's credential declarations. Plan mode never inherits API keys.
+    adapter = agents.harness("codex" if agent == "ollama" else agent)
+    for key in adapter.api_env:
+        env.pop(key, None)
+    env.update(
+        TERM=(env["TERM"] if env.get("TERM") not in {None, "", "dumb"} else "xterm-256color"),
+        FACTORY_HOME=str(resources),
+        FACTORY_TMUX=tmux[0],
+        PYTHONPATH=str(home),
+        FACTORY_PYTHON=sys.executable,
+        FACTORY_RUNS_DIR=str(root.parent),
+        FACTORY_CONTROL_ROOT=str(root),
+        FACTORY_TMUX_SOCKET=doc["tmux_socket"],
+        FACTORY_LANE_SANDBOX=os.environ.get("FACTORY_LANE_SANDBOX", "on"),
+        FACTORY_LOG=doc["log"],
+        CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION="false",
+    )
+    # Explicit role/model assignments reach the Validator so delegation preserves them.
+    for assigned_role, settings in choices.items():
+        for field, value in settings.items():
+            env[f"FACTORY_{assigned_role.upper()}_{field.upper()}"] = value
+    return env
+
+
 def _coordinator_launcher(program: str, agent_bin: str, custom_claude: bool,
                           cwd: Path, remaining: Callable[[], float],
-                          probe_cache: dict[tuple, str]) -> tuple[str, ...]:
+                          probe_cache: dict[tuple, str], *,
+                          seat_env: dict[str, str] | None = None) -> tuple[str, ...]:
     """Discover a launcher in its seat context, once per equivalent login-shell probe."""
     native = (importlib.import_module("harness.native_session") if __package__
               else importlib.import_module("native_session"))
-    # These are the same non-secret launcher inputs the coordinator receives. No
-    # credentials, provider routing or telemetry are needed to identify a shell name.
-    env = {name: os.environ[name] for name in (
-        "HOME", "USER", "PATH", "TMPDIR", "TERM", "SHELL", "LANG",
-        "CODEX_HOME", "CLAUDE_CONFIG_DIR", "FACTORY_CLAUDE_LAUNCHER",
-        "FACTORY_OPERATOR_PATH",
-    ) if name in os.environ}
-    env["TERM"] = (env["TERM"] if env.get("TERM") not in {None, "", "dumb"}
-                   else "xterm-256color")
-    if agent_bin:
-        env["PATH"] = os.pathsep.join((agent_bin, env.get("PATH", os.defpath)))
-    if custom_claude:
-        env["FACTORY_CLAUDE_LAUNCHER"] = "claude"
+    # Direct callers may supply a minimal fixture context; production always
+    # supplies the shared seat environment, without role credentials.
+    env = dict(seat_env) if seat_env is not None else {
+        name: os.environ[name] for name in (
+            "HOME", "USER", "PATH", "TMPDIR", "TERM", "SHELL", "LANG",
+            "CODEX_HOME", "CLAUDE_CONFIG_DIR", "FACTORY_CLAUDE_LAUNCHER",
+            "FACTORY_OPERATOR_PATH",
+        ) if name in os.environ
+    }
+    if seat_env is None:
+        env["TERM"] = (env["TERM"] if env.get("TERM") not in {None, "", "dumb"}
+                       else "xterm-256color")
+        if agent_bin:
+            env["PATH"] = os.pathsep.join((agent_bin, env.get("PATH", os.defpath)))
+        if custom_claude:
+            env["FACTORY_CLAUDE_LAUNCHER"] = "claude"
     timeout = min(30.0, remaining())
     if timeout <= 0:
         raise ValueError("expired prelaunch proof")
@@ -1381,16 +1452,31 @@ def _coordinator_readiness(
     sessions = {}
     deliveries = {}
     launchers = {}
+    prompts = {}
     if probe_cache is None:
         probe_cache = {}
     for role in ((only,) if only else ("validator", "orchestrator")):
         chosen = choices[role]
         agent, model, effort = (chosen[k] for k in ("agent", "model", "effort"))
-        _coordinator_inputs(root, doc, resources, role, agent, declaration, required=required)
+        directory, prompt = _coordinator_inputs(
+            root, doc, resources, role, agent, declaration, required=required,
+        )
         if role == "validator" and agent == "kickoff":
             # A human-held Validator has no local program to probe or launch.
             continue
         if agent == "claude":
+            prompt_path = directory / "initial-prompt.txt"
+            if os.path.lexists(prompt_path):
+                fd = os.open(prompt_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                with os.fdopen(fd, "rb") as stream:
+                    if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                        raise ValueError("retained coordinator prompt is not a regular file")
+                    raw = stream.read(len(prompt.encode()) * 2 + 1)
+                if raw.decode().replace("\r\n", "\n").replace("\r", "\n") != prompt:
+                    raise ValueError("retained initial coordinator prompt changed")
+            else:
+                raw = prompt.encode()
+            prompts[role] = hashlib.sha256(raw).hexdigest()
             session = _coordinator_session(root, role)
             lane = (importlib.import_module("harness.persistent_lane") if __package__
                     else importlib.import_module("persistent_lane"))
@@ -1434,13 +1520,16 @@ def _coordinator_readiness(
                 path = program
             launchers[role] = _coordinator_launcher(
                 path, agent_bin, custom_claude, Path(doc["repository"]), remaining, probe_cache,
+                seat_env=_coordinator_seat_env(
+                    root, doc, resources, choices, agent, agent_bin, custom_claude,
+                ),
             )
         else:
             path = _coordinator_executable(role, program, agent_bin, doc)
         executables[role] = (program, path, str(Path(path).resolve()))
     return _CoordinatorReadiness(
         choices, agent_bin, custom_claude, resources, declaration, required, executables, sessions,
-        deliveries, launchers, probe_cache, remaining,
+        deliveries, launchers, probe_cache, prompts, remaining,
     )
 
 
@@ -1517,6 +1606,8 @@ def start(runs: Path, run: str, only: str = "", *,
                        controller.grant["expires_at"]) - time.time()
             if controller.proof_deadline:
                 return min(wall, controller.proof_deadline - time.monotonic())
+            if controller.preclaim_deadline:
+                return min(wall, controller.preclaim_deadline - time.monotonic())
             return wall
 
         def check_eligibility() -> None:
@@ -1738,61 +1829,11 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
             )
             if available.returncode:
                 raise ValueError(available.stderr.strip() or "Ollama model is unavailable")
-        env = {
-            key: os.environ[key]
-            # TMUX_TMPDIR places the run's tmux socket; a seat without it reaches another server.
-            # CLAUDE_CONFIG_DIR and CODEX_HOME are the operator's agent profiles, and
-            # FACTORY_CLAUDE_LAUNCHER the command they start Claude Code with.
-            # FACTORY_OPERATOR_PATH reaches the Validator's endgame checks, never the seat's PATH.
-            for key in ("HOME", "USER", "PATH", "TMPDIR", "TMUX_TMPDIR", "TERM", "SHELL", "LANG",
-                        "CODEX_HOME", "CLAUDE_CONFIG_DIR", "FACTORY_CLAUDE_LAUNCHER",
-                        "FACTORY_OPERATOR_PATH")
-            if key in os.environ
-        }
-        # Certificate-trust paths (e.g. a TLS-inspecting network's CA bundle), opt-in only.
-        if os.environ.get("FACTORY_SEAT_TRUST") == "1":
-            env["FACTORY_SEAT_TRUST"] = "1"
-        if os.environ.get("FACTORY_PASS_CA_CERTS") == "1":
-            env["FACTORY_PASS_CA_CERTS"] = "1"
-            env.update({key: os.environ[key] for key in CA_ENV if os.environ.get(key)})
-        if agent_path is not None:
-            env["PATH"] = agent_path
-        if seat_settings:
-            # Its allow rules also accept `python3 <script>`; that must be this interpreter.
-            env["PATH"] = os.pathsep.join((str(Path(sys.executable).parent),
-                                           env.get("PATH", os.defpath)))
-        if custom_claude:
-            env["FACTORY_CLAUDE_LAUNCHER"] = "claude"
-        if socket_directory:
-            env["TMUX_TMPDIR"] = socket_directory
-        # The Validator opens authorized pull requests; gh auth held only in the environment
-        # reaches it. The Orchestrator and the authors keep no GitHub credential from here.
+        env = _coordinator_seat_env(root, doc, resources, choices, agent, agent_bin,
+                                    custom_claude, seat_settings=seat_settings)
+        # Only the Validator receives the existing, explicit GitHub environment.
         if role == "validator":
             env.update({key: os.environ[key] for key in GITHUB_ENV if key in os.environ})
-        # Permission to source the profile reaches the trusted HTTP child; no key reaches seats.
-        if profile_for_run(doc):
-            env["FACTORY_SYSTEM_ONE_PROFILE"] = "1"
-        # Reuse the adapter's credential declarations. Plan mode never inherits API keys.
-        adapter = agents.harness("codex" if agent == "ollama" else agent)
-        for key in adapter.api_env:
-            env.pop(key, None)
-        env.update(
-            TERM=(env["TERM"] if env.get("TERM") not in {None, "", "dumb"} else "xterm-256color"),
-            FACTORY_HOME=str(resources),
-            FACTORY_TMUX=tmux[0],
-            PYTHONPATH=str(home),
-            FACTORY_PYTHON=sys.executable,
-            FACTORY_RUNS_DIR=str(root.parent),
-            FACTORY_CONTROL_ROOT=str(root),
-            FACTORY_TMUX_SOCKET=doc["tmux_socket"],
-            FACTORY_LANE_SANDBOX=os.environ.get("FACTORY_LANE_SANDBOX", "on"),
-            FACTORY_LOG=doc["log"],
-            CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION="false",
-        )
-        # Explicit role/model assignments reach the Validator so delegation preserves them.
-        for assigned_role, settings in choices.items():
-            for field, value in settings.items():
-                env[f"FACTORY_{assigned_role.upper()}_{field.upper()}"] = value
         channel = f"factory-ready-{role}-{secrets.token_hex(8)}"
         handoff = (directory / f"handoff-{channel}.json"
                    if native_stream and readiness is not None else None)
@@ -1892,6 +1933,7 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
                     "session_id": readiness.sessions[role],
                     "launcher": list(readiness.launchers[role][:4]),
                     "delivery": lane.delivery_witness(readiness.deliveries[role]),
+                    "prompt_sha256": readiness.prompts[role],
                 }, sort_keys=True, separators=(",", ":")).encode()
                 if len(raw) > lane.LIMIT:
                     raise ValueError("coordinator native handoff exceeds retained record bound")

@@ -41,11 +41,23 @@ def test_discovery_uses_seat_context_and_caches_one_bounded_probe(tmp_path, monk
     monkeypatch.setenv("USER", "fixture-user")
     monkeypatch.setenv("PATH", str(tmp_path))
     monkeypatch.setenv("SHELL", "/bin/sh")
+    monkeypatch.setattr(run_record, "tmux_command", lambda _doc: ["/fixture/tmux"])
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "fixture-not-a-key")
+    monkeypatch.setenv("GH_TOKEN", "fixture-not-a-token")
+    doc = {"tmux_socket": "fixture", "log": "on", "system_one_profile": False}
+    choices = {"validator": {"agent": "claude", "model": "fixture", "effort": "high"}}
+    seat_env = run_record._coordinator_seat_env(
+        tmp_path, doc, tmp_path / "resources", choices, "claude", "", False,
+    )
     calls = []
 
     def shell_probe(command, **kwargs):
         assert command[-1] == "cl"
+        assert kwargs["env"] == seat_env
         assert kwargs["env"]["USER"] == "fixture-user"
+        assert kwargs["env"]["FACTORY_HOME"] == str(tmp_path / "resources")
+        assert kwargs["env"]["FACTORY_VALIDATOR_MODEL"] == "fixture"
+        assert "ANTHROPIC_API_KEY" not in kwargs["env"] and "GH_TOKEN" not in kwargs["env"]
         assert kwargs["cwd"] == tmp_path
         assert 0 < kwargs["timeout"] <= 5
         calls.append(command)
@@ -54,16 +66,16 @@ def test_discovery_uses_seat_context_and_caches_one_bounded_probe(tmp_path, monk
     monkeypatch.setattr(subprocess, "run", shell_probe)
     cache = {}
     results = [run_record._coordinator_launcher(
-        str(executable), "", False, tmp_path, lambda: 5.0, cache,
+        str(executable), "", False, tmp_path, lambda: 5.0, cache, seat_env=seat_env,
     ) for _ in range(5)]
     assert len(calls) == 1 and results[0][0:3] == ("cl", "login-shell", "/bin/sh")
     assert results == [results[0]] * 5
     with pytest.raises(ValueError, match="expired"):
         run_record._coordinator_launcher(str(executable), "", False, tmp_path,
-                                         lambda: 0.0, cache)
+                                         lambda: 0.0, cache, seat_env=seat_env)
 
 
-@pytest.mark.parametrize("state", ["observed", "queued"])
+@pytest.mark.parametrize("state", ["observed", "queued", "changed-prompt"])
 def test_coordinator_wrapper_refuses_lost_delivery_before_native_process(
     tmp_path, monkeypatch, state,
 ):
@@ -85,13 +97,17 @@ def test_coordinator_wrapper_refuses_lost_delivery_before_native_process(
     raw = json.dumps({
         "schema": "factory-native-handoff/1", "root": str(tmp_path.resolve()),
         "slot": slot, "session_id": session,
+        "prompt_sha256": hashlib.sha256(b"fixture").hexdigest(),
         "launcher": [executable.name, "executable", str(executable), str(executable.resolve())],
         "delivery": {"session_id": session, "deliveries": {
-            "initial": {"state": state, "message_id": "initial"},
+            "initial": {"state": "queued" if state == "changed-prompt" else state,
+                        "message_id": "initial"},
         }},
     }).encode()
     proof.write_bytes(raw)
     proof.chmod(0o600)
+    if state == "changed-prompt":
+        prompt.write_text("changed fixture")
 
     def forbidden(*_args, **_kwargs):
         pytest.fail("native process or repeated profile discovery was attempted")
@@ -107,7 +123,10 @@ def test_coordinator_wrapper_refuses_lost_delivery_before_native_process(
         coordinator_proof_sha=hashlib.sha256(raw).hexdigest(),
     )
     assert result != 0
-    assert "retained coordinator delivery proof changed or disappeared" in log.read_text()
+    expected = ("retained coordinator prompt changed before native delivery"
+                if state == "changed-prompt" else
+                "retained coordinator delivery proof changed or disappeared")
+    assert expected in log.read_text()
 
 
 def test_handoff_digest_and_delivery_identity_are_checked(tmp_path, monkeypatch):
@@ -133,3 +152,36 @@ def test_handoff_digest_and_delivery_identity_are_checked(tmp_path, monkeypatch)
     assert lane.delivery_progress(witness, good)
     good["deliveries"]["later"]["token"] = "different"
     assert not lane.delivery_progress(witness, good)
+
+
+@pytest.mark.parametrize("shell, options", [("/bin/bash", ["--noprofile", "--norc"]),
+                                             ("/bin/zsh", ["-f"])])
+def test_retained_function_rechecks_kind_in_execution_shell(shell, options, tmp_path):
+    executable = tmp_path / "cl"
+    executable.write_text("#!/bin/sh\nprintf 'unexpected executable'\n")
+    executable.chmod(0o700)
+    launcher = native_session.Launcher("cl", "login-shell", shell=shell)
+    script = launcher.command(["literal argument"])[3]
+    env = {"PATH": str(tmp_path), "HOME": str(tmp_path)}
+    changed = subprocess.run([shell, *options, "-c", script, "cl", "literal argument"],
+                             env=env, capture_output=True, text=True)
+    assert changed.returncode != 0
+    assert not changed.stdout
+    good = subprocess.run([shell, *options, "-c",
+                           'cl(){ printf "%s" "$1"; }; ' + script, "cl", "literal argument"],
+                          env=env, capture_output=True, text=True)
+    assert good.returncode == 0
+    assert good.stdout == "literal argument"
+
+
+def test_exact_prompt_bytes_at_consumption(tmp_path, monkeypatch):
+    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "harness"))
+    lane = importlib.import_module("lane_agent")
+    prompt = tmp_path / "initial-prompt.txt"
+    raw = b"fixture\n"
+    prompt.write_bytes(raw)
+    digest = hashlib.sha256(raw).hexdigest()
+    assert lane.argv_prompt(prompt, tmp_path, expected_sha256=digest) == raw.decode()
+    prompt.write_bytes(b"fixture\r\n")
+    with pytest.raises(ValueError, match="prompt changed"):
+        lane.argv_prompt(prompt, tmp_path, expected_sha256=digest)

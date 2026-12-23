@@ -728,7 +728,7 @@ def _now() -> str:
 
 
 def _read_prompt(path: pathlib.Path, ceiling: int) -> str:
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | os.O_NONBLOCK)
     try:
         metadata = os.fstat(descriptor)
         if not stat.S_ISREG(metadata.st_mode) or not 0 < metadata.st_size <= ceiling:
@@ -736,8 +736,10 @@ def _read_prompt(path: pathlib.Path, ceiling: int) -> str:
                 f"prompt {path} is not a non-empty regular file of at most {ceiling} bytes"
             )
         raw = b""
-        while chunk := os.read(descriptor, 1024 * 1024):
+        while chunk := os.read(descriptor, min(1024 * 1024, ceiling + 1 - len(raw))):
             raw += chunk
+            if len(raw) > ceiling:
+                raise ValueError("prompt grew beyond its permitted size")
     finally:
         os.close(descriptor)
     text = raw.decode("utf-8")
@@ -826,7 +828,15 @@ def _record_session(path: pathlib.Path, session: str) -> None:
 BRIEF_DIRECTORY = "factory-brief"
 
 
-def argv_prompt(prompt: pathlib.Path, workdir: pathlib.Path) -> str:
+def _verified_prompt(prompt: pathlib.Path, expected_sha256: str) -> str:
+    """Verify the bytes read from a retained prompt, and return those very bytes as text."""
+    text = _read_prompt(prompt, 64 * 1024 * 1024)
+    if expected_sha256 and hashlib.sha256(text.encode("utf-8")).hexdigest() != expected_sha256:
+        raise ValueError("retained coordinator prompt changed before native delivery")
+    return text
+
+
+def argv_prompt(prompt: pathlib.Path, workdir: pathlib.Path, *, expected_sha256: str = "") -> str:
     """The argument an argv harness receives: the turn itself, or a pointer to its bytes.
 
     A turn larger than one argv element can hold is never refused and never sent to another
@@ -834,7 +844,7 @@ def argv_prompt(prompt: pathlib.Path, workdir: pathlib.Path) -> str:
     Its bytes go, unchanged and content-addressed, into ``<lane>/.git/factory-brief/``, and the
     harness is told to read that file in full and check its sha256 first.
     """
-    text = _read_prompt(prompt, 64 * 1024 * 1024)
+    text = _verified_prompt(prompt, expected_sha256)
     raw = text.encode("utf-8")
     if len(raw) <= MAX_ARGV_PROMPT:
         return text
@@ -984,6 +994,7 @@ def run_lane(
                          "print mode is never used")
     native_plan = None
     expected_delivery = None
+    expected_prompt_sha = ""
     if native:
         import native_session
 
@@ -997,6 +1008,12 @@ def run_lane(
                 handoff = persistent_lane.read_coordinator_handoff(
                     run_root, slot, coordinator_proof, coordinator_proof_sha,
                 )
+                if prompt != run_root / slot / "initial-prompt.txt":
+                    raise ValueError("invalid retained coordinator prompt path")
+                expected_prompt_sha = handoff["prompt_sha256"]
+                # Refuse an already changed input before native planning or process creation.
+                assert prompt is not None
+                _verified_prompt(prompt, expected_prompt_sha)
                 launcher = native_session.retained_launcher(handoff.get("launcher"))
             elif session_agent == "claude":
                 launcher = native_session.resolve_launcher(child_env, executable=argv[0])
@@ -1321,6 +1338,10 @@ def run_lane(
             host_env = (trusted_start.trusted_environment(child_env, provider_settings)
                         if chosen is not None and chosen.dialect in ("muse", "agy")
                         else child_env)
+            # Native planning and host setup may have taken time; check the pinned
+            # prompt again at the process boundary, and again when actually consumed.
+            if expected_prompt_sha:
+                _verified_prompt(prompt, expected_prompt_sha)
             hosted = native_session.Terminal(argv, env=host_env)
             process = hosted.process
             register()
@@ -1332,8 +1353,10 @@ def run_lane(
             else:
                 rc = persistent_lane.run_terminal(
                     hosted, root=run_root, slot=slot, agent=session_agent,
-                    prompt=argv_prompt(prompt, pathlib.Path.cwd()), session_file=session_file,
-                    session_id=native_plan.session_id, journal=native_plan.journal,
+                    prompt=argv_prompt(prompt, pathlib.Path.cwd(),
+                                       expected_sha256=expected_prompt_sha),
+                    session_file=session_file, session_id=native_plan.session_id,
+                    journal=native_plan.journal,
                     journal_offset=native_plan.journal_offset,
                     launcher=native_plan.launcher.record(), note=note,
                     diagnostic=startup_output, launched=native_plan.launched,
