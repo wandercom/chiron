@@ -1437,3 +1437,116 @@ def test_scoped_restart_ignores_absent_unselected_prompt(lab):
     assert not unrelated.exists()
     assert lab.launches == ["validator", "orchestrator", "orchestrator"]
     assert lab.events()[-1]["kind"] == "dash-process-start"
+
+
+def _native_restart_fixture(lab, monkeypatch):
+    _selected_coordinators(lab)
+    monkeypatch.setenv("FACTORY_ORCHESTRATOR_AGENT", "claude")
+    lab.create()
+    lab.start()
+    assert lab.events()[-1]["kind"] == "dash-process-start"
+    lab.live = True
+    lab.grant(2, "orchestrator")
+    lab.stores["robot-a"][ID].update(status="queued", version=7)
+    return lab.root / "orchestrator-session-id"
+
+
+def test_invalid_retained_native_session_id_does_not_spend_restart_grant(lab, monkeypatch):
+    session = _native_restart_fixture(lab, monkeypatch)
+    session.write_bytes(b"\xff")
+    before = lab.snapshot()
+    calls, launches, watchers = list(lab.calls), list(lab.launches), list(lab.watchers)
+    with pytest.raises(dash_client.DashError):
+        lab.start("orchestrator")
+    assert lab.snapshot() == before
+    assert (lab.calls, lab.launches, lab.watchers) == (calls, launches, watchers)
+    session.write_text("11111111-1111-4111-8111-111111111111\n")
+    lab.start("orchestrator")
+    assert lab.launches[len(launches):].count("orchestrator") == 1
+    assert (lab.events()[-1]["kind"], lab.events()[-1]["generation"]) == (
+        "dash-process-start", 2,
+    )
+    assert any("11111111-1111-4111-8111-111111111111" in p.read_text()
+               for p in (lab.root / "orchestrator").glob("launch-*.sh"))
+
+
+@pytest.mark.parametrize("mutation", ["remove", "replace", "create"])
+def test_native_resume_identity_change_after_claim_holds_restart(lab, monkeypatch, mutation):
+    session = _native_restart_fixture(lab, monkeypatch)
+    if mutation != "create":
+        session.write_text("22222222-2222-4222-8222-222222222222\n")
+    launches = list(lab.launches)
+
+    def changed(tool, _reply):
+        if tool == "update_task":
+            if mutation == "remove":
+                session.unlink()
+            else:
+                session.write_text("33333333-3333-4333-8333-333333333333\n")
+
+    lab.respond = changed
+    with pytest.raises(dash_client.DashError):
+        lab.start("orchestrator")
+    assert lab.launches == launches
+    assert lab.events()[-1]["kind"] in {"dash-held", "dash-unknown"}
+    if mutation == "create":
+        session.unlink()
+    else:
+        session.write_text("22222222-2222-4222-8222-222222222222\n")
+    with pytest.raises(dash_client.DashError, match="prior attempt unresolved"):
+        lab.start("orchestrator")
+
+
+@pytest.mark.parametrize("name", [
+    "validator-mode.json", "validator/initial-prompt.txt", "orchestrator/initial-prompt.txt",
+])
+def test_first_start_loses_materialized_metadata_between_panes(lab, name):
+    _selected_coordinators(lab)
+    lab.create()
+    missing = lab.root / name
+
+    def disappear():
+        if lab.launches == ["validator"]:
+            assert missing.is_file()
+            missing.unlink()
+
+    lab.launch = disappear
+    with pytest.raises(dash_client.DashError):
+        lab.start()
+    assert lab.launches == ["validator"]
+    assert not lab.watchers
+    assert not missing.exists()
+    assert lab.events()[-1]["kind"] in {"dash-held", "dash-unknown"}
+    assert not any(event["kind"] == "dash-process-start" for event in lab.events())
+
+
+def test_initial_native_session_marker_written_by_launched_seat_is_not_drift(lab, monkeypatch):
+    _selected_coordinators(lab)
+    monkeypatch.setenv("FACTORY_VALIDATOR_AGENT", "claude")
+    lab.create()
+    marker = lab.root / "validator-session-id"
+    assert not marker.exists()
+
+    def native_registered():
+        if lab.launches == ["validator"]:
+            marker.write_text("44444444-4444-4444-8444-444444444444\n")
+
+    lab.launch = native_registered
+    lab.start()
+    assert lab.launches[:2] == ["validator", "orchestrator"]
+    assert marker.read_text() == "44444444-4444-4444-8444-444444444444\n"
+    assert lab.events()[-1]["kind"] == "dash-process-start"
+
+
+@pytest.mark.parametrize("recorded", [False, True])
+def test_native_restart_uses_unchanged_selected_resume_identity(lab, monkeypatch, recorded):
+    session = _native_restart_fixture(lab, monkeypatch)
+    if recorded:
+        session.write_text("55555555-5555-4555-8555-555555555555\n")
+    (lab.root / "validator-session-id").write_bytes(b"\xff")
+    before = set((lab.root / "orchestrator").glob("launch-*.sh"))
+    lab.start("orchestrator")
+    launcher, = set((lab.root / "orchestrator").glob("launch-*.sh")) - before
+    assert ("55555555-5555-4555-8555-555555555555" in launcher.read_text()) == recorded
+    assert lab.events()[-1]["kind"] == "dash-process-start"
+    assert lab.events()[-1]["generation"] == 2

@@ -1264,6 +1264,28 @@ def _coordinator_inputs(root: Path, doc: dict, resources: Path, role: str, agent
     return directory, prompt
 
 
+def _coordinator_session(root: Path, role: str) -> str | None:
+    """An absent id permits a new conversation; a retained id must be usable."""
+    import uuid
+
+    path = root / f"{role}-session-id"
+    if not os.path.lexists(path):
+        return None
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("retained coordinator session id is not a regular file")
+        data = stream.read(4097)
+        try:
+            if len(data) > 4096:
+                raise ValueError("oversized id")
+            session = data.decode("utf-8").strip()
+            uuid.UUID(session)
+        except ValueError:
+            raise ValueError("retained coordinator session id is malformed") from None
+    return session
+
+
 class _CoordinatorReadiness(NamedTuple):
     choices: dict[str, dict[str, str]]
     agent_bin: str
@@ -1273,6 +1295,7 @@ class _CoordinatorReadiness(NamedTuple):
     required: bool
     # The selected invocation path and its resolved local target are both significant.
     executables: dict[str, tuple[str, str, str]]
+    sessions: dict[str, str | None]
 
 
 def _coordinator_choices() -> dict[str, dict[str, str]]:
@@ -1315,6 +1338,7 @@ def _coordinator_readiness(
     agents = (importlib.import_module("harness.agents") if __package__
               else importlib.import_module("agents"))
     executables = {}
+    sessions = {}
     for role in ((only,) if only else ("validator", "orchestrator")):
         chosen = choices[role]
         agent, model, effort = (chosen[k] for k in ("agent", "model", "effort"))
@@ -1322,6 +1346,8 @@ def _coordinator_readiness(
         if role == "validator" and agent == "kickoff":
             # A human-held Validator has no local program to probe or launch.
             continue
+        if agent == "claude":
+            sessions[role] = _coordinator_session(root, role)
         argv = (
             agents.harness(agent).persistent_turn(
                 model=model, effort=effort, cwd=Path(doc["repository"]),
@@ -1331,16 +1357,26 @@ def _coordinator_readiness(
         path = _coordinator_executable(role, program, agent_bin, doc)
         executables[role] = (program, path, str(Path(path).resolve()))
     return _CoordinatorReadiness(
-        choices, agent_bin, custom_claude, resources, declaration, required, executables,
+        choices, agent_bin, custom_claude, resources, declaration, required, executables, sessions,
     )
 
 
 def _check_coordinator_readiness(
-    root: Path, doc: dict, expected: _CoordinatorReadiness, only: str = "",
+    root: Path, doc: dict, expected: _CoordinatorReadiness, only: str = "", *,
+    materialized: bool = False, launched: tuple[str, ...] = (),
 ) -> None:
-    if _coordinator_readiness(
-        root, doc, only, expected.declaration, required=expected.required,
-    ) != expected:
+    current = _coordinator_readiness(
+        root, doc, only, expected.declaration, required=expected.required or materialized,
+    )
+    # A newly launched native client may legitimately choose its own conversation.
+    # Its prior retained conversation, if any, cannot change.
+    sessions = {
+        role: expected.sessions[role]
+        if role in launched and role in expected.sessions and expected.sessions[role] is None
+        else session
+        for role, session in current.sessions.items()
+    }
+    if current._replace(required=expected.required, sessions=sessions) != expected:
         raise ValueError("selected coordinator inputs changed; nothing new was started")
 
 
@@ -1569,7 +1605,8 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
             # A retained session id means this start is a retry: resume that conversation, or the
             # lane refuses the new one as "native conversation changed".
             session = root / f"{role}-session-id"
-            resume = session.read_text().strip() if session.is_file() else ""
+            resume = ((readiness.sessions[role] or "") if readiness is not None else
+                      session.read_text().strip() if session.is_file() else "")
             built = agents.harness(agent).persistent_turn(
                 model=model, effort=effort, cwd=Path(doc['repository']), resume=resume,
                 extra=extra)
@@ -1718,6 +1755,7 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
         if not only and lifecycle.reopen_incomplete(root):
             dispatch.terminal = None
             print(f"Factory {run}: resuming a run its Validator left incomplete", file=sys.stderr)
+    launched: list[str] = []
     try:
         if not only and not kickoff:
             if kept := importlib.import_module("harness.inbox_wake").reopen(root):
@@ -1727,7 +1765,9 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
             # The first pane creates the session and releases the absence guard;
             # both exact executable selections must still hold for every pane.
             if readiness is not None:
-                _check_coordinator_readiness(root, doc, readiness, only)
+                _check_coordinator_readiness(
+                    root, doc, readiness, only, materialized=True, launched=tuple(launched),
+                )
             args = (
                 ["new-session", "-d", "-s", run]
                 if not created
@@ -1752,6 +1792,7 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
                 dispatch.guard = None
             created = True
             window_created = True
+            launched.append(role)
         # A window can outlive its seat: the wrapper stops an agent whose process it cannot
         # record. Each seat signals once it registers or ends, and its exits journal says which.
         for role, channel, before, _ in commands:
@@ -1767,6 +1808,10 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
                 raise SeatStartFailed(seat)
             if waited.returncode:
                 raise SeatStartFailed(f"the {role} did not register: {waited.stderr.strip()}")
+        if readiness is not None:
+            _check_coordinator_readiness(
+                root, doc, readiness, only, materialized=True, launched=tuple(launched),
+            )
         if dispatch is not None:
             dispatch.registered([role for role, _, _, _ in commands], prior_workers)
         if any(agent == "claude" for agent in selected.values()):
