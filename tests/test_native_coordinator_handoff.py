@@ -2,6 +2,8 @@
 import hashlib
 import importlib
 import json
+import os
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -154,9 +156,14 @@ def test_handoff_digest_and_delivery_identity_are_checked(tmp_path, monkeypatch)
     assert not lane.delivery_progress(witness, good)
 
 
-@pytest.mark.parametrize("shell, options", [("/bin/bash", ["--noprofile", "--norc"]),
-                                             ("/bin/zsh", ["-f"])])
-def test_retained_function_rechecks_kind_in_execution_shell(shell, options, tmp_path):
+@pytest.mark.parametrize("shell_name, options", [("bash", ["--noprofile", "--norc"]),
+                                                  ("zsh", ["-f"])])
+def test_retained_function_rechecks_kind_in_execution_shell(shell_name, options, tmp_path):
+    # Use trusted system locations, not the developer's PATH or the fake launcher PATH.
+    shell = shutil.which(shell_name, path=os.defpath)
+    if shell is None and shell_name == "zsh":
+        pytest.skip("zsh is not installed in this runner's system shell directories")
+    assert shell is not None, "the mandatory bash execution-shell control requires bash"
     executable = tmp_path / "cl"
     executable.write_text("#!/bin/sh\nprintf 'unexpected executable'\n")
     executable.chmod(0o700)
