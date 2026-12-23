@@ -233,13 +233,18 @@ class OrdinaryScript(Script):
             b.sendall(output.encode())
             b.shutdown(socket.SHUT_WR)
             d.shutdown(socket.SHUT_WR)
-            yield SimpleNamespace(
+            proc = SimpleNamespace(
                 pid=753,
                 stdout=a,
                 stderr=c,
-                poll=lambda: 1 if self.fault == "exited" else None,
-                terminate=lambda: setattr(self, "stopped", True),
+                exited=lambda: self.fault == "exited",
             )
+            try:
+                yield proc
+            finally:
+                # The owned-child context handles cleanup; the caller only checks liveness.
+                if not proc.exited():
+                    self.stopped = True
 
     def capture(self, argv, work, env):
         super().capture(argv, work, env)
@@ -252,6 +257,7 @@ class OrdinaryScript(Script):
         with super().child(*args, **kwargs) as proc:
             if self.fault == "shutdown":
                 proc.returncode = 1
+            proc.wait = lambda *, timeout: proc.returncode
             yield proc
 
     def command(self, argv, work, env, deadline):
@@ -573,7 +579,7 @@ class OrdinaryTests(unittest.TestCase):
         a, b = socket.socketpair()
         with a, b, self.assertRaises(Hold) as err:
             backend.startup(
-                SimpleNamespace(stdout=a, stderr=b, poll=lambda: None),
+                SimpleNamespace(stdout=a, stderr=b, exited=lambda: False),
                 "codex",
                 time.monotonic() + 0.02,
             )
@@ -603,6 +609,8 @@ class OrdinaryTests(unittest.TestCase):
                     self.assertEqual([c["tool"] for c in script.calls], ["list_tasks"])
                 else:
                     self.assertFalse(script.requests or r.configured)
+                if fault == "exited":
+                    self.assertEqual(r.reason, "dash_exited")
 
     def test_codex_read_only_and_exact_host_write(self):
         script = OrdinaryScript(self.root)
@@ -762,6 +770,8 @@ class OrdinaryTests(unittest.TestCase):
                 if fault == "ambiguous":
                     self.assertEqual(r.reason, "timeout")
                     self.assertEqual([p["tool"] for p in s.calls], ["list_tasks", "add_task"])
+                if fault == "shutdown":
+                    self.assertEqual(r.reason, "native_shutdown")
 
     def test_tool_specific_envelope_and_json_mirror(self):
         body = {"tasks": []}
