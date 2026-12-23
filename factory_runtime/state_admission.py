@@ -394,8 +394,10 @@ def read_stable_regular_bytes(
     *,
     label: str,
     max_bytes: int,
+    dir_fd: int | None = None,
+    expected: os.stat_result | None = None,
 ) -> bytes:
-    """Read one opened regular file twice and reject unstable or changed bytes."""
+    """Read twice, optionally binding the open to a checked directory and file identity."""
 
     source = Path(path)
     # O_NONBLOCK is inert for regular files and prevents a hostile FIFO/device from
@@ -407,7 +409,7 @@ def read_stable_regular_bytes(
         | getattr(os, "O_CLOEXEC", 0)
     )
     try:
-        descriptor = os.open(source, flags)
+        descriptor = os.open(source, flags, dir_fd=dir_fd)
     except OSError as exc:
         raise StateAdmissionError(
             "DEPENDENCY_UNAVAILABLE",
@@ -418,6 +420,16 @@ def read_stable_regular_bytes(
         if not stat.S_ISREG(before.st_mode):
             raise StateAdmissionError(
                 "DEPENDENCY_NOT_REGULAR", f"{label} must be a regular file"
+            )
+        if expected is not None and (
+            not os.path.samestat(before, expected)
+            or before.st_nlink != expected.st_nlink
+            or before.st_size != expected.st_size
+            or before.st_mtime_ns != expected.st_mtime_ns
+            or before.st_ctime_ns != expected.st_ctime_ns
+        ):
+            raise StateAdmissionError(
+                "DEPENDENCY_CHANGED_DURING_READ", f"{label} changed before it was read"
             )
         with os.fdopen(descriptor, "rb") as handle:
             descriptor = -1

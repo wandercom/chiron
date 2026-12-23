@@ -47,6 +47,11 @@ def _ledger(root: pathlib.Path) -> list[dict[str, object]]:
     return [json.loads(line) for line in lines if line.strip()]
 
 
+def process_record(name: str, pid: int, pgid: int, started: str | None) -> dict[str, object]:
+    """The identity portion of a spawn journal entry. No command or credentials."""
+    return {"name": name, "pid": pid, "pgid": pgid, "started": started}
+
+
 def start(root: pathlib.Path, name: str, command: list[str]) -> int:
     (root / "spawns").mkdir(exist_ok=True)
     # The label check, the launch and the ledger row happen under one lock, so two concurrent
@@ -64,8 +69,7 @@ def start(root: pathlib.Path, name: str, command: list[str]) -> int:
                 start_new_session=True,
             )
         stream.write(json.dumps({
-            "name": name, "pid": child.pid, "pgid": child.pid, "argv": command,
-            "started": _started(child.pid),
+            **process_record(name, child.pid, child.pid, _started(child.pid)), "argv": command,
             "ts": datetime.datetime.now(datetime.UTC).isoformat(timespec="seconds"),
         }, sort_keys=True, separators=(",", ":")) + "\n")
         stream.flush()

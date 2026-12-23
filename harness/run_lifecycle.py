@@ -51,6 +51,19 @@ def refuse_terminal(root: Path) -> None:
         raise ValueError("this run is retiring or stopped; create a new run")
 
 
+def restartable_terminal(root: Path) -> dict | None:
+    """Check eligibility without reopening anything or spending a dispatch authorization."""
+    path = root / TERMINAL
+    if not os.path.lexists(path):
+        return None
+    terminal = run_record.read_json(path)
+    supervisor = importlib.import_module("harness.seat_supervisor")
+    if (terminal.get("outcome") != "incomplete" or terminal.get("reason") != "validator-exited"
+            or terminal.get("teardown") != "stopped" or supervisor.kickoff_validator(root)):
+        refuse_terminal(root)
+    return terminal
+
+
 def reopen_incomplete(root: Path) -> bool:
     """Let a resume restart a run stopped only because its own Validator seat exited early.
 
@@ -61,13 +74,9 @@ def reopen_incomplete(root: Path) -> bool:
     Call under the lifecycle lock.
     """
     path = root / TERMINAL
-    if not os.path.lexists(path):
+    terminal = restartable_terminal(root)
+    if terminal is None:
         return False
-    terminal = run_record.read_json(path)
-    supervisor = importlib.import_module("harness.seat_supervisor")
-    if (terminal.get("outcome") != "incomplete" or terminal.get("reason") != "validator-exited"
-            or terminal.get("teardown") != "stopped" or supervisor.kickoff_validator(root)):
-        refuse_terminal(root)
     stamp = re.sub(r"[^0-9A-Za-z]", "", str(terminal.get("observed_at", ""))) or "unknown"
     for attempt in range(1000):
         kept = root / f"lifecycle-terminal.reopened-{stamp}{f'-{attempt}' if attempt else ''}.json"

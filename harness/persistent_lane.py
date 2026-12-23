@@ -36,6 +36,7 @@ import uuid
 from collections.abc import Callable
 
 import agents
+import dash_status
 
 SCHEMA = "factory-persistent-lane/2"
 #: Records a still-running wrapper of an earlier version wrote remain readable.
@@ -1179,6 +1180,16 @@ def run_terminal(
             # nothing is concluded from the report.
             return
         state.pop("observed_session_id", None)
+        if kind == "SessionStart" or (
+            kind in ("UserPromptSubmit", "Stop") and not state["session_started"]
+        ):
+            dash_status.host_event(root, slot, note, "started")
+        elif kind == "Notification" and row.get("notification_type") in (
+            "permission_prompt", "elicitation_dialog", "elicitation_url_dialog", "agent_needs_input"
+        ):
+            dash_status.host_event(root, slot, note, "blocked")
+        elif kind == "SessionEnd":
+            dash_status.host_event(root, slot, note, "ended")
         state["last_native_event"] = {"event": kind, "at": time.time()}
         if kind != "Notification":
             state.pop("asking", None)  # any later report means that question is behind it

@@ -24,13 +24,35 @@ from collections.abc import Callable
 from io import BufferedReader
 from pathlib import Path
 from subprocess import CompletedProcess
-from typing import Any, NoReturn, cast
+from typing import TYPE_CHECKING, Any, NoReturn, cast
+
+if TYPE_CHECKING:
+    from dash_admission import Controller
+
+    from harness.capacity_scope import Binding
+    from harness.host_capacity import Broker, Decision
 
 # Direct invocations use the Factory package beside this script.
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+dash_status = (importlib.import_module("harness.dash_status") if __package__
+               else importlib.import_module("dash_status"))
+
 SCHEMA = "factory-harness/3"
+
+
+def _dash_requested() -> bool:
+    if os.environ.get("FACTORY_REQUIRE_DASH") == "0":
+        return False
+    return ("FACTORY_DASH_CONTRACT" in os.environ or "FACTORY_DASH_DIGEST" in os.environ
+            or os.environ.get("FACTORY_REQUIRE_DASH", "0") != "0")
+
+
+def _dash_required(root: Path, doc: dict) -> bool:
+    # A missing selector on resume must never silently turn the pilot into an ordinary run.
+    return ("dash_admission" in doc or os.path.lexists(root / "lifecycle-dash.json")
+            or _dash_requested())
 
 
 def agent_entrypoints(directory: str) -> dict[str, str]:
@@ -178,6 +200,7 @@ def create(
     # even if the caller later changes TMUX_TMPDIR.
     socket_dir = Path(os.environ.get("TMUX_TMPDIR") or "/tmp").resolve()
     record = dict(
+        dash_instruction=dash_status.SCHEMA,
         factory_version=build_identity(),
         system_one_profile=settings.system_one_profile(),
         schema_version=SCHEMA,
@@ -194,12 +217,17 @@ def create(
     )
     if agent_binding is not None:
         record["agent_bin"] = agent_binding
+    owner = None
+    if _dash_requested():
+        owner = importlib.import_module("harness.dash_policy").policy(root, record)
     root.parent.mkdir(parents=True, exist_ok=True)
     root.mkdir(mode=0o700)  # Existing runs, including failed launches, are never overwritten.
     from factory_runtime.kindex_workspace import mark_no_index
 
     mark_no_index(root)
     write_new(root / "TASK.md", task)
+    if owner is not None:
+        importlib.import_module("harness.dash_admission").initialize(root, record, owner)
     write_new(root / "harness.json", (json.dumps(record, indent=2) + "\n").encode())
     return root
 
@@ -498,7 +526,8 @@ SUPERVISOR_WAIT_S = 5.0
 
 
 def append_record(path: Path, payload: bytes, *, wait_s: float | None = None,
-                  once: Callable[[bytes], bool] | None = None, since: int | None = None) -> bool:
+                  once: Callable[[bytes], bool] | None = None, since: int | None = None,
+                  at_offset: Callable[[int], None] | None = None) -> bool:
     """Serialize appends; retain a killed writer's fragment separately from later rows.
 
     With ``wait_s``, a writer that cannot take the lock within that long raises instead of
@@ -509,6 +538,9 @@ def append_record(path: Path, payload: bytes, *, wait_s: float | None = None,
     (or the last 64 KiB) hold it. When the complete rows do, nothing is written. When the
     unterminated tail is it whole (a writer killed before its newline), only the newline is
     written, which completes that row. Returns whether anything was written.
+
+    With ``at_offset``, report the durable payload's byte offset from this writer's own
+    file position. A size observed before taking the lock can belong to another event.
     """
     fd = os.open(
         path, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600
@@ -542,6 +574,8 @@ def append_record(path: Path, payload: bytes, *, wait_s: float | None = None,
             os.ftruncate(fd, start)
             os.fsync(fd)
             raise
+        if at_offset is not None:
+            position = os.lseek(fd, 0, os.SEEK_CUR) - len(payload) + int(bool(interrupted))
         if interrupted:
             print(f"factory: preserved interrupted message fragment in {path}", file=sys.stderr)
     finally:
@@ -551,6 +585,8 @@ def append_record(path: Path, payload: bytes, *, wait_s: float | None = None,
         os.fsync(parent)
     finally:
         os.close(parent)
+    if at_offset is not None:
+        at_offset(position)
     return True
 
 
@@ -899,7 +935,8 @@ CA_ENV = ("NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_B
 
 def _without_otel() -> dict[str, str]:
     return {key: value for key, value in os.environ.items()
-            if key != "FACTORY_OTEL" and not key.startswith("FACTORY_OTEL_")}
+            if key not in {"FACTORY_OTEL", "FACTORY_REQUIRE_DASH"}
+            and not key.startswith(("FACTORY_OTEL_", "FACTORY_DASH_"))}
 
 
 def seat_status(root: Path, role: str) -> dict[str, Any]:
@@ -1010,22 +1047,82 @@ def attach(runs: Path, run: str) -> NoReturn:
     os.execve(tmux[0], [*tmux, "attach", "-t", f"={run}"], env)
 
 
-def start(runs: Path, run: str, only: str = "") -> None:
+def _capacity_binding(root: Path) -> Binding:
+    """Read the original pins. Never retrofit a new identity or adopt untracked work."""
+    from harness.capacity_scope import Binding
+
+    # Reject non-regular entries before reading task bytes, including a FIFO.
+    with os.scandir(root) as entries:
+        names = set()
+        for entry in entries:
+            if not entry.is_file(follow_symlinks=False):
+                raise ValueError("unaccounted run state requires reconciliation")
+            names.add(entry.name)
+    _, doc = load(root.parent, root.name)
+    binding = Binding.retained(root, doc)
+    allowed = {"TASK.md", "harness.json", ".kindex-no-index"}
+    if "dash_admission" in doc:
+        # Only the provisioned marker and this simulation's fenced journal. Never
+        # treat an ordinary resident launch, or arbitrary files, as accounted work.
+        admission = importlib.import_module("harness.dash_admission")
+        allowed.update(admission.capacity_files(root, doc, binding.key))
+    if names - allowed:
+        raise ValueError("unaccounted run state requires reconciliation")
+    retained_agent_bin(doc)
+    return binding
+
+
+def _select_dispatch(root: Path, only: str, *, synthetic: bool = False) -> Controller | None:
+    """Freeze the owner selection under the resident locks, before preparing either launch."""
+    if only and os.path.lexists(root / "lifecycle-terminal.json"):
+        raise ValueError(f"run {root.name} has finished; nothing is restarted")
+    if not _dash_required(root, read_json(root / "harness.json")):
+        return None
+    _, doc = load(root.parent, root.name)
+    admission = importlib.import_module("harness.dash_admission")
+    controller = admission.Controller(root, doc)
+    controller.select(only, synthetic=synthetic)
+    return controller
+
+
+def start(runs: Path, run: str, only: str = "", *,
+          capacity: Broker | None = None) -> Decision | None:
     """Start a run's coordinators, or with ``only`` just that one seat again, in the run's live
     session: the one way back for an Orchestrator that ended while lanes still work."""
+    mode = os.environ.get("FACTORY_HOST_CAPACITY", "off")
+    if capacity is not None or mode != "off":
+        from harness import host_capacity
+
+        # An exclusive preview or an injected offline simulation. Neither reaches
+        # tmux, agent setup or the native startup unwind, including on --seat.
+        try:
+            root = run_root(runs, run)
+        except (OSError, ValueError) as error:
+            return host_capacity.Decision("refused", str(error))
+        return host_capacity.start(root, only, lambda: _capacity_binding(root), capacity, mode)
+
     from factory_runtime.storage import run_storage_lock
 
     root = run_root(runs, run)
     with run_storage_lock(root), run_storage_lock(root, lifecycle=True):
-        if only:
-            if os.path.lexists(root / "lifecycle-terminal.json"):
-                raise ValueError(f"run {run} has finished; nothing is restarted")
-        elif importlib.import_module("harness.run_lifecycle").reopen_incomplete(root):
-            print(f"Factory {run}: resuming a run its Validator left incomplete", file=sys.stderr)
-        _start_locked(runs, run, only)
+        controller = _select_dispatch(root, only)
+        if controller is None:
+            lifecycle = importlib.import_module("harness.run_lifecycle")
+            if not only and lifecycle.reopen_incomplete(root):
+                print(f"Factory {run}: resuming a run its Validator left incomplete",
+                      file=sys.stderr)
+            _start_locked(runs, run, only)
+            return None
+    # The controller reacquires both locks before spending a generation and again
+    # for receipt, lifecycle reopen, launch and observation. No lock spans MCP I/O.
+    with controller.dispatch():
+        print(controller.owner.declaration, flush=True)
+        _start_locked(runs, run, only, dispatch=controller)
+    return None
 
 
-def _start_locked(runs: Path, run: str, only: str = "") -> None:
+def _start_locked(runs: Path, run: str, only: str = "", *,
+                  dispatch: Controller | None = None) -> None:
     import importlib
     import shutil
     import subprocess
@@ -1036,6 +1133,10 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
                       else importlib.import_module("model_settings"))
 
     root, doc = load(runs, run)
+    if _dash_required(root, doc):
+        if dispatch is None or dispatch.root != root or dispatch.only != only:
+            raise ValueError("Dash admission held: missing dispatch proof")
+        dispatch.require_dispatch()
     # A warning, not a refusal: stub seats in tests run anywhere. Real agents in a sandbox fail
     # when they save state outside it, so the operator hears it before they do.
     confined = sandboxed()
@@ -1094,6 +1195,7 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
     # for a bounded time; if it is still stopping, nothing is started. It is never signalled.
     lane_watchdog = (importlib.import_module("harness.lane_watchdog") if __package__
                      else importlib.import_module("lane_watchdog"))
+    prior_workers: dict[str, dict] = {}
     for role in ((only,) if only else ("validator", "orchestrator")):
         receipt = root / f"{role}-process.json"
         earlier = lane_watchdog.await_previous_owner(receipt)
@@ -1107,6 +1209,8 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
                 f"the previous {role} is still stopping ({named}) after "
                 f"{lane_watchdog.PREVIOUS_OWNER_WAIT_S:g}s; nothing was started and it was not "
                 f"signalled. Retry once it has ended, with: {retry}")
+        if dispatch is not None and receipt.exists():
+            prior_workers[role] = read_json(receipt)["worker"]
     if os.path.isdir(root / "telemetry" / "open"):
         try:
             telemetry = importlib.import_module("harness.telemetry")
@@ -1185,7 +1289,12 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
             "Current user instructions govern. Preserve assigned agents and models. "
             "Do not create a catalog, signatures, waivers or approval paperwork."
         )
+        if doc.get("dash_instruction") == dash_status.SCHEMA:
+            prompt += f" Script {tools}/dash_status.py, run directory {root}. "
+            prompt += dash_status.instruction(run, role, binding=doc.get("dash_admission"))
         # Old runs retain their exact initial prompt; upgrading must not break resume.
+        if dispatch is not None:
+            prompt += " " + dispatch.owner.declaration
         if isinstance(doc.get("factory_version"), dict) and doc["factory_version"].get("name"):
             prompt += f" Retained builder attribution: {json.dumps(builder_attribution(doc))}."
         if role == "orchestrator":
@@ -1208,6 +1317,12 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
                 f"{tools}/git_read.py -C <path> <log|show|diff|status|rev-parse|merge-base|"
                 "ls-files|branch --list> [args]; it runs the same git read without asking."
             )
+        if agent == "claude" or doc.get("dash_instruction") == dash_status.SCHEMA:
+            prompt_file = directory / "initial-prompt.txt"
+            if not prompt_file.exists():
+                write_new(prompt_file, prompt.encode())
+            elif prompt_file.read_text() != prompt:
+                raise ValueError("retained initial coordinator prompt changed")
         if agent == "kickoff" and role == "validator":
             brief = root / role / "BRIEF.md"
             try:
@@ -1261,11 +1376,6 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
             # Claude Code gets no permission mode from here: neither "default" forced over
             # the configured one, nor a bypass. FACTORY_LANE_SANDBOX=off is the configuration
             # that adds its native permissive flag (above).
-            prompt_file = directory / "initial-prompt.txt"
-            if not prompt_file.exists():
-                write_new(prompt_file, prompt.encode())
-            elif prompt_file.read_text() != prompt:
-                raise ValueError("retained initial coordinator prompt changed")
         else:
             argv = resident_command(agent, model, effort, prompt, root, settings=seat_settings)
         if agent_bin and argv[0] in doc["agent_bin"]["entries"]:
@@ -1403,12 +1513,20 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
     # A restarted seat joins the live session; only a whole start creates (and on failure ends) one.
     created = bool(only)
     creating = False  # tmux may make the session before an interrupt reaches us
+    window_created = False
+    if dispatch is not None:
+        dispatch.require_dispatch()
+        if not only and lifecycle.reopen_incomplete(root):
+            dispatch.terminal = None
+            print(f"Factory {run}: resuming a run its Validator left incomplete", file=sys.stderr)
     try:
         if not only and not kickoff:
             if kept := importlib.import_module("harness.inbox_wake").reopen(root):
                 print(f"Factory {run}: inbox polling resumes; the earlier stop is kept as "
                       f"inbox-wake/{kept.name}", file=sys.stderr)
         for role, _, _, shell_command in commands:
+            if dispatch is not None:
+                dispatch.require_dispatch(role)
             args = (
                 ["new-session", "-d", "-s", run]
                 if not created
@@ -1425,6 +1543,7 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
                 check=True, env=tmux_env
             )
             created = True
+            window_created = True
         # A window can outlive its seat: the wrapper stops an agent whose process it cannot
         # record. Each seat signals once it registers or ends, and its exits journal says which.
         for role, channel, before, _ in commands:
@@ -1440,6 +1559,8 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
                 raise SeatStartFailed(seat)
             if waited.returncode:
                 raise SeatStartFailed(f"the {role} did not register: {waited.stderr.strip()}")
+        if dispatch is not None:
+            dispatch.registered([role for role, _, _, _ in commands], prior_workers)
         if any(agent == "claude" for agent in selected.values()):
             wake = shlex.join([*(socket_env or ["env"]), f"FACTORY_TMUX={tmux[0]}",
                                sys.executable, str(tools / "inbox_wake.py"),
@@ -1493,11 +1614,11 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
         ours = created
         state = "absent"
         try:
-            if only:
+            if only and (dispatch is None or window_created):
                 # Never the live session the lanes work in: only the window this attempt opened.
                 subprocess.run([*tmux, "kill-window", "-t", f"={run}:={only}"],
                                capture_output=True, env=tmux_env)
-            elif ours:
+            elif not only and ours:
                 subprocess.run([*tmux, "kill-session", "-t", f"={run}"],
                                capture_output=True, env=tmux_env)
         finally:
@@ -1512,6 +1633,9 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
                     f"The run's tmux session {how}; close it with `{close}` before retrying. "
                     + (f"Its inbox stays open; the earlier stop is kept as "
                        f"inbox-wake/{kept.name}. " if kept else ""))
+                if dispatch is not None:
+                    unrestored = (f"The run's tmux session {how}. Reconcile its exact processes "
+                                  "and the named Dash task before any further dispatch.")
                 print(f"Factory {run}: {unrestored}", file=sys.stderr)
             elif kept:
                 try:
@@ -1520,6 +1644,9 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
                     unrestored = (f"The earlier inbox stop could not be put back "
                                   f"({restore_error}); it is kept as inbox-wake/{kept.name}. ")
                     print(f"Factory {run}: {unrestored}", file=sys.stderr)
+        if dispatch is not None:
+            # The controller records a scoped hold. Never queue a blind retry after a claim.
+            raise
         if created and isinstance(error, subprocess.CalledProcessError):
             # A first window whose seat already exited took the session with it, so the next
             # window failed for want of one: report the seat, not tmux's exit status.
@@ -1563,7 +1690,7 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["create", "start", "attach", "context", "status",
                                            "message", "notify", "capture", "provenance", "pr",
-                                           "validator-context"])
+                                           "validator-context", "dash-check"])
     parser.add_argument("--runs", type=Path, required=True)
     parser.add_argument("--run", required=True)
     parser.add_argument("--agent-entrypoints", action="store_true")
@@ -1614,11 +1741,23 @@ def main() -> int:
             )
         elif args.action == "start":
             try:
-                start(args.runs, args.run, args.seat or "")
+                decision = start(args.runs, args.run, args.seat or "")
+                if decision is not None:
+                    print(json.dumps(decision.report(), sort_keys=True), file=sys.stderr)
+                    return 75 if decision.status == "deferred" else 70
             except BlockingIOError:
                 # Another run operation (a candidate's validation, an archive) holds the run.
                 raise ValueError(f"run {args.run} is busy with another Factory operation (a "
                                  "validation or an archive); retry once it has finished") from None
+        elif args.action == "dash-check":
+            from factory_runtime.storage import run_storage_lock
+
+            root = run_root(args.runs, args.run)
+            with run_storage_lock(root), run_storage_lock(root, lifecycle=True):
+                _, doc = load(args.runs, args.run)
+                admission = importlib.import_module("harness.dash_admission")
+                controller = admission.Controller(root, doc)
+            print(json.dumps(controller.check(), sort_keys=True))
         elif args.action == "attach":
             attach(args.runs, args.run)
         elif args.action == "context":
@@ -1695,6 +1834,11 @@ def main() -> int:
                     return 75
                 print(f"factory: {args.notice_id} delivered to the Validator's inbox")
             else:
+                try:
+                    doc["dash"] = dash_status.status(root)
+                except (OSError, ValueError):
+                    # Optional reporting must never hide the authoritative run status.
+                    doc["dash"] = {"error": "unreadable"}
                 doc["validation"] = [
                     read_json(p) for p in sorted(root.glob("validation/*/result.json"))
                 ]

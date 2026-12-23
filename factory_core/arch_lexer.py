@@ -1,0 +1,318 @@
+"""Only code tokens yield edges. Uncertain literal boundaries end lexical coverage."""
+
+import re
+from bisect import bisect_right
+from collections.abc import Generator, Iterator
+from typing import NamedTuple
+
+_LINE = re.compile(rb"\r\n?|[\n]|\xe2\x80[\xa8\xa9]")
+_WORD = re.compile(rb"(?:[\w$]|(?!\xef\xbb\xbf|\xc2\xa0|\xe2\x80[\xa8\xa9])[\x80-\xff])+")
+_SPACE = re.compile(rb"(?:\s|\xef\xbb\xbf|\xc2\xa0|\xe2\x80[\xa8\xa9])+")
+_PREFIX = set(
+    b"( [ { , ; : = ! ? + - * / % & | ^ ~ < > return throw yield await case "
+    b"delete void typeof in of instanceof else do default".split()
+) | {b""}
+
+
+class _Token(NamedTuple):
+    raw: bytes
+    start: int
+
+
+def _literal(data: bytes, start: int) -> int:
+    quote = data[start]
+    i = start + 1
+    in_class = False
+    while i < len(data):
+        c = data[i]
+        if c == 92:
+            i += 3 if data.startswith(b"\r\n", i + 1) else 2
+            continue
+        if c == quote and not in_class:
+            return i + 1
+        if _LINE.match(data, i):
+            raise ValueError(start)
+        elif quote == 47:
+            if c == 91:
+                in_class = True
+            elif c == 93:
+                in_class = False
+        i += 1
+    raise ValueError(start)
+
+
+def _expression(data: bytes, start: int, tsx: bool) -> Generator[_Token, None, int]:
+    """Expose code between balanced braces at its original byte offsets."""
+    yield _Token(b"{", start)
+    depth = 0
+    for token in _tokens(data, start + 1, tsx=tsx):
+        yield token
+        if token.raw == b"{":
+            depth += 1
+        elif token.raw == b"}":
+            if not depth:
+                return token.start + 1
+            depth -= 1
+    raise ValueError(start)
+
+
+def _template(data: bytes, start: int, tsx: bool) -> Generator[_Token, None, int]:
+    i = start + 1
+    while i < len(data):
+        if data[i] == 92:
+            i += 2
+        elif data[i] == 96:
+            return i + 1
+        elif data.startswith(b"${", i):
+            i = yield from _expression(data, i + 1, tsx)
+        else:
+            i += 1
+    raise ValueError(start)
+
+
+def _jsx(data: bytes, start: int) -> Generator[_Token, None, int]:
+    """Text and attributes are inert. Only brace expressions resume TypeScript."""
+    i = start
+    depth = 0
+    in_tag = False
+    closing = False
+    while i < len(data):
+        c = data[i : i + 1]
+        if c == b"{":
+            i = yield from _expression(data, i, tsx=True)
+            continue
+        elif not in_tag and c == b"<":
+            closing = data.startswith(b"</", i)
+            in_tag = True
+        elif in_tag and c in (b"'", b'"'):
+            end = data.find(c, i + 1)
+            if end < 0:
+                raise ValueError(i)
+            i = end
+        elif in_tag and c == b">":
+            if closing:
+                depth -= 1
+            elif data[i - 1 : i] != b"/":
+                depth += 1
+            if depth == 0:
+                return i + 1
+            in_tag = False
+        i += 1
+    raise ValueError(start)
+
+
+def _tokens(data: bytes, i: int = 0, *, tsx: bool = False) -> Iterator[_Token]:
+    previous = b""
+    while i < len(data):
+        start = i
+        if space := _SPACE.match(data, i):
+            i = space.end()
+            continue
+        if data.startswith(b"//", i) or (i == 0 and data.startswith(b"#!")):
+            end = _LINE.search(data, i)
+            i = end.end() if end else len(data)
+            continue
+        if data.startswith(b"/*", i):
+            end_comment = data.find(b"*/", i + 2)
+            if end_comment < 0:
+                raise ValueError(i)
+            i = end_comment + 2
+            continue
+        c = data[i : i + 1]
+        if tsx and c == b"<" and previous in _PREFIX:
+            yield _Token(b"<", i)
+            i = yield from _jsx(data, i)
+            previous = b"jsx-element"
+            yield _Token(previous, i - 1)
+            continue
+        if c == b"\x60":
+            yield _Token(c, i)
+            i = yield from _template(data, i, tsx)
+            previous = c
+            yield _Token(c, i - 1)
+            continue
+        if c in (b"'", b'"'):
+            i = _literal(data, i)
+        elif c == b"/" and previous in _PREFIX and not data.startswith(b"</", i - 1):
+            i = _literal(data, i)
+        elif c == b"/" and previous in (b"}", b"++", b"--"):
+            raise ValueError(i)
+        elif c == b"\\":
+            raise ValueError(i)
+        elif word := _WORD.match(data, i):
+            i = word.end()
+        elif data.startswith((b"++", b"--"), i):
+            i += 2
+        else:
+            i += 1
+        previous = data[start:i]
+        yield _Token(previous, start)
+
+
+def code_tokens(data: bytes, *, tsx: bool) -> Iterator[tuple[bytes, int]]:
+    """Expose the same raw tokens and byte offsets, propagating uncertain boundaries."""
+    return _tokens(data, tsx=tsx)
+
+
+def _string(raw: bytes) -> bool:
+    return raw.startswith((b"'", b'"'))
+
+
+def _specifier(token: _Token) -> str:
+    raw = token.raw[1:-1].decode()
+    escapes = dict(n="\n", t="\t", r="\r", b="\b", f="\f", v="\v")
+
+    def replace(match: re.Match[str]) -> str:
+        value = match[1]
+        if value.startswith(("x", "u")):
+            try:
+                return chr(int(value[1:].strip("{}"), 16))
+            except (ValueError, OverflowError) as exc:
+                raise ValueError(token.start) from exc
+        if value.isdigit():
+            raise ValueError(token.start)
+        if value in ("\n", "\r", "\r\n", "\u2028", "\u2029"):
+            return ""
+        return escapes.get(value, value)
+
+    return re.sub(
+        r"\\(u\{[0-9a-fA-F]+\}|u[\da-fA-F]{4}|x[\da-fA-F]{2}|\r\n|.)", replace, raw, flags=re.S
+    )
+
+
+def _declaration(tokens: list[_Token], i: int) -> _Token | None:
+    """Stop at the end of the import/export clause, including optional type modifiers."""
+    importing = tokens[i].raw == b"import"
+    i += 1
+    if importing and _string(tokens[i].raw):
+        return tokens[i]
+    if tokens[i].raw == b"type" and tokens[i + 1].raw != b"from":
+        i += 1
+    if importing and _WORD.fullmatch(tokens[i].raw):
+        i += 1
+        if tokens[i].raw == b",":
+            i += 1
+    if tokens[i].raw == b"{":
+        i += 1
+        while tokens[i].raw not in (b"}", b"", b";", b"{"):
+            i += 1
+        i += 1
+    elif tokens[i].raw == b"*":
+        i += 1
+        if tokens[i].raw == b"as":
+            i += 2
+    if tokens[i].raw == b"from" and _string(tokens[i + 1].raw):
+        return tokens[i + 1]
+    return None
+
+
+def _calls(tokens: list[_Token]) -> Iterator[tuple[str, _Token]]:
+    for i, t in enumerate(tokens):
+        if t.raw not in (b"require", b"import", b"export") or tokens[i - 1].raw == b".":
+            continue
+        if tokens[i + 1].raw == b"(" and t.raw != b"export":
+            arg = tokens[i + 2]
+            end = i + 3
+            if tokens[end].raw == b",":
+                end += 1
+            if not arg.raw or (_string(arg.raw) and not tokens[end].raw):
+                yield "unparseable", t
+            elif not _string(arg.raw) or tokens[end].raw != b")":
+                yield "dynamic-specifier", arg if arg.raw else t
+            elif t.raw == b"import":
+                yield "dynamic-import", arg
+            elif tokens[i - 1].raw == b"=" and (
+                tokens[i - 3].raw == b"import"
+                or (tokens[i - 4].raw == b"import" and tokens[i - 3].raw == b"type")
+            ):
+                yield "import", arg
+            else:
+                yield "require", arg
+        elif t.raw != b"require" and (spec := _declaration(tokens, i)):
+            yield "import" if t.raw == b"import" else "export-from", spec
+
+
+def edges(data: bytes, *, tsx: bool) -> Iterator[tuple[str, str | None, dict[str, int]]]:
+    lines = [0, *(m.end() for m in _LINE.finditer(data))]
+
+    def span(t: _Token) -> dict[str, int]:
+        line = bisect_right(lines, t.start)
+        return dict(
+            start_byte=t.start,
+            end_byte=t.start + len(t.raw),
+            line=line,
+            column=t.start - lines[line - 1] + 1,
+        )
+
+    tokens: list[_Token] = []
+    failure = None
+    try:
+        tokens.extend(_tokens(data, tsx=tsx))
+    except ValueError as exc:
+        failure = exc.args[0]
+    except RecursionError:
+        failure = tokens[-1].start if tokens else 0
+    tokens.extend([_Token(b"", len(data))] * 6)
+    for kind, t in _calls(tokens):
+        try:
+            if kind == "unparseable" and failure is not None:
+                continue
+            spec = None if kind in ("dynamic-specifier", "unparseable") else _specifier(t)
+            yield kind, spec, span(t)
+        except ValueError:
+            yield "unparseable", None, span(t)
+    if failure is not None:
+        yield "unparseable", None, span(_Token(data[failure : failure + 1], failure))
+
+
+def literal_edges_complete(data: bytes, *, tsx: bool, specifiers: dict[int, str]) -> bool:
+    """Narrower than edge discovery. Require a receipt for every admitted module form.
+
+    In particular a bare require alias or import.meta can yield *no* ordinary edge.
+    Uncertain lexical boundaries, directives and computed loading cannot certify absence.
+    """
+    if not data.isascii() or b"\0" in data or b"///" in data:
+        return False
+    try:
+        tokens = list(_tokens(data, tsx=tsx))
+    except (ValueError, RecursionError):
+        return False
+    tokens.extend([_Token(b"", len(data))] * 6)
+    seen: dict[int, str] = {}
+    for i, token in enumerate(tokens):
+        raw = token.raw
+        if raw in (
+            b"eval", b"Function", b"module", b"createRequire", b"importScripts",
+            b"Reflect", b"constructor", b"getBuiltinModule", b"Worker", b"URL",
+            b"jsx-element", b"\x60",
+        ) or raw.startswith(b"/"):
+            return False
+        # A computed member can hide the loader name entirely.
+        if raw == b"[" and tokens[i - 1].raw not in _PREFIX:
+            return False
+        if raw == b"from" and _string(tokens[i + 1].raw):
+            if tokens[i + 1].start not in specifiers:
+                return False
+        if raw not in (b"require", b"import", b"export"):
+            continue
+        if tokens[i - 1].raw == b".":
+            return False
+        if raw == b"require":
+            if tokens[i + 1].raw != b"(" or not _string(tokens[i + 2].raw):
+                return False
+            spec = tokens[i + 2]
+        else:
+            declared = _declaration(tokens, i)
+            if declared is None:
+                if raw == b"export":
+                    if tokens[i + 1].raw == b"*":
+                        return False
+                    continue
+                # import [type] X = require("...") is anchored at the require call.
+                j = i + 1 + (tokens[i + 1].raw == b"type")
+                if tokens[j + 1].raw != b"=" or tokens[j + 2].raw != b"require":
+                    return False
+                continue
+            spec = declared
+        seen[spec.start] = spec.raw[1:-1].decode("ascii")
+    return seen == specifiers

@@ -943,7 +943,11 @@ if standard:
 inputs.append(("task.txt", "the verbatim lane task", task))
 sys.path.insert(0, sys.argv[15])  # Trusted harness, never a target-owned namespace package.
 from run_record import builder_attribution, read_json
-attribution = builder_attribution(read_json(pathlib.Path(sys.argv[14]) / "harness.json"))
+import dash_status
+metadata = read_json(pathlib.Path(sys.argv[14]) / "harness.json")
+attribution = builder_attribution(metadata)
+if metadata.get("dash_instruction") == dash_status.SCHEMA:
+    protocol += "\n" + dash_status.instruction(metadata["run_id"], role) + "\n"
 identity = ("Use these exact trailers on task commits:\n" + attribution["commit_trailers"]
             + "\nRetained builder identity: " + json.dumps(attribution["identity"])
             + "\nIf the version is unknown, report it; never infer it from the target or current install.\n")

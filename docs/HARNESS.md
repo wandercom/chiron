@@ -14,10 +14,45 @@ harness/factory.sh my-task /path/to/task.md --repo /path/to/project
 harness/status.sh my-task
 ```
 
+For an owner-selected resident run, [Dash task admission](DASH-ADMISSION.md) describes
+the local contract, claim readback and single-start recovery rules. Ordinary runs keep
+the behavior below. A Dash hold takes precedence over the ordinary retry instructions.
+
 Use `--runs PATH` for a different local run directory. Use `--log PATH` only when optional
 human-readable status copies are wanted; the default is `/dev/null`. A reader may ask an
 LLM to summarize retained logs. Durable decisions, questions, blockers and handoffs are
 retained regardless of that option.
+
+The `dash` section of `harness/status.sh` shows local observations for all four seats.
+Only the Validator records delivery results, under `dash-status/validator.jsonl` in the
+run. The Orchestrator checks `dash.validator.last_agent` and `dash.validator.degraded`.
+Delivery is degraded until the latest Validator report confirms success. Other seats
+have no agent reports and always show `degraded: false`. Session end does not imply
+task completion. An unreadable ledger yields `"dash": {"error": "unreadable"}` while
+the rest of run status remains available. New runs pin role instructions with
+`dash_instruction` in `harness.json` to preserve older prompts.
+
+For a bound run the Validator, including a kickoff Validator, reports on the existing
+resident task. Only the controller may create or claim it. The Validator uses its own
+configured connector and checks the assigned identity and current task version. For
+example, this command prepares scrubbed arguments locally for a progress update.
+
+```sh
+python harness/dash_status.py update --root RUN_DIRECTORY --seat validator \
+  --state progress --expected-version VERSION --summary "Review in progress"
+```
+
+Use the same task for authenticated readback. Record delivery only after confirmation.
+If the connector or exact readback is unavailable, record the failure and continue.
+The Orchestrator can check delivery on that task but cannot publish. An observation,
+a delivery report and a dispatch receipt have separate meanings. In particular,
+`dash-check` requires the exact dispatched version. A later edit can therefore block
+that check. Reconcile the task before another decision. A restart needs a new owner
+grant and a separately authorized requeue. Neither seat gets the controller selectors.
+When Dash admission is selected, the CLI waits for a successful start before emitting
+optional invocation telemetry. A rejected identity leaves the provisioned run intact.
+On a required restart the controller also checks the prior seat before claiming
+the task. A live or unconfirmed previous owner holds the restart at that point.
 
 The task record pins the repository, commit, tree, task bytes and private tmux socket.
 An existing run is never silently overwritten or converted. Model selection follows
@@ -78,6 +113,108 @@ when it cannot be told.
 Start runs from a shell outside any sandbox. On macOS the run's tmux server and every
 seat inherit the launching shell's sandbox, and an agent there cannot save its state; the
 launcher warns when it detects one.
+
+### Preview host capacity without launching workers
+
+The default remains off. Unset `FACTORY_HOST_CAPACITY` or set it to `off` for the
+ordinary start path, which never opens the capacity registry. The only supported
+opt-in value is `shadow`. It is a local dry run. Both the shell and public CLI reach
+the same `run_record.start` as these direct commands.
+
+```sh
+FACTORY_HOST_CAPACITY=shadow python harness/run_record.py start --runs RUNS --run RUN
+FACTORY_HOST_CAPACITY=shadow python harness/run_record.py start --runs RUNS --run RUN --seat orchestrator
+```
+
+Use a disposable, newly created record. `factory run` and `factory.sh` still create
+the task pin first. Shadow returns a JSON decision on stderr before reopening lifecycle
+records, preparing agents or invoking tmux. Exit 75 indicates a transient deferral
+with `retry_after_s`. Exit 70 includes refusals and previews that would fit. Neither
+reports a running session. Unknown modes also refuse. A record showing previous work
+cannot be adopted from a process list or a missing tmux session.
+
+On a bound run creation also provisions the private and local Dash fences. Shadow
+leaves them intact and makes no Dash call, including with an injected test broker.
+Capacity deferral or refusal also precedes any task call.
+
+On Darwin the observation combines one-minute host load, active logical CPU count
+(`hw.logicalcpu`) and `kern.bootsessionuuid` read around the sample. Partial readings
+remain visible. Missing, stale, future, slow, invalid or cross-boot observations cannot
+admit work. Load divided by logical CPUs gives a pressure signal. The owner must supply
+the host budget, load limit, freshness limit and exact run grants. The sample proves
+neither memory headroom nor containment. Other platforms have no adapter here.
+
+Shadow only reads an existing private `.local/state/factory/capacity` directory under
+the effective user's account home. Its `host-id` must match the UUID in the owner's
+`capacity.sqlite3` shadow registry. The schema lives in
+[`capacity_registry.py`](../harness/capacity_registry.py). The launcher never creates
+this policy or selects its location from environment variables. No CLI flag, role,
+model, task label or PR title grants Unity priority, diagnostic access or a worker permit.
+
+### Reproduce the reservation invariant offline
+
+From the Factory checkout, use its existing Python 3.12+ interpreter and dependencies.
+
+```sh
+python scripts/capacity_drill.py
+```
+
+The drill creates two temporary local Git clones and same-named runs. It injects a
+synthetic broker into the real start function. After local Git setup, a Python audit
+hook rejects subprocesses, network calls and signals. Expect one initial admission,
+one seat recovery, priority for the trusted Unity grant, and a final interrupted
+attempt still charged. In the separate `ordinary_after_return` cases, expect
+`deferred` for a pending trusted claim and `simulated` for bait, cancellation and
+expiry. All PIDs and scope attestations in this exercise are fabricated.
+The synthetic registry is separate from shadow and disappears with the temporary
+directory. This is a developer safety check. Independent acceptance remains separate.
+
+When a simulation also requires Dash, the broker commits the charge first. The
+controller verifies identity, then fences the attempt before any task write. The
+journal links the dispatch operation to its exact lease and revision in
+`synthetic_capacity`. The registry and run locks are released during remote I/O.
+Before launch the controller checks the retained task, grant, journal and readback
+again, and the broker rechecks the reservation, sample and any prior seat fence.
+An initial deferral cannot switch dispatch grants while waiting for capacity.
+An unconfirmed attempt keeps its charge. A simulation cannot become a native restart.
+
+* One SQLite writer transaction checks weighted use across clones and commits the
+  reservation before the simulated launch. The grant binds an immutable attempt to
+  the retained record and directory identities. The lease adds host, boot and scope.
+  Each successful registration retains exact wrapper and worker identities under
+  its revision. A seat replacement needs a live session and an explicit fence for
+  that seat's previous generation. It advances the revision under the same charge.
+* Only capacity, pressure and temporary contention acquiring the transaction can
+  defer. Synthetic starts resample and retry in the same invocation, at most five
+  checks within one monotonic second. Jittered waits are capped at 250 ms and hold
+  neither run lock nor the registry lock. Shadow samples once.
+* On the first synthetic capacity or pressure deferral, a trusted Unity whole run
+  gets a single 30-second window on that boot's monotonic clock. Its caller can exit.
+  On reopen the broker matches host, boot, retained run, granted attempt, weight and
+  Unity class before giving that request the next opening ahead of ordinary work.
+  A matching claim consumes interest in the transaction that charges the lease.
+  Retries never extend the window. No background task wakes up or launches work.
+* For explicit cancellation the synthetic owner may supply a private `uuid.uuid4()`
+  as `cancel_key` to `Registry.simulate`. Only its host-bound digest is persisted.
+  The owner calls `broker.cancel_interest(binding, attempt, key=cancel_key)` while
+  the exact request is pending. The public attempt ID alone conveys no authority.
+  Cancellation stops retries of that assignment. Expiry lets ordinary work proceed
+  and a later start can still compete for free space. An inactive row prevents a
+  delayed caller from opening another window on the same grant. Interest never
+  counts toward usage, authorizes recovery or releases a lease. The version 2
+  registry refuses older schemas without rewriting their records.
+* The broker serializes observation and reconciliation in one nonblocking control
+  transaction, even at full capacity. It accepts no command. Only independent
+  synthetic proof of a fenced, empty scope matching the exact registered generation
+  can retire it once. A CLI or leader exit, lost heartbeat, PID reuse, missing session,
+  reboot or ambiguous startup leaves the weight charged. A missing registration
+  requires investigation and cannot be retired automatically.
+
+**Live enforcement is unavailable.** File permissions alone cannot isolate a broker
+from workers with the same user ID. A host owner would need to qualify that boundary,
+inventory existing work, account for every launch path including separate tool runners
+and indexing, and prove containment and emptiness for tmux and all descendants.
+There is no Darwin verifier or production enable switch in this change.
 
 ## Author inputs and conversations
 
