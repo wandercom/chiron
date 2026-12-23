@@ -193,6 +193,7 @@ class Controller:
         self.proof_deadline = 0.0
         self.terminal: dict | None = None
         self.previous_workers: dict[str, dict] = {}
+        self._synthetic_dispatch = False
 
     def _load(self) -> dict:
         try:
@@ -258,6 +259,7 @@ class Controller:
         }
         self.only = only
         self.grant = grant
+        self._synthetic_dispatch = synthetic
 
     def _previous(self, selected: str = "", *, stopped: bool = False) -> None:
         # Check the exact registered seat before spending its grant and again at
@@ -353,8 +355,14 @@ class Controller:
         _prove(self.root, self.receipt)
 
     @contextmanager
-    def dispatch(self, guard: Callable[[], None] | None = None) -> Iterator[None]:
+    def dispatch(self, guard: Callable[[], None] | None = None, *,
+                 synthetic_registration: bool = False) -> Iterator[None]:
         """One attempt, including registration. No MCP operation holds either run lock."""
+        if synthetic_registration and (
+            not self._synthetic_dispatch or guard is None
+            or not isinstance(self.operation.get("synthetic_capacity"), dict)
+        ):
+            raise DashError("unlocked registration requires a synthetic capacity binding")
         if self.state["generation"] + 1 != self.grant["generation"]:
             raise DashError("dispatch already spent")
         self.guard = guard
@@ -362,9 +370,18 @@ class Controller:
             version = self.admit()
             with _locked(self.root):
                 self._commit(version)
-                yield
-                if self.state["kind"] != "dash-process-start":
-                    raise DashError("coordinator start unconfirmed", "unknown")
+                if not synthetic_registration:
+                    yield
+                    if self.state["kind"] != "dash-process-start":
+                        raise DashError("coordinator start unconfirmed", "unknown")
+                    return
+            # Only the offline capacity broker owns this recovery seam. It holds
+            # the run locks for launch and each registration, never while waiting
+            # for a pre-transaction SQLite contention failure to clear.
+            yield
+            with _locked(self.root):
+                if self.state["kind"] != "dash-process-start" or self._load() != self.state:
+                    raise DashError("synthetic start unconfirmed", "unknown")
         except BaseException as error:
             # No provider commands, response bodies or secrets reach diagnostics. A
             # failure before reservation spends nothing. An interrupted fence holds.

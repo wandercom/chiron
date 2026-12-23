@@ -8,7 +8,7 @@ import os
 import sys
 import time
 import uuid
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 
 
 def generation(value: str) -> str:
@@ -21,8 +21,13 @@ def generation(value: str) -> str:
     return str(parsed)
 
 
-def finite(value: float) -> bool:
-    return type(value) in (int, float) and math.isfinite(value)
+def finite(value: object) -> bool:
+    if not isinstance(value, (int, float)) or type(value) not in (int, float):
+        return False
+    try:
+        return math.isfinite(value)
+    except OverflowError:
+        return False
 
 
 @dataclass(frozen=True)
@@ -30,18 +35,41 @@ class Pressure:
     boot: str | None
     load1: float | None
     cpus: int | None
-    started: float
-    sampled: float
+    started: float | None
+    sampled: float | None
     error: str | None = None
+
+    def diagnostic(self, boot: str | None, reason: str, *, now: float | None = None) -> Pressure:
+        """Select only valid observation fields tied to this boot, never adapter text."""
+        try:
+            if self.boot is None or boot is None or generation(self.boot) != generation(boot):
+                raise ValueError("unbound pressure")
+        except ValueError:
+            return Pressure(None, None, None, None, None, reason)
+        def observed(value: float | None) -> float | None:
+            return value if value is not None and finite(value) and value >= 0 else None
+
+        load = observed(self.load1)
+        cpus = self.cpus if type(self.cpus) is int and 0 < self.cpus <= 2**31 - 1 else None
+        started, sampled = observed(self.started), observed(self.sampled)
+        if started is not None and sampled is not None and started > sampled:
+            started = sampled = None
+        if now is not None and finite(now):
+            if started is not None and started > now:
+                started = None
+            if sampled is not None and sampled > now:
+                sampled = None
+        return Pressure(boot, load, cpus, started, sampled, reason)
 
     def normalized(self, boot: str, now: float, max_age: float) -> float:
         # Age includes collection. A slow read cannot make itself fresh by timestamping
         # only its last syscall. All three timestamps use this boot's monotonic clock.
-        if self.error or self.boot is None or self.load1 is None or self.cpus is None:
-            raise ValueError(self.error or "incomplete pressure observation")
+        if (self.error or self.boot is None or self.load1 is None or self.cpus is None
+                or self.started is None or self.sampled is None):
+            raise ValueError("incomplete pressure observation")
         if generation(self.boot) != generation(boot):
             raise ValueError("cross-boot pressure")
-        if (type(self.cpus) is not int or self.cpus <= 0
+        if (type(self.cpus) is not int or not 0 < self.cpus <= 2**31 - 1
                 or not all(map(finite, (self.load1, self.started, self.sampled, now, max_age)))
                 or self.load1 < 0 or max_age <= 0
                 or not 0 <= self.started <= self.sampled <= now
@@ -80,29 +108,34 @@ def darwin_pressure() -> Pressure:
     if sys.platform != "darwin":
         raise ValueError("no pressure adapter for this platform")
     boot = cpus = load = None
-    errors = []
+    unavailable = False
     try:
         boot = darwin_boot()
-    except (OSError, ValueError) as error:
-        errors.append(str(error))
+    except (OSError, ValueError):
+        unavailable = True
     try:
         cpus = int.from_bytes(_sysctl(b"hw.logicalcpu", 4), sys.byteorder, signed=True)
-    except (OSError, ValueError) as error:
-        errors.append(str(error))
+    except (OSError, ValueError):
+        unavailable = True
     try:
         load = os.getloadavg()[0]
         if not finite(load) or load < 0:
             load = None
             raise ValueError("invalid one-minute load")
-        if boot is not None and darwin_boot() != boot:
-            raise ValueError("boot changed during sampling")
-    except (OSError, ValueError, IndexError) as error:
-        errors.append(str(error))
+    except (OSError, ValueError, IndexError):
+        unavailable = True
+    if boot is not None:
+        try:
+            if darwin_boot() != boot:
+                raise ValueError("boot changed during sampling")
+        except (OSError, ValueError):
+            boot = None
+            unavailable = True
     sample = Pressure(boot, load, cpus, started, time.monotonic())
-    if not errors and boot is not None:
+    if not unavailable and boot is not None:
         try:
             # Collection bound, independent of the owner's tighter freshness policy.
             sample.normalized(boot, time.monotonic(), 1.0)
-        except ValueError as error:
-            errors.append(str(error))
-    return replace(sample, error=", ".join(errors) or None)
+        except ValueError:
+            unavailable = True
+    return sample.diagnostic(boot, "pressure observation unavailable") if unavailable else sample

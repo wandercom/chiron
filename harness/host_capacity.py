@@ -27,7 +27,8 @@ if TYPE_CHECKING:
 else:
     from harness.dash_policy import DashError
 
-# Bound just this invocation. The host supplies its own policy. Never retry after a charge.
+# Bound just this invocation. A charge is never retried; only its registration
+# may recover a proved pre-transaction conflict, without launching again.
 MAX_TRIES = 5
 WINDOW = 1.0
 MAX_DELAY = 0.25
@@ -171,8 +172,12 @@ class Broker:
             attempt = generation(grant["attempt"])
             if attempt != grant["attempt"]:
                 return Decision("refused", "noncanonical assignment")
-            row = db.execute("SELECT * FROM leases WHERE run=? OR socket=?",
-                             (req.run.key, req.run.socket)).fetchone()
+            # Permanent run/attempt/scope tombstones are distinct from active
+            # socket ownership. Never resolve a stale run through a reused socket.
+            row = db.execute("SELECT * FROM leases WHERE run=?", (req.run.key,)).fetchone()
+            if row is None:
+                row = db.execute("SELECT * FROM leases WHERE socket=? AND state!='retired'",
+                                 (req.run.socket,)).fetchone()
             prior = _lease(row) if row else None
             pin = Grant(policy, attempt, weight, priority, prior)
             if req.pinned is None:
@@ -209,7 +214,12 @@ class Broker:
             if foreign:
                 return Decision("held", "unreconciled host, boot or charge")
             now = self.clock()
-            load = sample.normalized(req.boot, now, policy.max_age)
+            try:
+                load = sample.normalized(req.boot, now, policy.max_age)
+            except ValueError:
+                reason = "pressure outside policy freshness"
+                return Decision("refused", reason,
+                                pressure=sample.diagnostic(req.boot, reason, now=now))
             req.accounting = dict(used_before=used, capacity=policy.units, weight=weight,
                                   priority=priority, load_per_cpu=load)
             if now >= req.deadline:
@@ -264,9 +274,11 @@ class Broker:
                 or grant["priority"] != pin.priority or generation(self.boot()) != lease.boot):
             raise ValueError("reservation or grant changed")
 
-    def _launch(self, lease: Lease, req: _Request, sample: Pressure,
+    def _launch(self, root: Path, lease: Lease, req: _Request, sample: Pressure,
                 validate: Callable[[], Binding], controller: Controller | None) -> Decision:
-        """One simulated start, after commit. No retry or implicit release on this path."""
+        """One simulated launch after commit; retry only unstarted registration transactions."""
+        from factory_runtime.storage import run_storage_lock
+
         if not self.registry.synthetic or self.scope is None or req.pinned is None:
             return Decision("held", "no synthetic scope", lease)
 
@@ -292,27 +304,50 @@ class Broker:
                     raise ValueError("wrong capacity generation for this task")
                 controller.operation["synthetic_capacity"] = asdict(lease)
             revalidate()
-            # The optional controller owns both run locks again at yield. Without
-            # Dash the caller keeps the original locks and simulation path.
-            with controller.dispatch(revalidate) if controller is not None else nullcontext():
-                evidence = self.scope.launch(lease, req.only)
-                if type(evidence) is not Evidence or generation(self.boot()) != lease.boot:
-                    raise ValueError("unverified launch")
-                with self.registry.transaction() as (db, policy):
-                    self._reserved(db, policy, lease, req)
-                    previous = (_journal(db, replace(lease, revision=lease.revision - 1))
-                                if req.only else None)
-                    journal = evidence.verify(lease, previous, self.clock(), policy.max_age,
-                                              action="replace" if req.only else "register")
-                    db.execute("INSERT INTO registrations VALUES (?,?,?)",
-                               (lease.scope, lease.revision, journal))
-                    _set(db, lease, "live", "registered")
-                if controller is not None:
-                    controller.confirm({
-                        owner.slot: {"pid": owner.worker.pid, "started": owner.worker.started}
-                        for owner in (evidence.validator, evidence.orchestrator)
-                        if not req.only or req.only == owner.slot
-                    })
+            dispatch = (controller.dispatch(revalidate, synthetic_registration=True)
+                        if controller is not None else nullcontext())
+            with dispatch:
+                with run_storage_lock(root), run_storage_lock(root, lifecycle=True):
+                    if controller is not None:
+                        controller.require_dispatch()
+                    else:
+                        revalidate()
+                    evidence = self.scope.launch(lease, req.only)
+                    if (type(evidence) is not Evidence or evidence.lease != lease
+                            or generation(self.boot()) != lease.boot):
+                        raise ValueError("unverified launch")
+                for attempt in range(MAX_TRIES):
+                    conflict = None
+                    with run_storage_lock(root), run_storage_lock(root, lifecycle=True):
+                        if validate() != req.run:
+                            raise ValueError("run binding changed")
+                        if attempt and self.clock() >= req.deadline:
+                            raise ValueError("registration retry deadline elapsed")
+                        try:
+                            if controller is not None:
+                                controller.require_dispatch()
+                            self._register(lease, req, evidence)
+                        except RegistryBusy as error:
+                            conflict = error
+                        else:
+                            if controller is not None:
+                                controller.confirm({
+                                    owner.slot: {"pid": owner.worker.pid,
+                                                 "started": owner.worker.started}
+                                    for owner in (evidence.validator, evidence.orchestrator)
+                                    if not req.only or req.only == owner.slot
+                                })
+                    if conflict is None:
+                        break
+                    # Only a failure before SQLite acquired the transaction
+                    # reaches this branch. No writes or ambiguous commits replay.
+                    now = self.clock()
+                    delay = min(MAX_DELAY, 0.04 * 2 ** attempt)
+                    if (attempt + 1 >= MAX_TRIES or not finite(now)
+                            or now + delay >= req.deadline or not finite(evidence.observed)
+                            or now + delay - evidence.observed > req.pinned.policy.max_age):
+                        raise conflict
+                    self.sleep(delay)  # neither run lock nor a SQLite transaction is held
             return Decision("simulated", "registered", lease)
         except BaseException as error:
             # Even if recording this diagnostic fails, 'reserved' is durable and charged.
@@ -330,6 +365,26 @@ class Broker:
                     reason = f"{error}. Reconcile task and scope."
             return Decision("held", reason, lease)
 
+    def _register(self, lease: Lease, req: _Request, evidence: Evidence) -> None:
+        acquired = False
+        try:
+            with self.registry.transaction() as (db, policy):
+                acquired = True
+                self._reserved(db, policy, lease, req)
+                previous = (_journal(db, replace(lease, revision=lease.revision - 1))
+                            if req.only else None)
+                journal = evidence.verify(lease, previous, self.clock(), policy.max_age,
+                                          action="replace" if req.only else "register")
+                if generation(self.boot()) != lease.boot:
+                    raise ValueError("boot changed during registration")
+                db.execute("INSERT INTO registrations VALUES (?,?,?)",
+                           (lease.scope, lease.revision, journal))
+                _set(db, lease, "live", "registered")
+        except RegistryBusy:
+            if acquired:
+                raise ValueError("registration transaction unconfirmed") from None
+            raise
+
     def invoke(self, root: Path, run: Binding, only: str,
                validate: Callable[[], Binding], *, preview: bool = False) -> Decision:
         from factory_runtime.storage import run_storage_lock
@@ -340,23 +395,44 @@ class Broker:
                 or self.registry.path.is_relative_to(root.parent)):
             return Decision("refused", "registry must be outside repository and runs")
         started = self.clock()
-        req = _Request(run, only, generation(self.boot()), started + WINDOW,
+        try:
+            boot = generation(self.boot())
+        except FAILURES:
+            reason = "boot observation unavailable"
+            return Decision("refused", reason,
+                            pressure=Pressure(None, None, None, None, None, reason))
+        req = _Request(run, only, boot, started + WINDOW,
                        preview=preview or not self.registry.synthetic)
         controller = None
         last_sample = -1.0
         for number in range(1, MAX_TRIES + 1):
             req.accounting = None
             before = self.clock()
-            sample = self.sample()
-            if generation(self.boot()) != req.boot:
-                return Decision("refused", "boot changed", tries=number)
-            if (not finite(before) or not started <= before <= sample.started
-                    or sample.sampled <= last_sample):
-                return Decision("refused", "pressure not freshly observed", tries=number)
-            # Reject malformed observations even when the registry is busy. Check
-            # again under the writer lock against the owner's actual freshness limit.
-            sample.normalized(req.boot, self.clock(), WINDOW)
-            last_sample = sample.sampled
+            sample = Pressure(None, None, None, None, None)
+            bound_boot = None
+            try:
+                observation = self.sample()
+                if type(observation) is not Pressure:
+                    raise ValueError("invalid pressure sample")
+                sample = observation
+                if generation(self.boot()) != req.boot:
+                    reason = "boot changed"
+                    return Decision("refused", reason, tries=number,
+                                    pressure=sample.diagnostic(None, reason))
+                bound_boot = req.boot
+                now = self.clock()
+                # Reject before any registry access or accounting, then check
+                # again under the writer lock against the actual owner policy.
+                sample.normalized(req.boot, now, WINDOW)
+                if (sample.started is None or sample.sampled is None or not finite(before)
+                        or not started <= before <= sample.started
+                        or sample.sampled <= last_sample):
+                    raise ValueError("pressure is not newly observed")
+                last_sample = sample.sampled
+            except FAILURES:
+                reason = "invalid or incomplete pressure observation"
+                return Decision("refused", reason, tries=number,
+                                pressure=sample.diagnostic(bound_boot, reason, now=self.clock()))
             with run_storage_lock(root), run_storage_lock(root, lifecycle=True):
                 if validate() != run:
                     return Decision("refused", "run binding changed", tries=number)
@@ -372,11 +448,9 @@ class Broker:
                     decision = self._reserve(req, sample)
                 except RegistryBusy:
                     decision = Decision("defer", "broker-busy")
-                if decision.status == "reserved" and decision.lease and controller is None:
-                    decision = self._launch(decision.lease, req, sample, validate, None)
-            if decision.status == "reserved" and decision.lease and controller is not None:
-                decision = self._launch(decision.lease, req, sample, validate, controller)
-            decision = replace(decision, tries=number, pressure=sample,
+            if decision.status == "reserved" and decision.lease:
+                decision = self._launch(root, decision.lease, req, sample, validate, controller)
+            decision = replace(decision, tries=number, pressure=decision.pressure or sample,
                                accounting=req.accounting,
                                attempt=req.pinned.attempt if req.pinned else None)
             if decision.status != "defer" or decision.reason not in TRANSIENT:
@@ -435,11 +509,18 @@ class Broker:
                     return Decision(row["state"], row["detail"], lease)
                 if row["state"] == "reserved":
                     return Decision("held", "registration unresolved", lease)
+                recoverable = row["detail"] in ("uncertain previous owner",
+                                                 "no matching fenced-empty proof")
                 try:
-                    if self._owners(db, policy, lease, reconcile=True) != "retire":
+                    observation = self._owners(db, policy, lease, reconcile=True)
+                    if observation != "retire":
+                        if observation == "live" and row["state"] == "held" and recoverable:
+                            _set(db, lease, "live", "registered owners verified")
+                            return Decision("live", "registered owners verified", lease)
                         return Decision(row["state"], "session remains charged", lease)
                 except FAILURES:
-                    _set(db, lease, "held", "no matching fenced-empty proof")
+                    if row["state"] == "live" or recoverable:
+                        _set(db, lease, "held", "no matching fenced-empty proof")
                     return Decision("held", "no matching fenced-empty proof", lease)
                 _set(db, lease, "retired", "verified synthetic scope empty")
                 return Decision("retired", "verified synthetic scope empty", lease)
@@ -458,8 +539,13 @@ def start(root: Path, only: str, validate: Callable[[], Binding],
             try:
                 registry = Registry.shadow()
             except FAILURES:
-                return Decision("refused", "trusted host registry unavailable",
-                                pressure=darwin_pressure())
+                try:
+                    sample = darwin_pressure()
+                    pressure = sample.diagnostic(sample.boot, "trusted host registry unavailable")
+                except FAILURES:
+                    pressure = Pressure(None, None, None, None, None,
+                                        "pressure observation unavailable")
+                return Decision("refused", "trusted host registry unavailable", pressure=pressure)
             broker = Broker(registry, darwin_boot, darwin_pressure)
         return broker.invoke(root, run, only, validate, preview=mode == "shadow")
     except BlockingIOError:

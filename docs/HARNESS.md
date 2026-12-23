@@ -148,7 +148,14 @@ Shadow only reads an existing private `.local/state/factory/capacity` directory 
 the effective user's account home. Its `host-id` must match the UUID in the owner's
 `capacity.sqlite3` shadow registry. The schema lives in
 [`capacity_registry.py`](../harness/capacity_registry.py). The launcher never creates
-this policy or selects its location from environment variables. No CLI flag, role,
+this policy or selects its location from environment variables. A registry must carry
+its device/inode and unique provisioned generation in the policy row. The reader
+matches both against the SQLite connection it actually opened; a path check is not
+a substitute. Provision on a fresh file. Stop registry writers and leave no SQLite
+sidecar before publishing by same-filesystem rename. Copied or unstamped databases
+are refused, and a replaced registry must be bound again. This owner-only protocol
+does not authenticate a database whose owner rewrites its identity fields or swaps
+individual SQLite sidecars. No CLI flag, role,
 model, task label or PR title grants Unity priority, diagnostic access or a worker permit.
 
 ### Reproduce the reservation invariant offline
@@ -167,7 +174,10 @@ attempt still charged. In the separate `ordinary_after_return` cases, expect
 `deferred` for a pending trusted claim and `simulated` for bait, cancellation and
 expiry. All PIDs and scope attestations in this exercise are fabricated.
 The synthetic registry is separate from shadow and disappears with the temporary
-directory. This is a developer safety check. Independent acceptance remains separate.
+directory. Schema 4 keeps retired run, attempt and scope identities but releases
+their socket paths only after verified retirement. Older unstamped registries,
+including shadow registries, are held rather than migrated or used for a budget.
+This is a developer safety check. Independent acceptance remains separate.
 
 When a simulation also requires Dash, the broker commits the charge first. The
 controller verifies identity, then fences the attempt before any task write. The
@@ -176,7 +186,11 @@ journal links the dispatch operation to its exact lease and revision in
 Before launch the controller checks the retained task, grant, journal and readback
 again, and the broker rechecks the reservation, sample and any prior seat fence.
 An initial deferral cannot switch dispatch grants while waiting for capacity.
-An unconfirmed attempt keeps its charge. A simulation cannot become a native restart.
+A transient SQLite conflict before registration starts may retry that registration
+with the same fresh launch evidence and generation. It releases the run locks before
+waiting and never launches again. An unconfirmed attempt keeps its charge. A
+registered observation hold may return to live only with fresh exact owner and
+journal proof. A simulation cannot become a native restart.
 
 * One SQLite writer transaction checks weighted use across clones and commits the
   reservation before the simulated launch. The grant binds an immutable attempt to
@@ -201,8 +215,8 @@ An unconfirmed attempt keeps its charge. A simulation cannot become a native res
   Cancellation stops retries of that assignment. Expiry lets ordinary work proceed
   and a later start can still compete for free space. An inactive row prevents a
   delayed caller from opening another window on the same grant. Interest never
-  counts toward usage, authorizes recovery or releases a lease. The version 2
-  registry refuses older schemas without rewriting their records.
+  counts toward usage, authorizes recovery or releases a lease. The registry
+  refuses unstamped or unsupported schemas without rewriting their records.
 * The broker serializes observation and reconciliation in one nonblocking control
   transaction, even at full capacity. It accepts no command. Only independent
   synthetic proof of a fenced, empty scope matching the exact registered generation
