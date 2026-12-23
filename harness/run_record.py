@@ -1125,8 +1125,8 @@ class _CoordinatorReadiness(NamedTuple):
 
 
 def _coordinator_choices() -> dict[str, dict[str, str]]:
-    module = "harness.model_settings" if __package__ else "model_settings"
-    settings = importlib.import_module(module)
+    settings = (importlib.import_module("harness.model_settings") if __package__
+                else importlib.import_module("model_settings"))
     billing = os.environ.get("FACTORY_SEAT_BILLING", "plan")
     if billing not in {"plan", "metered"}:
         raise ValueError("FACTORY_SEAT_BILLING must be plan or metered")
@@ -1156,7 +1156,8 @@ def _whole_run_readiness(root: Path, doc: dict) -> _CoordinatorReadiness:
     """Resolve exact local coordinator inputs without starting native clients."""
     choices = _coordinator_choices()
     agent_bin, custom_claude = retained_agent_bin(doc)
-    agents = importlib.import_module("harness.agents" if __package__ else "agents")
+    agents = (importlib.import_module("harness.agents") if __package__
+              else importlib.import_module("agents"))
     executables = {}
     for role in ("validator", "orchestrator"):
         chosen = choices[role]
