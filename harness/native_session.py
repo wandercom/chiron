@@ -132,7 +132,7 @@ class Launcher:
             parent = shlex.quote(str(pathlib.Path(self.target).parent))
             script = ("unset " + " ".join((*CLAUDE_API_ENV, *_OTEL_ENV))
                       + "; " + _KIND_LOOKUP + ' case "$kind" in ' + _FILE_KINDS
-                      + ') selected=$(builtin command -v "$0" 2>/dev/null); '
+                      + ') ' + _FILE_LOOKUP
                       + f'if [ "$selected" = {path} ] && [ -f {path} ] && [ -x {path} ] '
                       + f'&& [ ! -L {target} ] && [ {path} -ef {target} ] '
                       + f'&& [ "$(builtin cd -P -- {parent} && builtin pwd -P)" = {parent} ]; '
@@ -166,12 +166,22 @@ _KIND_LOOKUP = (
     'kind=$(builtin whence -w "$0" 2>/dev/null) || kind=;'
 )
 _FILE_KINDS = 'file|*": command"|*": hashed"'
+# A login profile can change both PATH and the working directory. Resolve a relative
+# PATH result in that very shell, not against the wrapper's pre-profile cwd. Keep
+# literal symlink and parent traversal components; the pin separately binds the target.
+_FILE_LOOKUP = (
+    'selected=$(builtin command -v "$0" 2>/dev/null) || exit 1; '
+    'case "$selected" in "") exit 1 ;; /*) ;; '
+    '*) base=$(builtin pwd -P) || exit 1; '
+    'while [ "${selected#./}" != "$selected" ]; do selected=${selected#./}; done; '
+    'selected=${base%/}/$selected ;; esac; '
+)
 
 
 def _kind_script(fd: int) -> str:
     return (_KIND_LOOKUP + ' case "$kind" in function|*": function") exit 0 ;; '
             'alias|*": alias") exit 3 ;; ' + _FILE_KINDS
-            + ') selected=$(builtin command -v "$0" 2>/dev/null) || exit 1; '
+            + ') ' + _FILE_LOOKUP
             + f'builtin printf "%s" "$selected" >&{fd}; exit 4 ;; *) exit 1 ;; esac')
 
 #: The program the default launcher may stand in for.

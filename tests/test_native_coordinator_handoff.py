@@ -196,10 +196,11 @@ def test_exact_prompt_bytes_at_consumption(tmp_path, monkeypatch):
 
 
 @pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("relative", [False, True])
 @pytest.mark.parametrize("shell_name, options", [("bash", ["--noprofile", "--norc"]),
                                                   ("zsh", ["-f"])])
 def test_login_profile_path_executable_retains_kind_and_target(
-    tmp_path, explicit, shell_name, options,
+    tmp_path, explicit, relative, shell_name, options,
 ):
     # Only an inert shell fixture sources this private test file. Neither login
     # discovery nor execution can source the operator's real profile.
@@ -228,28 +229,54 @@ def test_login_profile_path_executable_retains_kind_and_target(
                              (alternate / "cl", "wrong profile path")):
         executable.write_text(f"#!/bin/sh\nprintf '%s %s' '{text}' \"$1\"\n")
         executable.chmod(0o700)
-    profile.write_text(f'export PATH="{hidden}:$PATH"\n')
+    def select(directory):
+        if relative:
+            # The shell starts in home, then the login profile changes cwd. A
+            # relative lookup must resolve here, never against the wrapper cwd.
+            profile.write_text(f'cd {shlex.quote(str(tmp_path))}\n'
+                               f'export PATH="./{directory.name}:$PATH"\n')
+        else:
+            profile.write_text(f'export PATH="{directory}:$PATH"\n')
+
+    select(hidden)
     env = {"HOME": str(home), "SHELL": str(shell), "PATH": str(direct),
            "SYNTHETIC_PROFILE": str(profile)}
     if explicit:
         env["FACTORY_CLAUDE_LAUNCHER"] = "cl"
-    chosen = native_session.resolve_launcher(env, timeout=2)
+    chosen = native_session.resolve_launcher(env, timeout=2, cwd=home)
     assert chosen.via == "login-shell-executable"
     assert chosen.path == str(hidden / "cl")
     retained = native_session.retained_launcher(list(chosen.pin()))
     command = retained.command(["argument"])
-    correct = subprocess.run(command, env=env, capture_output=True, text=True, timeout=2)
+    correct = subprocess.run(command, env=env, capture_output=True, text=True, timeout=2, cwd=home)
     assert correct.returncode == 0 and correct.stdout == "correct profile argument"
-    profile.write_text(f'export PATH="{alternate}:$PATH"\n')
-    changed = subprocess.run(command, env=env, capture_output=True, text=True, timeout=2)
+    select(alternate)
+    changed = subprocess.run(command, env=env, capture_output=True, text=True, timeout=2, cwd=home)
     assert changed.returncode != 0 and not changed.stdout
+    if relative:
+        # Even keeping the same relative PATH string cannot switch the executable
+        # by changing the login shell's cwd.
+        other_root = tmp_path / "other-root"
+        other = other_root / hidden.name
+        other.mkdir(parents=True)
+        shutil.copy2(alternate / "cl", other / "cl")
+        profile.write_text(f'cd {shlex.quote(str(other_root))}\n'
+                           f'export PATH="./{hidden.name}:$PATH"\n')
+        changed_cwd = subprocess.run(
+            command, env=env, capture_output=True, text=True, timeout=2, cwd=home,
+        )
+        assert changed_cwd.returncode != 0 and not changed_cwd.stdout
     profile.write_text('cl(){ printf "wrong function"; }\n')
-    changed_kind = subprocess.run(command, env=env, capture_output=True, text=True, timeout=2)
+    changed_kind = subprocess.run(
+        command, env=env, capture_output=True, text=True, timeout=2, cwd=home,
+    )
     assert changed_kind.returncode != 0 and not changed_kind.stdout
-    profile.write_text(f'export PATH="{hidden}:$PATH"\n')
+    select(hidden)
     (hidden / "cl").unlink()
     (hidden / "cl").symlink_to(alternate / "cl")
     with pytest.raises(ValueError, match="launcher|executable changed"):
         native_session.retained_launcher(list(chosen.pin()))
-    changed_target = subprocess.run(command, env=env, capture_output=True, text=True, timeout=2)
+    changed_target = subprocess.run(
+        command, env=env, capture_output=True, text=True, timeout=2, cwd=home,
+    )
     assert changed_target.returncode != 0 and not changed_target.stdout
