@@ -238,7 +238,12 @@ class Module:
                         or spec.span != imported.span
                     ):
                         raise Unsupported("unknown-origin")
-                elif spec.type != "ImportDefaultSpecifier" or not default:
+                elif spec.type == "ImportDefaultSpecifier":
+                    if not default and spec.one("local").raw(self.data) != name.encode():
+                        continue  # This default import cannot supply or shadow the named origin.
+                    if not default:
+                        raise Unsupported("unknown-origin")
+                else:
                     raise Unsupported("unknown-origin")
                 if (
                     declaration.kind != "value" or declaration.all("attributes")

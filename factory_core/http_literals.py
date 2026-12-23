@@ -10,6 +10,7 @@ from factory_core.typescript_ast import Node
 type Row = dict[str, Any]
 _NUMBER = re.compile(rb"(?:0|[1-9][0-9]*)(?:[.][0-9]+)?")
 _FACTORY_KEYS = {"baseUrl", "baseURL", "basePath", "prefixUrl", "headers"}
+_FIELD_NAME = re.compile(r"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
 
 
 def string(node: Node, data: bytes) -> str:
@@ -24,7 +25,7 @@ def string(node: Node, data: bytes) -> str:
     return raw[1:-1].decode()
 
 
-def _properties(obj: Node, data: bytes) -> dict[str, Node]:
+def _properties(obj: Node, data: bytes, *, headers: bool = False) -> dict[str, Node]:
     if (
         obj.type != "ObjectExpression"
         or data[obj.span[0] : obj.span[0] + 1] != b"{"
@@ -42,9 +43,14 @@ def _properties(obj: Node, data: bytes) -> dict[str, Node]:
             raise Unsupported("ambiguous-object")
         key = prop.one("key")
         name = key.raw(data).decode() if key.type == "Identifier" else string(key, data)
+        if headers:
+            valid = _FIELD_NAME.fullmatch(name) is not None
+            name = name.lower()
+            valid = valid and name not in ("__proto__", "tojson")
+        else:
+            valid = valid_name(name, binding=False) and name != "toJSON"
         if (
-            not valid_name(name, binding=False)
-            or name == "toJSON"
+            not valid
             or name in fields
             or prop.span != (key.span[0], prop.one("value").span[1])
         ):
@@ -66,7 +72,7 @@ def _scalar(node: Node, data: bytes) -> None:
 def _option(name: str, prop: Node, data: bytes) -> None:
     value = prop.one("value")
     if name == "headers":
-        for header in _properties(value, data).values():
+        for header in _properties(value, data, headers=True).values():
             _scalar(header.one("value"), data)
     else:
         _scalar(value, data)

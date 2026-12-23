@@ -97,18 +97,21 @@ def architecture(requested: str, scope: ReviewScope, authority: Authority) -> di
         authority.arch["rules"],
     )
     gaps = {k: _architecture_gaps(g) for k, g in graphs.items()}
+    base_files, head_files = (graphs[k].objects.objects for k in ("base", "head"))
+    changed_head_gaps = sorted(p for p in gaps["head"] if base_files.get(p) != head_files.get(p))
     coverage = scope.coverage(SUFFIXES, gaps)
     rules = {r["id"]: r for r in authority.arch["rules"]}
     omitted = 0
     for row in report["differential"]:
         key = Identity(**row["identity"])
-        if not scope.includes(key.source_path):
+        old = key._replace(source_path=row["renamed_from"] or key.source_path)
+        new = key._replace(source_path=row["renamed_to"] or key.source_path)
+        head_selected = scope.includes(new.source_path)
+        if not (scope.includes(old.source_path) or head_selected):
             omitted += 1
             continue
         rule = rules[key.rule_id]
         status = row["status"]
-        old = key._replace(source_path=row["renamed_from"] or key.source_path)
-        new = key._replace(source_path=row["renamed_to"] or key.source_path)
         before = _side(graphs["base"], authority, scope, "base", old, row["base_occurrences"])
         after = _side(graphs["head"], authority, scope, "head", new, row["head_occurrences"])
         # A lower bound at the baseline cannot prove an increase. A partial head
@@ -117,15 +120,15 @@ def architecture(requested: str, scope: ReviewScope, authority: Authority) -> di
         if status == "rename_ambiguous" or row["reason"] == "rename_ambiguous":
             reason = "rename-ambiguous"
         elif status == "coverage_lost":
-            reason = gaps["head"].get(row["reason"], "coverage-lost")
+            side = "base" if row["head_occurrences"] else "head"
+            reason = gaps[side].get(row["reason"], "coverage-lost")
         elif status in ("new", "worsened") and old.source_path in gaps["base"]:
             reason = gaps["base"][old.source_path]
         elif status == "resolved":
-            reason = next(
+            reason = gaps["head"].get(new.source_path) or gaps["base"].get(old.source_path) or next(
                 (
-                    side[path]
-                    for side in gaps.values()
-                    for path in sorted(side)
+                    gaps["head"][path]
+                    for path in changed_head_gaps
                     if matches(path, rule["from"])
                 ),
                 None,
@@ -145,6 +148,7 @@ def architecture(requested: str, scope: ReviewScope, authority: Authority) -> di
             rule_id=key.rule_id,
             rule_digest=digest_obj(rule),
             edge_kind=key.edge_kind,
+            head_selected=head_selected,
             base=before,
             head=after,
         )
@@ -246,7 +250,7 @@ def portfolio(
     """Rank references to existing evidence, never coalesce or reclassify findings."""
     candidates = []
     for row in arch["history"]:
-        if row["status"] != "inherited":
+        if row["status"] != "inherited" or not row["head_selected"]:
             continue
         candidates.append(
             dict(

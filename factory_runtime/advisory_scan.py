@@ -3,6 +3,7 @@
 import argparse
 import re
 import sys
+from codecs import BOM_UTF8
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -26,6 +27,7 @@ _LIMITS = dict(
 )
 _PATH = re.compile(r"[a-zA-Z0-9_.-]+(?:/[a-zA-Z0-9_.-]+)*")
 _COOKIE = re.compile(rb"^[ \t\f]*#.*?coding[:=][ \t]*([-\w.]+)")
+_PYTHON_BLANK = re.compile(rb"^[ \t\f]*(?:#|$)")
 
 
 def _portable(path: str) -> bool:
@@ -42,10 +44,12 @@ def _unsupported(source: Source) -> str | None:
     if b"\0" in source.data:
         return "binary"
     if source.path.endswith(".py"):
-        for line in source.data.splitlines()[:2]:
-            cookie = _COOKIE.match(line)
-            if cookie and cookie[1].lower() not in (b"utf8", b"utf-8", b"utf_8"):
-                return "python-encoding"
+        lines = re.split(rb"\r\n?|\n", source.data.removeprefix(BOM_UTF8), maxsplit=2)
+        cookie = _COOKIE.match(lines[0])
+        if not cookie and len(lines) > 1 and _PYTHON_BLANK.match(lines[0]):
+            cookie = _COOKIE.match(lines[1])
+        if cookie and cookie[1].lower() not in (b"utf8", b"utf-8", b"utf_8"):
+            return "python-encoding"
     return None
 
 
@@ -175,6 +179,7 @@ def advisory_report(
     objects: tuple[ObjectSnapshot, ObjectSnapshot] | None = None,
     replacements: dict[tuple[str, int], bytes] | None = None,
     all_leads: dict[str, list[dict[str, Any]]] | None = None,
+    complete_head_inventory: bool = False,
 ) -> dict[str, Any]:
     if not 1 <= len(args.path) <= _LIMITS["paths"] or not all(map(_portable, args.path)):
         raise ValueError("advisory-scan: provide 1–32 literal repository-relative paths")
@@ -194,6 +199,21 @@ def advisory_report(
         _read(repo, paths, head, base, objects[1] if objects else None)
     except HostGitError as exc:
         raise ValueError("advisory-scan: cannot read exact source objects") from exc
+
+    if complete_head_inventory:
+        if objects is None:
+            raise ValueError("advisory-scan: complete inventory requires verified objects")
+        before, after = objects
+        for root in paths:
+            parts = root.split("/")
+            if (
+                before.entries((root,))
+                and not after.entries((root,))
+                and not any("/".join(parts[:i]) in after.objects for i in range(1, len(parts)))
+            ):
+                # The refactor caller admits only complete verified trees, including the
+                # measured in-memory scratch tree. Never synthesize readable source.
+                head.absent[root] = dict(status="absent", component=root, tree=after.tree)
 
     limit = _LIMITS["results"]
     reports = compare(base.bodies, head.bodies, set(base.gaps), limit)

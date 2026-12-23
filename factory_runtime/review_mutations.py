@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from factory_core.advisory import Source
+from factory_core.arch_lexer import code_tokens
 from factory_core.arch_policy import matches
 from factory_core.arch_scan import SUFFIXES
 from factory_core.manifest import digest_obj
@@ -217,21 +218,36 @@ def _possible_moves(base: _Scan, head: _Scan) -> set[str]:
     return moves
 
 
-def _shifts(pairs: dict[Caller, tuple[Row, Row]], nested: bool) -> set[Caller]:
+def _comparison_identity(scan: _Scan, occurrence: Row) -> str:
+    """Ignore trivia for move detection only; evidence remains an exact byte witness."""
+    proof = occurrence["call"]
+    span = proof["span"]
+    data = scan.snapshot.contents[proof["blob"]][span["start_byte"] : span["end_byte"]]
+    try:
+        tokens = []
+        for raw, _ in code_tokens(data, tsx=proof["path"].endswith(".tsx")):
+            if raw in (b"`", b"jsx-element"):
+                return proof["span_sha256"]  # This lexer omits inert template and JSX text.
+            tokens.append(raw.hex())
+    except (ValueError, RecursionError):
+        return proof["span_sha256"]
+    return digest_obj(tokens)
+
+
+def _shifts(pairs: dict[Caller, tuple[Row, Row]], base: _Scan, head: _Scan) -> set[Caller]:
     """Withhold comparisons when opposing deltas could reflect a move between callers."""
     changes: dict[str, dict[Caller, int]] = {}
     for caller, (before, after) in pairs.items():
         if before["count"] is None or after["count"] is None:
             continue
         delta: Counter[str] = Counter(violations=after["count"] - before["count"])
-        if nested:
+        if head.nested:
             old, new = before["occurrences"], after["occurrences"]
             delta["total"] = len(new) - len(old)
             delta["non-violations"] = delta["total"] - delta["violations"]
-            # Two functions may exchange calls without changing either count. Exact call
-            # hashes can expose that ambiguity, but never define a new caller on their own.
-            delta.update(c["call"]["span_sha256"] for c in new)
-            delta.subtract(c["call"]["span_sha256"] for c in old)
+            # Two functions may exchange calls without changing either count.
+            delta.update(_comparison_identity(head, c) for c in new)
+            delta.subtract(_comparison_identity(base, c) for c in old)
         for key, change in delta.items():
             if change:
                 changes.setdefault(key, {})[caller] = change
@@ -281,7 +297,7 @@ def mutations(scope: ReviewScope, authority: MutationPolicy) -> Row:
             key: (base.side((rule_id, *key), http=http), head.side((rule_id, *key), http=http))
             for key in sorted(callers)
         }
-        shifted = _shifts(pairs, nested)
+        shifted = _shifts(pairs, base, head)
         # A disappearing or newly introduced declaration can exchange calls with an
         # existing caller. Its null count must never shield the other end of a move.
         unpaired = http and any(

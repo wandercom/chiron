@@ -19,6 +19,7 @@ from factory_runtime.refactor_objects import (
     inventory_digest,
     load_tree,
     pin,
+    read_head,
 )
 from factory_runtime.refactor_scan import advisory, architecture, receipt, require_coverage
 from factory_runtime.runner_isolation import _qualification_python_runtime
@@ -91,6 +92,7 @@ def compile_plan(args: argparse.Namespace, evidence: dict[str, Any]) -> Candidat
         raise Refusal("repository-invalid") from exc
     if merge != args.expect_merge_base:
         raise Refusal("merge-base-mismatch")
+    read_head(repo, dict(repo=args.repo_id, binding=bound, ref=args.ref, head=commit))
     raw = external_bytes(repo, args.owner_policy, policy_pin, "policy-digest-mismatch")
     try:
         policy = parse_owner_policy(raw, args.repo_id, merge)

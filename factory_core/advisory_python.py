@@ -3,6 +3,7 @@
 import ast
 import re
 import warnings
+from codecs import BOM_UTF8
 from typing import Any
 
 from factory_core.advisory import Body, Source
@@ -24,7 +25,7 @@ def _module(data: bytes) -> ast.Module:
     # Parsing alone accepts invalid scopes, such as a top-level break. Compile the
     # exact bytes under ordinary module rules and discard the code object.
     with warnings.catch_warnings(action="ignore", category=SyntaxWarning):
-        module = ast.parse(data.decode())
+        module = ast.parse(data.decode("utf-8-sig"))
         try:
             compile(data, "<advisory>", "exec", dont_inherit=True, optimize=0)
         except (SyntaxError, ValueError) as exc:
@@ -133,6 +134,7 @@ def inspect_python(
 ) -> tuple[list[Body], set[str], list[dict[str, Any]]]:
     """Use the prior branch itself as baseline, independent of edits elsewhere in a function."""
     module = _module(source.data)
+    bom_bytes = len(BOM_UTF8) if source.data.startswith(BOM_UTF8) else 0
     bodies = []
     branches = set()
     suggestions: list[dict[str, Any]] = []
@@ -153,6 +155,11 @@ def inspect_python(
             ]
             start = source.lines[fn.lineno - 1] + fn.col_offset
             end = source.lines[fn.end_lineno - 1] + fn.end_col_offset
+            # The AST omits the BOM; witnesses address the original UTF-8 bytes.
+            if fn.lineno == 1:
+                start += bom_bytes
+            if fn.end_lineno == 1:
+                end += bom_bytes
             bodies.append(
                 Body(
                     fn.name,

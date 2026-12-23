@@ -46,7 +46,9 @@ def advisory(
         repo=repo, base=requested, head=head.label, path=paths, expect_patch=None
     )
     try:
-        report = advisory_report(args, objects=(base, head), replacements=replacements)
+        report = advisory_report(
+            args, objects=(base, head), replacements=replacements, complete_head_inventory=True
+        )
     except ValueError as exc:
         raise Refusal("incomplete-scope") from exc
     if any(report["truncated"].values()) or any(

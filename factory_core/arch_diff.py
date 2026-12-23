@@ -133,25 +133,35 @@ def _code(
     before: dict[str, str],
     after: dict[str, str],
     rules: list[dict[str, Any]],
-    partial: set[str],
+    base_partial: set[str],
+    head_partial: set[str],
 ) -> _Rows:
-    changed = sorted(p for p in partial if before.get(p) != after[p])
-    gaps = {r["id"]: next((p for p in changed if matches(p, r["from"])), None) for r in rules}
+    changed = sorted(p for p in head_partial if before.get(p) != after[p])
+    removed = sorted(base_partial - after.keys())
+    head_gaps = {r["id"]: next((p for p in changed if matches(p, r["from"])), None) for r in rules}
+    move_gaps = {r["id"]: next((p for p in removed if matches(p, r["from"])), None) for r in rules}
     rows: _Rows = {}
     destinations = _moves(rows, base, head, before, after)
     for key, n in head.items():
-        if key in rows:
+        if key not in rows:
+            count = base.get(key, 0)
+            status = "new" if not count else "worsened" if n > count else "inherited"
+            rows[key] = _row(key, count, n, status)
+        row = rows[key]
+        if row["status"] not in ("new", "worsened"):
             continue
-        count = base.get(key, 0)
-        status = "new" if not count else "worsened" if n > count else "inherited"
-        rows[key] = _row(key, count, n, status)
+        source = row["renamed_from"] or key.source_path
+        if source in base_partial:
+            row.update(status="coverage_lost", reason=source)
+        elif key.source_path not in before and move_gaps[key.rule_id]:
+            row.update(status="rename_ambiguous", reason="rename_ambiguous")
     for key, n in base.items():
         if key in rows:
             continue
         dest = destinations.get(key)
         if dest and key._replace(source_path=dest) in head:
             continue
-        gap = key.source_path if key.source_path in partial else gaps[key.rule_id]
+        gap = key.source_path if key.source_path in head_partial else head_gaps[key.rule_id]
         rows[key] = _row(
             key, n, 0, "coverage_lost" if gap else "resolved", reason=gap, renamed_to=dest
         )
@@ -188,7 +198,10 @@ def compare(
 ) -> dict[str, Any]:
     base = _counts(snapshots["base"])
     head = _counts(snapshots["head"])
-    partial = {item["path"] for item in snapshots["head"]["scope"]["partial"]}
+    base_partial, head_partial = (
+        {item["path"] for item in snapshots[label]["scope"]["partial"]}
+        for label in ("base", "head")
+    )
     if policy_only:
         rows = {}
         for key in base.keys() | head.keys():
@@ -199,12 +212,14 @@ def compare(
                 status = "policy_retired"
             rows[key] = _row(key, base.get(key, 0), head.get(key, 0), status)
     else:
-        rows = _code(base, head, inventories["base"], inventories["head"], rules, partial)
+        rows = _code(
+            base, head, inventories["base"], inventories["head"], rules, base_partial, head_partial
+        )
     totals = Counter(r["status"] for r in rows.values())
     return dict(
         differential=[rows[k] for k in sorted(rows)],
         summary={status: totals[status] for status in _STATUSES},
-        coverage_map=_coverage(bool(partial or snapshots["base"]["scope"]["partial"])),
+        coverage_map=_coverage(bool(base_partial or head_partial)),
         limitations=[
             "Path aliases and repository configuration are not evaluated.",
             "Dynamic specifiers cannot establish static targets.",

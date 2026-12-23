@@ -6,6 +6,8 @@ from collections.abc import Generator, Iterator
 from typing import NamedTuple
 
 _LINE = re.compile(rb"\r\n?|[\n]|\xe2\x80[\xa8\xa9]")
+_CONTROL = {b"if", b"while", b"for", b"with", b"switch", b"catch"}
+_CLOSE = {b"(": b")", b"[": b"]", b"{": b"}"}
 _WORD = re.compile(rb"(?:[\w$]|(?!\xef\xbb\xbf|\xc2\xa0|\xe2\x80[\xa8\xa9])[\x80-\xff])+")
 _SPACE = re.compile(rb"(?:\s|\xef\xbb\xbf|\xc2\xa0|\xe2\x80[\xa8\xa9])+")
 _PREFIX = set(
@@ -26,11 +28,14 @@ def _literal(data: bytes, start: int) -> int:
     while i < len(data):
         c = data[i]
         if c == 92:
-            i += 3 if data.startswith(b"\r\n", i + 1) else 2
+            continuation = _LINE.match(data, i + 1)
+            if continuation and quote == 47:
+                raise ValueError(start)
+            i = continuation.end() if continuation else i + 2
             continue
         if c == quote and not in_class:
             return i + 1
-        if _LINE.match(data, i):
+        if c in (10, 13) or (quote == 47 and _LINE.match(data, i)):
             raise ValueError(start)
         elif quote == 47:
             if c == 91:
@@ -102,7 +107,9 @@ def _jsx(data: bytes, start: int) -> Generator[_Token, None, int]:
 
 
 def _tokens(data: bytes, i: int = 0, *, tsx: bool = False) -> Iterator[_Token]:
-    previous = b""
+    previous = earlier = b""
+    parens: list[bool] = []
+    control_end = False
     while i < len(data):
         start = i
         if space := _SPACE.match(data, i):
@@ -119,21 +126,27 @@ def _tokens(data: bytes, i: int = 0, *, tsx: bool = False) -> Iterator[_Token]:
             i = end_comment + 2
             continue
         c = data[i : i + 1]
-        if tsx and c == b"<" and previous in _PREFIX:
+        expression_start = control_end or previous in _PREFIX
+        opens_control = c == b"(" and (
+            (previous in _CONTROL and earlier != b".")
+            or (previous == b"await" and earlier == b"for")
+        )
+        control_end = False
+        if tsx and c == b"<" and expression_start:
             yield _Token(b"<", i)
             i = yield from _jsx(data, i)
-            previous = b"jsx-element"
+            earlier, previous = previous, b"jsx-element"
             yield _Token(previous, i - 1)
             continue
         if c == b"\x60":
             yield _Token(c, i)
             i = yield from _template(data, i, tsx)
-            previous = c
+            earlier, previous = previous, c
             yield _Token(c, i - 1)
             continue
         if c in (b"'", b'"'):
             i = _literal(data, i)
-        elif c == b"/" and previous in _PREFIX and not data.startswith(b"</", i - 1):
+        elif c == b"/" and expression_start and not data.startswith(b"</", i - 1):
             i = _literal(data, i)
         elif c == b"/" and previous in (b"}", b"++", b"--"):
             raise ValueError(i)
@@ -145,7 +158,11 @@ def _tokens(data: bytes, i: int = 0, *, tsx: bool = False) -> Iterator[_Token]:
             i += 2
         else:
             i += 1
-        previous = data[start:i]
+        earlier, previous = previous, data[start:i]
+        if previous == b"(":
+            parens.append(opens_control)
+        elif previous == b")" and parens:
+            control_end = parens.pop()
         yield _Token(previous, start)
 
 
@@ -206,18 +223,56 @@ def _declaration(tokens: list[_Token], i: int) -> _Token | None:
     return None
 
 
+def _balanced_groups(tokens: list[_Token]) -> dict[int, int]:
+    ends: dict[int, int] = {}
+    stack: list[tuple[int, bytes]] = []
+    for i, token in enumerate(tokens):
+        if token.raw in _CLOSE:
+            stack.append((i, _CLOSE[token.raw]))
+        elif token.raw in (b")", b"]", b"}"):
+            if stack and stack[-1][1] == token.raw:
+                start, _ = stack.pop()
+                ends[start] = i
+            else:
+                stack.clear()
+    return ends
+
+
+def _import_options(tokens: list[_Token], ends: dict[int, int], start: int) -> bool:
+    """Accept one lexically bounded second argument, with an optional trailing comma."""
+    close = ends.get(start - 3, start)  # import ( first , start… )
+    if close <= start:
+        return False
+    i = start
+    while i < close:
+        raw = tokens[i].raw
+        if raw in (b"", b";"):
+            return False
+        if raw == b",":
+            return start < i == close - 1
+        i = ends.get(i, i) + 1
+    return True
+
+
 def _calls(tokens: list[_Token]) -> Iterator[tuple[str, _Token]]:
+    ends = None
     for i, t in enumerate(tokens):
         if t.raw not in (b"require", b"import", b"export") or tokens[i - 1].raw == b".":
             continue
         if tokens[i + 1].raw == b"(" and t.raw != b"export":
             arg = tokens[i + 2]
             end = i + 3
+            options = tokens[end].raw == b"," and t.raw == b"import"
             if tokens[end].raw == b",":
                 end += 1
+            if options and ends is None:
+                ends = _balanced_groups(tokens)
             if not arg.raw or (_string(arg.raw) and not tokens[end].raw):
                 yield "unparseable", t
-            elif not _string(arg.raw) or tokens[end].raw != b")":
+            elif not _string(arg.raw) or (
+                tokens[end].raw != b")"
+                and not (options and ends is not None and _import_options(tokens, ends, end))
+            ):
                 yield "dynamic-specifier", arg if arg.raw else t
             elif t.raw == b"import":
                 yield "dynamic-import", arg

@@ -104,11 +104,15 @@ def owner_drift(
     policy: dict[str, Any], report: dict[str, Any], graphs: dict[str, Graph]
 ) -> dict[str, Any]:
     rules = policy["architecture"]["rules"]
+
+    def applicable(path: str) -> bool:
+        return any(matches(path, rule["from"]) for rule in rules)
+
     gaps: set[str] = set()
     for graph in graphs.values():
-        if graph.scan["scope"]["status"] != "conclusive":
+        if any(applicable(row["path"]) for row in graph.scan["scope"]["partial"]):
             gaps.add("partial-scan")
-        if any(matches(p, r["from"]) for p in graph.uncertified for r in rules):
+        if any(map(applicable, graph.uncertified)):
             gaps.add("uncertified-module-syntax")
         for path in graph.objects.objects:
             if (
@@ -118,7 +122,7 @@ def owner_drift(
             ):
                 gaps.add("owner-unknown")
         for edge in graph.edges:
-            if not any(matches(edge.source, r["from"]) for r in rules):
+            if not applicable(edge.source):
                 continue
             if not edge.target or not edge.target.startswith("path:"):
                 gaps.add("unresolved-owner-edge")
