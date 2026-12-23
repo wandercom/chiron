@@ -1346,3 +1346,94 @@ def test_changed_retained_input_after_claim_remains_held(lab, monkeypatch, fault
     with pytest.raises(dash_client.DashError, match="prior attempt unresolved"):
         lab.start("orchestrator")
     assert lab.launches == launches
+
+
+@pytest.mark.parametrize(("seat", "name"), [
+    ("", "validator-mode.json"),
+    ("", "validator/initial-prompt.txt"),
+    ("", "orchestrator/initial-prompt.txt"),
+    ("orchestrator", "validator-mode.json"),
+    ("orchestrator", "orchestrator/initial-prompt.txt"),
+])
+def test_confirmed_restart_requires_retained_metadata(lab, seat, name):
+    _selected_coordinators(lab)
+    lab.create()
+    lab.start()
+    assert lab.events()[-1]["kind"] == "dash-process-start"
+    lab.live = bool(seat)
+    lab.grant(2, seat or "all")
+    lab.stores["robot-a"][ID].update(status="queued", version=7)
+    missing = lab.root / name
+    original = missing.read_bytes()
+    missing.unlink()
+    before = lab.snapshot()
+    calls, launches, watchers = list(lab.calls), list(lab.launches), list(lab.watchers)
+    with pytest.raises(dash_client.DashError, match="missing retained"):
+        lab.start(seat)
+    assert not missing.exists()
+    assert lab.snapshot() == before
+    assert (lab.calls, lab.launches, lab.watchers) == (calls, launches, watchers)
+    missing.write_bytes(original)
+    lab.start(seat)
+    assert lab.launches == launches + ([seat] if seat else ["validator", "orchestrator"])
+    assert (lab.events()[-1]["kind"], lab.events()[-1]["generation"]) == (
+        "dash-process-start", 2,
+    )
+    with pytest.raises(dash_client.DashError, match="generation already spent"):
+        lab.start(seat)
+
+
+@pytest.mark.parametrize("name", ["validator-mode.json", "orchestrator/initial-prompt.txt"])
+def test_retained_metadata_loss_during_claim_holds_restart(lab, name):
+    _selected_coordinators(lab)
+    lab.create()
+    lab.start()
+    lab.live = True
+    lab.grant(2, "orchestrator")
+    lab.stores["robot-a"][ID].update(status="queued", version=7)
+    missing = lab.root / name
+    original = missing.read_bytes()
+    launches = list(lab.launches)
+
+    def remove_metadata(tool, _reply):
+        if tool == "update_task":
+            missing.unlink()
+
+    lab.respond = remove_metadata
+    with pytest.raises(dash_client.DashError):
+        lab.start("orchestrator")
+    assert not missing.exists()
+    assert lab.launches == launches
+    assert lab.events()[-1]["generation"] == 2
+    assert lab.events()[-1]["kind"] in {"dash-held", "dash-unknown"}
+    missing.write_bytes(original)
+    with pytest.raises(dash_client.DashError, match="prior attempt unresolved"):
+        lab.start("orchestrator")
+    assert lab.launches == launches
+
+
+def test_first_generation_can_materialize_optional_coordinator_metadata(lab):
+    _selected_coordinators(lab)
+    lab.create()
+    paths = [lab.root / name for name in (
+        "validator-mode.json", "validator/initial-prompt.txt", "orchestrator/initial-prompt.txt",
+    )]
+    assert not any(path.exists() for path in paths)
+    lab.start()
+    assert all(path.is_file() for path in paths)
+    _assert_one_exact_attempt(lab)
+
+
+def test_scoped_restart_ignores_absent_unselected_prompt(lab):
+    _selected_coordinators(lab)
+    lab.create()
+    lab.start()
+    lab.live = True
+    lab.grant(2, "orchestrator")
+    lab.stores["robot-a"][ID].update(status="queued", version=7)
+    unrelated = lab.root / "validator" / "initial-prompt.txt"
+    unrelated.unlink()
+    lab.start("orchestrator")
+    assert not unrelated.exists()
+    assert lab.launches == ["validator", "orchestrator", "orchestrator"]
+    assert lab.events()[-1]["kind"] == "dash-process-start"

@@ -1208,7 +1208,7 @@ def _coordinator_directory(root: Path, role: str) -> Path:
     if directory.is_symlink():
         raise ValueError(f"{role} inbox directory is a symlink")
     if os.path.lexists(directory) and not directory.is_dir():
-        raise ValueError(f"{role} inbox directory is not a directory")
+        raise FileExistsError(f"{role} inbox directory is not a directory")
     return directory
 
 
@@ -1235,18 +1235,26 @@ def _check_retained_prompt(path: Path, prompt: str, prior: str = "") -> bool:
 
 
 def _coordinator_inputs(root: Path, doc: dict, resources: Path, role: str, agent: str,
-                        declaration: str = "", *, create: bool = False) -> tuple[Path, str]:
+                        declaration: str = "", *, create: bool = False,
+                        required: bool = False) -> tuple[Path, str]:
     directory = _coordinator_directory(root, role)
     prompt, waiting = _coordinator_prompt(root, doc, resources, role, agent, declaration)
-    if create:
+    if create and not required:
         directory.mkdir(mode=0o700, exist_ok=True)
     if agent == "claude" or doc.get("dash_instruction") == dash_status.SCHEMA:
         path = directory / "initial-prompt.txt"
-        if not _check_retained_prompt(path, prompt) and create:
-            write_new(path, prompt.encode())
+        if not _check_retained_prompt(path, prompt):
+            if required:
+                raise ValueError("missing retained initial coordinator prompt")
+            if create:
+                write_new(path, prompt.encode())
     if agent == "kickoff" and role == "validator":
         path = directory / "BRIEF.md"
-        if not _check_retained_prompt(path, prompt, prompt.replace(waiting, "", 1)) and create:
+        if not _check_retained_prompt(path, prompt, prompt.replace(waiting, "", 1)):
+            if required:
+                raise ValueError("missing retained kickoff brief")
+            if not create:
+                return directory, prompt
             try:
                 write_new(path, prompt.encode())
             except FileExistsError:
@@ -1262,6 +1270,7 @@ class _CoordinatorReadiness(NamedTuple):
     custom_claude: bool
     resources: Path
     declaration: str
+    required: bool
     # The selected invocation path and its resolved local target are both significant.
     executables: dict[str, tuple[str, str, str]]
 
@@ -1294,13 +1303,14 @@ def _coordinator_executable(role: str, program: str, agent_bin: str, doc: dict) 
     return str(Path(executable).absolute())
 
 
-def _coordinator_readiness(root: Path, doc: dict, only: str = "",
-                           declaration: str = "") -> _CoordinatorReadiness:
+def _coordinator_readiness(
+    root: Path, doc: dict, only: str = "", declaration: str = "", *, required: bool = False,
+) -> _CoordinatorReadiness:
     """Resolve exact local coordinator inputs without starting native clients."""
     choices = _coordinator_choices()
     resources = resource_home()
     lifecycle = importlib.import_module("harness.run_lifecycle")
-    lifecycle.check_validator_mode(root, choices["validator"]["agent"])
+    lifecycle.check_validator_mode(root, choices["validator"]["agent"], required=required)
     agent_bin, custom_claude = retained_agent_bin(doc)
     agents = (importlib.import_module("harness.agents") if __package__
               else importlib.import_module("agents"))
@@ -1308,7 +1318,7 @@ def _coordinator_readiness(root: Path, doc: dict, only: str = "",
     for role in ((only,) if only else ("validator", "orchestrator")):
         chosen = choices[role]
         agent, model, effort = (chosen[k] for k in ("agent", "model", "effort"))
-        _coordinator_inputs(root, doc, resources, role, agent, declaration)
+        _coordinator_inputs(root, doc, resources, role, agent, declaration, required=required)
         if role == "validator" and agent == "kickoff":
             # A human-held Validator has no local program to probe or launch.
             continue
@@ -1321,14 +1331,16 @@ def _coordinator_readiness(root: Path, doc: dict, only: str = "",
         path = _coordinator_executable(role, program, agent_bin, doc)
         executables[role] = (program, path, str(Path(path).resolve()))
     return _CoordinatorReadiness(
-        choices, agent_bin, custom_claude, resources, declaration, executables,
+        choices, agent_bin, custom_claude, resources, declaration, required, executables,
     )
 
 
 def _check_coordinator_readiness(
     root: Path, doc: dict, expected: _CoordinatorReadiness, only: str = "",
 ) -> None:
-    if _coordinator_readiness(root, doc, only, expected.declaration) != expected:
+    if _coordinator_readiness(
+        root, doc, only, expected.declaration, required=expected.required,
+    ) != expected:
         raise ValueError("selected coordinator inputs changed; nothing new was started")
 
 
@@ -1387,6 +1399,9 @@ def start(runs: Path, run: str, only: str = "", *,
                 if readiness is None:
                     readiness = _coordinator_readiness(
                         root, controller.doc, only, controller.owner.declaration,
+                        # A higher authorized generation follows a confirmed start.
+                        # Freeze this fact even while the claim updates local state.
+                        required=controller.operation["generation"] > 1,
                     )
                 else:
                     _check_coordinator_readiness(root, controller.doc, readiness, only)
@@ -1504,7 +1519,11 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
     # A run recorded before validator-mode.json names its kickoff Validator only in harness.json.
     kickoff = ("kickoff" in (selected["validator"], doc.get("validator_agent"))
                or importlib.import_module("harness.seat_supervisor").kickoff_validator(root))
-    lifecycle.record_validator_mode(root, selected["validator"])
+    required = readiness is not None and readiness.required
+    if required:
+        lifecycle.check_validator_mode(root, selected["validator"], required=True)
+    else:
+        lifecycle.record_validator_mode(root, selected["validator"])
     commands = []
     for role, agent in selected.items():
         if only and role != only:
@@ -1513,6 +1532,7 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
         directory, prompt = _coordinator_inputs(
             root, doc, resources, role, agent,
             dispatch.owner.declaration if dispatch is not None else "", create=True,
+            required=required,
         )
         prompt_file = directory / "initial-prompt.txt"
         if agent == "kickoff" and role == "validator":
