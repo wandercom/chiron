@@ -226,20 +226,20 @@ def request(
     root: pathlib.Path,
     slot: str,
     identifier: str,
-    thread: str,
+    thread: str | None,
     *,
     defer=False,
     action="deliver",
     input_id=None,
 ) -> dict:
     current = inspect(root, slot)
-    # A fresh hosted ACP process can be active before its SessionStart is
+    # A fresh hosted ACP or Muse process can be active before its SessionStart is
     # reflected in the wrapper's public state. A caller that read the empty
     # identity has no conversation to authorize. Report busy locally instead
     # of sending an unauthenticated request or silently rebinding to the
     # identity that may have appeared in the meantime.
-    if (thread == "" and action == "deliver" and current.get("transport") == TERMINAL
-            and current.get("agent") == "agy"):
+    if (thread in ("", None) and action == "deliver" and current.get("transport") == TERMINAL
+            and current.get("agent") in {"agy", "muse"}):
         return {"state": "busy", "message_id": identifier,
                 "reason": "the session has not published its conversation identity"}
     if current.get("session_id") != thread:

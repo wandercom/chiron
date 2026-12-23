@@ -3,6 +3,7 @@ import hashlib
 import importlib
 import json
 import os
+import shlex
 import shutil
 import subprocess
 from pathlib import Path
@@ -192,3 +193,63 @@ def test_exact_prompt_bytes_at_consumption(tmp_path, monkeypatch):
     prompt.write_bytes(b"fixture\r\n")
     with pytest.raises(ValueError, match="prompt changed"):
         lane.argv_prompt(prompt, tmp_path, expected_sha256=digest)
+
+
+@pytest.mark.parametrize("explicit", [False, True])
+@pytest.mark.parametrize("shell_name, options", [("bash", ["--noprofile", "--norc"]),
+                                                  ("zsh", ["-f"])])
+def test_login_profile_path_executable_retains_kind_and_target(
+    tmp_path, explicit, shell_name, options,
+):
+    # Only an inert shell fixture sources this private test file. Neither login
+    # discovery nor execution can source the operator's real profile.
+    shell_path = shutil.which(shell_name, path=os.defpath)
+    if shell_path is None and shell_name == "zsh":
+        pytest.skip("zsh is not installed in this runner's system shell directories")
+    assert shell_path is not None
+    profile = tmp_path / "profile"
+    shell = tmp_path / "shell"
+    prefix = shlex.join([shell_path, *options, "-c"])
+    shell.write_text(
+        "#!/bin/sh\nscript=$3; shift 3\n"
+        f'exec {prefix} ' + '\' . "$SYNTHETIC_PROFILE"; \'"$script" "$@"\n'
+    )
+    shell.chmod(0o700)
+    home = tmp_path / "home"
+    home.mkdir()
+    direct = tmp_path / "direct"
+    direct.mkdir()
+    hidden = tmp_path / "profile bin + hidden"
+    hidden.mkdir()
+    alternate = tmp_path / "other-bin"
+    alternate.mkdir()
+    for executable, text in ((direct / "claude", "wrong fallback"),
+                             (hidden / "cl", "correct profile"),
+                             (alternate / "cl", "wrong profile path")):
+        executable.write_text(f"#!/bin/sh\nprintf '%s %s' '{text}' \"$1\"\n")
+        executable.chmod(0o700)
+    profile.write_text(f'export PATH="{hidden}:$PATH"\n')
+    env = {"HOME": str(home), "SHELL": str(shell), "PATH": str(direct),
+           "SYNTHETIC_PROFILE": str(profile)}
+    if explicit:
+        env["FACTORY_CLAUDE_LAUNCHER"] = "cl"
+    chosen = native_session.resolve_launcher(env, timeout=2)
+    assert chosen.via == "login-shell-executable"
+    assert chosen.path == str(hidden / "cl")
+    retained = native_session.retained_launcher(list(chosen.pin()))
+    command = retained.command(["argument"])
+    correct = subprocess.run(command, env=env, capture_output=True, text=True, timeout=2)
+    assert correct.returncode == 0 and correct.stdout == "correct profile argument"
+    profile.write_text(f'export PATH="{alternate}:$PATH"\n')
+    changed = subprocess.run(command, env=env, capture_output=True, text=True, timeout=2)
+    assert changed.returncode != 0 and not changed.stdout
+    profile.write_text('cl(){ printf "wrong function"; }\n')
+    changed_kind = subprocess.run(command, env=env, capture_output=True, text=True, timeout=2)
+    assert changed_kind.returncode != 0 and not changed_kind.stdout
+    profile.write_text(f'export PATH="{hidden}:$PATH"\n')
+    (hidden / "cl").unlink()
+    (hidden / "cl").symlink_to(alternate / "cl")
+    with pytest.raises(ValueError, match="launcher|executable changed"):
+        native_session.retained_launcher(list(chosen.pin()))
+    changed_target = subprocess.run(command, env=env, capture_output=True, text=True, timeout=2)
+    assert changed_target.returncode != 0 and not changed_target.stdout

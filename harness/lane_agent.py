@@ -570,7 +570,7 @@ def preflight(
             # is refused there with its fix, and never answered for from another PATH.
             launcher = None
         program = launcher.path if launcher is not None else chosen.executable
-        if launcher is not None and launcher.via == "login-shell":
+        if launcher is not None and launcher.via in {"login-shell", "login-shell-executable"}:
             # The operator's own function decides the account and configuration the session
             # runs with. Asking a bare `claude` about its sign-in would answer for a different
             # start than the one about to happen, and could refuse a launcher that works. The

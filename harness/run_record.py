@@ -1427,12 +1427,11 @@ def _coordinator_launcher(program: str, agent_bin: str, custom_claude: bool,
                                        timeout=timeout, shell_kinds=probe_cache)
     if remaining() <= 0:
         raise ValueError("expired prelaunch proof")
-    path = launcher.path or launcher.shell
     # Bind the inputs even when a different environment would resolve to the
     # same path. Rechecks still resolve PATH/executable/symlink locally, but
     # cannot repeatedly source a profile for the same frozen selection.
     context = hashlib.sha256(json.dumps([str(cwd), env], sort_keys=True).encode()).hexdigest()
-    return (launcher.name, launcher.via, path, str(Path(path).resolve()), context)
+    return (*launcher.pin(), context)
 
 
 def _coordinator_readiness(
@@ -1931,7 +1930,7 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
                     "schema": "factory-native-handoff/1",
                     "root": str(root.resolve()), "slot": role,
                     "session_id": readiness.sessions[role],
-                    "launcher": list(readiness.launchers[role][:4]),
+                    "launcher": list(readiness.launchers[role][:-1]),
                     "delivery": lane.delivery_witness(readiness.deliveries[role]),
                     "prompt_sha256": readiness.prompts[role],
                 }, sort_keys=True, separators=(",", ":")).encode()
