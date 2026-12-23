@@ -13,7 +13,10 @@ factory refactor-candidate --repo "$STORE" --repo-id "$REPOSITORY" --ref "$REF" 
 ```
 
 Repeat only `--path` for literal files or directories. Each selector must
-match at least one file in either snapshot. Use lowercase full Git commit
+match at least one file in either snapshot. A directory may contain regular
+`README`, Markdown or reStructuredText leaves: they are inventoried and pinned,
+but not scanned or edited by the advisory source lens. Selecting only prose
+does not admit a source candidate. Use lowercase full Git commit
 IDs. The store must be a local bare repository or ordinary repository root.
 Linked worktrees, shallow history, grafts and ambiguous merge bases refuse.
 A ref starts with `refs/heads/`, `refs/remotes/` or `refs/pull/`. The Factory
@@ -54,10 +57,12 @@ policy permits up to 64 domains, 64 refactor rows and 64 architecture rules.
 projection. New and worsened violations identify both owners, each source
 specifier and the resolved target module. A whole-module span makes no
 symbol-level claim. Offsets are zero-based bytes with exclusive ends.
-Unchanged violations remain in the architecture summary. Incomplete owner
-evidence and new or worsened findings prevent a plan. Rule sources must
-pass the same literal import check used for reachability, even when a
-loader alias yields no ordinary scanner finding.
+Unchanged violations remain in the architecture summary. Rule applicability
+is determined by the rule source domains across both whole trees, not by
+the advisory selectors. Incomplete owner evidence and new or worsened
+findings prevent a plan. Rule sources must pass the same literal import
+check used for reachability, even when a loader alias yields no ordinary
+scanner finding.
 
 `evidence.reachability` is a separate report. The supported closure requires
 `literal-relative-accepted-arch-lexer` and a certified absence of unresolved

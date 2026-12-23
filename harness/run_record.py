@@ -24,7 +24,7 @@ from collections.abc import Callable
 from io import BufferedReader
 from pathlib import Path
 from subprocess import CompletedProcess
-from typing import TYPE_CHECKING, Any, NoReturn, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, cast
 
 if TYPE_CHECKING:
     from dash_admission import Controller
@@ -1116,6 +1116,72 @@ def _require_new_session(tmux: list[str], run: str, env: dict[str, str]) -> None
         raise ValueError(f"run {run}'s session could not be read; nothing was started")
 
 
+class _CoordinatorReadiness(NamedTuple):
+    choices: dict[str, dict[str, str]]
+    agent_bin: str
+    custom_claude: bool
+    # The selected invocation path and its resolved local target are both significant.
+    executables: dict[str, tuple[str, str, str]]
+
+
+def _coordinator_choices() -> dict[str, dict[str, str]]:
+    module = "harness.model_settings" if __package__ else "model_settings"
+    settings = importlib.import_module(module)
+    billing = os.environ.get("FACTORY_SEAT_BILLING", "plan")
+    if billing not in {"plan", "metered"}:
+        raise ValueError("FACTORY_SEAT_BILLING must be plan or metered")
+    if billing == "metered":
+        raise ValueError(
+            "resident coordination uses the signed-in plan; "
+            "metered authors require explicit lane spend caps"
+        )
+    return {role: settings.resolve(role) for role in settings.ROLES}
+
+
+def _coordinator_executable(role: str, program: str, agent_bin: str, doc: dict) -> str:
+    import shutil
+
+    executable: str | None
+    if agent_bin and program in doc["agent_bin"]["entries"]:
+        executable = str(Path(agent_bin) / program)
+    else:
+        executable = shutil.which(program)
+    if executable is None:
+        raise ValueError(f"{role} executable is unavailable: {program}")
+    # A bare name could fall through PATH after ENOENT from a missing interpreter.
+    return str(Path(executable).absolute())
+
+
+def _whole_run_readiness(root: Path, doc: dict) -> _CoordinatorReadiness:
+    """Resolve exact local coordinator inputs without starting native clients."""
+    choices = _coordinator_choices()
+    agent_bin, custom_claude = retained_agent_bin(doc)
+    agents = importlib.import_module("harness.agents" if __package__ else "agents")
+    executables = {}
+    for role in ("validator", "orchestrator"):
+        chosen = choices[role]
+        agent, model, effort = (chosen[k] for k in ("agent", "model", "effort"))
+        if role == "validator" and agent == "kickoff":
+            # A human-held Validator has no local program to probe or launch.
+            continue
+        argv = (
+            agents.harness(agent).persistent_turn(
+                model=model, effort=effort, cwd=Path(doc["repository"]),
+            ).argv if agent == "claude" else resident_command(agent, model, effort, "", root)
+        )
+        program = argv[0]
+        path = _coordinator_executable(role, program, agent_bin, doc)
+        executables[role] = (program, path, str(Path(path).resolve()))
+    return _CoordinatorReadiness(choices, agent_bin, custom_claude, executables)
+
+
+def _check_coordinator_readiness(
+    root: Path, doc: dict, expected: _CoordinatorReadiness,
+) -> None:
+    if _whole_run_readiness(root, doc) != expected:
+        raise ValueError("selected coordinator inputs changed; nothing new was started")
+
+
 def start(runs: Path, run: str, only: str = "", *,
           capacity: Broker | None = None) -> Decision | None:
     """Start a run's coordinators, or with ``only`` just that one seat again, in the run's live
@@ -1136,6 +1202,7 @@ def start(runs: Path, run: str, only: str = "", *,
 
     root = run_root(runs, run)
     guard: Callable[[], None] | None = None
+    readiness: _CoordinatorReadiness | None = None
     with run_storage_lock(root), run_storage_lock(root, lifecycle=True):
         controller = _select_dispatch(root, only)
         if controller is None:
@@ -1158,6 +1225,7 @@ def start(runs: Path, run: str, only: str = "", *,
             guard = check_window
         else:
             def check_new_session() -> None:
+                nonlocal readiness
                 refusal = importlib.import_module("harness.dash_policy").DashError
 
                 if time.time() >= controller.operation["identity_expires_at"]:
@@ -1166,7 +1234,11 @@ def start(runs: Path, run: str, only: str = "", *,
                     if tmux_command(controller.doc) != tmux:
                         raise ValueError("configured tmux changed; nothing was started")
                     _require_new_session(tmux, run, env)
-                except ValueError as error:
+                    if readiness is None:
+                        readiness = _whole_run_readiness(root, controller.doc)
+                    else:
+                        _check_coordinator_readiness(root, controller.doc, readiness)
+                except (OSError, RuntimeError, ValueError) as error:
                     # Before this attempt's fence there is nothing to reconcile.
                     # Once fenced, the normal interrupted-dispatch path holds it.
                     if controller.state.get("operation_id") == controller.operation["operation_id"]:
@@ -1180,25 +1252,26 @@ def start(runs: Path, run: str, only: str = "", *,
     # and at launch. An eligibility loss after claim is held, not retried.
     with controller.dispatch(guard=guard):
         print(controller.owner.declaration, flush=True)
-        _start_locked(runs, run, only, dispatch=controller)
+        _start_locked(runs, run, only, dispatch=controller, readiness=readiness)
     return None
 
 
 def _start_locked(runs: Path, run: str, only: str = "", *,
-                  dispatch: Controller | None = None) -> None:
+                  dispatch: Controller | None = None,
+                  readiness: _CoordinatorReadiness | None = None) -> None:
     import importlib
     import shutil
     import subprocess
 
     agents = (importlib.import_module("harness.agents") if __package__
               else importlib.import_module("agents"))
-    model_settings = (importlib.import_module("harness.model_settings") if __package__
-                      else importlib.import_module("model_settings"))
 
     root, doc = load(runs, run)
     if _dash_required(root, doc):
         if dispatch is None or dispatch.root != root or dispatch.only != only:
             raise ValueError("Dash admission held: missing dispatch proof")
+        if not only and readiness is None:
+            raise ValueError("Dash admission held: missing coordinator readiness")
         dispatch.require_dispatch()
     # A warning, not a refusal: stub seats in tests run anywhere. Real agents in a sandbox fail
     # when they save state outside it, so the operator hears it before they do.
@@ -1209,7 +1282,9 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
     tools = Path(__file__).resolve().parent
     home = tools.parent
     resources = resource_home()
-    agent_bin, custom_claude = retained_agent_bin(doc)
+    agent_bin, custom_claude = (
+        (readiness.agent_bin, readiness.custom_claude) if readiness else retained_agent_bin(doc)
+    )
     agent_path = (
         os.pathsep.join((agent_bin, os.environ.get("PATH", os.defpath))) if agent_bin else None
     )
@@ -1272,15 +1347,7 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
             pass
         else:
             telemetry.close_abandoned(root)
-    billing = os.environ.get("FACTORY_SEAT_BILLING", "plan")
-    if billing not in {"plan", "metered"}:
-        raise ValueError("FACTORY_SEAT_BILLING must be plan or metered")
-    if billing == "metered":
-        raise ValueError(
-            "resident coordination uses the signed-in plan; "
-            "metered authors require explicit lane spend caps"
-        )
-    choices = {role: model_settings.resolve(role) for role in model_settings.ROLES}
+    choices = readiness.choices if readiness else _coordinator_choices()
     selected = {role: choices[role]["agent"] for role in ("validator", "orchestrator")}
     # The task record stays immutable; startup records the actual selected adapter separately.
     lifecycle = importlib.import_module("harness.run_lifecycle")
@@ -1406,7 +1473,10 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
         seat_settings = ""
         if agent == "agy":
             selected_bin = agent_bin and "agy" in doc["agent_bin"]["entries"]
-            installed = str(Path(agent_bin) / "agy") if selected_bin else shutil.which("agy")
+            installed = (
+                readiness.executables[role][1] if readiness else
+                str(Path(agent_bin) / "agy") if selected_bin else shutil.which("agy")
+            )
             why = agy_seat_support(installed, root)
             if why:
                 print(f"Factory {run}: the {role} seat is Antigravity's own interactive session, "
@@ -1435,15 +1505,13 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
             # that adds its native permissive flag (above).
         else:
             argv = resident_command(agent, model, effort, prompt, root, settings=seat_settings)
-        if agent_bin and argv[0] in doc["agent_bin"]["entries"]:
-            executable = str(Path(agent_bin) / argv[0])
+        if readiness:
+            program, executable, _ = readiness.executables[role]
+            if argv[0] != program:
+                raise ValueError(f"{role} executable selection changed")
+            argv[0] = executable
         else:
-            executable = shutil.which(argv[0])
-        if executable is None:
-            raise ValueError(f"{role} executable is unavailable: {argv[0]}")
-        # A bare name can fall through PATH after ENOENT from a missing shebang
-        # interpreter. Launch the selected executable or fail, never a later agent.
-        argv[0] = str(Path(executable).absolute())
+            argv[0] = _coordinator_executable(role, argv[0], agent_bin, doc)
         if agent == "ollama":
             # Reuse the authors' availability guard: `ollama launch` can otherwise
             # download a missing model. Naming a model is not permission to install it.
@@ -1584,6 +1652,10 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
         for role, _, _, shell_command in commands:
             if dispatch is not None:
                 dispatch.require_dispatch(role)
+            # The first pane creates the session and releases the absence guard;
+            # both exact executable selections must still hold for every pane.
+            if readiness is not None:
+                _check_coordinator_readiness(root, doc, readiness)
             args = (
                 ["new-session", "-d", "-s", run]
                 if not created

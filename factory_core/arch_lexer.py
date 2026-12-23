@@ -17,6 +17,7 @@ _NON_ASCII_SPACE = (
 _WORD = re.compile(rb"(?:[\w$]|(?!" + _NON_ASCII_SPACE + rb")[\x80-\xff])+")
 _SPACE = re.compile(rb"(?:\s|" + _NON_ASCII_SPACE + rb")+")
 _RESTRICTED = {b"break", b"continue"}
+_COMPLETE_STATEMENT = _RESTRICTED | {b"debugger"}
 _PREFIX = set(
     b"( [ { , ; : = ! ? + - * / % & | ^ ~ < > return throw yield await case "
     b"delete void typeof in of instanceof else do default".split()
@@ -116,7 +117,7 @@ def _jsx(data: bytes, start: int) -> Generator[_Token, None, int]:
 def _tokens(data: bytes, i: int = 0, *, tsx: bool = False) -> Iterator[_Token]:
     previous = earlier = b""
     parens: list[bool] = []
-    control_end = line_break = False
+    control_end = line_break = statement_label = uncertain_label = False
     while i < len(data):
         start = i
         if space := _SPACE.match(data, i):
@@ -137,13 +138,17 @@ def _tokens(data: bytes, i: int = 0, *, tsx: bool = False) -> Iterator[_Token]:
             continue
         c = data[i : i + 1]
         # A member's IdentifierName is an operand even when it looks like a
-        # keyword. A line break after a bare restricted statement starts code.
-        expression_start = control_end or (
-            earlier != b"." and (previous in _PREFIX or line_break and previous in _RESTRICTED)
-        )
-        line_break = False
+        # keyword. A restricted statement's label belongs to that statement
+        # only when no line terminator separates it from the keyword.
+        member_name = earlier in (b".", b"#")
+        statement_end = line_break and (statement_label or previous in _COMPLETE_STATEMENT)
+        expression_start = control_end or not member_name and (previous in _PREFIX or statement_end)
+        label_position = not line_break and not member_name and previous in _RESTRICTED
+        if line_break and uncertain_label and (c == b"/" or (tsx and c == b"<")):
+            raise ValueError(start)
+        line_break = statement_label = uncertain_label = False
         opens_control = c == b"(" and (
-            (previous in _CONTROL and earlier != b".")
+            (previous in _CONTROL and not member_name)
             or (previous == b"await" and earlier == b"for")
         )
         control_end = False
@@ -169,6 +174,16 @@ def _tokens(data: bytes, i: int = 0, *, tsx: bool = False) -> Iterator[_Token]:
             raise ValueError(i)
         elif word := _WORD.match(data, i):
             i = word.end()
+            if label_position:
+                identifier = word[0].decode().replace("$", "_")
+                # Python's XID is only a sufficient check here, not the
+                # ECMAScript ID grammar. An uncertified label may still end
+                # the statement, changing the next slash from division to regex.
+                statement_label = (
+                    not identifier.startswith(("\u200c", "\u200d"))
+                    and identifier.replace("\u200c", "_").replace("\u200d", "_").isidentifier()
+                )
+                uncertain_label = not statement_label
         elif data.startswith((b"++", b"--"), i):
             i += 2
         else:

@@ -178,3 +178,48 @@ def test_receiver_checks_other_declared_methods_without_emitting_out_of_scope_ru
     witness, = report["non_violations"]
     assert witness["rule_id"] == _ROUTE["id"]
     assert not report["uncertain"]
+
+
+@pytest.mark.parametrize(("value", "formatted", "changed"), [
+    (
+        "\x60draft${id} next ${slug}\x60",
+        "\x60draft${ /* note */ id } next ${\n slug /* note */ }\x60",
+        "\x60draft${id} next! ${slug}\x60",
+    ),
+    ("\x60${id}\x60", "\x60${id /* formatting */}\x60", "\x60${slug}\x60"),
+    ("{id}", "{ /* cover */ id }", "{ id: id }"),
+])
+@pytest.mark.parametrize("variant", ["trivia", "exchange", "different"])
+def test_http_projected_literal_and_shorthand_comparison_is_exact(
+    parser: HttpParser, tmp_path: Path, value: str, formatted: str, changed: str, variant: str,
+) -> None:
+    def caller(name: str, argument: str) -> str:
+        return f'function {name}(id, slug) {{ client.post("/orders", {argument}); }}\n'
+
+    before = _NAMED + "\n" + caller("first", value) + caller("second", "0")
+    if variant == "trivia":
+        after = _NAMED + "\n" + caller("first", formatted) + caller("second", "0")
+        expected = [formatted, "0"]
+    else:
+        target = formatted if variant == "exchange" else changed
+        after = _NAMED + "\n" + caller("first", "1") + caller("second", target)
+        expected = ["1", target]
+    report = _compare(parser, tmp_path, before, after, _ROUTE)
+    if variant == "exchange":
+        assert len(report["uncertain"]) == 2
+        assert not report["non_violations"]
+        assert {row["reason"] for row in report["uncertain"]} == {"scope-ambiguous"}
+        return
+    assert not report["uncertain"]
+    rows = report["non_violations"]
+    assert len(rows) == 2
+    witnesses = [row["head"]["occurrences"][0]["call"] for row in rows]
+    actual = []
+    for witness in witnesses:
+        start, stop = (witness["span"][name] for name in ("start_byte", "end_byte"))
+        assert witness["path"] == "src/route.tsx"
+        assert witness["blob"] == rows[0]["head"]["source"]["blob"]
+        body = after.encode()[start:stop]
+        assert witness["span_sha256"] == digest_bytes(body)
+        actual.append(body.decode())
+    assert set(actual) == {f'client.post("/orders", {arg})' for arg in expected}

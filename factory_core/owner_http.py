@@ -13,7 +13,7 @@ from typing import Any, NamedTuple
 from factory_core.advisory import Source
 from factory_core.http_literals import body_proof, factory_options, string
 from factory_core.manifest import digest_bytes, digest_obj
-from factory_core.mutation_calls import Unsupported
+from factory_core.mutation_calls import Unsupported, valid_name
 from factory_core.typescript_ast import Node, punctuation
 
 type Row = dict[str, Any]
@@ -131,9 +131,65 @@ def _label(node: Node, data: bytes) -> tuple[str, Node] | None:
     return None
 
 
+def _comparison_gap(data: bytes, start: int, end: int) -> str:
+    # The sentinel must survive trivia removal: a line comment may not
+    # continue across the next parser-reported token boundary.
+    raw = data[start:end] + b"\0"
+    rest = punctuation(raw, 0, len(raw))
+    if not rest.endswith("\0"):
+        raise Unsupported("comparison-uncertain")
+    return rest[:-1]
+
+
+def _template_gaps(
+    data: bytes, children: list[Node], intervals: list[tuple[int, int]], gaps: list[str]
+) -> None:
+    if (
+        [c.role for c in children] != ["quasis", "expressions"] * (len(children) // 2) + ["quasis"]
+        or any(
+            c.type != "TemplateElement" or c.children or c.kind or c.flags for c in children[::2]
+        )
+        or any(data[a:b] != b"`" for a, b in (intervals[0], intervals[-1]))
+    ):
+        raise Unsupported("comparison-uncertain")
+    for index in range(1, len(children), 2):
+        # TemplateElement ranges exclude both delimiter bytes. Preserve any
+        # AST-elided balanced parentheses as comparison syntax, not trivia.
+        left, right = (data[a:b] for a, b in intervals[index:index + 2])
+        opening, closing = gaps[index:index + 2]
+        parens = opening.removeprefix("${")
+        if (
+            not left.startswith(b"${") or not right.endswith(b"}") or not opening.startswith("${")
+            or parens != "(" * len(parens) or closing != ")" * len(parens) + "}"
+        ):
+            raise Unsupported("comparison-uncertain")
+
+
+def _shorthand(node: Node, data: bytes) -> list[Node]:
+    if (
+        node.role != "properties" or node.kind != "init" or len(node.children) != 2
+        or not node.parent or node.parent.type != "ObjectExpression"
+        or node.flags != {"shorthand"}
+    ):
+        raise Unsupported("comparison-uncertain")
+    key, value = node.one("key"), node.one("value")
+    if (
+        any(
+            leaf.type != "Identifier" or leaf.children or leaf.flags or leaf.kind
+            or leaf.span != node.span for leaf in (key, value)
+        )
+        or not valid_name(key.raw(data).decode(), binding=True)
+    ):
+        raise Unsupported("comparison-uncertain")
+    return [key, value]
+
+
 def _comparison_tree(node: Node, data: bytes) -> str:
     """Normalize only trivia outside positively projected literal and JSX text."""
     kind = [node.type, node.role, node.kind, sorted(node.flags)]
+    if node.type == "Property" and "shorthand" in node.flags:
+        leaves = [_comparison_tree(leaf, data) for leaf in _shorthand(node, data)]
+        return digest_obj([kind, [], leaves])
     if not node.children:
         if node.type in ("TemplateLiteral", "JSXElement", "JSXFragment"):
             raise Unsupported("comparison-uncertain")
@@ -153,17 +209,9 @@ def _comparison_tree(node: Node, data: bytes) -> str:
         # Even whitespace in a missing text range must never be called trivia.
         if any(start != stop for start, stop in intervals):
             raise Unsupported("comparison-uncertain")
-    gaps = [punctuation(data, start, stop) for start, stop in intervals]
+    gaps = [_comparison_gap(data, start, stop) for start, stop in intervals]
     if node.type == "TemplateLiteral":
-        roles = [c.role for c in children]
-        if (
-            len(children) % 2 != 1
-            or roles != ["quasis", "expressions"] * (len(children) // 2) + ["quasis"]
-            or any(c.type != "TemplateElement" or c.children for c in children[::2])
-            or any(data[a:b] != b"`" for a, b in (intervals[0], intervals[-1]))
-            or gaps[1:-1] != [", "] * (len(children) // 2)
-        ):
-            raise Unsupported("comparison-uncertain")
+        _template_gaps(data, children, intervals, gaps)
     return digest_obj([kind, gaps, [_comparison_tree(child, data) for child in children]])
 
 

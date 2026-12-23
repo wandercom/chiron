@@ -65,21 +65,24 @@ class _Snapshot:
     scanned: set[str] = field(default_factory=set)
     absent: dict[str, dict[str, str]] = field(default_factory=dict)
     scope: dict[str, Any] = field(default_factory=dict)
+    non_source: dict[str, dict[str, Any]] = field(default_factory=dict)
 
     def describe(self, roots: tuple[str, ...]) -> dict[str, Any]:
-        known = self.scanned | self.gaps.keys() | self.absent.keys()
+        known = self.scanned | self.gaps.keys() | self.absent.keys() | self.non_source.keys()
         unmatched = [
             root for root in roots if not any(p == root or p.startswith(root + "/") for p in known)
         ]
         status = "partial" if self.gaps or unmatched else "bounded-static-only"
         scope = {
             **self.scope,
-            "status": status if self.scanned or self.absent else "unknown",
+            "status": status if self.scanned or self.absent or self.non_source else "unknown",
             "unmatched_paths": unmatched,
             "unknowns": [dict(path=p, **v) for p, v in sorted(self.gaps.items())],
         }
         if self.absent:
             scope["proven_absent"] = [dict(path=p, **v) for p, v in sorted(self.absent.items())]
+        if self.non_source:
+            scope["non_source"] = list(self.non_source.values())
         return dict(commit=self.commit, tree=self.tree, scope=scope)
 
     def inspect(self, source: Source, previous: set[str] | None) -> None:
@@ -118,6 +121,7 @@ def _read(
         inventory(repo, snap.tree, paths=paths, max_bytes=_LIMITS["tree_bytes"])
         if objects is None else objects.entries(paths)
     )
+    entries = {p: v for p, v in entries.items() if p not in snap.non_source}
     selected = {p: v for p, v in entries.items() if p.endswith(_SUFFIXES) or v[1] is None}
     if len(selected) > _LIMITS["files"]:
         raise ValueError("advisory-scan: too many source files, narrow --path")
@@ -180,6 +184,7 @@ def advisory_report(
     replacements: dict[tuple[str, int], bytes] | None = None,
     all_leads: dict[str, list[dict[str, Any]]] | None = None,
     complete_head_inventory: bool = False,
+    non_sources: tuple[dict[str, dict[str, Any]], dict[str, dict[str, Any]]] | None = None,
 ) -> dict[str, Any]:
     if not 1 <= len(args.path) <= _LIMITS["paths"] or not all(map(_portable, args.path)):
         raise ValueError("advisory-scan: provide 1–32 literal repository-relative paths")
@@ -194,6 +199,10 @@ def advisory_report(
     )
     base, head = (_Snapshot(*p) for p in pair)
     head.replacements = replacements
+    if non_sources is not None:
+        if objects is None or not complete_head_inventory:
+            raise ValueError("advisory-scan: non-source proof requires verified complete objects")
+        base.non_source, head.non_source = non_sources
     try:
         _read(repo, paths, base, None, objects[0] if objects else None)
         _read(repo, paths, head, base, objects[1] if objects else None)

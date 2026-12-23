@@ -176,3 +176,73 @@ def test_tree_budget_counts_metadata_before_ts_and_publishes_no_partial_report(
     captured = capsys.readouterr()
     assert (code != 0, not captured.out) == (True, True)
     assert "snapshot-too-large" in captured.err and "tree metadata" in captured.err
+
+
+@pytest.mark.parametrize(("statement", "separator"), [
+    ("break outer", "\n"),
+    ("continue outer", " /* newline\n */ "),
+    ("debugger", "\u2029"),
+])
+def test_completed_statement_separates_regex_from_literal_dependency(statement, separator):
+    prefix = f'outer: while (state) {{ {statement}{separator}/require("inert")/.test(""); }}\n'
+    data = prefix.encode() + b'import "pg";'
+    found, = edges(data, tsx=False)
+    assert found[:2] == ("import", "pg")
+    start = len(prefix.encode()) + 7
+    assert found[2]["start_byte"] == start
+    assert found[2]["end_byte"] == start + len(b'"pg"')
+
+
+@pytest.mark.parametrize("prefix", [
+    'outer: while (state) { break\nouter / require("real"); }',
+    'outer: while (state) { continue\nouter\n / require("real"); }',
+    'let x = receiver.debugger / require("real");',
+    'let x = receiver.break / require("real");',
+    'class X { #debugger=1; probe() { return this.#debugger\n / require("real"); } }',
+])
+def test_no_label_bleed_or_member_keyword_does_not_hide_division_operand(prefix):
+    data = prefix.encode()
+    found, = edges(data, tsx=False)
+    assert found[:2] == ("require", "real")
+    start = data.index(b'"real"')
+    assert found[2]["start_byte"] == start
+    assert found[2]["end_byte"] == start + len(b'"real"')
+
+
+@pytest.mark.parametrize("label", ["\u037a", "\u0e33", r"\u{invalid}"])
+def test_uncertified_restricted_label_never_yields_regex_dependency(
+    repository, capsys, label,
+):
+    repo, home, _, _ = repository
+    outer = "outer" if label.startswith("\\") else label
+    source = f'{outer}: while (state) {{ break {label}\n/require("pg")/.test(""); }}'
+    write_files(repo, {
+        "src/ui/ambiguous.ts": source,
+        "src/ui/known.ts": b'require("pg");',
+    })
+    commit = commit_all(repo, "inert restricted label", home=home)
+    snapshot = report(repository, commit, commit, capsys)["snapshots"]["head"]
+    assert snapshot["scope"]["status"] == "partial"
+    assert [row["reason"] for row in snapshot["scope"]["partial"]] == ["unparseable"]
+    finding, = snapshot["findings"]
+    occurrence, = finding["occurrences"]
+    assert occurrence["span"] == {
+        "start_byte": 8, "end_byte": 12, "line": 1, "column": 9,
+    }
+
+
+@pytest.mark.parametrize(("label", "keyword_gap", "slash_gap", "is_regex"), [
+    ("π", " ", "\n", True), ("n\u200c", " ", "\n", True),
+    ("ascii", " ", "\n", True), ("\u037a", "\n", "\n", False),
+    ("\u0e33", "\n", "\n", False), ("\u037a", " ", "; ", True),
+])
+def test_known_restricted_label_or_line_boundary_preserves_real_anchor(
+    label, keyword_gap, slash_gap, is_regex,
+):
+    slash = '/require("inert")/.test(""); require("real");' if is_regex else '/ require("real");'
+    data = f'{label}: while (state) {{ break{keyword_gap}{label}{slash_gap}{slash} }}'.encode()
+    found, = edges(data, tsx=False)
+    assert found[:2] == ("require", "real")
+    offset = data.index(b'"real"')
+    assert found[2]["start_byte"] == offset
+    assert found[2]["end_byte"] == offset + len(b'"real"')

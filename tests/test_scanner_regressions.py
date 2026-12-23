@@ -15,8 +15,9 @@ from typing import Any
 import pytest
 
 from factory_core.arch_lexer import edges
-from factory_core.manifest import digest_bytes
+from factory_core.manifest import digest_bytes, digest_obj
 from factory_core.refactor_policy import Refusal, projection
+from factory_runtime.cli import main
 from factory_runtime.git_snapshot import ObjectSnapshot
 from factory_runtime.mutation_policy import MutationPolicy
 from factory_runtime.refactor_objects import load_tree
@@ -405,7 +406,7 @@ def test_refactor_owner_coverage_distinguishes_unobserved_js_from_prose(
     path = "src/ui/entry" + suffix
     shared = {_DB: "export const store = 1;\n"}
     b, h = repo.pair({path: "", **shared}, {path: _DEPENDENCY, **shared})
-    report = refactor_architecture(b, repo.snapshot(b), repo.snapshot(h), _POLICY, (path,))
+    report = refactor_architecture(b, repo.snapshot(b), repo.snapshot(h), _POLICY)
     assert report["owner_drift"]["status"] == expected
 
 
@@ -422,7 +423,7 @@ def test_refactor_reachability_accounts_for_unvalidated_deno_configuration(
         entry: "export const root = 1;\n", name: "{}\n",
     })
     report = refactor_architecture(
-        b, repo.snapshot(b), repo.snapshot(h), _closure_policy(b, entry), (entry,),
+        b, repo.snapshot(b), repo.snapshot(h), _closure_policy(b, entry),
     )
     assert report["reachability"]["status"] == status
 
@@ -475,3 +476,126 @@ def test_refactor_plan_binds_prose_separately_and_rechecks_live_ref(
     monkeypatch.setattr(refactor_plan, "toolchain", advance)
     with pytest.raises(Refusal, match="^stale-head$"):
         compile_plan(args, {})
+
+
+_HELPER = "aux/flags.py"
+_README = "aux/notes/README"
+_SIMPLE = "def check(value):\n    return True\n"
+_BRANCH = "def check(value):\n    if value:\n        return True\n    else:\n        return False\n"
+
+
+def _refactor_request(repo: _Repo, base: str, head: str, capsys: pytest.CaptureFixture):
+    pins = [
+        "--repo", str(repo.path), "--base", base, "--head", head,
+    ]
+    assert main(["advisory-scan", *pins, "--path", _HELPER]) == 0
+    patch, = json.loads(capsys.readouterr().out)["patch_candidates"]
+    policy_path = repo.home / "policy.json"
+    policy = {
+        **_POLICY, "schema": "factory-owner-refactor/1", "repo": "fixture",
+        "effective_merge_base": base, "revision": "fixture",
+        "owners": [
+            {"prefix": "aux/", "owner": "tools"}, {"prefix": "src/ui/", "owner": "ui"},
+            {"prefix": "src/db/", "owner": "storage"},
+        ],
+        "refactors": [{"kind": "simplify-boolean-return", "owner": "tools",
+                       "max_changed_lines": 5, "paths": [_HELPER]}],
+    }
+    policy_bytes = json.dumps(policy).encode()
+    policy_path.write_bytes(policy_bytes)
+    ref = git_text(repo.path, ["symbolic-ref", "HEAD"], home=repo.home)
+
+    def request(selector: str, status: int) -> dict[str, Any]:
+        assert main([
+            "refactor-candidate", *pins, "--repo-id", "fixture", "--ref", ref,
+            "--path", selector, "--expect-merge-base", base, "--expect-patch", patch["digest"],
+            "--owner-policy", str(policy_path), "--owner-policy-sha256", digest_bytes(policy_bytes),
+        ]) == status
+        result = json.loads(capsys.readouterr().out)
+        assert "patch" not in result and "verification" not in result
+        return result
+
+    return request
+
+
+@pytest.mark.parametrize(("pathname", "prior", "current", "reason"), [
+    ("src/ui/use.js", "", _DEPENDENCY, "incomplete-scope"),
+    ("src/vendor/use.js", "", _DEPENDENCY, None),
+    (_OLD, "", _DEPENDENCY, "owner-drift"),
+    (_OLD, _DEPENDENCY, _DEPENDENCY, None),
+    (_OLD, "", "export const answer = 42;\n", None),
+])
+def test_refactor_cli_checks_owner_rule_outside_literal_python_scope(
+    repo: _Repo, capsys: pytest.CaptureFixture, pathname: str, prior: str, current: str,
+    reason: str | None,
+) -> None:
+    target = {_DB: "export const store = 1;\n"}
+    b, h = repo.pair({**target, _HELPER: _SIMPLE, pathname: prior}, {
+        **target, _HELPER: _BRANCH, pathname: current,
+    })
+    packet = _refactor_request(repo, b, h, capsys)(_HELPER, 2 if reason else 0)
+    owner = packet["evidence"]["owner_drift"]
+    if reason:
+        assert packet["reason"] == reason and "plan" not in packet
+    if reason == "incomplete-scope":
+        assert owner["status"] == "unknown"
+        assert "unsupported-language" in owner["reasons"]
+    elif reason == "owner-drift":
+        finding, = owner["findings"]
+        assert finding["status"] == "new"
+        assert (finding["source_owner"], finding["target_owner"]) == ("ui", "storage")
+        assert (finding["head"]["source"]["path"], finding["head"]["target"]["path"]) == (
+            pathname, _DB,
+        )
+    else:
+        assert owner["status"] == "no-new-findings" and not owner["reasons"]
+
+
+def test_refactor_cli_directory_scopes_regular_docs_without_editing_them(
+    repo: _Repo, capsys: pytest.CaptureFixture,
+) -> None:
+    b, h = repo.pair({_HELPER: _SIMPLE, _README: "Old\n"}, {
+        _HELPER: _BRANCH, _README: "New\n", "aux/notes/guide.rst": "Guide\n",
+    })
+    request = _refactor_request(repo, b, h, capsys)
+    file = request(_HELPER, 0)
+    directory = request("aux", 0)
+    for result, literal in ((file, _HELPER), (directory, "aux")):
+        assert result["plan"]["paths"] == [literal]
+        assert result["plan_digest"] == digest_obj(result["plan"])
+        assert result["plan"]["evidence_digest"] == digest_obj(result["evidence"])
+    assert directory["plan_digest"] != file["plan_digest"]
+    assert directory["plan"]["patch"] == file["plan"]["patch"]
+    assert directory["plan"]["delta"] == file["plan"]["delta"]
+    scans = directory["evidence"]["advisory"]["snapshots"]
+    assert scans["base"]["scope"]["non_source"] == [
+        dict(path=_README, status="not-source", blob=repo.snapshot(b).objects[_README]),
+    ]
+    assert scans["head"]["scope"]["non_source"] == [
+        dict(path=path, status="not-source", blob=repo.snapshot(h).objects[path])
+        for path in (_README, "aux/notes/guide.rst")
+    ]
+    refused = request(_README, 2)
+    assert refused["reason"] == "incomplete-scope" and "plan" not in refused
+
+
+def test_refactor_cli_does_not_exempt_symlink_named_readme(
+    repo: _Repo, capsys: pytest.CaptureFixture,
+) -> None:
+    b, _ = repo.pair({_HELPER: _SIMPLE}, {_HELPER: _BRANCH})
+    link = repo.path / _README
+    link.parent.mkdir()
+    link.symlink_to("../flags.py")
+    h = commit_all(repo.path, "nonregular leaf", home=repo.home)
+    packet = _refactor_request(repo, b, h, capsys)("aux", 2)
+    assert packet["reason"] == "incomplete-scope" and "plan" not in packet
+
+
+def test_refactor_cli_unclassified_regular_leaf_remains_incomplete(
+    repo: _Repo, capsys: pytest.CaptureFixture,
+) -> None:
+    b, h = repo.pair({_HELPER: _SIMPLE}, {_HELPER: _BRANCH, "aux/local.data": "unclassified\n"})
+    request = _refactor_request(repo, b, h, capsys)
+    assert request(_HELPER, 0)["status"] == "plan"
+    refused = request("aux", 2)
+    assert refused["reason"] == "incomplete-scope" and "plan" not in refused

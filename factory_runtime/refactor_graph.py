@@ -102,7 +102,6 @@ def _side(graph: Graph, policy: dict[str, Any], key: Identity, count: int) -> di
 
 def owner_drift(
     policy: dict[str, Any], report: dict[str, Any], graphs: dict[str, Graph],
-    paths: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     rules = policy["architecture"]["rules"]
 
@@ -110,6 +109,7 @@ def owner_drift(
         return any(matches(path, rule["from"]) for rule in rules)
 
     gaps: set[str] = set()
+    # Advisory selectors do not narrow repository-wide rule source domains.
     for graph in graphs.values():
         if any(applicable(row["path"]) for row in graph.scan["scope"]["partial"]):
             gaps.add("partial-scan")
@@ -119,7 +119,6 @@ def owner_drift(
             if (
                 path.endswith((".js", ".jsx", ".mjs", ".cjs"))
                 and applicable(path)
-                and (not paths or any(path == p or path.startswith(p + "/") for p in paths))
             ):
                 gaps.add("unsupported-language")
             if (

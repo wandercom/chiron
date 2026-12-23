@@ -13,6 +13,7 @@ import io
 import json
 import os
 import re
+import shlex
 import shutil
 import socket
 import subprocess
@@ -902,6 +903,124 @@ def test_whole_run_session_appearing_after_claim_is_held_before_launch(lab):
     assert not lab.launches and not lab.watchers
     assert [kind for kind, _ in lab.calls].count("update_task") == 1
     assert lab.events()[-1]["kind"] == "dash-unknown"
+    with pytest.raises(dash_client.DashError, match="prior attempt unresolved"):
+        lab.start()
+    assert not lab.launches
+
+
+def _selected_coordinators(lab):
+    os.environ.update(
+        FACTORY_VALIDATOR_AGENT="codex", FACTORY_VALIDATOR_MODEL="fixture-validator",
+        FACTORY_ORCHESTRATOR_AGENT="muse", FACTORY_ORCHESTRATOR_MODEL="fixture-orchestrator",
+    )
+    lab.stores = {"robot-a": {}, "robot-b": {}}
+
+
+def _assert_one_exact_attempt(lab, validator="/synthetic/codex", orchestrator="/synthetic/muse"):
+    assert [tool for tool, _ in lab.calls] == ["add_task", "update_task", "list_tasks"]
+    assert lab.launches == ["validator", "orchestrator"]
+    for role, command, model in (
+        ("validator", validator, "fixture-validator"),
+        ("orchestrator", orchestrator, "fixture-orchestrator"),
+    ):
+        launcher, = (lab.root / role).glob("launch-*.sh")
+        invoked = shlex.split(launcher.read_text().splitlines()[-1])
+        native = invoked[invoked.index("--") + 1:]
+        assert native[0] == command
+        assert native[native.index("--model") + 1] == model
+    assert lab.events()[-1]["kind"] == "dash-process-start"
+    assert lab.events()[-1]["generation"] == 1
+    assert (lab.stores["robot-a"][ID]["status"], lab.stores["robot-a"][ID]["version"]) == (
+        "in_progress", 2,
+    )
+    before = lab.snapshot()
+    with pytest.raises(dash_client.DashError, match="generation already spent"):
+        lab.start()
+    assert lab.snapshot() == before and len(lab.calls) == 3 and len(lab.launches) == 2
+
+
+@pytest.mark.parametrize(("condition", "message"), [
+    ("codex", "validator executable is unavailable: codex"),
+    ("muse", "orchestrator executable is unavailable: muse"),
+    ("metered", "resident coordination uses the signed-in plan"),
+    ("invalid-billing", "FACTORY_SEAT_BILLING must be plan or metered"),
+    ("unsupported", "no resident CLI adapter"),
+])
+def test_whole_run_static_prerequisites_do_not_spend_original_grant(
+    lab, monkeypatch, condition, message,
+):
+    _selected_coordinators(lab)
+    lab.create()
+    before = lab.snapshot()
+    which = shutil.which
+    with monkeypatch.context() as local:
+        if condition in {"codex", "muse"}:
+            local.setattr(shutil, "which", lambda name: None if name == condition else which(name))
+        elif condition == "unsupported":
+            local.setenv("FACTORY_ORCHESTRATOR_AGENT", "not-a-native-fixture")
+        else:
+            local.setenv("FACTORY_SEAT_BILLING", condition)
+        with pytest.raises(dash_client.DashError, match=message):
+            lab.start()
+    assert lab.snapshot() == before
+    assert lab.stores == {"robot-a": {}, "robot-b": {}}
+    assert not lab.calls and not lab.launches and not lab.watchers
+    lab.start()
+    _assert_one_exact_attempt(lab)
+
+
+def test_retargeted_retained_coordinator_does_not_use_path_or_spend_grant(lab, tmp_path):
+    _selected_coordinators(lab)
+    wrappers = tmp_path / "retained-wrappers"
+    wrappers.mkdir()
+    original, replacement = tmp_path / "fixture-first", tmp_path / "fixture-second"
+    for script in (original, replacement):
+        script.write_text("#!/bin/sh\nexit 23\n")
+        script.chmod(0o700)
+    retained = wrappers / "muse"
+    retained.symlink_to(original)
+    os.environ["FACTORY_AGENT_BIN"] = str(wrappers)
+    lab.create()
+    retained.unlink()
+    retained.symlink_to(replacement)
+    before = lab.snapshot()
+    with pytest.raises(dash_client.DashError, match="retargeted muse"):
+        lab.start()
+    assert lab.snapshot() == before
+    assert lab.stores == {"robot-a": {}, "robot-b": {}}
+    assert not lab.calls and not lab.launches and not lab.watchers
+    retained.unlink()
+    retained.symlink_to(original)
+    lab.start()
+    _assert_one_exact_attempt(lab, orchestrator=str(retained))
+
+
+@pytest.mark.parametrize("next_path", [None, "/synthetic/alternate-muse"])
+def test_whole_run_post_claim_executable_loss_is_held_and_cannot_fall_back(
+    lab, monkeypatch, next_path,
+):
+    _selected_coordinators(lab)
+    lab.create()
+    which = shutil.which
+
+    def changed(tool, _reply):
+        if tool == "update_task":
+            monkeypatch.setattr(
+                shutil, "which", lambda name: next_path if name == "muse" else which(name),
+            )
+
+    lab.respond = changed
+    with pytest.raises(dash_client.DashError, match="inspect task and processes"):
+        lab.start()
+    assert not lab.launches and not lab.watchers
+    assert [tool for tool, _ in lab.calls].count("update_task") == 1
+    assert (lab.stores["robot-a"][ID]["status"], lab.stores["robot-a"][ID]["version"]) == (
+        "in_progress", 2,
+    )
+    assert lab.events()[-1]["kind"] == "dash-unknown"
+    assert lab.events()[-1]["generation"] == 1
+    assert all(row["kind"] != "dash-process-start" for row in lab.events())
+    monkeypatch.setattr(shutil, "which", which)
     with pytest.raises(dash_client.DashError, match="prior attempt unresolved"):
         lab.start()
     assert not lab.launches

@@ -15,7 +15,6 @@ from factory_runtime.refactor_reachability import reachability
 
 def architecture(
     requested: str, base: ObjectSnapshot, head: ObjectSnapshot, policy: dict[str, Any],
-    paths: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     arch = projection(policy)
     graphs = dict(base=Graph.read(base, arch), head=Graph.read(head, arch))
@@ -28,7 +27,7 @@ def architecture(
     )
     return dict(
         architecture=receipt(report),
-        owner_drift=owner_drift(policy, report, graphs, paths),
+        owner_drift=owner_drift(policy, report, graphs),
         reachability=reachability(policy, graphs),
     )
 
@@ -41,38 +40,42 @@ def advisory(
     head: ObjectSnapshot,
     replacements: dict[tuple[str, int], bytes] | None = None,
 ) -> dict[str, Any]:
-    if any(not (head.entries((p,)) or base.entries((p,))) for p in paths):
+    selectors = tuple(paths)
+    by_side = [snapshot.entries(selectors) for snapshot in (base, head)]
+    selected = by_side[0].keys() | by_side[1].keys()
+    if any(
+        not any(name == path or name.startswith(path + "/") for name in selected)
+        for path in paths
+    ):
         raise Refusal("incomplete-scope")
-    prose: dict[str, list[dict[str, Any]]] = {"base": [], "head": []}
-    sources = []
-    for path in paths:
-        # Only an explicitly named regular prose leaf is outside the source lens.
-        # A selector that also names a directory still needs full source coverage.
-        if not (
-            Path(path).name.lower() == "readme" or Path(path).suffix.lower() in (".md", ".rst")
-        ) or any(
-            name != path
-            for snapshot in (base, head)
-            for name in snapshot.entries((path,))
-        ):
-            sources.append(path)
-            continue
-        for label, snapshot in (("base", base), ("head", head)):
-            oid = snapshot.objects.get(path)
-            if oid is None:
-                prose[label].append(dict(path=path, status="proven-absent"))
-            elif oid not in snapshot.contents or snapshot.modes[path] not in ("100644", "100755"):
+    prose_paths = {
+        name for name in selected
+        if Path(name).name.lower() == "readme" or Path(name).suffix.lower() in (".md", ".rst")
+    }
+    if not selected - prose_paths:
+        raise Refusal("incomplete-scope")
+    # These entries stay in both exact inventories. Only the advisory source
+    # lens exempts the explicitly recognized regular documentation leaves.
+    prose: list[dict[str, dict[str, Any]]] = []
+    for snapshot, entries in zip((base, head), by_side, strict=True):
+        rows: dict[str, dict[str, Any]] = {}
+        for name in sorted(prose_paths):
+            if name not in entries:
+                if name in paths and not any(p.startswith(name + "/") for p in selected):
+                    rows[name] = dict(path=name, status="proven-absent")
+                continue
+            oid, size = entries[name]
+            if size is None or snapshot.modes[name] not in ("100644", "100755"):
                 raise Refusal("incomplete-scope")
-            else:
-                prose[label].append(dict(path=path, status="not-source", blob=oid))
-    if not sources:
-        raise Refusal("incomplete-scope")
+            rows[name] = dict(path=name, status="not-source", blob=oid)
+        prose.append(rows)
     args = argparse.Namespace(
-        repo=repo, base=requested, head=head.label, path=sources, expect_patch=None
+        repo=repo, base=requested, head=head.label, path=paths, expect_patch=None
     )
     try:
         report = advisory_report(
-            args, objects=(base, head), replacements=replacements, complete_head_inventory=True
+            args, objects=(base, head), replacements=replacements, complete_head_inventory=True,
+            non_sources=(prose[0], prose[1]),
         )
     except ValueError as exc:
         raise Refusal("incomplete-scope") from exc
@@ -81,9 +84,6 @@ def advisory(
         for snap in report["snapshots"].values()
     ):
         raise Refusal("incomplete-scope")
-    for label, files in prose.items():
-        if files:
-            report["snapshots"][label]["scope"]["non_source"] = files
     return report
 
 
