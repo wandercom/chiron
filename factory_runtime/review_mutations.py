@@ -65,6 +65,7 @@ class _Scan:
     count: int = 0
     rule_gaps: dict[str, dict[str, str]] = field(default_factory=dict)
     contexts: dict[str, Counter[str]] = field(default_factory=dict)
+    comparison_ids: dict[tuple[str, int, int], str | None] = field(default_factory=dict)
 
     def inspect(
         self, path: str, owner: str | None, rules: dict[tuple[str, str], Row],
@@ -102,12 +103,14 @@ class _Scan:
         self.contexts[source.path] = module.counts
         origins: dict[str, list[Row]] = defaultdict(list)
         for rule in authority.policy["rules"]:
-            if matches(source.path, rule["from"]):
-                origins[digest_obj(rule["origin"])].append(rule)
+            origins[digest_obj(rule["origin"])].append(rule)
         for group in origins.values():
+            applicable = {rule["id"] for rule in group if matches(source.path, rule["from"])}
+            if not applicable:
+                continue
             pending: dict[Key, list[Row]] = defaultdict(list)
             try:
-                for site in module.requests(group):
+                for site in module.requests(group, applicable):
                     self.count += 1
                     if self.count > _MAX_CALLS:
                         raise Refusal("mutation-limit")
@@ -118,11 +121,13 @@ class _Scan:
                         self.rule_gaps.setdefault(rid, {})[source.path] = str(exc)
                     else:
                         pending[rid, source.path, site.function].append(proof)
+                        anchor = source.path, *site.call.span
+                        self.comparison_ids[anchor] = site.comparison_identity(source)
             except Unsupported as exc:
                 # An escape anywhere invalidates all routes on this receiver, including
                 # earlier calls. An unknown body affects only its own atomic rule.
-                for rule in group:
-                    self.rule_gaps.setdefault(rule["id"], {})[source.path] = str(exc)
+                for rule_id in sorted(applicable):
+                    self.rule_gaps.setdefault(rule_id, {})[source.path] = str(exc)
             else:
                 self.calls.update(pending)
 
@@ -218,11 +223,15 @@ def _possible_moves(base: _Scan, head: _Scan) -> set[str]:
     return moves
 
 
-def _comparison_identity(scan: _Scan, occurrence: Row) -> str:
+def _comparison_identity(scan: _Scan, occurrence: Row) -> str | None:
     """Ignore trivia for move detection only; evidence remains an exact byte witness."""
     proof = occurrence["call"]
     span = proof["span"]
-    data = scan.snapshot.contents[proof["blob"]][span["start_byte"] : span["end_byte"]]
+    start, end = span["start_byte"], span["end_byte"]
+    anchor = proof["path"], start, end
+    if anchor in scan.comparison_ids:
+        return scan.comparison_ids[anchor]
+    data = scan.snapshot.contents[proof["blob"]][start:end]
     try:
         tokens = []
         for raw, _ in code_tokens(data, tsx=proof["path"].endswith(".tsx")):
@@ -234,24 +243,58 @@ def _comparison_identity(scan: _Scan, occurrence: Row) -> str:
     return digest_obj(tokens)
 
 
-def _shifts(pairs: dict[Caller, tuple[Row, Row]], base: _Scan, head: _Scan) -> set[Caller]:
+def _identity_delta(
+    delta: Counter[str], base: _Scan, old: list[Row], head: _Scan, new: list[Row],
+) -> tuple[bool, bool]:
+    """Cancel byte-identical calls first; a remaining unverifiable identity is a gap."""
+    old_ids = Counter(c["call"]["span_sha256"] for c in old)
+    new_ids = Counter(c["call"]["span_sha256"] for c in new)
+    uncertain = False
+    for scan, calls, changed, sign in (
+        (base, old, old_ids - new_ids, -1), (head, new, new_ids - old_ids, 1),
+    ):
+        for call in calls:
+            key = call["call"]["span_sha256"]
+            if not (n := changed.pop(key, 0)):
+                continue
+            identity = _comparison_identity(scan, call)
+            if identity is None:
+                uncertain = True
+            else:
+                delta[identity] += sign * n
+    return old_ids != new_ids, uncertain
+
+
+def _shifts(
+    pairs: dict[Caller, tuple[Row, Row]], base: _Scan, head: _Scan, *, http: bool,
+) -> set[Caller]:
     """Withhold comparisons when opposing deltas could reflect a move between callers."""
     changes: dict[str, dict[Caller, int]] = {}
+    changed_callers: set[Caller] = set()
+    uncertain_callers: set[Caller] = set()
     for caller, (before, after) in pairs.items():
-        if before["count"] is None or after["count"] is None:
+        paired = before["count"] is not None and after["count"] is not None
+        if not paired and not http:
             continue
-        delta: Counter[str] = Counter(violations=after["count"] - before["count"])
+        old, new = before["occurrences"] or [], after["occurrences"] or []
+        delta: Counter[str] = Counter()
+        if paired:
+            delta["violations"] = after["count"] - before["count"]
+            if head.nested:
+                delta["total"] = len(new) - len(old)
+                delta["non-violations"] = delta["total"] - delta["violations"]
         if head.nested:
-            old, new = before["occurrences"], after["occurrences"]
-            delta["total"] = len(new) - len(old)
-            delta["non-violations"] = delta["total"] - delta["violations"]
-            # Two functions may exchange calls without changing either count.
-            delta.update(_comparison_identity(head, c) for c in new)
-            delta.subtract(_comparison_identity(base, c) for c in old)
+            # An unpaired caller contributes observed identities, not a made-up count
+            # for the missing side. It can still exchange a call with a paired one.
+            changed, uncertain = _identity_delta(delta, base, old, head, new)
+            if changed:
+                changed_callers.add(caller)
+            if uncertain:
+                uncertain_callers.add(caller)
         for key, change in delta.items():
             if change:
                 changes.setdefault(key, {})[caller] = change
-    shifted: set[Caller] = set()
+    shifted = changed_callers if uncertain_callers else set()
     for deltas in changes.values():
         if min(deltas.values()) < 0 < max(deltas.values()):
             shifted.update(deltas)
@@ -297,7 +340,7 @@ def mutations(scope: ReviewScope, authority: MutationPolicy) -> Row:
             key: (base.side((rule_id, *key), http=http), head.side((rule_id, *key), http=http))
             for key in sorted(callers)
         }
-        shifted = _shifts(pairs, base, head)
+        shifted = _shifts(pairs, base, head, http=http)
         # A disappearing or newly introduced declaration can exchange calls with an
         # existing caller. Its null count must never shield the other end of a move.
         unpaired = http and any(

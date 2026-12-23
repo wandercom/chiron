@@ -1,11 +1,14 @@
 """Private streamable HTTP MCP fixture. The host owns the listener and the entire queue."""
 
+import io
 import json
 import secrets
+import socket
 import sqlite3
 import threading
+import time
 from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, suppress
 from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from socketserver import TCPServer
@@ -55,6 +58,7 @@ class Dash:
         self._bearers = {user: secrets.token_urlsafe(32) for user in ACCOUNTS}
         self._sessions: dict[str, str] = {}
         self._lock = threading.Lock()
+        self._closed = threading.Event()
         self._armed = False
         self._step = 0
         self._reply: str | None = None
@@ -72,6 +76,9 @@ class Dash:
     def bearer(self) -> str:
         return self._bearers[self.target.principal]
 
+    def close(self) -> None:
+        self._closed.set()
+
     def check_identity(self) -> None:
         o = self.observed
         require(not o.refused, "fixture_refused")
@@ -88,6 +95,7 @@ class Dash:
         """Authorize one specific call until its RPC returns or is interrupted."""
         with self._lock:
             self.check_identity()
+            require(not self._closed.is_set(), "fixture_closed")
             require(self.target.host_prove_task is not None, "read_only")
             require(self.observed.tools_listed, "missing_discovery")
             require(
@@ -139,6 +147,7 @@ class Dash:
                         self.target.operation_id,
                     ),
                 )
+                require(not self._closed.is_set(), "fixture_closed")
                 db.commit()
                 self.observed.inserted = True
             rows = [
@@ -162,6 +171,8 @@ class Dash:
     def post(self, auth: str, session: str, data: bytes) -> tuple[int, str, dict[str, Any] | None]:
         """Authenticate every message, including discovery and both sides of a write."""
         with self._lock:
+            if self._closed.is_set():
+                return 403, "", None
             try:
                 principal = next(
                     (
@@ -239,11 +250,40 @@ class Dash:
                 return 403, "", None
 
 
+class _RequestInput(io.RawIOBase):
+    """Refresh the socket timeout from one absolute deadline, not elapsed inactivity."""
+
+    def __init__(self, connection: socket.socket, deadline: float):
+        super().__init__()
+        self.connection = connection
+        self.deadline = deadline
+
+    def require_time(self) -> None:
+        budget = self.deadline - time.monotonic()
+        if budget <= 0:
+            raise TimeoutError("fixture request lifetime elapsed")
+        self.connection.settimeout(budget)
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> int:
+        self.require_time()
+        return self.connection.recv_into(buffer)
+
+
 def handler_for(dash: Dash, host: str) -> type[BaseHTTPRequestHandler]:
     path = "/mcp/" + dash.target.operation_id
 
     class Handler(BaseHTTPRequestHandler):
-        timeout = 1
+        timeout = 1.0
+
+        def setup(self) -> None:
+            deadline = time.monotonic() + self.timeout
+            super().setup()
+            self.rfile.close()
+            self.input = _RequestInput(self.connection, deadline)
+            self.rfile = io.BufferedReader(self.input)
 
         def log_message(self, format: str, *args: Any) -> None:
             pass
@@ -290,11 +330,13 @@ def handler_for(dash: Dash, host: str) -> type[BaseHTTPRequestHandler]:
             if len(body) != int(size):
                 self.send_error(400)
                 return
+            self.input.require_time()
             status, session, obj = dash.post(
                 self.headers.get("Authorization", ""),
                 self.headers.get("Mcp-Session-Id", ""),
                 body,
             )
+            self.input.require_time()
             body = json.dumps(obj).encode() if obj is not None else b""
             self.send_response(status)
             if session:
@@ -311,11 +353,29 @@ def handler_for(dash: Dash, host: str) -> type[BaseHTTPRequestHandler]:
 def listen(dash: Dash) -> Iterator[str]:
     """No caller URL, redirects, alternate listener or operational store."""
 
-    class Server(TCPServer):
-        def handle_error(self, request: Any, client_address: Any) -> None:
-            dash.observed.refused = True
-
     done = threading.Event()
+    sockets = threading.Lock()
+    active: set[socket.socket] = set()
+
+    class Server(TCPServer):
+        def get_request(self) -> tuple[socket.socket, Any]:
+            conn, address = super().get_request()
+            with sockets:
+                if done.is_set():
+                    conn.close()
+                    raise OSError("fixture listener closed")
+                active.add(conn)
+            return conn, address
+
+        def close_request(self, request: socket.socket | tuple[bytes, socket.socket]) -> None:
+            with sockets:
+                if isinstance(request, socket.socket):
+                    active.discard(request)
+                super().close_request(request)
+
+        def handle_error(self, request: Any, client_address: Any) -> None:
+            if not done.is_set():
+                dash.observed.refused = True
 
     def serve() -> None:
         while not done.is_set():
@@ -334,6 +394,14 @@ def listen(dash: Dash) -> Iterator[str]:
         try:
             yield f"http://{host}/mcp/{dash.target.operation_id}"
         finally:
+            # Revoke admission and interrupt every accepted socket before waiting. A
+            # partial request cannot complete in the background after the host leaves.
+            dash.close()
             done.set()
+            with sockets:
+                for conn in active:
+                    with suppress(OSError):
+                        conn.shutdown(socket.SHUT_RDWR)
+                    conn.close()
             thread.join(timeout=1.2)
             require(not thread.is_alive(), "fixture_timeout")

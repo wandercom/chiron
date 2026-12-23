@@ -10,7 +10,11 @@ from factory_core.arch_policy import parse_policy
 from factory_core.arch_scan import CONFIG, SUFFIXES, scan
 from factory_core.manifest import digest_obj
 from factory_runtime.git_snapshot import blobs, commit_pair, inventory
-from factory_runtime.host_git import HostGitError
+from factory_runtime.host_git import HostGitError, HostGitOutputLimit
+
+# Bound raw Git metadata before recursive listing materialization, including
+# non-TypeScript leaves that may still be valid literal resolution targets.
+_MAX_INVENTORY_BYTES = 16 * 1024 * 1024
 
 
 def _policy(repo: Path, path: Path, pin: str, label: str) -> dict[str, Any]:
@@ -46,7 +50,7 @@ def report(args: argparse.Namespace) -> dict[str, Any]:
     pairs = commit_pair(repo, args.base, args.head)
     for label, (commit, tree), policy in zip(("base", "head"), pairs, (base, head), strict=True):
         try:
-            entries = inventory(repo, tree)
+            entries = inventory(repo, tree, max_bytes=_MAX_INVENTORY_BYTES)
             inventories[label] = {p: v[0] for p, v in entries.items()}
             scope = [v for p, v in entries.items() if p.endswith(SUFFIXES)]
             limit = CONFIG["max_files"]
@@ -56,6 +60,10 @@ def report(args: argparse.Namespace) -> dict[str, Any]:
             snapshots[label] = scan(commit, tree, entries, blobs(repo, wanted), policy)
         except (HostGitError, OSError) as exc:
             raise ValueError(f"arch-scan: repository-invalid: cannot read {label} objects") from exc
+        except ValueError as exc:
+            if not isinstance(exc.__cause__, HostGitOutputLimit):
+                raise
+            raise ValueError(f"arch-scan: snapshot-too-large: {label} tree metadata") from exc
     return comparison(
         args.base, args.head, snapshots, inventories, head["rules"], args.base_policy is not None
     )

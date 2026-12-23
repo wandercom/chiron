@@ -151,3 +151,20 @@ def test_explicit_quoted_header_scalar_can_keep_structured_benign_neighbor():
 def test_incomplete_digest_does_not_claim_closed_parameter_boundary():
     raw = 'Started Authorization: Digest username="fixture response=fake", nonce=sample | opaque'
     assert dash_status.scrub(raw) == "Started [redacted]"
+
+@pytest.mark.parametrize("header", [
+    "Cookie: session=fixtureBirch; preference=fixturePine",
+    "cOoKiE: session=fixtureBirch;\r\n\tpreference=fixturePine; option=fixtureMaple",
+    "Cookie: session=fixtureBirch",
+])
+def test_cookie_header_scrubs_its_full_folded_value_without_losing_other_status(header):
+    raw = f"Validation advanced\n{header}\nChecks stay queued; progress remains visible"
+    scrubbed = dash_status.scrub(raw)
+    assert scrubbed.startswith("Validation advanced") and "[redacted]" in scrubbed
+    assert scrubbed.endswith("Checks stay queued; progress remains visible")
+    assert all(word not in scrubbed for word in ("fixtureBirch", "fixturePine", "fixtureMaple"))
+    assert dash_status.update("fixture", "validator", "progress", raw)["progress"] == scrubbed
+    assert dash_status.scrub(scrubbed) == scrubbed
+    assert dash_status.scrub("Fixture cookies checked; ordinary progress") == (
+        "Fixture cookies checked; ordinary progress"
+    )

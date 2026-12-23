@@ -28,7 +28,7 @@ def _rescan(
     try:
         before = advisory(candidate.repo, plan["base"], plan["paths"], base, candidate.head)
         after = advisory(candidate.repo, plan["base"], plan["paths"], base, measured)
-        arch = architecture(plan["base"], base, measured, candidate.policy)
+        arch = architecture(plan["base"], base, measured, candidate.policy, tuple(plan["paths"]))
         require_coverage(arch)
     except (ValueError, RuntimeError) as exc:
         raise Refusal("recheck-failed") from exc

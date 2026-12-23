@@ -187,3 +187,36 @@ def test_partial_pressure_keeps_safe_diagnostics_but_never_admits(
 
     offline.broker = normal
     assert offline.begin().status == "simulated" and offline.charged() == 2
+
+@pytest.mark.parametrize("held_by", ["reconcile", "restart"])
+def test_reconcile_fenced_orchestrator_retains_existing_validator_and_charge(tmp_path, held_by):
+    offline = Offline(tmp_path)
+    first = offline.begin()
+    assert first.status == "simulated" and first.lease is not None
+    ticket = first.lease
+    healthy = offline.sample.observe(ticket)
+
+    def restart():
+        return start(offline.roots[0], "orchestrator", lambda: offline.bindings[0],
+                     offline.broker, "off")
+
+    offline.observe(ticket, healthy=False)
+    held = offline.broker.control(ticket, reconcile=True) if held_by == "reconcile" else restart()
+    assert held.status == "held"
+    assert healthy.snapshot is not None
+    scoped = {pid: healthy.snapshot[pid]
+              for pid in (healthy.validator.wrapper.pid, healthy.validator.worker.pid)}
+    missing_fence = replace(healthy, snapshot=scoped, observed=offline.clock())
+    if held_by == "reconcile":
+        offline.sample.owners[ticket.scope] = missing_fence
+        assert offline.broker.control(ticket, reconcile=True).status == "held"
+    offline.sample.owners[ticket.scope] = replace(
+        missing_fence, seat_fenced=True, observed=offline.clock())
+    cleared = offline.broker.control(ticket, reconcile=True)
+    assert cleared.status == "live" and cleared.lease == ticket
+    assert offline.sample.calls == [(ticket, "")] and offline.charged() == 2
+    repaired = restart()
+    assert repaired.status == "simulated"
+    assert repaired.lease == replace(ticket, revision=ticket.revision + 1)
+    assert offline.sample.calls == [(ticket, ""), (repaired.lease, "orchestrator")]
+    assert offline.charged() == 2

@@ -91,3 +91,90 @@ def test_unrelated_default_does_not_relax_the_actual_binding_guard(parser: HttpP
     shadowed = _OTHER_MODULE + '\nfunction other(client) { return client.post("/orders", {}); }'
     with pytest.raises(Unsupported, match="^ambiguous-binding$"):
         _observe(parser, shadowed, '{Accept: "json"}', "true")
+
+
+def _compare(parser: HttpParser, tmp_path: Path, before: str, after: str, *rules: dict) -> dict:
+    from factory_runtime.mutation_policy import MutationPolicy
+    from factory_runtime.review_mutations import mutations
+    from factory_runtime.review_objects import read_pair
+    from factory_runtime.review_scope import ReviewScope
+    from tests.arch_scan_support import commit_all, init_repo, write_files
+
+    repo = tmp_path / "fixture"
+    init_repo(repo, home=tmp_path)
+    path = "src/route.tsx"
+    write_files(repo, {path: before})
+    base = commit_all(repo, "before", home=tmp_path)
+    write_files(repo, {path: after})
+    head = commit_all(repo, "after", home=tmp_path)
+    _, old, new = read_pair(repo, base, base, head)
+    policy = dict(
+        schema="factory-mutation-policy/3", call_grammar="owner-http/1",
+        owners=[dict(prefix="src/", owner="fixture")], rules=list(rules),
+    )
+    return mutations(
+        ReviewScope.read((path,), old, new),
+        MutationPolicy(policy, dict(projection_digest="fixture"), parser),
+    )
+
+
+_BODY = {**_RULE, "from": ["src/"], "owner": "fixture", "value": True}
+_ROUTE = {
+    k: v for k, v in _BODY.items()
+    if k not in ("argument", "body_path", "allowed_options", "property", "value")
+}
+_ROUTE["kind"] = "owner-api-route"
+
+
+@pytest.mark.parametrize("related", [True, False])
+def test_unpaired_caller_does_not_hide_identity_exchange(
+    parser: HttpParser, tmp_path: Path, related: bool,
+) -> None:
+    def caller(name: str, value: int) -> str:
+        return (
+            f'function {name}() {{ client.post("/orders", '
+            f'{{json: {{onlyMissing:false, id:{value}}}}}); }}\n'
+        )
+
+    before = _NAMED + "\n" + caller("first", 1)
+    after = _NAMED + "\n" + caller("first", 2 if related else 1) + caller(
+        "second", 1 if related else 2,
+    )
+    report = _compare(parser, tmp_path, before, after, _BODY)
+    assert len(report["uncertain"]) == (2 if related else 1)
+    assert [row["status"] for row in report["history"]] == ([] if related else ["inherited"])
+
+
+@pytest.mark.parametrize(("literal", "other"), [
+    ("\x60 raw /* literal */ \x60", "\x60 raw /* changed */ \x60"),
+    ("<label> raw /* literal */ </label>", "<label> raw /* changed */ </label>"),
+])
+@pytest.mark.parametrize("same", [True, False])
+def test_complex_http_call_identity_ignores_only_external_trivia(
+    parser: HttpParser, tmp_path: Path, literal: str, other: str, same: bool,
+) -> None:
+    def caller(name: str, value: str, trivia: str = "") -> str:
+        return f'function {name}() {{ client.post("/orders", {trivia}{value}); }}\n'
+
+    before = _NAMED + "\n" + caller("first", literal) + caller("second", "123")
+    after = _NAMED + "\n" + caller("first", "456") + caller(
+        "second", literal if same else other, "/* outside */ ",
+    )
+    report = _compare(parser, tmp_path, before, after, _ROUTE)
+    assert len(report["uncertain"]) == (2 if same else 0)
+    if not same:
+        assert len(report["non_violations"]) == 2
+    else:
+        assert all(row["reason"] == "scope-ambiguous" for row in report["uncertain"])
+
+
+def test_receiver_checks_other_declared_methods_without_emitting_out_of_scope_rule(
+    parser: HttpParser, tmp_path: Path,
+) -> None:
+    other = {**_ROUTE, "id": "other", "method": "get", "route": "/audit",
+             "from": ["elsewhere/"], "arity": 1}
+    data = _NAMED + '\nclient.get("/audit");\nclient.post("/orders", {});\n'
+    report = _compare(parser, tmp_path, data, data, _ROUTE, other)
+    witness, = report["non_violations"]
+    assert witness["rule_id"] == _ROUTE["id"]
+    assert not report["uncertain"]

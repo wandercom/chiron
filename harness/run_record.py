@@ -1107,6 +1107,15 @@ def _require_restart_window(tmux: list[str], run: str, only: str, env: dict[str,
         raise ValueError(f"run {run} still has its {only} window; nothing was started")
 
 
+def _require_new_session(tmux: list[str], run: str, env: dict[str, str]) -> None:
+    """A whole-run start must see the retained session absent without changing it."""
+    state = _session_state(tmux, run, env)
+    if state == "live":
+        raise ValueError("run session already exists; existing sessions are never replaced")
+    if state != "absent":
+        raise ValueError(f"run {run}'s session could not be read; nothing was started")
+
+
 def start(runs: Path, run: str, only: str = "", *,
           capacity: Broker | None = None) -> Decision | None:
     """Start a run's coordinators, or with ``only`` just that one seat again, in the run's live
@@ -1136,17 +1145,37 @@ def start(runs: Path, run: str, only: str = "", *,
                       file=sys.stderr)
             _start_locked(runs, run, only)
             return None
-        if only:
-            tmux = tmux_command(controller.doc)
-            env = _without_otel()
-            if directory := controller.doc.get("tmux_tmpdir"):
-                env["TMUX_TMPDIR"] = directory
+        tmux = tmux_command(controller.doc)
+        env = _without_otel()
+        if directory := controller.doc.get("tmux_tmpdir"):
+            env["TMUX_TMPDIR"] = directory
 
+        if only:
             def check_window() -> None:
                 _require_restart_window(tmux, run, only, env)
 
             check_window()
             guard = check_window
+        else:
+            def check_new_session() -> None:
+                refusal = importlib.import_module("harness.dash_policy").DashError
+
+                if time.time() >= controller.operation["identity_expires_at"]:
+                    raise refusal("expired prelaunch proof")
+                try:
+                    if tmux_command(controller.doc) != tmux:
+                        raise ValueError("configured tmux changed; nothing was started")
+                    _require_new_session(tmux, run, env)
+                except ValueError as error:
+                    # Before this attempt's fence there is nothing to reconcile.
+                    # Once fenced, the normal interrupted-dispatch path holds it.
+                    if controller.state.get("operation_id") == controller.operation["operation_id"]:
+                        raise
+                    raise refusal(str(error)) from None
+
+            # The controller calls this under its locks after identifying the
+            # principal, before fencing the attempt or writing to Dash.
+            guard = check_new_session
     # Recheck under the controller's locks just before spending the generation
     # and at launch. An eligibility loss after claim is held, not retried.
     with controller.dispatch(guard=guard):
@@ -1207,6 +1236,8 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
                         *(["--seat", only] if only else [])])
     if only:
         _require_restart_window(tmux, run, only, tmux_env)
+    elif dispatch is not None:
+        _require_new_session(tmux, run, tmux_env)
     elif subprocess.run([*tmux, "has-session", "-t", f"={run}"],
                         capture_output=True, env=tmux_env).returncode == 0:
         raise ValueError("run session already exists; existing sessions are never replaced")
@@ -1568,6 +1599,11 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
                  *clear_otel],
                 check=True, env=tmux_env
             )
+            if creating and dispatch is not None:
+                # The first seat just created this whole run's session. Do not
+                # require absence for the remaining seats; dispatch and per-role
+                # proof checks still run, and restarts never use this branch.
+                dispatch.guard = None
             created = True
             window_created = True
         # A window can outlive its seat: the wrapper stops an agent whose process it cannot

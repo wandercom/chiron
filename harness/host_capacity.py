@@ -514,9 +514,15 @@ class Broker:
                 try:
                     observation = self._owners(db, policy, lease, reconcile=True)
                     if observation != "retire":
-                        if observation == "live" and row["state"] == "held" and recoverable:
-                            _set(db, lease, "live", "registered owners verified")
-                            return Decision("live", "registered owners verified", lease)
+                        if row["state"] == "held" and recoverable:
+                            # Both live and recover were verified against this exact
+                            # registration. Recover leaves the Validator live and
+                            # the Orchestrator fenced; only a later explicit restart
+                            # can reserve a replacement generation.
+                            detail = ("registered owners verified" if observation == "live"
+                                      else "registered Validator live; Orchestrator fenced")
+                            _set(db, lease, "live", detail)
+                            return Decision("live", detail, lease)
                         return Decision(row["state"], "session remains charged", lease)
                 except FAILURES:
                     if row["state"] == "live" or recoverable:

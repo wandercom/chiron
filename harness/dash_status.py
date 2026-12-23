@@ -165,7 +165,7 @@ _PRIVATE = re.compile(
 # auth-parameter list. Do not treat an arbitrary next word as ordinary progress.
 _HEADER = re.compile(
     r"""(?<![\w.-])(?P<quoted>["'])?"""
-    r"(?P<name>proxy[-_]?authorization|authorization|(?:x[-_ ]?)?api[-_ ]?key)"
+    r"(?P<name>proxy[-_]?authorization|authorization|(?:x[-_ ]?)?api[-_ ]?key|cookie)"
     r"(?(quoted)(?P=quoted))[^\S\r\n]*[:=][^\S\r\n]*", re.I,
 )
 _HEADER_VALUE = re.compile(r"[^\r\n]*(?:(?:\r\n|[\r\n])[ \t]+[^\r\n]*)*")
@@ -193,6 +193,12 @@ _FIELD = re.compile(
 
 def _header_end(text: str, header: re.Match) -> int:
     start = header.end()
+    if header["name"].lower() == "cookie":
+        # Semicolons separate cookie pairs, not ordinary progress. The same
+        # header includes every folded continuation, even after a quoted pair.
+        cookie = _HEADER_VALUE.match(text, start)
+        assert cookie is not None
+        return cookie.end()
     authorization = header["name"].lower().endswith("authorization")
     known_single = _SINGLE_AUTH if authorization else _SINGLE_KEY
     if quoted := _QUOTED_VALUE.match(text, start):

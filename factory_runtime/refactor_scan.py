@@ -14,7 +14,8 @@ from factory_runtime.refactor_reachability import reachability
 
 
 def architecture(
-    requested: str, base: ObjectSnapshot, head: ObjectSnapshot, policy: dict[str, Any]
+    requested: str, base: ObjectSnapshot, head: ObjectSnapshot, policy: dict[str, Any],
+    paths: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     arch = projection(policy)
     graphs = dict(base=Graph.read(base, arch), head=Graph.read(head, arch))
@@ -27,7 +28,7 @@ def architecture(
     )
     return dict(
         architecture=receipt(report),
-        owner_drift=owner_drift(policy, report, graphs),
+        owner_drift=owner_drift(policy, report, graphs, paths),
         reachability=reachability(policy, graphs),
     )
 
@@ -42,8 +43,32 @@ def advisory(
 ) -> dict[str, Any]:
     if any(not (head.entries((p,)) or base.entries((p,))) for p in paths):
         raise Refusal("incomplete-scope")
+    prose: dict[str, list[dict[str, Any]]] = {"base": [], "head": []}
+    sources = []
+    for path in paths:
+        # Only an explicitly named regular prose leaf is outside the source lens.
+        # A selector that also names a directory still needs full source coverage.
+        if not (
+            Path(path).name.lower() == "readme" or Path(path).suffix.lower() in (".md", ".rst")
+        ) or any(
+            name != path
+            for snapshot in (base, head)
+            for name in snapshot.entries((path,))
+        ):
+            sources.append(path)
+            continue
+        for label, snapshot in (("base", base), ("head", head)):
+            oid = snapshot.objects.get(path)
+            if oid is None:
+                prose[label].append(dict(path=path, status="proven-absent"))
+            elif oid not in snapshot.contents or snapshot.modes[path] not in ("100644", "100755"):
+                raise Refusal("incomplete-scope")
+            else:
+                prose[label].append(dict(path=path, status="not-source", blob=oid))
+    if not sources:
+        raise Refusal("incomplete-scope")
     args = argparse.Namespace(
-        repo=repo, base=requested, head=head.label, path=paths, expect_patch=None
+        repo=repo, base=requested, head=head.label, path=sources, expect_patch=None
     )
     try:
         report = advisory_report(
@@ -56,6 +81,9 @@ def advisory(
         for snap in report["snapshots"].values()
     ):
         raise Refusal("incomplete-scope")
+    for label, files in prose.items():
+        if files:
+            report["snapshots"][label]["scope"]["non_source"] = files
     return report
 
 

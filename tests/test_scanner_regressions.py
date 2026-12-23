@@ -394,3 +394,84 @@ def test_owner_policy_pins_external_regular_file_and_base_anchor(repo: _Repo) ->
     args.anchor_sha256 = "0" * 64
     with pytest.raises(Refusal, match="^anchor-mismatch$"):
         Authority.read(repo.path.resolve(), args, before)
+
+
+@pytest.mark.parametrize("suffix, expected", [
+    (".ts", "owner-drift"), (".js", "unknown"), (".md", "no-new-findings"),
+])
+def test_refactor_owner_coverage_distinguishes_unobserved_js_from_prose(
+    repo: _Repo, suffix: str, expected: str,
+) -> None:
+    path = "src/ui/entry" + suffix
+    shared = {_DB: "export const store = 1;\n"}
+    b, h = repo.pair({path: "", **shared}, {path: _DEPENDENCY, **shared})
+    report = refactor_architecture(b, repo.snapshot(b), repo.snapshot(h), _POLICY, (path,))
+    assert report["owner_drift"]["status"] == expected
+
+
+@pytest.mark.parametrize("name,status", [
+    ("README.md", "complete"),
+    ("config/deno.json", "unknown"),
+    ("nested/deno.jsonc", "unknown"),
+])
+def test_refactor_reachability_accounts_for_unvalidated_deno_configuration(
+    repo: _Repo, name: str, status: str,
+) -> None:
+    entry = "src/entry.ts"
+    b, h = repo.pair({entry: "export const root = 1;\n"}, {
+        entry: "export const root = 1;\n", name: "{}\n",
+    })
+    report = refactor_architecture(
+        b, repo.snapshot(b), repo.snapshot(h), _closure_policy(b, entry), (entry,),
+    )
+    assert report["reachability"]["status"] == status
+
+
+def test_refactor_plan_binds_prose_separately_and_rechecks_live_ref(
+    repo: _Repo, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from factory_runtime import refactor_plan
+
+    baseline = "def check(value):\n    return True\n"
+    candidate = (
+        "def check(value):\n    if value:\n        return True\n    else:\n        return False\n"
+    )
+    b, h = repo.pair({"keep.py": baseline, "README.md": "Before\n"}, {
+        "keep.py": candidate, "README.md": "After\n",
+    })
+    before, after = repo.snapshot(b), repo.snapshot(h)
+    patch, = advisory(repo.path, b, ["keep.py"], before, after)["patch_candidates"]
+    owner_policy = repo.home / "owner-policy.json"
+    raw = json.dumps({
+        **_POLICY, "schema": "factory-owner-refactor/1", "repo": "fixture",
+        "effective_merge_base": b, "revision": "fixture",
+        "owners": [{"prefix": "keep.py", "owner": "fixture"}],
+        "refactors": [{"kind": "simplify-boolean-return", "owner": "fixture",
+                       "max_changed_lines": 5, "paths": ["keep.py"]}],
+    }).encode()
+    owner_policy.write_bytes(raw)
+    ref = git_text(repo.path, ["symbolic-ref", "HEAD"], home=repo.home)
+    args = argparse.Namespace(
+        repo=repo.path.resolve(), repo_id="fixture", ref=ref, base=b, head=h,
+        expect_merge_base=b, path=["keep.py", "README.md"], expect_patch=patch["digest"],
+        owner_policy_sha256=digest_bytes(raw), owner_policy=owner_policy,
+    )
+    evidence: dict[str, Any] = {}
+    assert compile_plan(args, evidence).patch == patch
+    for label, snapshot in (("base", before), ("head", after)):
+        scope = evidence["advisory"]["snapshots"][label]["scope"]
+        assert scope["files_scanned"] == 1
+        assert scope["non_source"] == [
+            dict(path="README.md", status="not-source", blob=snapshot.objects["README.md"]),
+        ]
+    token = refactor_plan.toolchain
+
+    def advance(path: Path):
+        result = token(path)
+        moved = commit_all(repo.path, "same tree during analysis", home=repo.home)
+        assert moved != h and repo.snapshot(moved).tree == after.tree
+        return result
+
+    monkeypatch.setattr(refactor_plan, "toolchain", advance)
+    with pytest.raises(Refusal, match="^stale-head$"):
+        compile_plan(args, {})

@@ -101,7 +101,8 @@ def _side(graph: Graph, policy: dict[str, Any], key: Identity, count: int) -> di
 
 
 def owner_drift(
-    policy: dict[str, Any], report: dict[str, Any], graphs: dict[str, Graph]
+    policy: dict[str, Any], report: dict[str, Any], graphs: dict[str, Graph],
+    paths: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     rules = policy["architecture"]["rules"]
 
@@ -115,6 +116,12 @@ def owner_drift(
         if any(map(applicable, graph.uncertified)):
             gaps.add("uncertified-module-syntax")
         for path in graph.objects.objects:
+            if (
+                path.endswith((".js", ".jsx", ".mjs", ".cjs"))
+                and applicable(path)
+                and (not paths or any(path == p or path.startswith(p + "/") for p in paths))
+            ):
+                gaps.add("unsupported-language")
             if (
                 path.endswith(SUFFIXES)
                 and any(matches(path, r["from"]) or matches(path, r.get("to", [])) for r in rules)

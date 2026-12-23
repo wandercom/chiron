@@ -122,7 +122,7 @@ def compile_plan(args: argparse.Namespace, evidence: dict[str, Any]) -> Candidat
         raise
     except (HostGitError, ValueError, OSError) as exc:
         raise Refusal("incomplete-scope") from exc
-    evidence.update(architecture(args.base, base, head, policy))
+    evidence.update(architecture(args.base, base, head, policy, tuple(subject["paths"])))
     replacements: dict[tuple[str, int], bytes] = {}
     report = advisory(repo, args.base, subject["paths"], base, head, replacements)
     evidence["advisory"] = receipt(report)
@@ -162,4 +162,5 @@ def compile_plan(args: argparse.Namespace, evidence: dict[str, Any]) -> Candidat
         ),
         evidence_digest=digest_obj(evidence),
     )
+    read_head(repo, plan)
     return Candidate(repo, policy, base, head, after, patch, replacement, plan)

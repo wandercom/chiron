@@ -74,7 +74,7 @@ def _status(rpc: Rpc, dash: Dash, url: str, thread: str | None = None) -> None:
     require(dash.observed.tools_listed, "missing_discovery")
 
 
-def _prove(rpc: Rpc, dash: Dash, thread: str, report: Receipt) -> None:
+def _prove(rpc: Rpc, dash: Dash, thread: str, report: Receipt) -> QueueTask:
     t = dash.target
     expected: QueueTask = {
         "task_id": t.task_id,
@@ -132,8 +132,7 @@ def _prove(rpc: Rpc, dash: Dash, thread: str, report: Receipt) -> None:
                 dash.observed.readback_received and exact(body, {**scope, "tasks": [expected]}),
                 "readback_mismatch",
             )
-            report.owner_match = True
-            report.task = expected
+    return expected
 
 
 def initialize(rpc: Rpc, profile: Path) -> None:
@@ -180,14 +179,17 @@ def ephemeral_thread(rpc: Rpc, work: Path, report: Report) -> str:
     return thread["id"]
 
 
-def codex(rpc: Rpc, dash: Dash, url: str, profile: Path, work: Path, report: Receipt) -> None:
+def codex(
+    rpc: Rpc, dash: Dash, url: str, profile: Path, work: Path, report: Receipt
+) -> QueueTask | None:
     initialize(rpc, profile)
     _status(rpc, dash, url)
     report.tools = tuple(sorted(catalog(dash.target)))
     if dash.target.host_prove_task is not None:
         thread = ephemeral_thread(rpc, work, report)
         _status(rpc, dash, url, thread)
-        _prove(rpc, dash, thread, report)
+        return _prove(rpc, dash, thread, report)
+    return None
 
 
 def named_health(result: tuple[int, str, str], target: Scope, url: str) -> None:
@@ -318,20 +320,23 @@ def probe(t: Target, binary: Path, timeout: int, report: Receipt) -> None:
     with client(t, binary, timeout, report) as cli:
         dash = Dash(t, cli.scratch)
         report.server = dash.observed
+        # Host readback is diagnostic until the native stream and fixture both close cleanly.
+        task = None
         with listen(dash) as url:
             _configure(t, cli.profile, cli.work, url)
             report.configured = True
             if t.client == "codex":
                 with cli.app_server(t.instance, dash.bearer) as rpc:
-                    codex(rpc, dash, url, cli.profile, cli.work, report)
+                    task = codex(rpc, dash, url, cli.profile, cli.work, report)
             else:
                 claude(cli.mcp_list(dash.bearer), dash, url, report)
         remaining(cli.deadline)
         dash.check_identity()
-        if t.host_prove_task is not None:
-            require(report.owner_match and report.task is not None, "unconfirmed_proof")
-            report.evidence, report.reason = Evidence.QUEUED, "transport_only"
-        elif report.tools:
-            report.evidence, report.reason = Evidence.INVENTORY, "corroborated_tools"
-        else:
-            report.evidence, report.reason = Evidence.CONNECTION, "authenticated_initialize"
+    if t.host_prove_task is not None:
+        require(task is not None, "unconfirmed_proof")
+        report.owner_match, report.task = True, task
+        report.evidence, report.reason = Evidence.QUEUED, "transport_only"
+    elif report.tools:
+        report.evidence, report.reason = Evidence.INVENTORY, "corroborated_tools"
+    else:
+        report.evidence, report.reason = Evidence.CONNECTION, "authenticated_initialize"

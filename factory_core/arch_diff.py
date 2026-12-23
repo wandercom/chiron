@@ -113,9 +113,7 @@ def _moves(
                 by_source.pop(before[key.source_path], None)
         for oid, sources in by_source.items():
             candidates = gained[oid]
-            if len(candidates) > 1 or len(lost[oid]) > 1:
-                _ambiguous(rows, sources, by_target[oid], base, head)
-            elif candidates:
+            if len(candidates) == len(lost[oid]) == 1:
                 source = next(iter(sources))
                 dest = source._replace(source_path=candidates[0])
                 if dest in head:
@@ -124,6 +122,10 @@ def _moves(
                         dest, base[source], head[dest], status, renamed_from=source.source_path
                     )
                 destinations[source] = candidates[0]
+            elif by_target[oid]:
+                # Copies can make an observed continuation ambiguous. Lost
+                # copies alone do not show that the same edge continued.
+                _ambiguous(rows, sources, by_target[oid], base, head)
     return destinations
 
 

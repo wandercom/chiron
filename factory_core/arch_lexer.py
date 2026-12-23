@@ -8,8 +8,15 @@ from typing import NamedTuple
 _LINE = re.compile(rb"\r\n?|[\n]|\xe2\x80[\xa8\xa9]")
 _CONTROL = {b"if", b"while", b"for", b"with", b"switch", b"catch"}
 _CLOSE = {b"(": b")", b"[": b"]", b"{": b"}"}
-_WORD = re.compile(rb"(?:[\w$]|(?!\xef\xbb\xbf|\xc2\xa0|\xe2\x80[\xa8\xa9])[\x80-\xff])+")
-_SPACE = re.compile(rb"(?:\s|\xef\xbb\xbf|\xc2\xa0|\xe2\x80[\xa8\xa9])+")
+# ECMAScript Space_Separator characters, BOM and the two Unicode line
+# terminators. Share the bytes with the word boundary to preserve UTF-8 offsets.
+_NON_ASCII_SPACE = (
+    rb"\xc2\xa0|\xe1\x9a\x80|\xe2\x80[\x80-\x8a\xa8\xa9\xaf]"
+    rb"|\xe2\x81\x9f|\xe3\x80\x80|\xef\xbb\xbf"
+)
+_WORD = re.compile(rb"(?:[\w$]|(?!" + _NON_ASCII_SPACE + rb")[\x80-\xff])+")
+_SPACE = re.compile(rb"(?:\s|" + _NON_ASCII_SPACE + rb")+")
+_RESTRICTED = {b"break", b"continue"}
 _PREFIX = set(
     b"( [ { , ; : = ! ? + - * / % & | ^ ~ < > return throw yield await case "
     b"delete void typeof in of instanceof else do default".split()
@@ -109,24 +116,32 @@ def _jsx(data: bytes, start: int) -> Generator[_Token, None, int]:
 def _tokens(data: bytes, i: int = 0, *, tsx: bool = False) -> Iterator[_Token]:
     previous = earlier = b""
     parens: list[bool] = []
-    control_end = False
+    control_end = line_break = False
     while i < len(data):
         start = i
         if space := _SPACE.match(data, i):
             i = space.end()
+            line_break = line_break or _LINE.search(data, start, i) is not None
             continue
         if data.startswith(b"//", i) or (i == 0 and data.startswith(b"#!")):
             end = _LINE.search(data, i)
             i = end.end() if end else len(data)
+            line_break = line_break or end is not None
             continue
         if data.startswith(b"/*", i):
             end_comment = data.find(b"*/", i + 2)
             if end_comment < 0:
                 raise ValueError(i)
             i = end_comment + 2
+            line_break = line_break or _LINE.search(data, start, i) is not None
             continue
         c = data[i : i + 1]
-        expression_start = control_end or previous in _PREFIX
+        # A member's IdentifierName is an operand even when it looks like a
+        # keyword. A line break after a bare restricted statement starts code.
+        expression_start = control_end or (
+            earlier != b"." and (previous in _PREFIX or line_break and previous in _RESTRICTED)
+        )
+        line_break = False
         opens_control = c == b"(" and (
             (previous in _CONTROL and earlier != b".")
             or (previous == b"await" and earlier == b"for")
@@ -192,9 +207,18 @@ def _specifier(token: _Token) -> str:
             return ""
         return escapes.get(value, value)
 
-    return re.sub(
-        r"\\(u\{[0-9a-fA-F]+\}|u[\da-fA-F]{4}|x[\da-fA-F]{2}|\r\n|.)", replace, raw, flags=re.S
+    decoded = re.sub(
+        r"\\(u\{[0-9a-fA-F]+\}|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|\r\n|.)",
+        replace, raw, flags=re.S,
     )
+    # Escapes in ECMAScript strings may encode two UTF-16 code units. Turn only
+    # a valid pair into a scalar; an unpaired unit cannot name a UTF-8 target.
+    if re.search(r"[\ud800-\udfff]", decoded):
+        try:
+            return decoded.encode("utf-16-le", "surrogatepass").decode("utf-16-le")
+        except UnicodeError as exc:
+            raise ValueError(token.start) from exc
+    return decoded
 
 
 def _declaration(tokens: list[_Token], i: int) -> _Token | None:

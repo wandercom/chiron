@@ -41,6 +41,7 @@ def _snapshot(policy: dict[str, Any], graph: Graph) -> dict[str, Any]:
             matches(path, selectors)
             or path.endswith((".js", ".mjs", ".jsx", ".cjs"))
             or path.rsplit("/", 1)[-1].lower().startswith(("tsconfig", "jsconfig", "package.json"))
+            or path.rsplit("/", 1)[-1].lower() in ("deno.json", "deno.jsonc")
         )
         for path in files
     ):

@@ -438,9 +438,11 @@ def test_identity_expiration_stops_the_next_effect(lab, monkeypatch, phase):
     lab.respond = respond
     with pytest.raises(dash_client.DashError, match="expired"):
         lab.start()
-    assert stop.exists() and not lab.observations and not lab.watchers
+    assert stop.exists() and not lab.watchers
+    assert set(lab.observations) <= {"has-session"}
     assert len(lab.calls) == {"before-fence": 0, "after-add": 1, "before-launch": 3}[phase]
     if phase == "before-fence":
+        assert not lab.observations
         assert lab.snapshot() == before and lab.stores == {"robot-a": {}, "robot-b": {}}
     else:
         assert lab.events()[-1]["kind"] == "dash-held"
@@ -463,7 +465,7 @@ def test_session_change_after_mutation_retains_unknown_fence(lab, tool, count):
         lab.start()
     assert lab.events()[-1]["kind"] == "dash-unknown"
     assert lab.stores["robot-a"][ID]["version"] == (1 if count == 1 else 2)
-    assert not lab.stores["robot-b"] and not lab.observations
+    assert not lab.stores["robot-b"] and set(lab.observations) <= {"has-session"}
     with pytest.raises(dash_client.DashError, match="unknown"):
         lab.start()
     assert len(lab.calls) == count and lab.identities == ["robot-a"] and not lab.watchers
@@ -573,7 +575,8 @@ def test_unproven_claim_cannot_reopen_or_dispatch(lab, fault):
     lab.respond = lambda name, result: None
     with pytest.raises(dash_client.DashError):
         lab.start()
-    assert lab.calls == calls and not lab.observations and not lab.watchers
+    assert lab.calls == calls and not lab.watchers
+    assert set(lab.observations) <= {"has-session"}
     assert terminal.is_file() and (inbox / "stop.json").is_file()
     assert not (lab.root / "validator").exists()
 
@@ -747,7 +750,7 @@ def test_journal_failure_cannot_mint_a_reusable_launch(lab, monkeypatch, loss):
     if loss == "dash-process-start":
         assert before == ["validator", "orchestrator"]
     else:
-        assert not lab.observations
+        assert set(lab.observations) <= {"has-session"}
     monkeypatch.setattr(run_record, "append_record", append)
     with pytest.raises(dash_client.DashError):
         lab.start()
@@ -761,7 +764,8 @@ def test_expired_readback_dies_before_reopen(lab, monkeypatch):
     monkeypatch.setattr(dash_admission, "MAX_PROOF_AGE", 0.0)
     with pytest.raises(dash_client.DashError, match="expired"):
         lab.start()
-    assert len(lab.calls) == 3 and stopped.exists() and not lab.observations
+    assert len(lab.calls) == 3 and stopped.exists()
+    assert set(lab.observations) <= {"has-session"}
 
 
 def test_a_prior_worker_receipt_cannot_attest_a_restart(lab, monkeypatch):
@@ -854,3 +858,50 @@ def test_seat_disappearance_after_claim_is_held_without_second_start(lab):
     with pytest.raises(dash_client.DashError, match="prior attempt unresolved"):
         lab.start("orchestrator")
     assert tuple(lab.launches) == before
+
+@pytest.mark.parametrize("condition", ["missing", "occupied", "unknown"])
+def test_whole_run_preflight_retries_the_same_unspent_grant(lab, monkeypatch, condition):
+    lab.create()
+    lab.stores = {"robot-a": {}, "robot-b": {}}
+    before = lab.snapshot()
+    with monkeypatch.context() as local:
+        if condition == "missing":
+            local.setattr(shutil, "which", lambda name: None)
+        elif condition == "occupied":
+            lab.live = True
+        else:
+            def unknown(argv, **kw):
+                assert argv[3] == "has-session"
+                return subprocess.CompletedProcess(argv, 1, "", "private socket unavailable")
+            local.setattr(subprocess, "run", unknown)
+        with pytest.raises(ValueError):
+            lab.start()
+    assert lab.snapshot() == before
+    assert not lab.calls and not lab.launches and not lab.watchers
+    assert lab.stores == {"robot-a": {}, "robot-b": {}}
+    assert lab.identities == ([] if condition == "missing" else ["robot-a"])
+
+    lab.live = False
+    lab.start()
+    assert [tool for tool, _ in lab.calls] == ["add_task", "update_task", "list_tasks"]
+    assert lab.launches == ["validator", "orchestrator"]
+    assert lab.events()[-1]["generation"] == 1
+
+
+def test_whole_run_session_appearing_after_claim_is_held_before_launch(lab):
+    lab.create()
+    lab.stores = {"robot-a": {}, "robot-b": {}}
+
+    def appear(tool, reply):
+        if tool == "update_task":
+            lab.live = True
+
+    lab.respond = appear
+    with pytest.raises(dash_client.DashError, match="inspect task and processes"):
+        lab.start()
+    assert not lab.launches and not lab.watchers
+    assert [kind for kind, _ in lab.calls].count("update_task") == 1
+    assert lab.events()[-1]["kind"] == "dash-unknown"
+    with pytest.raises(dash_client.DashError, match="prior attempt unresolved"):
+        lab.start()
+    assert not lab.launches

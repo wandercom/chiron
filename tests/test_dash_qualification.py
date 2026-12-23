@@ -29,6 +29,7 @@ from scripts.dash_qualification import (
     Observation,
     Receipt,
     Target,
+    fixture,
     native,
 )
 from scripts.dash_qualification.__main__ import qualify
@@ -437,6 +438,64 @@ class QualificationTests(unittest.TestCase):
                     ["initialize", "initialized", "account/read", "mcpServerStatus/list"],
                 )
                 self.assertFalse(script.db_created or report.add_sent or report.server.inserted)
+
+    def test_intermediate_owner_readback_does_not_qualify_failed_native_shutdown(self):
+        for tail, expected in (
+            (b'{"id":74,"method":"mcpServer/elicitation/request","params":{}}\n', Evidence.PENDING),
+            (b'{"method":"thread/status/changed"', Evidence.HELD),
+            (b'{"method":"thread/status/changed","params":{}}\n', Evidence.QUEUED),
+        ):
+            with self.subTest(evidence=expected):
+                script = Script(self.root)
+                script.shutdown_output = tail
+                report = script.run(proof=True)
+                self.assertEqual(report.evidence, expected)
+                self.assertEqual(script.shutdown_input, b"")
+                self.assertTrue(report.server.inserted and report.server.readback_received)
+                self.assertEqual(report.owner_match, expected == Evidence.QUEUED)
+                self.assertEqual(report.task is not None, expected == Evidence.QUEUED)
+
+    def test_split_socket_input_has_one_header_and_body_clock(self):
+        for delayed, initial, final, accepted in (
+            ("header", 0.6, 0.6, False),
+            ("body", 0.3, 0.6, False),
+            ("within budget", 0.2, 0.2, True),
+        ):
+            with self.subTest(delayed=delayed):
+                dash = Dash(Target("codex", NAME, "test-alice"), self.root)
+                wire = Wire(dash)
+                body = (b'{"jsonrpc":"2.0","id":1,"method":"initialize",'
+                        b'"params":{"protocolVersion":"2025-11-25"}}')
+                first = f"POST {wire.path} HTTP/1.1\r\n".encode()
+                headers = (
+                    f"Host: {HOST}\r\nAuthorization: Bearer {wire.bearer}\r\n"
+                    f"Content-Type: application/json\r\nContent-Length: {len(body)}\r\n\r\n"
+                ).encode()
+                clock = [10.0]
+                pieces = iter(((len(first), initial), (len(headers), 0.5 if delayed == "header"
+                               else 0.1), (8, 0.2), (len(body) - 8, final)))
+
+                class SplitSocket(socket.socket):
+                    def recv_into(self, buffer, nbytes=0, flags=0, *, parts=pieces, ticks=clock):
+                        count, lapse = next(parts)
+                        received = super().recv_into(buffer, count, flags)
+                        ticks[0] += lapse
+                        return received
+
+                client, server = socket.socketpair()
+                with client, SplitSocket(fileno=server.detach()) as split:
+                    client.sendall(first + headers + body)
+                    with patch.object(
+                        fixture, "time", SimpleNamespace(monotonic=lambda ticks=clock: ticks[0]),
+                        create=True,
+                    ):
+                        handler_for(dash, HOST)(split, ("127.0.0.1", 1), None)
+                    self.assertEqual(dash.observed.initialize_received, accepted)
+                    if accepted:
+                        client.settimeout(1)
+                        with HTTPResponse(client) as reply:
+                            reply.begin()
+                            self.assertEqual(reply.status, 200)
 
     def test_host_only_proof_uses_fresh_operation_and_same_stable_id(self):
         s = Script(self.root)

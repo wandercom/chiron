@@ -131,11 +131,53 @@ def _label(node: Node, data: bytes) -> tuple[str, Node] | None:
     return None
 
 
+def _comparison_tree(node: Node, data: bytes) -> str:
+    """Normalize only trivia outside positively projected literal and JSX text."""
+    kind = [node.type, node.role, node.kind, sorted(node.flags)]
+    if not node.children:
+        if node.type in ("TemplateLiteral", "JSXElement", "JSXFragment"):
+            raise Unsupported("comparison-uncertain")
+        return digest_obj([kind, node.raw(data).hex()])
+    cursor, end = node.span
+    children = sorted(node.children, key=lambda n: n.span)
+    intervals = []
+    for child in children:
+        start, stop = child.span
+        if not cursor <= start <= stop <= end:
+            raise Unsupported("comparison-uncertain")
+        intervals.append((cursor, start))
+        cursor = stop
+    intervals.append((cursor, end))
+    if node.type in ("JSXElement", "JSXFragment"):
+        # These ranges include opening/closing nodes and every text child.
+        # Even whitespace in a missing text range must never be called trivia.
+        if any(start != stop for start, stop in intervals):
+            raise Unsupported("comparison-uncertain")
+    gaps = [punctuation(data, start, stop) for start, stop in intervals]
+    if node.type == "TemplateLiteral":
+        roles = [c.role for c in children]
+        if (
+            len(children) % 2 != 1
+            or roles != ["quasis", "expressions"] * (len(children) // 2) + ["quasis"]
+            or any(c.type != "TemplateElement" or c.children for c in children[::2])
+            or any(data[a:b] != b"`" for a, b in (intervals[0], intervals[-1]))
+            or gaps[1:-1] != [", "] * (len(children) // 2)
+        ):
+            raise Unsupported("comparison-uncertain")
+    return digest_obj([kind, gaps, [_comparison_tree(child, data) for child in children]])
+
+
 class _Request(NamedTuple):
     rule: Row
     function: str
     call: Node
     proof: Row
+
+    def comparison_identity(self, source: Source) -> str | None:
+        try:
+            return _comparison_tree(self.call, source.data)
+        except (Unsupported, ValueError, RecursionError):
+            return None
 
     def witness(self, source: Source) -> Row:
         args = self.call.all("arguments")
@@ -312,7 +354,9 @@ class Module:
         )
         return proof, references
 
-    def requests(self, rules: list[Row]) -> Iterator[_Request]:
+    def requests(
+        self, rules: list[Row], applicable: set[str] | None = None,
+    ) -> Iterator[_Request]:
         """Exhaust this iterator before trusting a single occurrence for this origin."""
         binding = self._receiver(rules[0]["origin"])
         if not binding:
@@ -343,7 +387,7 @@ class Module:
                 raise Unsupported("unknown-overload")
             route = args[index]
             rule = by_route.get((name, string(route, self.data)))
-            if not rule:
+            if not rule or (applicable is not None and rule["id"] not in applicable):
                 continue
             function, chain = self._caller(call)
             yield _Request(rule, function, call, dict(
