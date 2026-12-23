@@ -1229,3 +1229,120 @@ def test_valid_ollama_name_does_not_bypass_unavailable_model_guard(lab, monkeypa
         lab.start(only)
     assert probes == [name] and lab.launches == launches and lab.watchers == watchers
     assert lab.events()[-1]["kind"] == "dash-unknown"
+
+
+@pytest.mark.parametrize("only", ["", "orchestrator"])
+@pytest.mark.parametrize("fault", ["validator-mode", "resource", "prompt", "adapter", "directory"])
+def test_retained_coordinator_input_refuses_without_spending_grant(lab, monkeypatch, tmp_path,
+                                                                  only, fault):
+    _selected_coordinators(lab)
+    lab.create()
+    lab.start()
+    lab.live = bool(only)
+    lab.grant(2, only or "all")
+    lab.row.update(status="queued", version=7)
+    calls, launches, watchers = list(lab.calls), list(lab.launches), list(lab.watchers)
+    role = only or "orchestrator"
+    directory = lab.root / role
+    prompt = directory / "initial-prompt.txt"
+    original = prompt.read_bytes()
+    saved = tmp_path / "retained-directory"
+    with monkeypatch.context() as local:
+        if fault == "validator-mode":
+            local.setenv("FACTORY_VALIDATOR_AGENT", "muse")
+            message = "Validator selection differs"
+        elif fault == "resource":
+            alternate = tmp_path / "alternate-doctrine"
+            resources = run_record.resource_home()
+            for name in ("prompts/validate.md", "prompts/orchestrate.md", "prompts/test.md",
+                         "docs/SOFTWARE-FACTORY.md", "docs/standards/TESTING.md"):
+                output = alternate / name
+                output.parent.mkdir(parents=True, exist_ok=True)
+                output.write_bytes((resources / name).read_bytes())
+            local.setenv("FACTORY_HOME", str(alternate))
+            message = "retained initial coordinator prompt changed"
+        elif fault == "prompt":
+            prompt.write_text("unrelated synthetic text")
+            message = "retained initial coordinator prompt changed"
+        elif fault == "adapter":
+            local.setenv(f"FACTORY_{role.upper()}_AGENT", "agy")
+            message = "retained initial coordinator prompt changed"
+        else:
+            directory.rename(saved)
+            directory.write_text("not a directory")
+            message = "inbox directory is not a directory"
+        before = lab.snapshot()
+        with pytest.raises(dash_client.DashError, match=message):
+            lab.start(only)
+        assert lab.snapshot() == before
+        assert (lab.calls, lab.launches, lab.watchers) == (calls, launches, watchers)
+        assert (lab.row["status"], lab.row["version"]) == ("queued", 7)
+    if fault == "prompt":
+        prompt.write_bytes(original)
+    elif fault == "directory":
+        directory.unlink()
+        saved.rename(directory)
+    lab.start(only)
+    assert lab.launches == launches + ([only] if only else ["validator", "orchestrator"])
+    assert lab.events()[-1]["generation"] == 2
+    assert lab.events()[-1]["kind"] == "dash-process-start"
+    assert prompt.read_bytes() == original
+    with pytest.raises(dash_client.DashError, match="generation already spent"):
+        lab.start(only)
+
+
+def test_restart_does_not_check_unrelated_validator_prompt_or_executable(lab, monkeypatch):
+    _selected_coordinators(lab)
+    lab.create()
+    lab.start()
+    lab.live = True
+    lab.grant(2, "orchestrator")
+    lab.row.update(status="queued", version=7)
+    prompt = lab.root / "validator" / "initial-prompt.txt"
+    altered = b"unrelated synthetic annotation"
+    prompt.write_bytes(altered)
+    find = shutil.which
+    monkeypatch.setattr(shutil, "which", lambda name: None if name == "codex" else find(name))
+    lab.start("orchestrator")
+    assert lab.launches == ["validator", "orchestrator", "orchestrator"]
+    assert lab.events()[-1]["kind"] == "dash-process-start"
+    assert prompt.read_bytes() == altered
+
+
+@pytest.mark.parametrize("fault", ["mode", "prompt", "adapter"])
+def test_changed_retained_input_after_claim_remains_held(lab, monkeypatch, fault):
+    _selected_coordinators(lab)
+    lab.create()
+    lab.start()
+    lab.live = True
+    lab.grant(2, "orchestrator")
+    lab.row.update(status="queued", version=7)
+    prompt = lab.root / "orchestrator" / "initial-prompt.txt"
+    original = prompt.read_bytes()
+    launches = list(lab.launches)
+
+    def changed(tool, _reply):
+        if tool != "update_task":
+            return
+        if fault == "mode":
+            monkeypatch.setenv("FACTORY_VALIDATOR_AGENT", "muse")
+        elif fault == "prompt":
+            prompt.write_bytes(b"synthetic replacement")
+        else:
+            monkeypatch.setenv("FACTORY_ORCHESTRATOR_AGENT", "agy")
+
+    lab.respond = changed
+    with pytest.raises(dash_client.DashError):
+        lab.start("orchestrator")
+    assert lab.launches == launches
+    assert lab.events()[-1]["generation"] == 2
+    assert lab.events()[-1]["kind"] in {"dash-held", "dash-unknown"}
+    if fault == "prompt":
+        assert prompt.read_bytes() == b"synthetic replacement"
+        prompt.write_bytes(original)
+    else:
+        monkeypatch.setenv("FACTORY_VALIDATOR_AGENT", "codex")
+        monkeypatch.setenv("FACTORY_ORCHESTRATOR_AGENT", "muse")
+    with pytest.raises(dash_client.DashError, match="prior attempt unresolved"):
+        lab.start("orchestrator")
+    assert lab.launches == launches

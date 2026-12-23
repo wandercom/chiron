@@ -733,3 +733,56 @@ def test_exact_doc_leaf_keeps_genuine_absence_and_present_evidence(
                 dict(path=leaf, status="absent", component=leaf, tree=observed.tree),
             ]
     assert git_text(repo.path, ["status", "--porcelain=v1"], home=repo.home) == ""
+
+
+@pytest.mark.parametrize("added", [True, False], ids=["added", "removed"])
+@pytest.mark.parametrize("selection", ["leaf", "multiple", "overlap", "directory"])
+def test_refactor_non_source_inventory_contains_only_present_blobs(
+    repo: _Repo, capsys: pytest.CaptureFixture, added: bool, selection: str,
+) -> None:
+    root = "notes/reference"
+    guide = root + "/guide.md"
+    appendix = root + "/appendix.rst"
+    stable = root + "/README"
+    changed = {guide: "guide prose\n", appendix: "appendix prose\n"}
+    common = {stable: "stable prose\n"}
+    b, h = repo.pair(
+        {_HELPER: _SIMPLE, **common, **({} if added else changed)},
+        {_HELPER: _BRANCH, **common, **(changed if added else {})},
+    )
+    selectors = {
+        "leaf": (guide,),
+        "multiple": (guide, appendix),
+        "overlap": (root, guide, appendix),
+        "directory": (root,),
+    }[selection]
+    request = _refactor_request(repo, b, h, capsys)
+    baseline = request(_HELPER, 0)
+    packet = request((_HELPER, *selectors), 0)
+    assert packet["plan"]["paths"] == sorted((_HELPER, *selectors))
+    assert packet["plan"]["patch"] == baseline["plan"]["patch"]
+    assert packet["plan"]["delta"] == baseline["plan"]["delta"]
+    assert packet["plan_digest"] != baseline["plan_digest"]
+    assert packet["plan_digest"] == digest_obj(packet["plan"])
+    assert packet["plan"]["evidence_digest"] == digest_obj(packet["evidence"])
+    for side, commit in (("base", b), ("head", h)):
+        scope = packet["evidence"]["advisory"]["snapshots"][side]["scope"]
+        snapshot = repo.snapshot(commit)
+        selected_docs = [
+            path for path in sorted((*common, *changed))
+            if any(path == s or path.startswith(s + "/") for s in selectors)
+        ]
+        present = [
+            dict(path=path, status="not-source", blob=snapshot.objects[path])
+            for path in selected_docs if path in snapshot.objects
+        ]
+        absent = [
+            dict(path=path, status="absent", component=path, tree=snapshot.tree)
+            for path in sorted(selectors)
+            if path in changed and path not in snapshot.objects
+        ]
+        assert scope.get("non_source", []) == present
+        assert scope.get("proven_absent", []) == absent
+        assert scope["files_scanned"] == 1 and scope["excluded_files"] == 0
+        assert not scope["unmatched_paths"]
+    assert git_text(repo.path, ["status", "--porcelain=v1"], home=repo.home) == ""

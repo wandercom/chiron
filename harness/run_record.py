@@ -1118,11 +1118,150 @@ def _require_new_session(tmux: list[str], run: str, env: dict[str, str]) -> None
         raise ValueError(f"run {run}'s session could not be read; nothing was started")
 
 
+def _coordinator_prompt(root: Path, doc: dict, resources: Path, role: str, agent: str,
+                        declaration: str = "") -> tuple[str, str]:
+    """Render the same selected seat text for read-only admission and startup."""
+    tools = Path(__file__).resolve().parent
+    run = root.name
+    directive = "validate" if role == "validator" else "orchestrate"
+    agy_observer = role == "orchestrator" and agent == "agy"
+    completion = (
+        "Remain in this conversation until the Validator completes the task. "
+        f"At completion run {sys.executable} {tools}/inbox_wake.py stop "
+        f"--root {root} to stop inbox polling. "
+    )
+    if agy_observer:
+        completion = (
+            "After giving a review, immediately return to the dispatcher loop. An assessment "
+            "or an empty observation leaves the run open for another review. Keep polling in "
+            "this same conversation until the Validator explicitly stops the run's inbox "
+            "polling. Use the dispatcher's inbox_stopped result to tell when to exit. "
+        )
+    waiting = ""
+    if role == "validator" and agent != "claude":
+        # Only a Validator seat Factory runs in Claude Code is woken (inbox_wake). Any other,
+        # the kickoff conversation included, sees a lane's question only if it waits for it.
+        wait = shlex.join([sys.executable, str(tools / "dispatcher.py"), "--run", run,
+                           "--root", str(root), "--observe", "--inbox", "validator",
+                           "--until-inbox-stopped", "--after", "CURSORS_JSON"])
+        waiting = (
+            "Nothing wakes you when a lane asks a question, reports or exits, so never stop "
+            f"without a wait running: {wait} --wait-seconds 30. It returns as soon as a "
+            "message reaches your inbox or a lane exits, or inbox_stopped is true. Begin "
+            "with {}; retain and pass the returned cursors to the next call. If you can run "
+            "a command in the background and be told when it exits, run it that way with "
+            "--wait-seconds 3600 and start it again after acting on each result; otherwise "
+            "call it again after each action. "
+        )
+        completion = waiting + completion
+    prompt = (
+        f"Act as Factory {role}. Read {resources}/prompts/{directive}.md, "
+        f"{resources}/docs/SOFTWARE-FACTORY.md and {root}/TASK.md. "
+        f"Run {run}; repository {doc['repository']}; commit {doc['resolved_commit']}. "
+        f"Use the harness at {tools}. Read {root}/{role}/inbox.jsonl when checking progress. "
+        "Both coordinators review actual code and tests at the initial approach, first useful "
+        "increment, material progress and each correction round under Regular quality "
+        "check-ins. Guide early; drop unproductive arguments immediately. Escalate an "
+        "unresolved issue or disputed importance to the user after three to four meaningful "
+        "correction rounds; consensus is not required. "
+        f"{completion}"
+        "Use relevant Kindex history before scans and material decisions. "
+        "Current user instructions govern. Preserve assigned agents and models. "
+        "Do not create a catalog, signatures, waivers or approval paperwork."
+    )
+    if doc.get("dash_instruction") == dash_status.SCHEMA:
+        prompt += f" Script {tools}/dash_status.py, run directory {root}. "
+        prompt += dash_status.instruction(
+            run, role, binding=doc.get("dash_admission"),
+            instance=dash_status.reporting_instance(doc),
+        )
+    # Old runs retain their exact initial prompt; upgrading must not break resume.
+    if declaration:
+        prompt += " " + declaration
+    if isinstance(doc.get("factory_version"), dict) and doc["factory_version"].get("name"):
+        prompt += f" Retained builder attribution: {json.dumps(builder_attribution(doc))}."
+    if role == "orchestrator":
+        until_stopped = " --until-inbox-stopped" if agy_observer else ""
+        prompt += (
+            f" Continuously read all lane activity using {tools}/dispatcher.py "
+            f"--run {run} --root {root} --observe{until_stopped} "
+            "--wait-seconds 30 --after CURSORS_JSON. "
+            "Begin with {}; retain and pass the returned cursors to the next call."
+        )
+        if not agy_observer:
+            prompt += " Keep observing and acting on concrete findings until task completion."
+    if agent == "agy":
+        # Only the harness commands are allowed for this seat (agy_seat_settings); a
+        # helper script it writes for itself asks a person, as the field runs showed.
+        prompt += (
+            f" Run harness programs as {sys.executable} {tools}/<program>, and read their "
+            "output directly: do not write or run helper scripts or python -c to parse it. "
+            f"Read any repository's git history only with {sys.executable} "
+            f"{tools}/git_read.py -C <path> <log|show|diff|status|rev-parse|merge-base|"
+            "ls-files|branch --list> [args]; it runs the same git read without asking."
+        )
+    return prompt, waiting
+
+
+def _coordinator_directory(root: Path, role: str) -> Path:
+    directory = root / role
+    if directory.is_symlink():
+        raise ValueError(f"{role} inbox directory is a symlink")
+    if os.path.lexists(directory) and not directory.is_dir():
+        raise ValueError(f"{role} inbox directory is not a directory")
+    return directory
+
+
+def _check_retained_prompt(path: Path, prompt: str, prior: str = "") -> bool:
+    """Check the retained input without creating it; kickoff accepts its earlier text."""
+    if not os.path.lexists(path):
+        return False
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("retained initial coordinator input is not a regular file")
+        if path.name == "BRIEF.md":
+            # Preserve the established compatibility with the pre-inbox-wait brief.
+            retained = stream.read(len(prompt.encode()) + 1)
+            if retained not in (prompt.encode(), prior.encode()):
+                raise ValueError("retained kickoff brief changed")
+        else:
+            # Match the original text comparison (including universal newlines)
+            # but refuse substituted files and avoid buffering an unbounded input.
+            data = stream.read(len(prompt.encode()) * 2 + 1)
+            if data.decode().replace("\r\n", "\n").replace("\r", "\n") != prompt:
+                raise ValueError("retained initial coordinator prompt changed")
+    return True
+
+
+def _coordinator_inputs(root: Path, doc: dict, resources: Path, role: str, agent: str,
+                        declaration: str = "", *, create: bool = False) -> tuple[Path, str]:
+    directory = _coordinator_directory(root, role)
+    prompt, waiting = _coordinator_prompt(root, doc, resources, role, agent, declaration)
+    if create:
+        directory.mkdir(mode=0o700, exist_ok=True)
+    if agent == "claude" or doc.get("dash_instruction") == dash_status.SCHEMA:
+        path = directory / "initial-prompt.txt"
+        if not _check_retained_prompt(path, prompt) and create:
+            write_new(path, prompt.encode())
+    if agent == "kickoff" and role == "validator":
+        path = directory / "BRIEF.md"
+        if not _check_retained_prompt(path, prompt, prompt.replace(waiting, "", 1)) and create:
+            try:
+                write_new(path, prompt.encode())
+            except FileExistsError:
+                # Preserve the existing exact validation of a concurrently retained brief.
+                if not _check_retained_prompt(path, prompt, prompt.replace(waiting, "", 1)):
+                    raise
+    return directory, prompt
+
+
 class _CoordinatorReadiness(NamedTuple):
     choices: dict[str, dict[str, str]]
     agent_bin: str
     custom_claude: bool
     resources: Path
+    declaration: str
     # The selected invocation path and its resolved local target are both significant.
     executables: dict[str, tuple[str, str, str]]
 
@@ -1155,10 +1294,13 @@ def _coordinator_executable(role: str, program: str, agent_bin: str, doc: dict) 
     return str(Path(executable).absolute())
 
 
-def _coordinator_readiness(root: Path, doc: dict, only: str = "") -> _CoordinatorReadiness:
+def _coordinator_readiness(root: Path, doc: dict, only: str = "",
+                           declaration: str = "") -> _CoordinatorReadiness:
     """Resolve exact local coordinator inputs without starting native clients."""
     choices = _coordinator_choices()
     resources = resource_home()
+    lifecycle = importlib.import_module("harness.run_lifecycle")
+    lifecycle.check_validator_mode(root, choices["validator"]["agent"])
     agent_bin, custom_claude = retained_agent_bin(doc)
     agents = (importlib.import_module("harness.agents") if __package__
               else importlib.import_module("agents"))
@@ -1166,6 +1308,7 @@ def _coordinator_readiness(root: Path, doc: dict, only: str = "") -> _Coordinato
     for role in ((only,) if only else ("validator", "orchestrator")):
         chosen = choices[role]
         agent, model, effort = (chosen[k] for k in ("agent", "model", "effort"))
+        _coordinator_inputs(root, doc, resources, role, agent, declaration)
         if role == "validator" and agent == "kickoff":
             # A human-held Validator has no local program to probe or launch.
             continue
@@ -1177,13 +1320,15 @@ def _coordinator_readiness(root: Path, doc: dict, only: str = "") -> _Coordinato
         program = argv[0]
         path = _coordinator_executable(role, program, agent_bin, doc)
         executables[role] = (program, path, str(Path(path).resolve()))
-    return _CoordinatorReadiness(choices, agent_bin, custom_claude, resources, executables)
+    return _CoordinatorReadiness(
+        choices, agent_bin, custom_claude, resources, declaration, executables,
+    )
 
 
 def _check_coordinator_readiness(
     root: Path, doc: dict, expected: _CoordinatorReadiness, only: str = "",
 ) -> None:
-    if _coordinator_readiness(root, doc, only) != expected:
+    if _coordinator_readiness(root, doc, only, expected.declaration) != expected:
         raise ValueError("selected coordinator inputs changed; nothing new was started")
 
 
@@ -1240,7 +1385,9 @@ def start(runs: Path, run: str, only: str = "", *,
                 else:
                     _require_new_session(tmux, run, env)
                 if readiness is None:
-                    readiness = _coordinator_readiness(root, controller.doc, only)
+                    readiness = _coordinator_readiness(
+                        root, controller.doc, only, controller.owner.declaration,
+                    )
                 else:
                     _check_coordinator_readiness(root, controller.doc, readiness, only)
             except (OSError, RuntimeError, ValueError) as error:
@@ -1362,109 +1509,13 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
     for role, agent in selected.items():
         if only and role != only:
             continue
-        directory = root / role
-        if directory.is_symlink():
-            raise ValueError(f"{role} inbox directory is a symlink")
-        directory.mkdir(mode=0o700, exist_ok=True)
         model, effort = choices[role]["model"], choices[role]["effort"]
-        directive = "validate" if role == "validator" else "orchestrate"
-        agy_observer = role == "orchestrator" and agent == "agy"
-        completion = (
-            "Remain in this conversation until the Validator completes the task. "
-            f"At completion run {sys.executable} {tools}/inbox_wake.py stop "
-            f"--root {root} to stop inbox polling. "
+        directory, prompt = _coordinator_inputs(
+            root, doc, resources, role, agent,
+            dispatch.owner.declaration if dispatch is not None else "", create=True,
         )
-        if agy_observer:
-            completion = (
-                "After giving a review, immediately return to the dispatcher loop. An assessment "
-                "or an empty observation leaves the run open for another review. Keep polling in "
-                "this same conversation until the Validator explicitly stops the run's inbox "
-                "polling. Use the dispatcher's inbox_stopped result to tell when to exit. "
-            )
-        waiting = ""
-        if role == "validator" and agent != "claude":
-            # Only a Validator seat Factory runs in Claude Code is woken (inbox_wake). Any other,
-            # the kickoff conversation included, sees a lane's question only if it waits for it.
-            wait = shlex.join([sys.executable, str(tools / "dispatcher.py"), "--run", run,
-                               "--root", str(root), "--observe", "--inbox", "validator",
-                               "--until-inbox-stopped", "--after", "CURSORS_JSON"])
-            waiting = (
-                "Nothing wakes you when a lane asks a question, reports or exits, so never stop "
-                f"without a wait running: {wait} --wait-seconds 30. It returns as soon as a "
-                "message reaches your inbox or a lane exits, or inbox_stopped is true. Begin "
-                "with {}; retain and pass the returned cursors to the next call. If you can run "
-                "a command in the background and be told when it exits, run it that way with "
-                "--wait-seconds 3600 and start it again after acting on each result; otherwise "
-                "call it again after each action. "
-            )
-            completion = waiting + completion
-        prompt = (
-            f"Act as Factory {role}. Read {resources}/prompts/{directive}.md, "
-            f"{resources}/docs/SOFTWARE-FACTORY.md and {root}/TASK.md. "
-            f"Run {run}; repository {doc['repository']}; commit {doc['resolved_commit']}. "
-            f"Use the harness at {tools}. Read {root}/{role}/inbox.jsonl when checking progress. "
-            "Both coordinators review actual code and tests at the initial approach, first useful "
-            "increment, material progress and each correction round under Regular quality "
-            "check-ins. Guide early; drop unproductive arguments immediately. Escalate an "
-            "unresolved issue or disputed importance to the user after three to four meaningful "
-            "correction rounds; consensus is not required. "
-            f"{completion}"
-            "Use relevant Kindex history before scans and material decisions. "
-            "Current user instructions govern. Preserve assigned agents and models. "
-            "Do not create a catalog, signatures, waivers or approval paperwork."
-        )
-        if doc.get("dash_instruction") == dash_status.SCHEMA:
-            prompt += f" Script {tools}/dash_status.py, run directory {root}. "
-            prompt += dash_status.instruction(
-                run, role, binding=doc.get("dash_admission"),
-                instance=dash_status.reporting_instance(doc),
-            )
-        # Old runs retain their exact initial prompt; upgrading must not break resume.
-        if dispatch is not None:
-            prompt += " " + dispatch.owner.declaration
-        if isinstance(doc.get("factory_version"), dict) and doc["factory_version"].get("name"):
-            prompt += f" Retained builder attribution: {json.dumps(builder_attribution(doc))}."
-        if role == "orchestrator":
-            until_stopped = " --until-inbox-stopped" if agy_observer else ""
-            prompt += (
-                f" Continuously read all lane activity using {tools}/dispatcher.py "
-                f"--run {run} --root {root} --observe{until_stopped} "
-                "--wait-seconds 30 --after CURSORS_JSON. "
-                "Begin with {}; retain and pass the returned cursors to the next call."
-            )
-            if not agy_observer:
-                prompt += " Keep observing and acting on concrete findings until task completion."
-        if agent == "agy":
-            # Only the harness commands are allowed for this seat (agy_seat_settings); a
-            # helper script it writes for itself asks a person, as the field runs showed.
-            prompt += (
-                f" Run harness programs as {sys.executable} {tools}/<program>, and read their "
-                "output directly: do not write or run helper scripts or python -c to parse it. "
-                f"Read any repository's git history only with {sys.executable} "
-                f"{tools}/git_read.py -C <path> <log|show|diff|status|rev-parse|merge-base|"
-                "ls-files|branch --list> [args]; it runs the same git read without asking."
-            )
-        if agent == "claude" or doc.get("dash_instruction") == dash_status.SCHEMA:
-            prompt_file = directory / "initial-prompt.txt"
-            if not prompt_file.exists():
-                write_new(prompt_file, prompt.encode())
-            elif prompt_file.read_text() != prompt:
-                raise ValueError("retained initial coordinator prompt changed")
+        prompt_file = directory / "initial-prompt.txt"
         if agent == "kickoff" and role == "validator":
-            brief = root / role / "BRIEF.md"
-            try:
-                write_new(brief, prompt.encode())
-            except FileExistsError:
-                # A failed coordinator start is retried with the same retained inputs.
-                # Do not overwrite a changed brief or follow a substituted file.
-                fd = os.open(brief, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-                with os.fdopen(fd, "rb") as stream:
-                    retained = stream.read(len(prompt.encode()) + 1)
-                    # A brief from before the inbox wait was added is the same run's brief.
-                    if (not stat.S_ISREG(os.fstat(stream.fileno()).st_mode)
-                            or retained not in (prompt.encode(),
-                                                prompt.replace(waiting, "", 1).encode())):
-                        raise ValueError("retained kickoff brief changed") from None
             continue
         # Claude Code's own files are never read or written here. A folder it has not seen asks
         # its trust question in the seat's window, for the operator to answer; until the session

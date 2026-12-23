@@ -89,15 +89,20 @@ def reopen_incomplete(root: Path) -> bool:
     raise ValueError("too many reopened lifecycle records for this run")
 
 
+def check_validator_mode(root: Path, agent: str) -> bool:
+    """Read the existing run-wide adapter pin; absence permits its original creation."""
+    path = root / VALIDATOR_MODE
+    if not os.path.lexists(path):
+        return False
+    if run_record.read_json(path) != {"agent": agent}:
+        raise ValueError("Validator selection differs from the retained run; create a new run")
+    return True
+
+
 def record_validator_mode(root: Path, agent: str) -> None:
     """Pin startup selection under the lifecycle lock without changing task provenance."""
-    path = root / VALIDATOR_MODE
-    recorded = {"agent": agent}
-    if os.path.lexists(path):
-        if run_record.read_json(path) != recorded:
-            raise ValueError("Validator selection differs from the retained run; create a new run")
-    else:
-        store(path, recorded)
+    if not check_validator_mode(root, agent):
+        store(root / VALIDATOR_MODE, {"agent": agent})
 
 
 def validate_check_names(checks: tuple[str, ...]) -> None:
