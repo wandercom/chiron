@@ -1103,3 +1103,129 @@ def test_resources_disappearing_after_claim_stay_spent(lab, monkeypatch, only):
     with pytest.raises(dash_client.DashError, match="prior attempt unresolved"):
         lab.start(only)
     assert lab.launches == launches
+
+
+@pytest.mark.parametrize("expiry", ["identity", "grant", "monotonic", "none"])
+@pytest.mark.parametrize("phase", ["first", "second", "restart"])
+def test_final_coordinator_readiness_does_not_extend_proof(lab, monkeypatch, phase, expiry):
+    _selected_coordinators(lab)
+    lab.create()
+    only = "orchestrator" if phase == "restart" else ""
+    if only:
+        lab.start()
+        lab.live = True
+        lab.grant(2, only)
+        lab.row.update(status="queued", version=7)
+    previous = list(lab.launches)
+    previous_calls = len(lab.calls)
+    wall, monotonic = time.time(), time.monotonic()
+    monkeypatch.setattr(time, "time", lambda: wall)
+    monkeypatch.setattr(time, "monotonic", lambda: monotonic)
+    if expiry == "grant":
+        path = lab.owner / "dispatch.json"
+        grant = json.loads(path.read_text())
+        write(path, {**grant, "expires_at": int(wall) + 5})
+
+    start_locked = run_record._start_locked
+    check = run_record._check_coordinator_readiness
+    def after_readiness(*args, **kwargs):
+        nonlocal wall, monotonic
+        check(*args, **kwargs)
+        # Only the direct per-pane readiness check, not the guard's earlier
+        # check, simulates the final readiness call consuming the proof.
+        if sys._getframe(1).f_code is not start_locked.__code__:
+            return
+        if ((phase == "second" and lab.launches == ["validator"])
+                or (phase != "second" and lab.launches == previous)):
+            if expiry == "identity":
+                wall += 31
+            elif expiry == "grant":
+                wall += 6
+            elif expiry == "monotonic":
+                monotonic += 31
+
+    monkeypatch.setattr(run_record, "_check_coordinator_readiness", after_readiness)
+    if expiry == "none":
+        lab.start(only)
+        assert lab.events()[-1]["kind"] == "dash-process-start"
+        assert lab.launches == previous + ([only] if only else ["validator", "orchestrator"])
+        return
+    initial_wall, initial_monotonic = wall, monotonic
+    with pytest.raises(dash_client.DashError, match="expired|inspect task and processes"):
+        lab.start(only)
+    assert lab.launches == previous + (["validator"] if phase == "second" else [])
+    assert len(lab.calls) == previous_calls + 3
+    assert lab.events()[-1]["kind"] in {"dash-held", "dash-unknown"}
+    assert lab.events()[-1]["generation"] == (2 if only else 1)
+    assert len([row for row in lab.events() if row["kind"] == "dash-process-start"]) == bool(only)
+    wall, monotonic = initial_wall, initial_monotonic
+    with pytest.raises(dash_client.DashError, match="prior attempt unresolved"):
+        lab.start(only)
+    assert lab.launches == previous + (["validator"] if phase == "second" else [])
+
+
+@pytest.mark.parametrize("only", ["", "orchestrator"])
+@pytest.mark.parametrize("model", ["", "invalid fixture\nname"])
+def test_ollama_static_model_syntax_refuses_before_grant_spent(lab, monkeypatch, only, model):
+    _selected_coordinators(lab)
+    lab.create()
+    if only:
+        lab.start()
+        lab.live = True
+        lab.grant(2, only)
+        lab.row.update(status="queued", version=7)
+    role = only or "validator"
+    monkeypatch.setenv(f"FACTORY_{role.upper()}_AGENT", "ollama")
+    monkeypatch.setenv(f"FACTORY_{role.upper()}_MODEL", model)
+    calls, launches = list(lab.calls), list(lab.launches)
+    before = lab.snapshot()
+    probes = []
+
+    def fixture_run(argv, **kwargs):
+        if argv[0] == "bash":
+            probes.append(argv[-1])
+            code = 0 if re.fullmatch(r"[A-Za-z0-9._:/-]+", argv[-1]) else 64
+            return subprocess.CompletedProcess(argv, code, "", "invalid model" if code else "")
+        return lab.tmux(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fixture_run)
+    with pytest.raises(dash_client.DashError, match="model") as error:
+        lab.start(only)
+    assert not model or model not in str(error.value)
+    assert lab.snapshot() == before and lab.calls == calls and lab.launches == launches
+    assert probes == []
+    monkeypatch.setenv(f"FACTORY_{role.upper()}_MODEL", "namespace/model.name_v2:tag-1")
+    lab.start(only)
+    assert probes == ["namespace/model.name_v2:tag-1"]
+    assert lab.launches == launches + ([only] if only else ["validator", "orchestrator"])
+    assert lab.events()[-1]["kind"] == "dash-process-start"
+
+
+
+@pytest.mark.parametrize("only", ["", "orchestrator"])
+def test_valid_ollama_name_does_not_bypass_unavailable_model_guard(lab, monkeypatch, only):
+    _selected_coordinators(lab)
+    lab.create()
+    if only:
+        lab.start()
+        lab.live = True
+        lab.grant(2, only)
+        lab.row.update(status="queued", version=7)
+    role = only or "validator"
+    name = "namespace/model.name_v2:tag-1"
+    monkeypatch.setenv(f"FACTORY_{role.upper()}_AGENT", "ollama")
+    monkeypatch.setenv(f"FACTORY_{role.upper()}_MODEL", name)
+    launches, watchers = list(lab.launches), list(lab.watchers)
+    probes = []
+
+    def fixture_run(argv, **kwargs):
+        if argv[0] == "bash":
+            probes.append(argv[-1])
+            return subprocess.CompletedProcess(argv, 69, "", "Ollama model is unavailable")
+        return lab.tmux(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", fixture_run)
+    with pytest.raises(dash_client.DashError):
+        lab.start(only)
+    assert probes == [name] and lab.launches == launches and lab.watchers == watchers
+    assert lab.events()[-1]["kind"] == "dash-unknown"

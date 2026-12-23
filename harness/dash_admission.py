@@ -347,12 +347,15 @@ class Controller:
         self._prelaunch()
         if role:
             self._previous(role, stopped=True)
-        if (self.state["kind"] != "dash-dispatch-attempt" or not self.receipt
-                or time.monotonic() >= self.proof_deadline
-                or time.time() >= self.receipt["identity_expires_at"]):
+        if self.state["kind"] != "dash-dispatch-attempt" or not self.receipt:
             raise DashError("expired or missing prelaunch proof")
         _prove(self.root, self.claim)
         _prove(self.root, self.receipt)
+        # Readiness and evidence checks above may consume the remaining proof lifetime.
+        if (time.monotonic() >= self.proof_deadline
+                or time.time() >= min(self.receipt["identity_expires_at"],
+                                      self.grant["expires_at"])):
+            raise DashError("expired or missing prelaunch proof")
 
     @contextmanager
     def dispatch(self, guard: Callable[[], None] | None = None, *,

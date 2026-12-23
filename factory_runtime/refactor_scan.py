@@ -62,6 +62,13 @@ def advisory(
         for name in sorted(prose_paths):
             if name not in entries:
                 if name in paths and not any(p.startswith(name + "/") for p in selected):
+                    # A non-directory ancestor blocks the literal leaf; it is not
+                    # proof that the selected documentation is simply absent.
+                    parts = name.split("/")
+                    if any(
+                        "/".join(parts[:i]) in snapshot.objects for i in range(1, len(parts))
+                    ):
+                        raise Refusal("incomplete-scope")
                     rows[name] = dict(path=name, status="proven-absent")
                 continue
             oid, size = entries[name]

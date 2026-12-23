@@ -667,3 +667,69 @@ def test_mixed_refactor_does_not_waive_unavailable_root(
     packet = _refactor_request(repo, b, h, capsys)((_HELPER, root), 2)
     assert packet["reason"] == "incomplete-scope" and "plan" not in packet
     assert git_text(repo.path, ["status", "--porcelain=v1"], home=repo.home) == ""
+
+
+@pytest.mark.parametrize("blocked", ["notes", "notes/reference"])
+@pytest.mark.parametrize("blocked_before", [True, False], ids=["before", "after"])
+def test_exact_doc_leaf_blocked_by_regular_ancestor_is_not_absent(
+    repo: _Repo, capsys: pytest.CaptureFixture, blocked: str, blocked_before: bool,
+) -> None:
+    leaf = "notes/reference/guide.md"
+    file = {blocked: "ordinary blocking file\n"}
+    docs = {leaf: "ordinary documentation\n"}
+    before, after = (file, docs) if blocked_before else (docs, file)
+    write_files(repo.path, {_HELPER: _SIMPLE, **before})
+    b = commit_all(repo.path, "before", home=repo.home)
+    for path in before:
+        (repo.path / path).unlink()
+    if not blocked_before:
+        parent = (repo.path / leaf).parent
+        while parent != repo.path and parent.is_dir() and not any(parent.iterdir()):
+            parent.rmdir()
+            parent = parent.parent
+    write_files(repo.path, {_HELPER: _BRANCH, **after})
+    h = commit_all(repo.path, "after", home=repo.home)
+    request = _refactor_request(repo, b, h, capsys)
+    assert request(_HELPER, 0)["status"] == "plan"
+    for selector in (leaf, blocked):
+        refused = request((_HELPER, selector), 2)
+        assert refused["reason"] == "incomplete-scope" and "plan" not in refused
+    assert git_text(repo.path, ["status", "--porcelain=v1"], home=repo.home) == ""
+
+
+@pytest.mark.parametrize("present", ["before", "after", "both", "neither"])
+def test_exact_doc_leaf_keeps_genuine_absence_and_present_evidence(
+    repo: _Repo, capsys: pytest.CaptureFixture, present: str,
+) -> None:
+    leaf = "notes/reference/guide.md"
+    docs = {leaf: "ordinary documentation\n"}
+    b, h = repo.pair(
+        {_HELPER: _SIMPLE, **(docs if present in ("before", "both") else {})},
+        {_HELPER: _BRANCH, **(docs if present in ("after", "both") else {})},
+    )
+    request = _refactor_request(repo, b, h, capsys)
+    baseline = request(_HELPER, 0)
+    if present == "neither":
+        assert request((_HELPER, leaf), 2)["reason"] == "incomplete-scope"
+        return
+    packet = request((_HELPER, leaf), 0)
+    assert packet["plan"]["paths"] == [_HELPER, leaf]
+    assert packet["plan"]["patch"] == baseline["plan"]["patch"]
+    assert packet["plan"]["delta"] == baseline["plan"]["delta"]
+    assert packet["plan_digest"] != baseline["plan_digest"]
+    assert packet["plan_digest"] == digest_obj(packet["plan"])
+    assert packet["plan"]["evidence_digest"] == digest_obj(packet["evidence"])
+    for side, commit in (("base", b), ("head", h)):
+        scope = packet["evidence"]["advisory"]["snapshots"][side]["scope"]
+        assert scope["files_scanned"] == 1
+        assert not scope["unmatched_paths"]
+        observed = repo.snapshot(commit)
+        if leaf in observed.objects:
+            assert scope["non_source"] == [
+                dict(path=leaf, status="not-source", blob=observed.objects[leaf]),
+            ]
+        else:
+            assert scope["proven_absent"] == [
+                dict(path=leaf, status="absent", component=leaf, tree=observed.tree),
+            ]
+    assert git_text(repo.path, ["status", "--porcelain=v1"], home=repo.home) == ""

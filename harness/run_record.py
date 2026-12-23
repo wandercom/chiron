@@ -843,6 +843,8 @@ def resident_command(agent: str, model: str, effort: str, prompt: str, root: Pat
     if agent == "ollama":
         if not model:
             raise ValueError("ollama requires an explicit installed model")
+        if not re.fullmatch(r"[A-Za-z0-9._:/-]+", model):
+            raise ValueError("invalid Ollama model name")
         return [
             "ollama",
             "launch",
@@ -1651,8 +1653,6 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
                 print(f"Factory {run}: inbox polling resumes; the earlier stop is kept as "
                       f"inbox-wake/{kept.name}", file=sys.stderr)
         for role, _, _, shell_command in commands:
-            if dispatch is not None:
-                dispatch.require_dispatch(role)
             # The first pane creates the session and releases the absence guard;
             # both exact executable selections must still hold for every pane.
             if readiness is not None:
@@ -1666,6 +1666,8 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
             clear_otel = [arg for key in otel for arg in (
                 ";", "set-environment", "-u", "-t", f"={run}", key,
             )] if not created else []
+            if dispatch is not None:
+                dispatch.require_dispatch(role)
             creating = not created
             subprocess.run(
                 [*tmux, *args, "-n", role, "-c", doc["repository"], *otel_args, shell_command,
