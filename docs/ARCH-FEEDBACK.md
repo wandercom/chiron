@@ -8,8 +8,17 @@ It is separate from the existing architecture scanner and approval system.
 A score or vote does not suppress a deterministic finding.
 
 The current fixture mode is `arch-feedback-fixture-v2`. Earlier v1
-development fixtures are not compatible. This is a Python interface, not a
-new Factory CLI command or deployed service.
+development fixtures are not compatible. Use either the Python interface or
+the fixture-only CLI; neither is a deployed service.
+
+```sh
+factory arch-feedback --fixture /path/to/synthetic-fixture.json
+```
+
+The CLI reads a regular file of at most 1 MiB as strict UTF-8 JSON. Duplicate
+JSON members, malformed input, oversized or nonregular files are refused
+with a nonzero exit and no report on stdout. A successful invocation prints
+one JSON report and performs no writes or external calls.
 
 ## Evidence identities
 

@@ -17,6 +17,7 @@ from factory_runtime.state_admission import (
 )
 
 _MAX_BOUNDARY_FILE_BYTES = 5_242_880
+_MAX_FEEDBACK_FIXTURE_BYTES = 1_048_576
 
 
 class _VersionAction(argparse.Action):
@@ -59,6 +60,10 @@ def _parser(
     parser.add_argument("--version", action=_VersionAction, nargs=0)
     commands = parser.add_subparsers(dest="command", required=True)
     arch = commands.add_parser("arch-scan", help="report forbidden TypeScript dependencies")
+    feedback = commands.add_parser(
+        "arch-feedback", allow_abbrev=False, help="report synthetic architecture feedback fixtures",
+    )
+    feedback.add_argument("--fixture", required=True, type=Path, help="regular synthetic JSON file")
     advisory = commands.add_parser("advisory-scan", help="review changed code and test patterns")
     review = commands.add_parser(
         "review-scan", allow_abbrev=False, help="report pinned PR or portfolio evidence",
@@ -318,6 +323,29 @@ def _object_from_bytes(raw: bytes, *, label: str) -> dict[str, Any]:
     if not isinstance(document, dict):
         raise ValueError(f"{label} must be a JSON object")
     return document
+
+
+def _feedback_fixture(path: Path) -> dict[str, Any]:
+    """Admit one bounded strict JSON fixture; never interpret it as real authority."""
+    from factory_core.arch_feedback import evaluate
+
+    def unique_object(items: list[tuple[str, Any]]) -> dict[str, Any]:
+        if len(dict(items)) != len(items):
+            raise ValueError("duplicate JSON member")
+        return dict(items)
+
+    def reject_constant(_value: str) -> Any:
+        raise ValueError("nonfinite JSON constant")
+
+    raw = read_stable_regular_bytes(
+        path, label="architecture feedback fixture", max_bytes=_MAX_FEEDBACK_FIXTURE_BYTES,
+    )
+    try:
+        case = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object,
+                          parse_constant=reject_constant)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("architecture feedback fixture is not strict UTF-8 JSON") from exc
+    return evaluate(case)
 
 
 def _read_object(path: str) -> dict[str, Any]:
@@ -728,6 +756,9 @@ def main(argv: list[str] | None = None) -> int:
         if arguments.command == "advisory-scan":
             from factory_runtime.advisory_scan import advisory_report
             print(json.dumps(advisory_report(arguments), sort_keys=True))
+            return 0
+        if arguments.command == "arch-feedback":
+            print(json.dumps(_feedback_fixture(arguments.fixture), sort_keys=True, allow_nan=False))
             return 0
         if arguments.command == "arch-scan":
             from factory_runtime.arch_scan import report
