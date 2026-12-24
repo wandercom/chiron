@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import hashlib
+import importlib
 import json
 import os
 import pathlib
@@ -35,8 +36,8 @@ import time
 import uuid
 from collections.abc import Callable
 
-import agents
-import dash_status
+agents = importlib.import_module("harness.agents" if __package__ else "agents")
+dash_status = importlib.import_module("harness.dash_status" if __package__ else "dash_status")
 
 SCHEMA = "factory-persistent-lane/2"
 #: Records a still-running wrapper of an earlier version wrote remain readable.
@@ -120,7 +121,9 @@ def state_path(root: pathlib.Path, slot: str) -> pathlib.Path:
 
 
 def inspect(root: pathlib.Path, slot: str) -> dict:
-    from lane_watchdog import process_snapshot
+    process_snapshot = importlib.import_module(
+        "harness.lane_watchdog" if __package__ else "lane_watchdog"
+    ).process_snapshot
 
     value = read(state_path(root, slot))
     if (

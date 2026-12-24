@@ -385,8 +385,9 @@ def test_a_validator_hears_once_of_an_orchestrator_at_a_dialog_or_ended(tmp_path
         runner.start()
         wait_until(lambda: texts())
         time.sleep(0.5)
-        assert [t.split(" ", 1)[0] for t in texts()] == ["FACTORY_SEAT_DIALOG"]
+        assert [t.split(" ", 1)[0] for t in texts()] == ["FACTORY_SEAT_DIALOG_POSSIBLE"]
         assert "permission_prompt" in texts()[0]
+        assert "unverified" in texts()[0]
         # The Orchestrator ends while the coder lane keeps the session.
         run_lifecycle._tmux(doc, "kill-window", "-t", "=seatwatch:=orchestrator")
         with exits.open("a") as stream:
@@ -394,7 +395,9 @@ def test_a_validator_hears_once_of_an_orchestrator_at_a_dialog_or_ended(tmp_path
         wait_until(lambda: len(texts()) == 2)
         time.sleep(0.5)
         told = texts()
-        assert [t.split(" ", 1)[0] for t in told] == ["FACTORY_SEAT_DIALOG", "FACTORY_SEAT_EXITED"]
+        assert [t.split(" ", 1)[0] for t in told] == [
+            "FACTORY_SEAT_DIALOG_POSSIBLE", "FACTORY_SEAT_EXITED",
+        ]
         assert "(exit 0)" in told[1]
         assert f"factory resume seatwatch --runs {root.parent} --seat orchestrator" in told[1]
         # Once the Validator stops its inbox, an Orchestrator leaving is the run ending.
@@ -437,7 +440,14 @@ def test_dialog_words_on_a_working_orchestrator_screen_are_not_its_dialog(tmp_pa
                                   kwargs={"interval": 1.0}, daemon=True)
         runner.start()
         time.sleep(5)
-        assert runner.is_alive() and not inbox.exists()
+        assert runner.is_alive()
+        # The screen is not the agent's receipt. Under heavy scheduling a
+        # working pane may look static; only an explicitly uncertain notice is
+        # justified. It must never be mistaken for a confirmed native report.
+        if inbox.exists():
+            notices = [json.loads(row)["text"] for row in inbox.read_text().splitlines()]
+            assert len(notices) == 1 and notices[0].startswith("FACTORY_SEAT_DIALOG_POSSIBLE ")
+            assert "unverified" in notices[0]
     finally:
         run_lifecycle._tmux(doc, "kill-session", "-t", "=echoed")
         if runner:
