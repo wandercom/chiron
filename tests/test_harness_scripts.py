@@ -2004,11 +2004,20 @@ def test_tmux_codex_lane_owns_local_git_and_drops_legacy_sandbox_flag(
     assert rows[-1]["boundary"] == "regular-files-only-no-git"
 
 
-def ordinary_message_fixture(tmp_path: Path):
+def ordinary_message_fixture(tmp_path: Path, *, entrypoints: Path | None = None):
     from harness import run_record
 
     root = tmp_path / ".factory/runs/r1"
     env, log = factory_ignition_env(tmp_path, root)
+    if entrypoints is not None:
+        # The fixture owns this selection; ambient entrypoint settings remain excluded.
+        chosen = entrypoints.resolve(strict=True)
+        if not chosen.is_relative_to(tmp_path.resolve()) or not chosen.is_dir():
+            raise ValueError("ordinary message entrypoints must be fixture-owned")
+        entries = run_record.agent_entrypoints(str(chosen))
+        if any(not Path(path).is_relative_to(tmp_path.resolve()) for path in entries.values()):
+            raise ValueError("ordinary message executable must be fixture-owned")
+        env["FACTORY_AGENT_BIN"] = str(chosen)
     with pytest.MonkeyPatch.context() as isolated:
         establish_fixture_environment(isolated, env)
         source = projection_fixture(tmp_path)

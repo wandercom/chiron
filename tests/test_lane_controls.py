@@ -585,7 +585,8 @@ def test_claude_sign_in_is_checked_in_the_operators_profile(tmp_path: Path) -> N
         "exit 0\n"
     ))
     launched = lanes.lane("coder", "--agent", "claude", "--model", "claude-opus-5-5",
-                          env={"CLAUDE_CONFIG_DIR": str(profile)})
+                          env={"CLAUDE_CONFIG_DIR": str(profile),
+                               "FACTORY_CLAUDE_LAUNCHER": str(lanes.stub / "claude")})
     assert launched.returncode == 0, launched.stdout + launched.stderr
 
 
@@ -609,7 +610,9 @@ def test_certificate_trust_paths_reach_the_lane_only_when_opted_in(tmp_path: Pat
             '  exit 0\nfi\n'
             "exit 0\n"
         ))
-        launched = lanes.lane("coder", "--agent", "claude", "--model", "claude-opus-5-5", env=env)
+        launched = lanes.lane(
+            "coder", "--agent", "claude", "--model", "claude-opus-5-5",
+            env={**env, "FACTORY_CLAUDE_LAUNCHER": str(lanes.stub / "claude")})
         assert launched.returncode == 0, launched.stdout + launched.stderr
         [commands[name]] = lanes.windows("coder")
     on = commands["on"]
@@ -634,7 +637,9 @@ def test_seat_trust_switch_reaches_the_lane_only_when_opted_in(tmp_path: Path) -
             'if [ "${1:-}" = auth ]; then echo \'{"loggedIn": true, "authMethod": "claude.ai"}\'; '
             "exit 0; fi\nexit 0\n"
         ))
-        launched = lanes.lane("coder", "--agent", "claude", "--model", "claude-opus-5-5", env=env)
+        launched = lanes.lane(
+            "coder", "--agent", "claude", "--model", "claude-opus-5-5",
+            env={**env, "FACTORY_CLAUDE_LAUNCHER": str(lanes.stub / "claude")})
         assert launched.returncode == 0, launched.stdout + launched.stderr
         [commands[name]] = lanes.windows("coder")
     assert " FACTORY_SEAT_TRUST=1" in commands["on"]

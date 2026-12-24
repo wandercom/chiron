@@ -16,7 +16,6 @@ from pathlib import Path
 import pytest
 
 from harness import run_record
-from tests.fixture_environment import establish_fixture_environment, fixture_environment
 
 _RUN = subprocess.run  # tests below replace subprocess.run; reading a launcher is not a seat
 
@@ -34,13 +33,6 @@ def seat_words(tmux_command):
         ["/bin/sh", "-c", text.replace("exec env -i ", "printf '%s\\0' exec env -i ", 1)],
         env=dict(word.split("=", 1) for word in start[1:-2]), capture_output=True, check=True)
     return printed.stdout.decode().split("\0")[:-1]
-
-
-@pytest.fixture
-def fixture_coordinator_env(tmp_path, monkeypatch):
-    env = fixture_environment(tmp_path, include_runner=False)
-    establish_fixture_environment(monkeypatch, env)
-    return env
 
 
 @pytest.fixture
