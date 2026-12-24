@@ -13,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from harness import run_record
+from tests.test_coordinator_startup import fixture_coordinator_env as fixture_coordinator_env
 from tests.test_coordinator_startup import launch as launch
 from tests.test_harness_scripts import HARNESS, ordinary_message_fixture, run
 
@@ -32,7 +33,7 @@ def executable(path: Path, body: str = REPORT) -> Path:
 
 
 @pytest.fixture
-def entrypoints(tmp_path, monkeypatch):
+def entrypoints(tmp_path, monkeypatch, fixture_coordinator_env):
     """Requested before ``launch``, so the run it creates records this directory."""
     directory = tmp_path / "entrypoints"
     executable(directory / "claude")

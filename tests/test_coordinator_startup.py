@@ -7,6 +7,7 @@ Test actual arguments/environment and visible failures instead.
 import json
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import time
@@ -15,6 +16,7 @@ from pathlib import Path
 import pytest
 
 from harness import run_record
+from tests.fixture_environment import establish_fixture_environment, fixture_environment
 
 _RUN = subprocess.run  # tests below replace subprocess.run; reading a launcher is not a seat
 
@@ -35,7 +37,14 @@ def seat_words(tmux_command):
 
 
 @pytest.fixture
-def launch(tmp_path, monkeypatch):
+def fixture_coordinator_env(tmp_path, monkeypatch):
+    env = fixture_environment(tmp_path, include_runner=False)
+    establish_fixture_environment(monkeypatch, env)
+    return env
+
+
+@pytest.fixture
+def launch(tmp_path, monkeypatch, fixture_coordinator_env):
     repository = tmp_path / "source with spaces"
     repository.mkdir()
     subprocess.run(["git", "init", "-q", str(repository)], check=True)
@@ -45,7 +54,6 @@ def launch(tmp_path, monkeypatch):
         check=True,
     )
     runs = tmp_path / "runs"
-    root = run_record.create(runs, "task", repository, b"Keep this exact task.\n")
     binary = tmp_path / "bin"
     binary.mkdir()
     stub = (
@@ -57,15 +65,10 @@ def launch(tmp_path, monkeypatch):
         path = binary / name
         path.write_text(stub)
         path.chmod(0o755)
-    # A new home and explicit adapter choices keep real user configuration out of fixtures.
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    # The seed dependency already removed ambient values; bind only fixture-native
+    # PATH, preserving explicit entrypoint or role overrides selected by dependencies.
     monkeypatch.setenv("PATH", str(binary) + ":/usr/bin:/bin")
-    monkeypatch.delenv("FACTORY_CONFIG", raising=False)
-    for role in ("VALIDATOR", "ORCHESTRATOR", "CODER", "TESTER"):
-        monkeypatch.setenv(f"FACTORY_{role}_AGENT", "agy" if role == "ORCHESTRATOR" else "codex")
-        monkeypatch.setenv(f"FACTORY_{role}_MODEL", "")
-        monkeypatch.setenv(f"FACTORY_{role}_EFFORT", "")
-    monkeypatch.setenv("FACTORY_SEAT_BILLING", "plan")
+    root = run_record.create(runs, "task", repository, b"Keep this exact task.\n")
     real_run = subprocess.run
 
     def capture(*, model_probe=False, fail_start=False):
@@ -120,6 +123,9 @@ def launch(tmp_path, monkeypatch):
         # Run only the temporary CLI, preserving the exact environment and argv produced
         # for the native wrapper. Wrapper exit/process behavior has separate real-process tests.
         call, environment, command = invocation(calls, role)
+        fixture_cli = shutil.which(command[0], path=environment["PATH"])
+        assert fixture_cli and Path(fixture_cli).resolve().is_relative_to(tmp_path.resolve())
+        assert environment["HOME"] == str(tmp_path / "home")
         result = real_run(command, env=environment, cwd=call[call.index("-c") + 1],
                           capture_output=True, text=True, check=True)
         return json.loads(result.stdout)
