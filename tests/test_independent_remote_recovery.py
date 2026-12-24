@@ -7,9 +7,9 @@ import sys
 from pathlib import Path
 
 import pytest
-from test_independent_remote_capacity import Harness, assignment, key, receipt
 
 from harness.capacity_remote import RemoteError, RemoteScheduler
+from tests.test_independent_remote_capacity import Harness, assignment, key, receipt
 
 # Actual separate OS child. Discover DB record using the public assignment key,
 # not private table/column names. Leave a genuine SQLite hot journal and a dirty
