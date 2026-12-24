@@ -36,6 +36,7 @@ import uuid
 from collections.abc import Callable
 
 import agents
+import dash_status
 
 SCHEMA = "factory-persistent-lane/2"
 #: Records a still-running wrapper of an earlier version wrote remain readable.
@@ -71,6 +72,39 @@ def store(path: pathlib.Path, value: dict) -> None:
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
+
+
+def publish_session_id(path: pathlib.Path, value: str) -> None:
+    """Publish a complete session marker exactly once, never replacing another."""
+    if path.is_symlink():
+        raise ValueError("symlinked session file")
+    if not os.path.lexists(path):
+        fd, temporary = tempfile.mkstemp(prefix=".session-id-", dir=path.parent)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                stream.write(value + "\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            try:
+                os.link(temporary, path)
+            except FileExistsError:
+                # A concurrent publisher must have retained this same conversation.
+                pass
+            else:
+                directory = os.open(path.parent, os.O_RDONLY)
+                try:
+                    os.fsync(directory)
+                finally:
+                    os.close(directory)
+        finally:
+            os.unlink(temporary)
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("retained conversation changed")
+        data = stream.read(4097)
+        if len(data) > 4096 or data.decode("utf-8").strip() != value:
+            raise ValueError("retained conversation changed")
 
 
 def state_path(root: pathlib.Path, slot: str) -> pathlib.Path:
@@ -192,13 +226,22 @@ def request(
     root: pathlib.Path,
     slot: str,
     identifier: str,
-    thread: str,
+    thread: str | None,
     *,
     defer=False,
     action="deliver",
     input_id=None,
 ) -> dict:
     current = inspect(root, slot)
+    # A fresh hosted ACP or Muse process can be active before its SessionStart is
+    # reflected in the wrapper's public state. A caller that read the empty
+    # identity has no conversation to authorize. Report busy locally instead
+    # of sending an unauthenticated request or silently rebinding to the
+    # identity that may have appeared in the meantime.
+    if (thread in ("", None) and action == "deliver" and current.get("transport") == TERMINAL
+            and current.get("agent") in {"agy", "muse"}):
+        return {"state": "busy", "message_id": identifier,
+                "reason": "the session has not published its conversation identity"}
     if current.get("session_id") != thread:
         raise ValueError("persistent conversation mismatch")
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
@@ -289,14 +332,7 @@ def run(
         if state["session_id"] and state["session_id"] != value:
             raise ValueError("native conversation changed")
         state["session_id"] = value
-        if session_file.is_symlink():
-            raise ValueError("symlinked session file")
-        if session_file.exists() and session_file.read_text().strip() != value:
-            raise ValueError("retained conversation changed")
-        if not session_file.exists():
-            fd = os.open(session_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-            with os.fdopen(fd, "w") as stream:
-                stream.write(value + "\n")
+        publish_session_id(session_file, value)
 
     def send(text):
         write_frame(agents.persistent_input(agent, text, native_id))
@@ -850,6 +886,79 @@ def retained(root: pathlib.Path, slot: str, session_id: str) -> dict:
         f"first message. Resume {earlier}, or remove the record deliberately")
 
 
+
+def delivery_witness(prior: dict) -> dict:
+    """Retain only the immutable delivery identity and monotonic state, never prompt text."""
+    if not prior:
+        return {}
+    return {
+        "session_id": prior["session_id"],
+        "deliveries": {
+            identifier: {key: record[key] for key in
+                         ("state", "message_id", "token", "typed_sha256", "thread_id")
+                         if key in record}
+            for identifier, record in prior["deliveries"].items()
+        },
+    }
+
+
+def delivery_progress(previous: dict, current: dict) -> bool:
+    """A durable receipt may advance, but it cannot disappear or become replayable."""
+    if not previous:
+        return True
+    if not current or previous["session_id"] != current["session_id"]:
+        return False
+    transitions = {
+        "queued": {"submitted", "unknown", "observed", "acknowledged"},
+        "submitted": {"unknown", "observed", "acknowledged"},
+        "unknown": {"observed", "acknowledged"},
+    }
+    for identifier, record in previous["deliveries"].items():
+        latest = current["deliveries"].get(identifier)
+        if latest is None:
+            return False
+        before, after = record["state"], latest["state"]
+        if before != after and after not in transitions.get(before, set()):
+            return False
+        if any(key in record and record[key] != latest.get(key)
+               for key in ("message_id", "token", "typed_sha256", "thread_id")):
+            return False
+    return True
+
+
+def require_delivery_progress(previous: dict, current: dict) -> None:
+    if not delivery_progress(previous, current):
+        raise ValueError("retained coordinator delivery proof changed or disappeared")
+
+
+def read_coordinator_handoff(root: pathlib.Path, slot: str, path: pathlib.Path,
+                             digest: str) -> dict:
+    """Read the exact bounded private handoff, including proof of its lane binding."""
+    if (slot not in {"validator", "orchestrator"} or path.parent != root / slot
+            or path.parent.is_symlink() or root.is_symlink()
+            or not re.fullmatch(r"handoff-factory-ready-[a-z]+-[0-9a-f]{16}\.json", path.name)
+            or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+        raise ValueError("invalid coordinator native handoff path")
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        if (not stat.S_ISREG(info.st_mode) or info.st_uid != os.getuid()
+                or info.st_mode & 0o077 or info.st_size > LIMIT):
+            raise ValueError("invalid coordinator native handoff file")
+        raw = stream.read(LIMIT + 1)
+    if len(raw) > LIMIT or hashlib.sha256(raw).hexdigest() != digest:
+        raise ValueError("coordinator native handoff changed")
+    value = json.loads(raw)
+    if (not isinstance(value, dict) or value.get("schema") != "factory-native-handoff/1"
+            or value.get("root") != str(root.resolve()) or value.get("slot") != slot
+            or not isinstance(value.get("delivery"), dict)
+            or not isinstance(value.get("prompt_sha256"), str)
+            or not re.fullmatch(r"[0-9a-f]{64}", value["prompt_sha256"])
+            or not (value.get("session_id") is None or isinstance(value.get("session_id"), str))):
+        raise ValueError("invalid coordinator native handoff binding")
+    return value
+
+
 def run_terminal(
     terminal,
     *,
@@ -870,6 +979,7 @@ def run_terminal(
     queue_command=None,
     queue_env=None,
     reports_on_take=False,
+    expected_delivery=None,
 ) -> int:
     """Own one native terminal session until its actual exit.
 
@@ -999,6 +1109,8 @@ def run_terminal(
     deliveries: dict = {}
     carried = {"stop_reports": 0, "prompt_reports": 0, "reported_active_s": 0.0}
     prior = retained(root, slot, session_id)
+    if expected_delivery is not None:
+        require_delivery_progress(expected_delivery, prior)
     if prior:
         for identifier, record in prior["deliveries"].items():
             # A receipt stands. Only typing that no report ever followed is unknown;
@@ -1179,6 +1291,16 @@ def run_terminal(
             # nothing is concluded from the report.
             return
         state.pop("observed_session_id", None)
+        if kind == "SessionStart" or (
+            kind in ("UserPromptSubmit", "Stop") and not state["session_started"]
+        ):
+            dash_status.host_event(root, slot, note, "started")
+        elif kind == "Notification" and row.get("notification_type") in (
+            "permission_prompt", "elicitation_dialog", "elicitation_url_dialog", "agent_needs_input"
+        ):
+            dash_status.host_event(root, slot, note, "blocked")
+        elif kind == "SessionEnd":
+            dash_status.host_event(root, slot, note, "ended")
         state["last_native_event"] = {"event": kind, "at": time.time()}
         if kind != "Notification":
             state.pop("asking", None)  # any later report means that question is behind it
@@ -1189,17 +1311,11 @@ def run_terminal(
             state["session_started"] = True
             state["phase"] = "started"
             ready_at = time.monotonic() + native_session.SETTLE_S
-            if not session_file.exists():
-                fd = os.open(session_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                with os.fdopen(fd, "w") as stream:
-                    stream.write(session_id + "\n")
+            publish_session_id(session_file, session_id)
         if kind == "SessionStart":
             if not state["session_started"]:
                 state["session_started"] = True
-                if not session_file.exists():
-                    fd = os.open(session_file, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-                    with os.fdopen(fd, "w") as stream:
-                        stream.write(session_id + "\n")
+                publish_session_id(session_file, session_id)
                 note((json.dumps({"type": "native-session-start", "session_id": session_id,
                                   "source": "native-session-start-hook"}) + "\n").encode())
             if state["phase"] == "starting":

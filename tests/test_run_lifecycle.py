@@ -468,9 +468,15 @@ def test_resume_reopens_only_a_native_validator_exit(tmp_path, monkeypatch, term
                                                      reopens):
     from harness import seat_supervisor
 
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "init", "-q", str(repo)], check=True)
+    subprocess.run(
+        ["git", "-C", str(repo), "-c", "user.name=Test", "-c", "user.email=t@example.test",
+         "commit", "-q", "--allow-empty", "-m", "base"], check=True,
+    )
     runs = tmp_path / "runs"
-    root = runs / "r1"
-    root.mkdir(parents=True)
+    root = run_record.create(runs, "r1", repo, b"resume test task")
     record = {**terminal, "observed_at": "2026-12-04T20:39:21.880639+00:00",
               "evidence": {}, "owned": []}
     monkeypatch.setattr(seat_supervisor, "kickoff_validator", lambda _root: kickoff)
@@ -488,6 +494,26 @@ def test_resume_reopens_only_a_native_validator_exit(tmp_path, monkeypatch, term
     kept = sorted(root.glob("lifecycle-terminal.reopened-*.json"))
     assert started == (["r1", "r1"] if reopens else [])
     assert [json.loads(path.read_text()) for path in kept] == ([record, record] if reopens else [])
+
+
+def test_resume_with_missing_run_record_preserves_terminal(tmp_path):
+    runs = tmp_path / "runs"
+    root = runs / "r1"
+    root.mkdir(parents=True)
+    terminal = root / run_lifecycle.TERMINAL
+    record = {
+        "reason": "validator-exited", "outcome": "incomplete", "teardown": "stopped",
+        "observed_at": "2026-12-04T20:39:21.880639+00:00", "evidence": {}, "owned": [],
+    }
+    original = json.dumps(record, indent=2).encode()
+    terminal.write_bytes(original)
+
+    with pytest.raises(FileNotFoundError) as missing:
+        run_record.start(runs, "r1")
+
+    assert missing.value.filename == str(root / "harness.json")
+    assert terminal.read_bytes() == original
+    assert not list(root.glob("lifecycle-terminal.reopened-*.json"))
 
 
 def test_a_kickoff_validators_unreceived_notices_are_flagged_to_its_human(tmp_path, monkeypatch):

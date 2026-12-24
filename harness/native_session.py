@@ -35,6 +35,7 @@ import signal
 import struct
 import subprocess
 import sys
+import tempfile
 import termios
 import time
 import tty
@@ -112,52 +113,119 @@ def text_digest(text: str) -> str:
 @dataclass(frozen=True)
 class Launcher:
     """How the operator's Claude Code starts: an executable run directly, or a shell function
-    their login shell defines. ``via`` is ``executable`` or ``login-shell``."""
+    their login shell defines or adds to PATH. A login executable holds its literal
+    path and target separately from the shell that prepares its environment."""
 
     name: str
     via: str
     path: str = ""
     shell: str = ""
+    target: str = ""
 
     def command(self, arguments: Sequence[str]) -> list[str]:
         if self.via == "executable":
             return [self.path, *arguments]
         # The login shell sources the operator's profile itself; this module never opens it.
         # Clear billing and telemetry variables after the profile and before the launcher.
-        script = "unset " + " ".join((*CLAUDE_API_ENV, *_OTEL_ENV)) + '; "$0" "$@"'
+        if self.via == "login-shell-executable":
+            path, target = shlex.quote(self.path), shlex.quote(self.target)
+            parent = shlex.quote(str(pathlib.Path(self.target).parent))
+            script = ("unset " + " ".join((*CLAUDE_API_ENV, *_OTEL_ENV))
+                      + "; " + _KIND_LOOKUP + ' case "$kind" in ' + _FILE_KINDS
+                      + ') ' + _FILE_LOOKUP
+                      + f'if [ "$selected" = {path} ] && [ -f {path} ] && [ -x {path} ] '
+                      + f'&& [ ! -L {target} ] && [ {path} -ef {target} ] '
+                      + f'&& [ "$(builtin cd -P -- {parent} && builtin pwd -P)" = {parent} ]; '
+                      + f'then exec {path} "$@"; fi ;; esac; '
+                      + 'printf "%s\\n" "native login executable changed" >&2; exit 127')
+            return [self.shell, "-l", "-c", script, self.name, *arguments]
+        script = ("unset " + " ".join((*CLAUDE_API_ENV, *_OTEL_ENV))
+                  + "; " + _KIND_LOOKUP + ' case "$kind" in function|*": function") '
+                  + '"$0" "$@" ;; *) printf "%s\\n" "native launcher function changed" >&2; '
+                  + "exit 127 ;; esac")
         return [self.shell, "-l", "-c", script, self.name, *arguments]
+
+    def pin(self) -> tuple[str, ...]:
+        """Freeze the literal invocation and its local resolved target(s)."""
+        path = self.shell or self.path
+        selection = (self.name, self.via, path, str(pathlib.Path(path).resolve()))
+        if self.via == "login-shell-executable":
+            return (*selection, self.path, self.target)
+        return selection
 
     def record(self) -> dict[str, str]:
         return {"name": self.name, "via": self.via}
 
 
 #: Asks the login shell what a name is. bash answers ``type -t``; zsh answers ``whence -w``.
-#: Exit 0: a function or a command file. Exit 3: an alias. Anything else: not defined, or a
+#: Exit 0: a function. Exit 3: an alias. Exit 4: a login PATH executable.
+#: Anything else: not defined, or a
 #: shell that can say neither (then only an executable on PATH can be the launcher).
-_KIND_SCRIPT = (
-    'kind=$(type -t "$0" 2>/dev/null) || kind=$(whence -w "$0" 2>/dev/null) || kind=; '
-    'case "$kind" in function|file|*": function"|*": command"|*": hashed") exit 0 ;; '
-    'alias|*": alias") exit 3 ;; *) exit 1 ;; esac'
+_KIND_LOOKUP = (
+    'kind=$(builtin type -t "$0" 2>/dev/null) || '
+    'kind=$(builtin whence -w "$0" 2>/dev/null) || kind=;'
 )
+_FILE_KINDS = 'file|*": command"|*": hashed"'
+# A login profile can change both PATH and the working directory. Resolve a relative
+# PATH result in that very shell, not against the wrapper's pre-profile cwd. Keep
+# literal symlink and parent traversal components; the pin separately binds the target.
+_FILE_LOOKUP = (
+    'selected=$(builtin command -v "$0" 2>/dev/null) || exit 1; '
+    'case "$selected" in "") exit 1 ;; /*) ;; '
+    '*) base=$(builtin pwd -P) || exit 1; '
+    'while [ "${selected#./}" != "$selected" ]; do selected=${selected#./}; done; '
+    'selected=${base%/}/$selected ;; esac; '
+)
+
+
+def _kind_script(fd: int) -> str:
+    return (_KIND_LOOKUP + ' case "$kind" in function|*": function") exit 0 ;; '
+            'alias|*": alias") exit 3 ;; ' + _FILE_KINDS
+            + ') ' + _FILE_LOOKUP
+            + f'builtin printf "%s" "$selected" >&{fd}; exit 4 ;; *) exit 1 ;; esac')
+
 #: The program the default launcher may stand in for.
 CLAUDE_PROGRAM = "claude"
 
 
-def _shell_kind(shell: str, name: str, environ: Mapping[str, str], timeout: float) -> str:
-    """``function``, ``alias`` or ``""`` for ``name`` in the operator's login shell."""
+def _shell_kind(shell: str, name: str, environ: Mapping[str, str], timeout: float,
+                cwd: pathlib.Path | None = None) -> str:
+    """Return shell kind, and for a file its path, without retaining profile output."""
 
     try:
-        probe = subprocess.run(
-            [shell, "-l", "-c", _KIND_SCRIPT, name], env=dict(environ),
-            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-            timeout=timeout, check=False)
-    except (OSError, subprocess.TimeoutExpired):
+        # The profile's stdout and stderr remain discarded; only the shell's
+        # command lookup writes to this private descriptor, never credentials.
+        with tempfile.TemporaryFile() as result:
+            fd = result.fileno()
+            probe = subprocess.run(
+                [shell, "-l", "-c", _kind_script(fd), name], env=dict(environ),
+                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                timeout=timeout, check=False, cwd=cwd, pass_fds=(fd,))
+            if probe.returncode == 4:
+                result.seek(0)
+                raw = result.read(4097)
+                if not raw or len(raw) > 4096:
+                    raise ValueError("invalid native login executable path")
+                path = os.fsdecode(raw)
+                if not _literal_executable(path, name):
+                    raise ValueError("invalid native login executable path")
+                return "file:" + path
+    except subprocess.TimeoutExpired:
+        raise ValueError("native launcher discovery exceeded its time budget") from None
+    except OSError:
         return ""
     return {0: "function", 3: "alias"}.get(probe.returncode, "")
 
 
+def _literal_executable(path: str, name: str) -> bool:
+    return (pathlib.Path(path).is_absolute() and pathlib.Path(path).name == name
+            and all(ord(ch) >= 32 and ord(ch) != 127 for ch in path)
+            and pathlib.Path(path).is_file() and os.access(path, os.X_OK))
+
+
 def resolve_launcher(environ: Mapping[str, str], *, executable: str = CLAUDE_PROGRAM,
-                     timeout: float = 30.0) -> Launcher:
+                     timeout: float = 30.0, cwd: pathlib.Path | None = None,
+                     shell_kinds: dict[tuple, str] | None = None) -> Launcher:
     """Choose the launcher. A named one that cannot be run is an error, never a substitute.
 
     A launcher is an executable on PATH or a function the login shell defines. A shell alias
@@ -169,18 +237,30 @@ def resolve_launcher(environ: Mapping[str, str], *, executable: str = CLAUDE_PRO
     ``FACTORY_CLAUDE_LAUNCHER`` is the operator's explicit choice and always applies.
     """
 
-    named = environ.get(LAUNCHER_ENV, "").strip()
+    raw = environ.get(LAUNCHER_ENV, "")
+    named = raw if pathlib.Path(raw).is_absolute() else raw.strip()
     wanted = named or DEFAULT_LAUNCHER
-    if not re.fullmatch(r"[A-Za-z0-9_./-]+", wanted):
+    # Absolute paths are literal executable names, never shell command text.
+    # In particular, a resolved PATH entry may contain spaces or plus signs.
+    literal = pathlib.Path(wanted).is_absolute() and all(ord(ch) >= 32 and ord(ch) != 127
+                                                        for ch in wanted)
+    if not literal and not re.fullmatch(r"[A-Za-z0-9_./-]+", wanted):
         raise ValueError(f"{LAUNCHER_ENV} must be one command name or path, not {wanted!r}")
     # Resolution depends on the environment it was given and nothing else: never this
     # process's own PATH (shutil.which would fall back to it), and never a login shell
     # unless that environment says whose it is. A lane's or seat's environment always
     # carries both; a caller that passes neither gets only what is on the default path.
     search = environ.get("PATH") or os.defpath
+    if cwd is not None:
+        search = os.pathsep.join(str(cwd / part) if not pathlib.Path(part).is_absolute() else part
+                                 for part in search.split(os.pathsep))
+
+    def which(name: str) -> str | None:
+        return shutil.which(str(cwd / name) if cwd is not None and "/" in name
+                            and not pathlib.Path(name).is_absolute() else name, path=search)
 
     def direct() -> Launcher:
-        own = shutil.which(executable, path=search)
+        own = which(executable)
         if not own:
             raise ValueError(f"{executable} is not on PATH")
         return Launcher(pathlib.Path(executable).name, "executable",
@@ -188,16 +268,31 @@ def resolve_launcher(environ: Mapping[str, str], *, executable: str = CLAUDE_PRO
 
     if not named and pathlib.Path(executable).name != CLAUDE_PROGRAM:
         return direct()
-    found = shutil.which(wanted, path=search)
+    found = which(wanted)
     if found:
         return Launcher(pathlib.Path(wanted).name, "executable",
                         path=str(pathlib.Path(found).absolute()))
     shell = environ.get("SHELL") or "/bin/sh"
     kind = ""
-    if "/" not in wanted and environ.get("HOME") and shutil.which(shell, path=search):
-        kind = _shell_kind(shell, wanted, environ, timeout)
+    if "/" not in wanted and environ.get("HOME") and (found_shell := which(shell)):
+        shell = str(pathlib.Path(found_shell).absolute())
+        key = (shell, wanted, str(cwd), tuple(sorted(environ.items())))
+        if shell_kinds is not None and key in shell_kinds:
+            kind = shell_kinds[key]
+        else:
+            if timeout <= 0:
+                raise ValueError("native launcher discovery exceeded its time budget")
+            kind = _shell_kind(shell, wanted, environ, timeout, cwd)
+            if shell_kinds is not None:
+                shell_kinds[key] = kind
     if kind == "function":
         return Launcher(wanted, "login-shell", shell=shell)
+    if kind.startswith("file:"):
+        path = kind.removeprefix("file:")
+        if not _literal_executable(path, wanted):
+            raise ValueError("native login executable changed")
+        return Launcher(wanted, "login-shell-executable", path=path, shell=shell,
+                        target=str(pathlib.Path(path).resolve()))
     if named:
         raise ValueError(
             f"{LAUNCHER_ENV}={named} is a shell alias in {shell}, which cannot be given "
@@ -206,6 +301,39 @@ def resolve_launcher(environ: Mapping[str, str], *, executable: str = CLAUDE_PRO
             f"{LAUNCHER_ENV}={named} is neither an executable on PATH nor a function the "
             f"login shell {shell} defines")
     return direct()
+
+
+def retained_launcher(selection: object) -> Launcher:
+    """Use a coordinator's literal selection without another login-shell probe.
+
+    A path must still be executable and resolve to the same target; a pinned
+    function uses the same absolute login shell and name, never a direct fallback.
+    """
+    if (not isinstance(selection, list) or len(selection) not in (4, 6)
+            or not all(isinstance(part, str) for part in selection)):
+        raise ValueError("malformed retained native launcher")
+    name, via, path, resolved = selection[:4]
+    if (not name or via not in {"executable", "login-shell", "login-shell-executable"}
+            or (via == "login-shell-executable") != (len(selection) == 6)
+            or not pathlib.Path(path).is_absolute()
+            or not pathlib.Path(resolved).is_absolute()
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in path)
+            or not pathlib.Path(path).is_file() or not os.access(path, os.X_OK)
+            or str(pathlib.Path(path).resolve()) != resolved):
+        raise ValueError("retained native launcher changed")
+    if via in {"login-shell", "login-shell-executable"}:
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", name):
+            raise ValueError("malformed retained login-shell launcher")
+        if via == "login-shell":
+            return Launcher(name, via, shell=path)
+        executable, target = selection[4:]
+        if (not _literal_executable(executable, name)
+                or str(pathlib.Path(executable).resolve()) != target):
+            raise ValueError("retained native login executable changed")
+        return Launcher(name, via, path=executable, shell=path, target=target)
+    if pathlib.Path(path).name != name:
+        raise ValueError("retained native executable name changed")
+    return Launcher(name, via, path=path)
 
 
 # -- arguments and hooks -------------------------------------------------------------------------
@@ -313,7 +441,7 @@ def plan(arguments: Sequence[str], *, launcher: Launcher, directory: pathlib.Pat
     banned = banned_flags(args)
     if banned:
         raise ValueError("native Claude session refuses " + ", ".join(banned))
-    if launcher.via == "login-shell":
+    if launcher.via in {"login-shell", "login-shell-executable"}:
         # The operator's own launcher carries their permission choice; nothing is added over
         # it, not even an explicitly selected flag: the launcher is the more specific choice.
         kept: list[str] = []

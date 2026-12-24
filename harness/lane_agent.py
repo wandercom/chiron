@@ -570,7 +570,7 @@ def preflight(
             # is refused there with its fix, and never answered for from another PATH.
             launcher = None
         program = launcher.path if launcher is not None else chosen.executable
-        if launcher is not None and launcher.via == "login-shell":
+        if launcher is not None and launcher.via in {"login-shell", "login-shell-executable"}:
             # The operator's own function decides the account and configuration the session
             # runs with. Asking a bare `claude` about its sign-in would answer for a different
             # start than the one about to happen, and could refuse a launcher that works. The
@@ -728,7 +728,7 @@ def _now() -> str:
 
 
 def _read_prompt(path: pathlib.Path, ceiling: int) -> str:
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | os.O_NONBLOCK)
     try:
         metadata = os.fstat(descriptor)
         if not stat.S_ISREG(metadata.st_mode) or not 0 < metadata.st_size <= ceiling:
@@ -736,8 +736,10 @@ def _read_prompt(path: pathlib.Path, ceiling: int) -> str:
                 f"prompt {path} is not a non-empty regular file of at most {ceiling} bytes"
             )
         raw = b""
-        while chunk := os.read(descriptor, 1024 * 1024):
+        while chunk := os.read(descriptor, min(1024 * 1024, ceiling + 1 - len(raw))):
             raw += chunk
+            if len(raw) > ceiling:
+                raise ValueError("prompt grew beyond its permitted size")
     finally:
         os.close(descriptor)
     text = raw.decode("utf-8")
@@ -826,7 +828,15 @@ def _record_session(path: pathlib.Path, session: str) -> None:
 BRIEF_DIRECTORY = "factory-brief"
 
 
-def argv_prompt(prompt: pathlib.Path, workdir: pathlib.Path) -> str:
+def _verified_prompt(prompt: pathlib.Path, expected_sha256: str) -> str:
+    """Verify the bytes read from a retained prompt, and return those very bytes as text."""
+    text = _read_prompt(prompt, 64 * 1024 * 1024)
+    if expected_sha256 and hashlib.sha256(text.encode("utf-8")).hexdigest() != expected_sha256:
+        raise ValueError("retained coordinator prompt changed before native delivery")
+    return text
+
+
+def argv_prompt(prompt: pathlib.Path, workdir: pathlib.Path, *, expected_sha256: str = "") -> str:
     """The argument an argv harness receives: the turn itself, or a pointer to its bytes.
 
     A turn larger than one argv element can hold is never refused and never sent to another
@@ -834,7 +844,7 @@ def argv_prompt(prompt: pathlib.Path, workdir: pathlib.Path) -> str:
     Its bytes go, unchanged and content-addressed, into ``<lane>/.git/factory-brief/``, and the
     harness is told to read that file in full and check its sha256 first.
     """
-    text = _read_prompt(prompt, 64 * 1024 * 1024)
+    text = _verified_prompt(prompt, expected_sha256)
     raw = text.encode("utf-8")
     if len(raw) <= MAX_ARGV_PROMPT:
         return text
@@ -880,6 +890,8 @@ def run_lane(
     ready: Callable[[], None] | None = None,
     native_dir: pathlib.Path | None = None,
     launch_message_id: str = "",
+    coordinator_proof: pathlib.Path | None = None,
+    coordinator_proof_sha: str = "",
 ) -> int:
     """Run one lane process to its end and record that end.
 
@@ -918,6 +930,11 @@ def run_lane(
                        or run_root is None or session_file is None or prompt is None):
         raise ValueError("persistent mode requires Claude/Agy, run root, session file and prompt")
     native = persistent and session_agent in NATIVE_TERMINAL_AGENTS
+    if (coordinator_proof is not None or coordinator_proof_sha) and not (
+            coordinator_proof is not None and coordinator_proof_sha and native
+            and session_agent == "claude" and plan_only
+            and slot in {"validator", "orchestrator"}):
+        raise ValueError("native coordinator proof requires its own plan-only coordinator seat")
     if launch_message_id and not (native and chosen is not None
                                   and chosen.dialect in ("codex", "cursor", "muse", "agy")):
         # Never dropped quietly: only these take the message that restarts a session at
@@ -976,13 +993,29 @@ def run_lane(
         raise ValueError(f"{session_agent} runs only as a resident native terminal session; "
                          "print mode is never used")
     native_plan = None
+    expected_delivery = None
+    expected_prompt_sha = ""
     if native:
         import native_session
 
         assert run_root is not None
         try:
             found = shutil.which(argv[0], path=child_env.get("PATH"))
-            if session_agent == "claude":
+            handoff = None
+            if coordinator_proof is not None:
+                import persistent_lane
+
+                handoff = persistent_lane.read_coordinator_handoff(
+                    run_root, slot, coordinator_proof, coordinator_proof_sha,
+                )
+                if prompt != run_root / slot / "initial-prompt.txt":
+                    raise ValueError("invalid retained coordinator prompt path")
+                expected_prompt_sha = handoff["prompt_sha256"]
+                # Refuse an already changed input before native planning or process creation.
+                assert prompt is not None
+                _verified_prompt(prompt, expected_prompt_sha)
+                launcher = native_session.retained_launcher(handoff.get("launcher"))
+            elif session_agent == "claude":
                 launcher = native_session.resolve_launcher(child_env, executable=argv[0])
             elif not found:
                 raise ValueError(f"{argv[0]} is not on PATH")
@@ -1075,6 +1108,15 @@ def run_lane(
             import persistent_lane
 
             prior = persistent_lane.retained(run_root, slot, native_plan.session_id)
+            if handoff is not None:
+                retained_session = handoff["session_id"]
+                if retained_session is not None and retained_session != native_plan.session_id:
+                    raise ValueError("retained coordinator session changed in native handoff")
+                persistent_lane.require_delivery_progress(handoff["delivery"], prior)
+                # The wrapper may spend additional time creating and registering
+                # the terminal. Preserve this last observed witness through that
+                # gap instead of reinterpreting an absent record as new input.
+                expected_delivery = persistent_lane.delivery_witness(prior)
             restarting = (native_plan.launched or {}).get("message_id")
             earlier = (prior.get("deliveries") or {}).get(restarting) if restarting else None
             if earlier is not None and earlier.get("state") != "queued":
@@ -1296,6 +1338,10 @@ def run_lane(
             host_env = (trusted_start.trusted_environment(child_env, provider_settings)
                         if chosen is not None and chosen.dialect in ("muse", "agy")
                         else child_env)
+            # Native planning and host setup may have taken time; check the pinned
+            # prompt again at the process boundary, and again when actually consumed.
+            if expected_prompt_sha:
+                _verified_prompt(prompt, expected_prompt_sha)
             hosted = native_session.Terminal(argv, env=host_env)
             process = hosted.process
             register()
@@ -1307,8 +1353,10 @@ def run_lane(
             else:
                 rc = persistent_lane.run_terminal(
                     hosted, root=run_root, slot=slot, agent=session_agent,
-                    prompt=argv_prompt(prompt, pathlib.Path.cwd()), session_file=session_file,
-                    session_id=native_plan.session_id, journal=native_plan.journal,
+                    prompt=argv_prompt(prompt, pathlib.Path.cwd(),
+                                       expected_sha256=expected_prompt_sha),
+                    session_file=session_file, session_id=native_plan.session_id,
+                    journal=native_plan.journal,
                     journal_offset=native_plan.journal_offset,
                     launcher=native_plan.launcher.record(), note=note,
                     diagnostic=startup_output, launched=native_plan.launched,
@@ -1316,6 +1364,8 @@ def run_lane(
                     # Cursor reports a typed message as soon as it takes it, even into its
                     # follow-up queue, so a long silence after the Enter means it never did.
                     reports_on_take=chosen is not None and chosen.dialect == "cursor",
+                    **(dict(expected_delivery=expected_delivery)
+                       if expected_delivery is not None else {}),
                     **(dict(bind_by_mark=True, queue_env=child_env,
                             queue_command=functools.partial(
                                 native_session.codex_queue, native_plan.launcher.path))
@@ -1591,6 +1641,8 @@ def main(argv: list[str] | None = None) -> int:
                              "journal live (default: beside --log)")
     runner.add_argument("--boundary-record", type=json.loads, default=None)
     runner.add_argument("--boundary-role", choices=("coder", "tester"), default="")
+    runner.add_argument("--coordinator-proof", type=pathlib.Path)
+    runner.add_argument("--coordinator-proof-sha", default="")
     runner.add_argument("--ready-channel", default="",
                         help="tmux wait-for channel signalled once the lane registers or ends")
     runner.add_argument("lane_command", nargs=argparse.REMAINDER)
@@ -1667,6 +1719,8 @@ def main(argv: list[str] | None = None) -> int:
                 ready=wake,
                 native_dir=arguments.native_dir,
                 launch_message_id=arguments.launch_message_id,
+                coordinator_proof=arguments.coordinator_proof,
+                coordinator_proof_sha=arguments.coordinator_proof_sha,
             )
         except (OSError, ValueError, UnicodeDecodeError, KeyError, TypeError) as error:
             if wake is not None and not wake.sent:

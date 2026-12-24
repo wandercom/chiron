@@ -27,13 +27,97 @@ class _VersionAction(argparse.Action):
         parser.exit()
 
 
-def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+class _SinglePin(argparse.Action):
+    """Do not let a second value silently replace a trusted input."""
+
+    def __call__(self, parser: argparse.ArgumentParser, namespace: argparse.Namespace,
+                 values: object, option_string: str | None = None) -> None:
+        if getattr(namespace, self.dest, None) is not None:
+            parser.error("repeated refactor argument")
+        setattr(namespace, self.dest, values)
+
+
+class _ReceiptOption(argparse.Action):
+    """Defer optional input checks until the scanner has a deliverable report."""
+
+    def __call__(self, parser: argparse.ArgumentParser, namespace: argparse.Namespace,
+                 values: object, option_string: str | None = None) -> None:
+        if namespace.kindex is None:
+            namespace.kindex = {}
+        items = namespace.kindex.setdefault(option_string, [])
+        if len(items) <= 12:  # Retain one excess value so overflow can never look complete.
+            items.append(values)
+
+
+def _parser(
+    parser_type: type[argparse.ArgumentParser] = argparse.ArgumentParser,
+) -> argparse.ArgumentParser:
+    parser = parser_type(
         prog="factory",
         description="Run Factory tasks and inspect task evidence.",
     )
     parser.add_argument("--version", action=_VersionAction, nargs=0)
     commands = parser.add_subparsers(dest="command", required=True)
+    arch = commands.add_parser("arch-scan", help="report forbidden TypeScript dependencies")
+    advisory = commands.add_parser("advisory-scan", help="review changed code and test patterns")
+    review = commands.add_parser(
+        "review-scan", allow_abbrev=False, help="report pinned PR or portfolio evidence",
+    )
+    review.register("action", None, _SinglePin)
+    refactor = commands.add_parser(
+        "refactor-candidate", allow_abbrev=False,
+        help="plan one pinned advisory edit or verify it in private scratch",
+    )
+    refactor.register("action", None, _SinglePin)
+    for scanner in (arch, advisory, refactor, review):
+        scanner.add_argument("--repo", type=Path, required=True)
+        scanner.add_argument("--base", required=True)
+        scanner.add_argument("--head", required=True)
+    arch.add_argument("--policy", type=Path, required=True)
+    arch.add_argument("--policy-sha256", required=True)
+    arch.add_argument("--base-policy", type=Path)
+    arch.add_argument("--base-policy-sha256")
+    advisory.add_argument("--path", action="append", required=True, help="literal file or dir")
+    advisory.add_argument("--expect-patch", help="refuse unless this suggestion digest recurs")
+    review.add_argument("--repo-id", required=True, help="opaque public repository identifier")
+    review.add_argument("--mode", choices=("pr", "portfolio"), required=True)
+    review.add_argument("--expect-merge-base", required=True)
+    review.add_argument("--path", action="append", required=True, help="literal file or dir")
+    review.add_argument("--policy", type=Path, required=True, help="external baseline policy")
+    review.add_argument("--policy-sha256", required=True)
+    review.add_argument("--anchor-path", required=True, help="merge-base architecture policy file")
+    review.add_argument("--anchor-blob", required=True, help="exact policy blob object ID")
+    review.add_argument("--anchor-sha256", required=True, help="independent rule file byte pin")
+    mutation = review.add_argument_group("optional mutation evidence (supply all five pins)")
+    mutation.add_argument("--mutation-policy", type=Path, help="external callsite policy")
+    mutation.add_argument("--mutation-policy-sha256")
+    mutation.add_argument("--mutation-anchor-path", help="merge-base callsite policy file")
+    mutation.add_argument("--mutation-anchor-blob")
+    mutation.add_argument("--mutation-anchor-sha256")
+    # Document the separate v3 gate in REVIEW-SCAN.md. Preserve the legacy usage bytes.
+    mutation.add_argument("--mutation-parser", type=Path, help=argparse.SUPPRESS)
+    mutation.add_argument("--mutation-parser-sha256", help=argparse.SUPPRESS)
+    receipt = review.add_argument_group("optional Kindex observation (report only)")
+    for option, metavar, help_text in (
+        ("--kindex-manifest", "FILE", "external selected-evidence manifest"),
+        ("--kindex-evidence-id", "LOWERCASE_UUID", "repeat for the exact selection of 1-12 IDs"),
+        ("--kindex-as-of", "UTC", "explicit comparison time, paired with maximum age"),
+        ("--kindex-max-age-seconds", "INT", "0-86400, paired with comparison time"),
+    ):
+        receipt.add_argument(option, action=_ReceiptOption, dest="kindex", nargs="?", const="",
+                             metavar=metavar, help=help_text)
+    refactor.add_argument("--repo-id", required=True, help="owner policy repository identity")
+    refactor.add_argument("--ref", required=True, help="full canonical local ref")
+    refactor.add_argument("--expect-merge-base", required=True)
+    refactor.add_argument("--path", action="append", required=True, help="literal file or dir")
+    refactor.add_argument("--expect-patch", required=True, help="one advisory-scan digest")
+    refactor.add_argument("--owner-policy", "--policy", type=Path, required=True)
+    refactor.add_argument("--owner-policy-sha256", "--policy-sha256", required=True)
+    refactor.add_argument("--verify-in-scratch", action="store_true")
+    refactor.add_argument("--expect-plan", help="exact plan digest for verification")
+    refactor.add_argument("--recipe", type=Path, help="external build and behavior recipe")
+    refactor.add_argument("--recipe-sha256")
+    refactor.add_argument("--behavior-tests", type=Path, help="independent, recipe-pinned file")
     version = commands.add_parser("version", help="identify the installed Factory build")
     version.add_argument("--json", action="store_true")
     cleanup = commands.add_parser("cleanup", help="inspect, compact or archive completed runs")
@@ -629,9 +713,26 @@ def _fidelity_channel(arguments: Any) -> tuple[Any, tuple[Any, ...], Any]:
 def main(argv: list[str] | None = None) -> int:
     """Run one command; all refused controls exit non-zero with no traceback laundering."""
 
+    raw = sys.argv[1:] if argv is None else argv
+    if raw[:1] == ["review-scan"]:
+        from factory_runtime.review_scan import ReviewParser, review_command
+
+        return review_command(_parser(ReviewParser), raw)
+    if raw[:1] == ["refactor-candidate"]:
+        from factory_runtime.refactor_candidate import RefactorParser, refactor_command
+
+        return refactor_command(_parser(RefactorParser), raw)
     arguments: argparse.Namespace | None = None
     try:
         arguments = _parser().parse_args(argv)
+        if arguments.command == "advisory-scan":
+            from factory_runtime.advisory_scan import advisory_report
+            print(json.dumps(advisory_report(arguments), sort_keys=True))
+            return 0
+        if arguments.command == "arch-scan":
+            from factory_runtime.arch_scan import report
+            print(json.dumps(report(arguments), sort_keys=True))
+            return 0
         if arguments.command == "version":
             from factory_runtime.version import format_version
             print(format_version(as_json=arguments.json))
@@ -693,8 +794,21 @@ def main(argv: list[str] | None = None) -> int:
                     command.extend([f"--{key}", str(value)])
             # Selects the public CLI in run_record's printed hint only.
             env = {**os.environ, "FACTORY_PYTHON": sys.executable, "FACTORY_ATTACH_VIA_CLI": "1"}
-            if not env.get("FACTORY_OTEL_ENDPOINT") or env.get("FACTORY_OTEL") == "off":
+            # Capacity previews are local. Admission itself stays at the shared start seam.
+            if (env.get("FACTORY_HOST_CAPACITY", "off") != "off"
+                    or not env.get("FACTORY_OTEL_ENDPOINT") or env.get("FACTORY_OTEL") == "off"):
                 return subprocess.run(command, check=False, env=env).returncode
+            import time
+
+            # Only run_record selects and verifies the contract. Even a partial
+            # selector defers this optional exporter until the launcher succeeds.
+            completed = None
+            if env.get("FACTORY_REQUIRE_DASH") != "0" and any(key in env for key in (
+                    "FACTORY_REQUIRE_DASH", "FACTORY_DASH_CONTRACT", "FACTORY_DASH_DIGEST")):
+                start_ns = time.time_ns()
+                completed = subprocess.run(command, check=False, env=env)
+                if completed.returncode:
+                    return completed.returncode
             name = "harness.telemetry"
             telemetry_path = script.with_name("telemetry.py")
             telemetry = sys.modules.get(name)
@@ -712,15 +826,17 @@ def main(argv: list[str] | None = None) -> int:
                     else:
                         sys.modules[name] = telemetry = module
             if telemetry is None or not telemetry.enabled():
+                if completed is not None:
+                    return completed.returncode
                 return subprocess.run(command, check=False, env=env).returncode
 
-            import time
-
-            start_ns = time.time_ns()
+            if completed is None:
+                start_ns = time.time_ns()
             exit_code = 1
             telemetry.count("factory.cli.invocations", attributes={"factory.command": "run"})
             try:
-                exit_code = subprocess.run(command, check=False, env=env).returncode
+                exit_code = (completed if completed is not None else
+                             subprocess.run(command, check=False, env=env)).returncode
                 return exit_code
             except (OSError, ValueError):
                 exit_code = 2

@@ -432,7 +432,8 @@ log(invocation_guarded=guarded_invocation, invocation_args=args)
         # An unprotected changed startup directory may be refused safely.
         assert len([r for r in rows() if r.get("spawn")]) == before
         assert len([r for r in rows() if "prompt" in r]) == 2
-        assert "not restarted" in resumed.stderr or "Nothing was started" in resumed.stderr
+        stderr = resumed.stderr.casefold()
+        assert "not restarted" in stderr or "nothing was started" in stderr
         return
     if tamper != "none" and not tamper.endswith("injection"):
         assert len([r for r in rows() if r.get("spawn")]) == before
