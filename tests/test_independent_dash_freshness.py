@@ -275,3 +275,77 @@ def assert_unreadable(root):
     assert "Traceback" not in result.stderr
     assert "invalid" in result.stderr.lower() or "unreadable" in result.stderr.lower()
     assert not result.stdout.strip()
+
+
+def test_orphan_marker_never_covers_distinct_same_state_origin_under_contention(
+    tmp_path, monkeypatch
+):
+    import fcntl
+
+    root, _ = start(tmp_path)
+    append = dash_status._append
+
+    def fail_origin(stream, row):
+        if row["source"] == "observed" and row["seat"] == "coder":
+            raise OSError("fixture origin append failure")
+        return append(stream, row)
+
+    with monkeypatch.context() as m:
+        m.setattr(dash_status, "_append", fail_origin)
+        try:
+            dash_status.observe(root, "coder", "blocked")
+        except OSError:
+            pass
+    assert read_rows(seat_log(root, "coder")) == []
+    markers = [r for r in read_rows(seat_log(root, "validator")) if r["source"] == "due"]
+    assert len(markers) == 1 and markers[0]["state"] == "blocked"
+    dash_status.record(root, "validator", "progress", "Fixture reviewed", delivered=True)
+    with seat_log(root, "validator").open("r+") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        try:
+            dash_status.observe(root, "coder", "blocked")
+        finally:
+            fcntl.flock(stream, fcntl.LOCK_UN)
+    origin = dash_status.status(root)["coder"]["last_observed"]
+    assert origin and origin["state"] == "blocked"
+    dash_status.record(root, "validator", "progress", "Fixture reviewed", delivered=True)
+    result = status(root)
+    assert result["degraded"]
+    assert result["reporting_coverage"] == "unsequenced-observations"
+
+
+def test_malformed_validator_ledger_does_not_drop_unrelated_lane_start(tmp_path):
+    root, v = start(tmp_path)
+    path = seat_log(root, "validator")
+    original = path.read_bytes()
+    path.write_bytes(original + b"{invalid fixture json\n")
+    try:
+        dash_status.observe(root, "tester", "started")
+    except ValueError:
+        pass
+    rows = read_rows(seat_log(root, "tester"))
+    assert len(rows) == 1
+    origin = rows[0]
+    assert origin["state"] == "started" and origin["source"] == "observed"
+    assert not origin["delivered"]
+    with pytest.raises(ValueError):
+        status(root)
+    result = subprocess.run(
+        [sys.executable, dash_status.__file__, "show", "--root", str(root)],
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
+    assert result.returncode == 64
+    assert "Traceback" not in result.stderr
+    assert "Expecting property name enclosed in double quotes" in result.stderr
+    assert not result.stdout.strip()
+    path.write_bytes(original)
+    restored = dash_status.status(root)
+    assert restored["validator"]["last_agent"] == v
+    assert restored["tester"]["last_observed"] == origin
+    assert restored["validator"]["reporting_coverage"] in {
+        "observed-only",
+        "unsequenced-observations",
+    }
