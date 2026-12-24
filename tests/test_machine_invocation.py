@@ -149,13 +149,18 @@ def test_hosted_constructor_failure_is_unconfirmed(task, monkeypatch):
 
     assert _mock_hosted(task, monkeypatch, constructor, never_drive) == 127
     assert attempted == ["fixture post-spawn marker"]
-    end = _phases(task[1])[0]["terminal"]
-    assert end["state"] == "launch-unconfirmed"
-    assert end["child_returncode"] is None
-    assert end["launch_to_return_ns"] is None
+    # The fixture is a native controlling-terminal seat, not a nonnative
+    # subprocess. No sidecar can honestly bind its prelaunch run identity.
+    root = task[1]
+    assert not (root / "machine-invocations").exists()
+    assert b"machine-invocation-unavailable" in (root / "lane.log").read_bytes()
+    exits = [json.loads(line) for line in (root / "exits.jsonl").read_text().splitlines()]
+    assert len(exits) == 1 and exits[0]["rc"] == 127
 
 
 def test_hosted_cleanup_does_not_backdate_child_status(task, monkeypatch):
+    cleaned = []
+
     class Process:
         pid = 99999
         returncode = None
@@ -169,17 +174,21 @@ def test_hosted_cleanup_does_not_backdate_child_status(task, monkeypatch):
 
         def close(self):
             self.process.returncode = 17
+            cleaned.append(self.process.returncode)
 
     monkeypatch.setattr(lane_agent, "_started", lambda _: "fixture-owned-start")
     assert _mock_hosted(task, monkeypatch, Terminal, lambda *a, **kw: 0) == 0
-    end = _phases(task[1])[0]["terminal"]
-    assert end["state"] == "child-unconfirmed"
-    assert end["child_returncode"] is None
-    assert end["launch_to_return_ns"] is None
-    assert end["wrapper_returncode"] == 0
+    assert cleaned == [17]
+    root = task[1]
+    assert not (root / "machine-invocations").exists()
+    assert b"machine-invocation-unavailable" in (root / "lane.log").read_bytes()
+    exits = [json.loads(line) for line in (root / "exits.jsonl").read_text().splitlines()]
+    assert len(exits) == 1 and exits[0]["rc"] == 0
 
 
 def test_hosted_known_return_survives_cleanup(task, monkeypatch):
+    cleaned = []
+
     class Process:
         pid = 99999
         returncode = None
@@ -193,6 +202,7 @@ def test_hosted_known_return_survives_cleanup(task, monkeypatch):
 
         def close(self):
             self.process.returncode = 13
+            cleaned.append(self.process.returncode)
 
         def drain(self, *_):
             pass
@@ -203,9 +213,12 @@ def test_hosted_known_return_survives_cleanup(task, monkeypatch):
 
     monkeypatch.setattr(lane_agent, "_started", lambda _: "fixture-owned-start")
     assert _mock_hosted(task, monkeypatch, Terminal, driver) == 7
-    end = _phases(task[1])[0]["terminal"]
-    assert end["state"] == "child-exited"
-    assert end["child_returncode"] == end["wrapper_returncode"] == 7
+    assert cleaned == [13]
+    root = task[1]
+    assert not (root / "machine-invocations").exists()
+    assert b"machine-invocation-unavailable" in (root / "lane.log").read_bytes()
+    exits = [json.loads(line) for line in (root / "exits.jsonl").read_text().splitlines()]
+    assert len(exits) == 1 and exits[0]["rc"] == 7
 
 
 def test_direct_launch_rejection_remains_known(task):
