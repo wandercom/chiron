@@ -17,7 +17,7 @@ from typing import Any
 
 from factory_core.arch_diff import compare
 from factory_core.arch_policy import matches, parse_policy
-from factory_core.arch_scan import CONFIG, SUFFIXES, Edge, scan
+from factory_core.arch_scan import CONFIG, SUFFIXES, Edge, Identity, scan
 
 _MAX_DECLARATION = 65_536
 _MAX_TREE_METADATA = 16 * 1024 * 1024
@@ -400,6 +400,45 @@ def _validate_coverage(
 
 
 
+def _validate_findings(s: dict[str, Any], cov: dict[str, Any]) -> None:
+    """Require each scanner occurrence to correspond to one observed forbidden edge."""
+    expected: dict[Identity, Counter[bytes]] = {}
+    exact_spans: dict[Identity, set[bytes]] = {}
+    file_blobs = {row["path"]: row["blob"] for row in cov["files"]}
+    for row in cov["files"]:
+        for edge in row["edges"]:
+            if edge["rule_id"] is None:
+                continue
+            identity = Identity(edge["rule_id"], row["path"], edge["target"], edge["kind"])
+            span = _canonical(edge["span"])
+            expected.setdefault(identity, Counter())[span] += 1
+            if edge["resolution"] == _EXACT:
+                exact_spans.setdefault(identity, set()).add(span)
+    observed: dict[Identity, Counter[bytes]] = {}
+    for group in s["findings"]:
+        identity = Identity(**group["identity"])
+        occurrences = group["occurrences"]
+        _require(identity in expected and identity not in observed
+                 and isinstance(occurrences, list) and bool(occurrences),
+                 "contradictory scanner finding group")
+        counts: Counter[bytes] = Counter()
+        for occurrence in occurrences:
+            span = _canonical(occurrence["span"])
+            specifier = occurrence["specifier"]
+            _require(occurrence["commit"] == s["commit"] and occurrence["tree"] == s["tree"]
+                     and occurrence["blob"] == file_blobs[identity.source_path]
+                     and isinstance(specifier, str), "contradictory scanner occurrence")
+            if span in exact_spans.get(identity, set()):
+                _require(specifier.startswith(("./", "../")) and
+                         "path:" + posixpath.normpath(posixpath.join(
+                             posixpath.dirname(identity.source_path), specifier
+                         )) == identity.target, "contradictory exact scanner specifier")
+            counts[span] += 1
+        observed[identity] = counts
+    _require(observed == expected, "contradictory scanner findings and observed edges")
+
+
+
 def _validate_snapshot(
     wrapped: dict[str, Any], inventory: dict[str, str], compiled: dict[str, Any]
 ) -> tuple[dict[str, Any], dict[str, Any]]:
@@ -430,6 +469,7 @@ def _validate_snapshot(
             _require(edge["source_layer"] == row["layer"], "source evidence mismatch")
     _require(seen == {p for p in inventory if p.endswith(SUFFIXES)}, "incomplete layer evidence")
     _validate_coverage(s, cov, inventory, compiled)
+    _validate_findings(s, cov)
     return s, cov
 
 
@@ -525,7 +565,7 @@ def _compare_layers(
             # is a relocation candidate; old-side rows stay not_new.
             oid = after[path]
             predecessors = old_paths.get(oid, [])
-            departed = [old for old in predecessors if old not in after]
+            departed = [old for old in predecessors if after.get(old) != oid]
             nonunique = bool(departed) and (
                 len(predecessors) != 1 or len(new_paths.get(oid, [])) != 1
             )
@@ -537,7 +577,7 @@ def _compare_layers(
         elif status in ("new", "worsened"):
             oid = after.get(path, "")
             predecessors = old_paths.get(oid, []) if path not in before else []
-            departed = [old for old in predecessors if old not in after]
+            departed = [old for old in predecessors if after.get(old) != oid]
             unique_relocation = (
                 len(predecessors) == len(departed) == len(new_paths.get(oid, [])) == 1
             )
