@@ -29,6 +29,8 @@ A reader learns what happens in six lines, and trusts each name to keep its prom
 
 **W3. One level of abstraction per composition.** A composition never mixes a delegation call with a raw query, a loop or an assignment. A name that braids two decisions — one check over both the headers and the body — is a design smell. Resolve it rather than implement it.
 
+Write the answer in near-English first. At the workflow level, name the business steps in the order the contract requires and express them as peer calls. Then open one step, describe what it does at that level, and repeat until the operation is concrete. Do not put a peer workflow step beside the SQL, loop, or branch that implements it. A decision can branch and an adapter can do I/O; keep each at its own level. W7 applies this rule to decisions and effects. Do not add a wrapper that only renames a call (W17).
+
 **W4. Names are promises. Use the agreed vocabulary.** The words in the code match the words in the spec and the tickets. A Booking is not a Reservation. A Listing is not a Property. If you need a new word, agree it with the human who owns the spec ([AUTHORITY.md](AUTHORITY.md) H1). Don't coin it in a variable name.
 
 ---
