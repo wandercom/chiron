@@ -93,6 +93,8 @@ MAX_ARGV_PROMPT = 128 * 1024 - 1
 # path is longer cannot bind it and falls back to its login onboarding (the msg-r2 failure).
 MAX_SOCKET_PATH = 103
 CODEX_SOCKET = "ipc/ipc.sock"
+# Optional sidecar I/O is never an ordinary lifecycle gate.
+_MACHINE_OBSERVATION_WAIT = 0.5
 
 
 class PreflightRefused(RuntimeError):
@@ -1218,13 +1220,51 @@ def run_lane(
             except OSError:
                 pass  # optional observation must not change the real exit outcome
 
+    def publish_optional(write: Callable[[], None]) -> bool:
+        """One publisher, one bounded wait; no retry or competing writer."""
+        complete = threading.Event()
+
+        def publish() -> None:
+            try:
+                write()
+            except (OSError, ValueError, TypeError, KeyError, OverflowError, RuntimeError):
+                return
+            complete.set()
+
+        deadline = time.monotonic() + _MACHINE_OBSERVATION_WAIT
+        try:
+            writer = threading.Thread(target=publish, daemon=True)
+            writer.start()
+            writer.join(timeout=max(0., deadline - time.monotonic()))
+        except RuntimeError:
+            return False
+        return not writer.is_alive() and complete.is_set()
+
     def observe_launch() -> None:
         nonlocal invocation, invocation_attempted
         if run_root is not None:
-            try:
-                invocation = machine_invocation.Invocation(run_root, slot)
-            except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
-                observation_failed()
+            root = run_root
+            if native_plan is not None:
+                # Terminal's controlling-tty preexec requires this wrapper to
+                # be single-threaded. A timed-out begin thread cannot be left
+                # alive across it; isolate native begin in its own process.
+                try:
+                    invocation = machine_invocation.begin_native(
+                        root, slot, _MACHINE_OBSERVATION_WAIT)
+                except (OSError, ValueError, TypeError, KeyError, OverflowError, RuntimeError):
+                    observation_failed()
+            else:
+                begun: list[machine_invocation.Invocation] = []
+
+                def begin() -> None:
+                    begun.append(machine_invocation.Invocation(root, slot))
+
+                if publish_optional(begin):
+                    invocation = begun[0]
+                else:
+                    # A late begin may leave its own open record, but has no
+                    # subsequent phase writer. Never attribute a child to it.
+                    observation_failed()
         # A signal can arrive while the optional begin receipt is writing. The
         # existing handler records it even with no child yet; never spawn then.
         if stopped:
@@ -1588,18 +1628,22 @@ def run_lane(
     # a slow optional receipt. Never wait indefinitely on a receipt-writing thread.
     announce()
     if running_writer is not None:
-        running_writer.join(timeout=0.5)
+        running_writer.join(timeout=_MACHINE_OBSERVATION_WAIT)
         if running_writer.is_alive() or running_failed.is_set():
             observation_failed()
     if invocation is not None:
-        try:
-            created = (True if process is not None else
-                       False if invocation_failed_to_launch or invocation_cancelled else None)
-            invocation.finish(child_created=created,
-                              child_returncode=invocation_child_rc,
-                              wrapper_returncode=rc, stopped=stopped, end_ns=invocation_end_ns,
-                              end_at=invocation_end_at, launch_cancelled=invocation_cancelled)
-        except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+        terminal_target = invocation
+        created = (True if process is not None else
+                   False if invocation_failed_to_launch or invocation_cancelled else None)
+
+        def finish() -> None:
+            terminal_target.finish(child_created=created, child_returncode=invocation_child_rc,
+                          wrapper_returncode=rc, stopped=stopped, end_ns=invocation_end_ns,
+                          end_at=invocation_end_at, launch_cancelled=invocation_cancelled)
+
+        # The ordinary exit is already durable. A stuck optional publisher must
+        # not hold this wrapper (and therefore the slot) after its child exited.
+        if not publish_optional(finish):
             observation_failed()
     if native_plan is not None:
         # The exit is already durable: in the lane log and in the exits journal, above. The

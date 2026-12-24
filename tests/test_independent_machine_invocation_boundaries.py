@@ -27,8 +27,10 @@ def test_receipt_setup_and_final_cleanup_do_not_inflate_observed_elapsed(owned_r
     main = threading.get_ident()
 
     def slow_fsync(fd):
-        # Concurrent publication does not serialize the child observation clock.
-        if threading.get_ident() == main:
+        # Successful pre-launch begin and post-observation terminal I/O advance
+        # the fake wall clock even when published by a bounded worker. During
+        # child observation, only serial main-thread I/O may delay that clock.
+        if not launched or observed or threading.get_ident() == main:
             clock[0] += 1000
         return fsync(fd)
 

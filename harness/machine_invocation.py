@@ -7,7 +7,10 @@ import json
 import os
 import pathlib
 import re
+import select
 import stat
+import subprocess
+import sys
 import time
 import uuid
 from contextlib import contextmanager
@@ -17,6 +20,8 @@ SCHEMA = "factory-machine-invocation/1"
 VALIDATION_SCHEMA = "factory-validation-invocation/1"
 MAX_METADATA = 128 * 1024
 MAX_TASK_BYTES = 16 * 1024 * 1024
+_MAX_BEGIN_STATE = 4096
+_BEGIN_STATE_SCHEMA = "factory-machine-begin-state/1"
 _HEX32 = re.compile(r"[0-9a-f]{32}")
 _INSTANCE = re.compile(r"[0-9a-f]{48}")
 _TASK = re.compile(r"sha256:[0-9a-f]{64}")
@@ -295,6 +300,137 @@ class Invocation:
         self.finished = True
 
 
+def _begin_state(invocation: Invocation, nonce: str) -> bytes:
+    """Private handoff from the one-shot trusted begin publisher, not a receipt schema."""
+    return _json_bytes(dict(
+        schema=_BEGIN_STATE_SCHEMA, nonce=nonce, root=str(invocation.root),
+        common=invocation.common, start_ns=invocation.start_ns,
+        root_identity=invocation.root_identity, parent_identity=invocation.parent_identity,
+        dir_identity=invocation.dir_identity, begin_sha=invocation.begin_sha,
+    ))
+
+
+def _restore_begin(root: pathlib.Path, slot: str, nonce: str, raw: bytes) -> Invocation:
+    state = json.loads(raw, object_pairs_hook=_closed_object)
+    if (not isinstance(state, dict) or set(state) != {
+            "schema", "nonce", "root", "common", "start_ns", "root_identity",
+            "parent_identity", "dir_identity", "begin_sha"}
+            or state["schema"] != _BEGIN_STATE_SCHEMA or state["nonce"] != nonce
+            or state["root"] != str(root) or type(state["start_ns"]) is not int
+            or state["start_ns"] < 0 or not isinstance(state["begin_sha"], str)
+            or not re.fullmatch(r"[0-9a-f]{64}", state["begin_sha"])):
+        raise ValueError("invalid native machine begin state")
+    common = state["common"]
+    if (not isinstance(common, dict) or set(common) != {
+            "schema", "invocation_id", "run_id", "run_instance", "metadata_sha256",
+            "task_digest", "slot", "generation", "artifact_commit", "artifact_tree", "authority"}
+            or common["schema"] != SCHEMA or common["slot"] != slot
+            or common["run_id"] != root.name or common["authority"] != "none"
+            or any(common[k] is not None for k in
+                   ("generation", "artifact_commit", "artifact_tree"))
+            or not isinstance(common["invocation_id"], str)
+            or not _HEX32.fullmatch(common["invocation_id"])
+            or (common["run_instance"] is not None and (
+                not isinstance(common["run_instance"], str)
+                or not _INSTANCE.fullmatch(common["run_instance"])))
+            or not isinstance(common["metadata_sha256"], str)
+            or not re.fullmatch(r"[0-9a-f]{64}", common["metadata_sha256"])
+            or not isinstance(common["task_digest"], str)
+            or not _TASK.fullmatch(common["task_digest"])):
+        raise ValueError("invalid native machine begin identity")
+    ids = []
+    for key in ("root_identity", "parent_identity", "dir_identity"):
+        pair = state[key]
+        if (not isinstance(pair, list) or len(pair) != 2
+                or any(type(value) is not int or value < 0 for value in pair)):
+            raise ValueError("invalid native machine begin directory identity")
+        ids.append(tuple(pair))
+    # No arbitrary objects are decoded and no parent-side filesystem read can
+    # stall the launch. Subsequent phases still revalidate all retained bytes.
+    result = Invocation.__new__(Invocation)
+    result.root = root
+    result.invocation_id = common["invocation_id"]
+    result.start_ns = state["start_ns"]
+    result.launch_ns = None
+    result.running_sha = None
+    result.running_observed_at = None
+    result.finished = False
+    result.common = common
+    result.root_identity, result.parent_identity, result.dir_identity = ids
+    result.begin_sha = state["begin_sha"]
+    return result
+
+
+def begin_native(root: pathlib.Path, slot: str, timeout: float) -> Invocation:
+    """Bound native optional begin without a parent thread at Terminal's preexec."""
+    root = root.absolute()
+    nonce = uuid.uuid4().hex
+    deadline = time.monotonic() + timeout
+    python = pathlib.Path(sys.executable)
+    if not python.is_absolute():
+        raise ValueError("unqualified machine observation helper interpreter")
+    helper = pathlib.Path(__file__).absolute()
+    # Only this trusted stdlib file runs. Nothing from the provider environment
+    # is needed and there is no child-controlled command or deserialization.
+    process = subprocess.Popen(
+        [str(python), "-I", "-S", str(helper), "--begin-state", str(root), slot, nonce],
+        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        env={}, close_fds=True,
+    )
+    try:
+        assert process.stdout is not None
+        fd = process.stdout.fileno()
+        os.set_blocking(fd, False)
+        raw = bytearray()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 or not select.select([fd], [], [], remaining)[0]:
+                raise ValueError("native machine begin deadline exceeded")
+            try:
+                block = os.read(fd, _MAX_BEGIN_STATE + 1 - len(raw))
+            except BlockingIOError:
+                continue
+            if not block:
+                break
+            raw.extend(block)
+            if len(raw) > _MAX_BEGIN_STATE:
+                raise ValueError("native machine begin state too large")
+        while process.poll() is None:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise ValueError("native machine begin exit deadline exceeded")
+            time.sleep(min(0.005, remaining))
+        if process.returncode != 0 or time.monotonic() > deadline:
+            raise ValueError("native machine begin unavailable")
+        return _restore_begin(root, slot, nonce, bytes(raw))
+    finally:
+        # Do not use Popen's context manager or wait on an uninterruptible I/O
+        # syscall. This handle belongs only to our helper, not a native worker.
+        if process.poll() is None:
+            try:
+                process.kill()
+            except OSError:
+                pass
+            process.poll()
+        if process.stdout is not None:
+            process.stdout.close()
+
+
+def _main() -> int:
+    if len(sys.argv) != 5 or sys.argv[1] != "--begin-state" or not _HEX32.fullmatch(sys.argv[4]):
+        return 64
+    try:
+        invocation = Invocation(pathlib.Path(sys.argv[2]), sys.argv[3])
+        raw = _begin_state(invocation, sys.argv[4])
+        if len(raw) > _MAX_BEGIN_STATE:
+            return 70
+        sys.stdout.buffer.write(raw)
+        sys.stdout.buffer.flush()
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, RuntimeError):
+        return 70
+    return 0
+
+
 def validation_observation(root: pathlib.Path, result_root: pathlib.Path,
                            result: dict[str, Any], identity: dict[str, Any],
                            start_ns: int, end_ns: int,
@@ -322,3 +458,7 @@ def validation_observation(root: pathlib.Path, result_root: pathlib.Path,
                 command_elapsed_ns=command_elapsed_ns,
                 command_status=status, exit_code=result["exit_code"],
                 acceptance="not-evaluated", authority="none", **_UNKNOWN_METERS)
+
+
+if __name__ == "__main__":
+    raise SystemExit(_main())
