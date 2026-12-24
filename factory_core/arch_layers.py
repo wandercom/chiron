@@ -557,13 +557,14 @@ def _compare_layers(
     for row in compared["differential"]:
         identity, status = row["identity"], row["status"]
         path = identity["source_path"]
+        oid = after.get(path, "")
+        arrived = path in after and before.get(path) != oid
         if policy_only:
             classification = "policy_change_only"
-        elif status == "rename_ambiguous" and path in after and path not in before:
-            # The raw scanner reports old- and new-side ambiguity. Only a
-            # head-side added path with nonunique departed exact-blob lineage
-            # is a relocation candidate; old-side rows stay not_new.
-            oid = after[path]
+        elif status == "rename_ambiguous" and arrived and row["head_occurrences"] > 0:
+            # Only a head-side arriving blob with nonunique departed lineage
+            # is a relocation candidate, including a replaced destination.
+            # Old-side rows stay not_new even if the path now holds a new blob.
             predecessors = old_paths.get(oid, [])
             departed = [old for old in predecessors if after.get(old) != oid]
             nonunique = bool(departed) and (
@@ -575,8 +576,7 @@ def _compare_layers(
             # differential, but do not establish which source edge is new.
             classification = "candidate_only"
         elif status in ("new", "worsened"):
-            oid = after.get(path, "")
-            predecessors = old_paths.get(oid, []) if path not in before else []
+            predecessors = old_paths.get(oid, []) if arrived else []
             departed = [old for old in predecessors if after.get(old) != oid]
             unique_relocation = (
                 len(predecessors) == len(departed) == len(new_paths.get(oid, [])) == 1
