@@ -382,6 +382,7 @@ def validate(
         candidate.symlink_to(scratch / "candidate")
         candidate = scratch / "candidate"
     observation_identity = None
+    command_elapsed_ns: int | None = None
     try:
         identity = _machine.retained_identity(root)
         if identity["task_digest"] == task["task_digest"]:
@@ -394,7 +395,7 @@ def validate(
             try:
                 result["machine_observation"] = _machine.validation_observation(
                     root, result_root, result, observation_identity,
-                    observation_start_ns, time.monotonic_ns())
+                    observation_start_ns, time.monotonic_ns(), command_elapsed_ns)
             except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
                 result["machine_observation_unavailable"] = True
         else:
@@ -519,6 +520,7 @@ def validate(
                 result["error"] = f"check environment setup failed: {error}"
             else:
                 try:
+                    command_started_ns = time.monotonic_ns()
                     child = subprocess.Popen(
                         command,
                         cwd=candidate,
@@ -539,12 +541,14 @@ def validate(
                 else:
                     try:
                         code = child.wait(timeout=timeout)
+                        command_elapsed_ns = time.monotonic_ns() - command_started_ns
                     except subprocess.TimeoutExpired:
                         # This group was created for this exact test command; no name-based
                         # cleanup. A group already gone has nothing left to kill.
                         with contextlib.suppress(ProcessLookupError):
                             os.killpg(child.pid, signal.SIGKILL)
                         child.wait()
+                        command_elapsed_ns = time.monotonic_ns() - command_started_ns
                         code = 124
                         timed_out = True
                         result["error"] = "test command timed out"

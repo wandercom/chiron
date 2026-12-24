@@ -50,6 +50,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import tomllib
 import urllib.request
@@ -1190,6 +1191,7 @@ def run_lane(
         # is started isolated too, and names its own import path.
         argv = [argv[0], *trusted_start.ISOLATED, *argv[1:]]
     stopped = False
+    stop_signal: int | None = None
     refused_billing = ""
     session_seen = False
     process: subprocess.Popen[bytes] | None = None
@@ -1199,6 +1201,12 @@ def run_lane(
     invocation_attempted = False
     invocation_failed_to_launch = False
     invocation_return: tuple[int, int, str] | None = None
+    invocation_cancelled = False
+    running_writer: threading.Thread | None = None
+    running_failed = threading.Event()
+
+    class CancelledBeforeLaunch(Exception):
+        pass
 
     def observation_failed() -> None:
         nonlocal invocation, invocation_unavailable
@@ -1212,14 +1220,18 @@ def run_lane(
 
     def observe_launch() -> None:
         nonlocal invocation, invocation_attempted
-        if run_root is None:
-            return
-        try:
-            invocation = machine_invocation.Invocation(run_root, slot)
+        if run_root is not None:
+            try:
+                invocation = machine_invocation.Invocation(run_root, slot)
+            except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+                observation_failed()
+        # A signal can arrive while the optional begin receipt is writing. The
+        # existing handler records it even with no child yet; never spawn then.
+        if stopped:
+            raise CancelledBeforeLaunch()
+        if invocation is not None:
             invocation.launching()
             invocation_attempted = True
-        except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
-            observation_failed()
 
     def observe_return() -> None:
         nonlocal invocation_return
@@ -1241,12 +1253,36 @@ def run_lane(
         # receipt or not, is announced only after its exit is recorded, so the launcher reads
         # the exit instead of a start.
         assert process is not None
-        registered = record_worker("running") and process.poll() is None
+        nonlocal running_writer
+        receipt = record_worker("running")
+        registered = receipt is not None and process.poll() is None
+        if registered and invocation is not None:
+            invocation.running_observed_at = machine_invocation.wall_now()
         observe_return()
         if registered:
             announce()
+        if registered and receipt is not None and invocation is not None:
+            target = invocation
 
-    def record_worker(status: str) -> bool:
+            def publish_running() -> None:
+                try:
+                    target.running(receipt)
+                except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+                    running_failed.set()
+                finally:
+                    if target.running_sha is None:
+                        running_failed.set()
+
+            # Spawn only after the child and mandatory registration. Optional fsync
+            # must neither delay readiness nor postpone observing the actual child.
+            try:
+                running_writer = threading.Thread(target=publish_running, daemon=True)
+                running_writer.start()
+            except RuntimeError:
+                running_writer = None
+                observation_failed()
+
+    def record_worker(status: str) -> dict | None:
         # The tmux pane owns this wrapper; pause the child doing the work, never the pane root
         # (tmux automatically SIGCONTs that root). No command line or credential is retained.
         assert process is not None
@@ -1259,7 +1295,7 @@ def run_lane(
                    "worker": {"pid": process.pid, "started": worker_start}}
         if not wrapper_start or not worker_start:
             if process.poll() is not None:
-                return False  # a completed short-lived command needs its exit receipt
+                return None  # a completed short-lived command needs its exit receipt
             raise OSError("cannot publish worker process identity: no start time for pid "
                           f"{os.getpid() if not wrapper_start else process.pid}")
         fd, temporary = tempfile.mkstemp(prefix=".worker-", dir=path.parent)
@@ -1277,12 +1313,7 @@ def run_lane(
         finally:
             if os.path.exists(temporary):
                 os.unlink(temporary)
-        if invocation is not None:
-            try:
-                invocation.running(receipt)
-            except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
-                observation_failed()
-        return True
+        return receipt
 
     def _watch(raw: bytes) -> None:
         nonlocal session_seen, refused_billing
@@ -1348,8 +1379,9 @@ def run_lane(
         hosted.drain(startup_output)
 
     def _stop(signum: int, _frame: object) -> None:
-        nonlocal stopped
+        nonlocal stopped, stop_signal
         stopped = True
+        stop_signal = signum
         if process is not None and process.poll() is None:
             if native_plan is not None:
                 # The session leads its own terminal session: reach the launcher's shell and
@@ -1389,6 +1421,8 @@ def run_lane(
             observe_launch()
             hosted = native_session.Terminal(argv, env=host_env)
             process = hosted.process
+            if stop_signal is not None:
+                _stop(stop_signal, None)
             register()
             native_rejected = process.poll() not in {None, 0}
             observe_return()
@@ -1409,6 +1443,7 @@ def run_lane(
                     launcher=native_plan.launcher.record(), note=note,
                     diagnostic=startup_output, launched=native_plan.launched,
                     withhold_followups=chosen is not None and chosen.withhold_followups,
+                    on_child_exit=observe_return,
                     # Cursor reports a typed message as soon as it takes it, even into its
                     # follow-up queue, so a long silence after the Enter means it never did.
                     reports_on_take=chosen is not None and chosen.dialect == "cursor",
@@ -1428,6 +1463,8 @@ def run_lane(
         elif terminal:
             observe_launch()
             process = subprocess.Popen(argv, env=child_env)
+            if stop_signal is not None:
+                _stop(stop_signal, None)
             register()
             rc = process.wait()
             observe_return()
@@ -1438,6 +1475,8 @@ def run_lane(
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 env=child_env,
             )
+            if stop_signal is not None:
+                _stop(stop_signal, None)
             register()
             assert process.stdout is not None
             def emit(raw: bytes) -> None:
@@ -1459,13 +1498,17 @@ def run_lane(
                 assert run_root is not None and session_file is not None and prompt is not None
                 rc = persistent_lane.run(process, root=run_root, slot=slot, agent=session_agent,
                                          prompt=argv_prompt(prompt, pathlib.Path.cwd()),
-                                         session_file=session_file, emit=emit)
+                                         session_file=session_file, emit=emit,
+                                         on_child_exit=observe_return)
                 observe_return()
             else:
                 for raw in process.stdout:
                     emit(raw)
                 rc = process.wait()
                 observe_return()
+    except CancelledBeforeLaunch:
+        invocation_cancelled = True
+        rc = 128 + (stop_signal or signal.SIGTERM)
     except (OSError, ValueError, RuntimeError) as error:
         if (invocation_attempted and process is None and native_plan is None
                 and isinstance(error, (OSError, ValueError))):
@@ -1541,16 +1584,23 @@ def run_lane(
     marker = f"__LANE_EXIT__ {slot} rc={rc}\n"
     _append(log, marker.encode())
     record_exit(exits, slot=slot, rc=rc, stopped=stopped)
+    # Announce short-lived exits as soon as ordinary custody is durable, not after
+    # a slow optional receipt. Never wait indefinitely on a receipt-writing thread.
+    announce()
+    if running_writer is not None:
+        running_writer.join(timeout=0.5)
+        if running_writer.is_alive() or running_failed.is_set():
+            observation_failed()
     if invocation is not None:
         try:
-            invocation.finish(child_created=(True if process is not None else
-                                             False if invocation_failed_to_launch else None),
+            created = (True if process is not None else
+                       False if invocation_failed_to_launch or invocation_cancelled else None)
+            invocation.finish(child_created=created,
                               child_returncode=invocation_child_rc,
                               wrapper_returncode=rc, stopped=stopped, end_ns=invocation_end_ns,
-                              end_at=invocation_end_at)
+                              end_at=invocation_end_at, launch_cancelled=invocation_cancelled)
         except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
             observation_failed()
-    announce()
     if native_plan is not None:
         # The exit is already durable: in the lane log and in the exits journal, above. The
         # copy on this wrapper's own output is for whoever is watching, and that output may

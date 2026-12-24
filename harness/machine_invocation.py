@@ -16,6 +16,7 @@ from typing import Any
 SCHEMA = "factory-machine-invocation/1"
 VALIDATION_SCHEMA = "factory-validation-invocation/1"
 MAX_METADATA = 128 * 1024
+MAX_TASK_BYTES = 16 * 1024 * 1024
 _HEX32 = re.compile(r"[0-9a-f]{32}")
 _INSTANCE = re.compile(r"[0-9a-f]{48}")
 _TASK = re.compile(r"sha256:[0-9a-f]{64}")
@@ -112,6 +113,33 @@ def _read(parent: int, name: str) -> bytes:
         os.close(fd)
 
 
+def _task_sha(parent: int) -> str:
+    """Bounded streaming identity only; never retain task text in an observation."""
+    fd = os.open("TASK.md", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
+                 dir_fd=parent)
+    try:
+        before = os.fstat(fd)
+        if (not stat.S_ISREG(before.st_mode) or before.st_uid != os.getuid()
+                or before.st_nlink != 1 or before.st_size < 1 or before.st_size > MAX_TASK_BYTES):
+            raise ValueError("unsafe machine observation task")
+        count = 0
+        digest = hashlib.sha256()
+        while count <= MAX_TASK_BYTES:
+            chunk = os.read(fd, min(65536, MAX_TASK_BYTES + 1 - count))
+            if not chunk:
+                break
+            count += len(chunk)
+            digest.update(chunk)
+        after = os.fstat(fd)
+        current = os.stat("TASK.md", dir_fd=parent, follow_symlinks=False)
+        if (count != before.st_size or _version(before) != _version(after)
+                or _version(after) != _version(current)):
+            raise ValueError("machine observation task changed")
+        return digest.hexdigest()
+    finally:
+        os.close(fd)
+
+
 def _metadata(root: pathlib.Path, fd: int) -> dict[str, Any]:
     raw = _read(fd, "harness.json")
     doc = json.loads(raw, object_pairs_hook=_closed_object)
@@ -120,7 +148,7 @@ def _metadata(root: pathlib.Path, fd: int) -> dict[str, Any]:
             or not isinstance(doc.get("task_digest"), str)
             or not _TASK.fullmatch(doc["task_digest"])):
         raise ValueError("invalid retained machine observation identity")
-    if "sha256:" + _sha(_read(fd, "TASK.md")) != doc["task_digest"]:
+    if "sha256:" + _task_sha(fd) != doc["task_digest"]:
         raise ValueError("retained task digest changed")
     instance = doc.get("dash_reporting_instance")
     if "dash_reporting_instance" in doc and (
@@ -162,6 +190,7 @@ class Invocation:
         self.start_ns = time.monotonic_ns()
         self.launch_ns: int | None = None
         self.running_sha: str | None = None
+        self.running_observed_at: str | None = None
         self.finished = False
         with _root(root) as fd:
             self.root_identity = _identity(os.fstat(fd))
@@ -212,7 +241,8 @@ class Invocation:
                     or identity["pid"] <= 0 or not isinstance(identity.get("started"), str)
                     or not identity["started"]):
                 raise ValueError("unverified worker identity")
-        raw = _json_bytes(dict(**self.common, phase="running", at=wall_now(),
+        raw = _json_bytes(dict(**self.common, phase="running",
+                              at=self.running_observed_at or wall_now(),
                               worker_receipt_sha256=_sha(_json_bytes(receipt).rstrip(b"\n"))))
         with self._open() as child:
             _write_once(child, "running.json", raw)
@@ -223,17 +253,23 @@ class Invocation:
         self.launch_ns = time.monotonic_ns()
 
     def finish(self, *, child_created: bool | None, child_returncode: int | None,
-               wrapper_returncode: int, stopped: bool, end_ns: int, end_at: str) -> None:
+               wrapper_returncode: int, stopped: bool, end_ns: int, end_at: str,
+               launch_cancelled: bool = False) -> None:
         if self.finished:
             raise ValueError("machine invocation already terminal")
         if ((child_created is not None and type(child_created) is not bool)
-                or type(stopped) is not bool or type(wrapper_returncode) is not int
+                or type(stopped) is not bool or type(launch_cancelled) is not bool
+                or type(wrapper_returncode) is not int
                 or type(end_ns) is not int
                 or (child_returncode is not None and type(child_returncode) is not int)
                 or (not child_created and (self.running_sha is not None
                                            or child_returncode is not None))):
             raise ValueError("invalid invocation terminal evidence")
-        if child_created is None:
+        if launch_cancelled:
+            if child_created is not False or not stopped or self.launch_ns is not None:
+                raise ValueError("invalid cancelled launch evidence")
+            state = "launch-cancelled"
+        elif child_created is None:
             state = "launch-unconfirmed"
         elif not child_created:
             state = "launch-failed"
@@ -261,9 +297,12 @@ class Invocation:
 
 def validation_observation(root: pathlib.Path, result_root: pathlib.Path,
                            result: dict[str, Any], identity: dict[str, Any],
-                           start_ns: int, end_ns: int) -> dict[str, Any]:
+                           start_ns: int, end_ns: int,
+                           command_elapsed_ns: int | None = None) -> dict[str, Any]:
     if (retained_identity(root) != identity or not _HEX32.fullmatch(result_root.name)
-            or result.get("run") != identity["run_id"] or end_ns < start_ns):
+            or result.get("run") != identity["run_id"] or end_ns < start_ns
+            or (command_elapsed_ns is not None and (type(command_elapsed_ns) is not int
+                or not 0 <= command_elapsed_ns <= end_ns-start_ns))):
         raise ValueError("validation observation identity changed")
     c = result.get("candidate")
     commit = c.get("commit") if isinstance(c, dict) else None
@@ -280,5 +319,6 @@ def validation_observation(root: pathlib.Path, result_root: pathlib.Path,
                 artifact_commit=commit, artifact_tree=tree, generation=None,
                 linked_machine_invocation_id=None, started_at=result["started_at"],
                 finished_at=result["finished_at"], elapsed_ns=end_ns-start_ns,
+                command_elapsed_ns=command_elapsed_ns,
                 command_status=status, exit_code=result["exit_code"],
                 acceptance="not-evaluated", authority="none", **_UNKNOWN_METERS)
