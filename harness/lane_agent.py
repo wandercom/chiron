@@ -50,6 +50,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
@@ -75,6 +76,7 @@ if __name__ == "__main__":
     sys.path[:] = [entry for entry in sys.path if os.path.isabs(entry)]
 
 import agents  # noqa: E402  (harness/agents.py, the harness registry)
+import machine_invocation  # noqa: E402
 import validator_boundary  # noqa: E402
 
 EXIT_SCHEMA = "factory-lane-exit/1"
@@ -1192,6 +1194,41 @@ def run_lane(
     session_seen = False
     process: subprocess.Popen[bytes] | None = None
     announced = False
+    invocation: machine_invocation.Invocation | None = None
+    invocation_unavailable = False
+    invocation_attempted = False
+    invocation_failed_to_launch = False
+    invocation_return: tuple[int, int, str] | None = None
+
+    def observation_failed() -> None:
+        nonlocal invocation, invocation_unavailable
+        invocation = None  # a partial receipt remains visibly open
+        if not invocation_unavailable:
+            invocation_unavailable = True
+            try:
+                _append(log, b"machine-invocation-unavailable\n")
+            except OSError:
+                pass  # optional observation must not change the real exit outcome
+
+    def observe_launch() -> None:
+        nonlocal invocation, invocation_attempted
+        if run_root is None:
+            return
+        try:
+            invocation = machine_invocation.Invocation(run_root, slot)
+            invocation.launching()
+            invocation_attempted = True
+        except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+            observation_failed()
+
+    def observe_return() -> None:
+        nonlocal invocation_return
+        if (invocation is not None and invocation_return is None
+                and process is not None and process.returncode is not None):
+            # Snapshot the same observed return code and time, before receipt publication
+            # or unrelated terminal/project cleanup. Never read a later code into this time.
+            invocation_return = (process.returncode, time.monotonic_ns(),
+                                 machine_invocation.wall_now())
 
     def announce() -> None:
         nonlocal announced
@@ -1204,7 +1241,9 @@ def run_lane(
         # receipt or not, is announced only after its exit is recorded, so the launcher reads
         # the exit instead of a start.
         assert process is not None
-        if record_worker("running") and process.poll() is None:
+        registered = record_worker("running") and process.poll() is None
+        observe_return()
+        if registered:
             announce()
 
     def record_worker(status: str) -> bool:
@@ -1238,6 +1277,11 @@ def run_lane(
         finally:
             if os.path.exists(temporary):
                 os.unlink(temporary)
+        if invocation is not None:
+            try:
+                invocation.running(receipt)
+            except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+                observation_failed()
         return True
 
     def _watch(raw: bytes) -> None:
@@ -1342,14 +1386,18 @@ def run_lane(
             # prompt again at the process boundary, and again when actually consumed.
             if expected_prompt_sha:
                 _verified_prompt(prompt, expected_prompt_sha)
+            observe_launch()
             hosted = native_session.Terminal(argv, env=host_env)
             process = hosted.process
             register()
-            if process.poll() not in {None, 0}:
+            native_rejected = process.poll() not in {None, 0}
+            observe_return()
+            if native_rejected:
                 # The program rejected its start before a process receipt existed. Keep
                 # what it said and its own exit code; there is no session to drive.
                 native_rejection()
                 rc = process.wait()
+                observe_return()
             else:
                 rc = persistent_lane.run_terminal(
                     hosted, root=run_root, slot=slot, agent=session_agent,
@@ -1376,11 +1424,15 @@ def run_lane(
                            protocol_host.queue, sys.executable, protocol_host.record_path(
                                native_dir or log.parent, slot)))
                        if chosen is not None and chosen.dialect in ("muse", "agy") else {}))
+                observe_return()
         elif terminal:
+            observe_launch()
             process = subprocess.Popen(argv, env=child_env)
             register()
             rc = process.wait()
+            observe_return()
         else:
+            observe_launch()
             process = subprocess.Popen(
                 argv, stdin=subprocess.PIPE if persistent else subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -1393,11 +1445,14 @@ def run_lane(
                 sys.stdout.buffer.flush()
                 _append(log, raw)
                 _watch(raw)
-            if persistent and process.poll() not in {None, 0}:
+            early_native_exit = persistent and process.poll() not in {None, 0}
+            observe_return()
+            if early_native_exit:
                 # A native CLI can reject argv before a process receipt exists. Retain its
                 # actual diagnostic and exit, rather than attempting a stream handshake.
                 rejection_output()
                 rc = process.wait()
+                observe_return()
             elif persistent:
                 import persistent_lane
 
@@ -1405,12 +1460,20 @@ def run_lane(
                 rc = persistent_lane.run(process, root=run_root, slot=slot, agent=session_agent,
                                          prompt=argv_prompt(prompt, pathlib.Path.cwd()),
                                          session_file=session_file, emit=emit)
+                observe_return()
             else:
                 for raw in process.stdout:
                     emit(raw)
                 rc = process.wait()
+                observe_return()
     except (OSError, ValueError, RuntimeError) as error:
+        if (invocation_attempted and process is None and native_plan is None
+                and isinstance(error, (OSError, ValueError))):
+            # The direct Popen rejected creation. A hosted Terminal can fail after its
+            # Popen succeeded, but before returning the child handle: do not claim that.
+            invocation_failed_to_launch = True
         native_exit = process.poll() if process is not None else None
+        observe_return()
         early_rejection = (persistent and not session_seen and native_exit is not None
                            and native_exit != 0)
         if early_rejection:
@@ -1439,6 +1502,7 @@ def run_lane(
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=5)
+            observe_return()
         # "could not start" only when it never did: a started agent the lane stopped is another
         # failure, and naming it as a launch failure sends the reader to the wrong cause.
         if not early_rejection:
@@ -1447,6 +1511,13 @@ def run_lane(
                           f"failed: {error}\n").encode())
             rc = 127
     finally:
+        observe_return()
+        if invocation_return is None:
+            invocation_child_rc = None
+            invocation_end_ns = time.monotonic_ns()
+            invocation_end_at = machine_invocation.wall_now()
+        else:
+            invocation_child_rc, invocation_end_ns, invocation_end_at = invocation_return
         if hosted is not None:
             hosted.close()  # hand the pane's terminal back before anything is printed to it
         if native_plan is not None and native_plan.manifest is not None:
@@ -1470,6 +1541,15 @@ def run_lane(
     marker = f"__LANE_EXIT__ {slot} rc={rc}\n"
     _append(log, marker.encode())
     record_exit(exits, slot=slot, rc=rc, stopped=stopped)
+    if invocation is not None:
+        try:
+            invocation.finish(child_created=(True if process is not None else
+                                             False if invocation_failed_to_launch else None),
+                              child_returncode=invocation_child_rc,
+                              wrapper_returncode=rc, stopped=stopped, end_ns=invocation_end_ns,
+                              end_at=invocation_end_at)
+        except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+            observation_failed()
     announce()
     if native_plan is not None:
         # The exit is already durable: in the lane log and in the exits journal, above. The

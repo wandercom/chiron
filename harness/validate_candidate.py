@@ -20,6 +20,7 @@ import signal
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from collections import deque
 from pathlib import Path
@@ -35,6 +36,8 @@ from factory_runtime.kindex_workspace import mark_no_index  # noqa: E402
 _record = (importlib.import_module("harness.run_record") if __package__
            else importlib.import_module("run_record"))
 load, write_new = _record.load, _record.write_new
+_machine = (importlib.import_module("harness.machine_invocation") if __package__
+            else importlib.import_module("machine_invocation"))
 _native = (importlib.import_module("harness.native_session") if __package__
            else importlib.import_module("native_session"))
 
@@ -378,6 +381,27 @@ def validate(
         mark_no_index(scratch)
         candidate.symlink_to(scratch / "candidate")
         candidate = scratch / "candidate"
+    observation_identity = None
+    try:
+        identity = _machine.retained_identity(root)
+        if identity["task_digest"] == task["task_digest"]:
+            observation_identity = identity
+    except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+        pass  # optional reporting cannot replace actual test evidence
+
+    def retain_observed(result: dict[str, Any]) -> None:
+        if observation_identity is not None:
+            try:
+                result["machine_observation"] = _machine.validation_observation(
+                    root, result_root, result, observation_identity,
+                    observation_start_ns, time.monotonic_ns())
+            except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+                result["machine_observation_unavailable"] = True
+        else:
+            result["machine_observation_unavailable"] = True
+        retain_result(root, result_root, result)
+
+    observation_start_ns = time.monotonic_ns()
     result: dict[str, Any] = {
         "run": run,
         "requested_commit": commit,
@@ -444,7 +468,7 @@ def validate(
             error=str(error),
             finished_at=dt.datetime.now(dt.UTC).isoformat(),
         )
-        retain_result(root, result_root, result)
+        retain_observed(result)
         return 70, result_root
     try:
         result["dependencies"] = reuse_dependencies(candidate, repository.resolve())
@@ -552,7 +576,7 @@ def validate(
         status="validation-unavailable" if unavailable else validation_status(code, timed_out),
         finished_at=dt.datetime.now(dt.UTC).isoformat(),
     )
-    retain_result(root, result_root, result)
+    retain_observed(result)
     return code, result_root
 
 
