@@ -39,7 +39,7 @@ A reader learns what happens in six lines, and trusts each name to keep its prom
 
 **W6. Loop by default.** Accept a collection. A single item is a list of one. `getListings(ids)`, not `getListing(id)` called in a loop by every caller. Plural becomes the common case; start there.
 
-**W7. Push dependencies to the edge.** Network, database, clock, randomness and other services live at the module boundary and are passed in. Core logic stays pure. Pure code tests in microseconds, with no mocks and no global state.
+**W7. Push dependencies to the edge.** Keep domain decisions deterministic: pass in the facts they need, including the relevant time, IDs and policy values. Return a typed outcome: no change, a refusal, or a proposed effect with the data it needs. The core does not read globals or call a repository, network, clock or effectful callback. The shell reads from the authority, runs the decision and applies it. Recheck mutable prerequisites in the owning transaction or atomic claim (W10–W11); an intent is not a commit. The shell owns durable obligations, retries and unknown outcomes (W8–W12). If an effect produces a fact needed for the next decision, pass that fact into the next pure step. Test the decision against an independent scenario with no mocks, then test the real boundary and its failures. Use the smallest seam that keeps this visible; no new layer or rewrite just to fit the pattern. See [Scott Wlaschin, Six approaches to dependency injection](https://fsharpforfunandprofit.com/posts/dependencies/).
 
 ---
 
