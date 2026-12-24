@@ -1213,12 +1213,9 @@ def run_lane(
     def observation_failed() -> None:
         nonlocal invocation, invocation_unavailable
         invocation = None  # a partial receipt remains visibly open
-        if not invocation_unavailable:
-            invocation_unavailable = True
-            try:
-                _append(log, b"machine-invocation-unavailable\n")
-            except OSError:
-                pass  # optional observation must not change the real exit outcome
+        # Even an optional diagnostic can block on filesystem I/O. Retain
+        # only an in-memory flag until ordinary exit custody is durable.
+        invocation_unavailable = True
 
     def publish_optional(write: Callable[[], None]) -> bool:
         """One publisher, one bounded wait; no retry or competing writer."""
@@ -1245,14 +1242,12 @@ def run_lane(
         if run_root is not None:
             root = run_root
             if native_plan is not None:
-                # Terminal's controlling-tty preexec requires this wrapper to
-                # be single-threaded. A timed-out begin thread cannot be left
-                # alive across it; isolate native begin in its own process.
-                try:
-                    invocation = machine_invocation.begin_native(
-                        root, slot, _MACHINE_OBSERVATION_WAIT)
-                except (OSError, ValueError, TypeError, KeyError, OverflowError, RuntimeError):
-                    observation_failed()
+                # Native Terminal's controlling-tty preexec requires a
+                # single-threaded wrapper. We have no qualified immutable
+                # prelaunch run identity without optional filesystem I/O.
+                # Do not fabricate a prelaunch sidecar from a later identity,
+                # or put optional process creation on the critical path.
+                observation_failed()
             else:
                 begun: list[machine_invocation.Invocation] = []
 
@@ -1645,6 +1640,10 @@ def run_lane(
         # not hold this wrapper (and therefore the slot) after its child exited.
         if not publish_optional(finish):
             observation_failed()
+    if invocation_unavailable:
+        # Best effort only. The durable ordinary exit never waits for an
+        # unbounded diagnostic write, and a missing sidecar is still unknown.
+        publish_optional(lambda: _append(log, b"machine-invocation-unavailable\n"))
     if native_plan is not None:
         # The exit is already durable: in the lane log and in the exits journal, above. The
         # copy on this wrapper's own output is for whoever is watching, and that output may

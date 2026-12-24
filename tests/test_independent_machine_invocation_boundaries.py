@@ -112,12 +112,8 @@ def test_post_creation_constructor_failure_is_not_definite_no_child(owned_run, m
     monkeypatch.setattr(native_session, "Terminal", constructor)
     assert hosted(root) == 127
     assert spawned == ["fixture child may exist"]
-    (folder,) = invocations(root)
-    receipt = read(folder / "terminal.json")
-    assert receipt["state"] == "launch-unconfirmed"
-    assert receipt["child_returncode"] is None and receipt["launch_to_return_ns"] is None
-    assert not (folder / "running.json").exists()
-    assert receipt["wrapper_returncode"] == rows(root / "coder-exits.jsonl")[-1]["rc"]
+    assert not list((root / "machine-invocations").glob("*/*.json"))
+    assert rows(root / "coder-exits.jsonl")[-1]["rc"] == 127
 
 
 def test_child_status_that_appears_only_at_cleanup_not_claimed_as_observed_return(
@@ -142,11 +138,7 @@ def test_child_status_that_appears_only_at_cleanup_not_claimed_as_observed_retur
     monkeypatch.setattr(lane_agent, "_started", lambda _pid: "fixture-start")
     assert hosted(root) == 0
     assert cleanup == ["closed"]
-    (folder,) = invocations(root)
-    receipt = read(folder / "terminal.json")
-    assert receipt["state"] == "child-unconfirmed"
-    assert receipt["child_returncode"] is None and receipt["launch_to_return_ns"] is None
-    assert receipt["wrapper_returncode"] == 0
+    assert not list((root / "machine-invocations").glob("*/*.json"))
     assert rows(root / "coder-exits.jsonl")[-1]["rc"] == 0
 
 
@@ -183,9 +175,5 @@ def test_cleanup_status_cannot_replace_already_observed_child_return(owned_run, 
     monkeypatch.setattr(persistent_lane, "run_terminal", observed_return)
     monkeypatch.setattr(lane_agent, "_started", lambda _pid: "fixture-start")
     assert hosted(root) == 7
-    (folder,) = invocations(root)
-    receipt = read(folder / "terminal.json")
-    assert receipt["state"] == "child-exited"
-    assert receipt["child_returncode"] == 7
-    assert receipt["wrapper_returncode"] == 7
+    assert not list((root / "machine-invocations").glob("*/*.json"))
     assert rows(root / "coder-exits.jsonl")[-1]["rc"] == 7

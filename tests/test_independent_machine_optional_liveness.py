@@ -148,3 +148,41 @@ def test_timely_optional_publication_keeps_exact_order_and_single_receipts(owned
     assert begin["at"] <= running["at"] <= terminal["at"]
     assert terminal["child_returncode"] == 0
     assert terminal["authority"] == "none"
+
+
+def test_unavailable_marker_stall_cannot_hold_authoritative_exit(owned_run, monkeypatch):
+    from harness import lane_agent
+
+    root, _, _ = owned_run
+    foreign = root / "foreign"
+    foreign.mkdir()
+    (root / "machine-invocations").symlink_to(foreign, target_is_directory=True)
+    original = lane_agent._append
+    entered = threading.Event()
+    released = threading.Event()
+    done = threading.Event()
+    journal = []
+
+    def slow_marker(path, raw):
+        if raw == b"machine-invocation-unavailable\n":
+            journal.append((root / "coder-exits.jsonl").exists())
+            entered.set()
+            released.wait(2.0)
+            try:
+                return original(path, raw)
+            finally:
+                done.set()
+        return original(path, raw)
+
+    monkeypatch.setattr(lane_agent, "_append", slow_marker)
+    try:
+        assert lane(root, [sys.executable, "-c", "raise SystemExit(19)"]) == 19
+        assert entered.is_set()
+        assert not done.is_set(), "ordinary exit waited for optional marker"
+        assert journal == [True]
+        assert rows(root / "coder-exits.jsonl")[-1]["rc"] == 19
+        assert not list(foreign.iterdir())
+    finally:
+        released.set()
+        if entered.is_set():
+            done.wait(3)
