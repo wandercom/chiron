@@ -1,8 +1,10 @@
 """Post-seal actual watch generation/publication boundary with inert receipts."""
 
 import json
+import os
 import subprocess
 from contextlib import contextmanager
+from types import SimpleNamespace
 
 import pytest
 
@@ -30,8 +32,9 @@ def validator_receipt(identity):
 
 
 @pytest.mark.parametrize("replace", ["none", "validator", "native"])
+@pytest.mark.parametrize("pending_ps", [False, True])
 def test_publication_lock_rechecks_current_validator_and_native_report(
-    tmp_path, monkeypatch, replace
+    tmp_path, monkeypatch, replace, pending_ps
 ):
     fixture = native_terminal(tmp_path, monkeypatch, "orchestrator", "claude", DASH_NOTIFY_TERMINAL)
     lane = next(fixture)
@@ -68,18 +71,46 @@ def test_publication_lock_rechecks_current_validator_and_native_report(
         def stop(_interval):
             raise EndPoll
 
+        # Deterministically exercise the POSIX subprocess timeout wait path on
+        # the fixture's real read-only process inventory. An ordinary fast ps
+        # can exit before the first nonblocking poll; loaded hosts may not.
+        original_try_wait = subprocess.Popen._try_wait
+        delayed_waits = []
+
+        def pending_ps_once(process, flags):
+            args = process.args
+            if (
+                isinstance(args, list)
+                and os.path.basename(str(args[0])) == "ps"
+                and flags & os.WNOHANG
+                and not getattr(process, "_fixture_pending", False)
+            ):
+                process._fixture_pending = True
+                delayed_waits.append(1)
+                return 0, 0
+            return original_try_wait(process, flags)
+
         with monkeypatch.context() as patch:
+            if pending_ps:
+                patch.setattr(subprocess.Popen, "_try_wait", pending_ps_once)
             patch.setattr(run_record, "load", lambda *_: (root, doc))
             patch.setattr(seat_supervisor, "kickoff_validator", lambda *_: False)
             patch.setattr(run_lifecycle, "_tmux", tmux)
             patch.setattr(run_lifecycle, "_owned", lambda *_: [])
             patch.setattr(run_lifecycle, "_validator_terminal", lambda *_: None)
             patch.setattr(run_lifecycle, "run_storage_lock", lock)
-            patch.setattr(run_lifecycle.time, "sleep", stop)
+            # Stop only the watcher's polling loop. Patching the shared time
+            # module can interrupt subprocess.wait before the real ps receipt
+            # observation reaches the publication lock on a slow host.
+            patch.setattr(run_lifecycle, "time", SimpleNamespace(
+                sleep=stop, monotonic=run_lifecycle.time.monotonic,
+            ))
             try:
                 run_lifecycle.watch(root, interval=0.01, ci_interval=100)
             except EndPoll:
                 pass
+        if pending_ps:
+            assert delayed_waits, "fixture must exercise pending ps subprocess wait"
         assert locks
         if replace == "none":
             assert kinds(root) == ["FACTORY_SEAT_DIALOG"]
