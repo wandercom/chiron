@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 import subprocess
 import sys
 from collections.abc import Mapping
@@ -10,6 +11,30 @@ from pathlib import Path
 
 _SYSTEM_PATH = ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
 _REPO = Path(__file__).resolve().parents[1]
+
+
+def _fixture_runner_bin(root: Path, python: Path) -> Path:
+    """Expose only the fixture interpreter, never its potentially mixed bin directory."""
+    bindir = root / "fixture-interpreter-bin"
+    if bindir.is_symlink():
+        raise ValueError("fixture interpreter shims must be fixture-owned")
+    bindir.mkdir(exist_ok=True)
+    names = {"python", "python3"}
+    if any(item.name not in names for item in bindir.iterdir()):
+        raise ValueError("unexpected executable in fixture interpreter shim directory")
+    # A symlink to the interpreter can lose the virtual environment's lexical
+    # path. Execute the exact spelling with its own argument vector instead.
+    script = f'#!/bin/sh\nexec {shlex.quote(str(python))} "$@"\n'
+    for name in sorted(names):
+        shim = bindir / name
+        if shim.is_symlink() or (shim.exists() and (
+            not shim.is_file() or shim.read_text(encoding="utf-8") != script
+        )):
+            raise ValueError("fixture interpreter shim is not fixture-owned")
+        if not shim.exists():
+            shim.write_text(script, encoding="utf-8")
+        shim.chmod(0o700)
+    return bindir
 
 
 def fixture_environment(
@@ -34,7 +59,7 @@ def fixture_environment(
     python = Path(sys.executable).absolute()
     paths = [*(str(p.absolute()) for p in path_prefix)]
     if include_runner:
-        paths.append(str(python.parent))
+        paths.append(str(_fixture_runner_bin(root, python)))
     paths.extend(_SYSTEM_PATH)
     env = {
         "PATH": os.pathsep.join(paths), "HOME": str(home), "SHELL": "/bin/sh",

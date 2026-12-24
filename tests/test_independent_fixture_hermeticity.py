@@ -6,21 +6,18 @@ import os
 import shlex
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 
 import pytest
 
 from harness import run_record
-from tests import test_coordinator_startup as coordinator_module
 from tests.test_agent_entrypoints import entrypoints as _entrypoints
 from tests.test_coordinator_startup import launch as _launch
 from tests.test_harness_scripts import HARNESS, ordinary_message_fixture, run
 
 entrypoints = _entrypoints
 launch = _launch
-# Cross-module fixtures must register the public dependency on the new revision.
-if hasattr(coordinator_module, "fixture_coordinator_env"):
-    fixture_coordinator_env = coordinator_module.fixture_coordinator_env
 
 
 @pytest.fixture
@@ -222,7 +219,72 @@ def test_production_preflight_unqualified_interpreter_remains_refusal(tmp_path, 
     assert absent.returncode == 69
     assert "make install" in absent.stderr
     assert "BAD-PYTHON" not in absent.stdout
+    assert decoy.exists(), "unqualified PATH fixture was probed, not silently approved"
+    decoy.unlink()
     invalid = _probe(root, path, FACTORY_PYTHON=str(tmp_path / "missing-python"))
     assert invalid.returncode != 0
     assert not invalid.stdout.strip()
-    assert decoy.exists(), "unqualified PATH fixture was probed, not silently approved"
+    assert not decoy.exists(), "invalid explicit interpreter must not fall back to PATH"
+
+
+def test_runner_path_exposes_only_the_lexical_qualified_interpreter(tmp_path):
+    from tests.fixture_environment import fixture_environment, qualify_fixture_python
+
+    root = tmp_path / "fixture with spaces"
+    prefix = tmp_path / "prefix"
+    prefix.mkdir()
+    env = fixture_environment(root, path_prefix=(prefix,))
+    paths = env["PATH"].split(os.pathsep)
+    assert paths[0] == str(prefix)
+    assert paths[2:] == ["/usr/bin", "/bin", "/usr/sbin", "/sbin"]
+    runner = Path(paths[1])
+    assert runner.is_relative_to(root)
+    assert sorted(p.name for p in runner.iterdir()) == ["python", "python3"]
+    qualify_fixture_python(env)
+    for name in ("python", "python3"):
+        result = subprocess.run(
+            [str(runner / name), "-s", "-c",
+             "import sys, factory_core, factory_runtime.cli; print(sys.executable)"],
+            cwd=HARNESS.parent, env=env, capture_output=True, text=True, check=False,
+        )
+        assert result.returncode == 0, result.stderr
+        assert result.stdout.strip() == sys.executable
+    assert fixture_environment(root, path_prefix=(prefix,))["PATH"] == env["PATH"]
+    no_runner = fixture_environment(
+        tmp_path / "no runner", path_prefix=(prefix,), include_runner=False,
+    )
+    assert no_runner["PATH"].split(os.pathsep)[0] == str(prefix)
+    assert not (tmp_path / "no runner/fixture-interpreter-bin").exists()
+    (runner / "tmux").write_text("#!/bin/sh\nexit 98\n")
+    with pytest.raises(ValueError, match="unexpected executable"):
+        fixture_environment(root)
+
+
+def test_harness_runner_never_selects_a_native_decoy_adjacent_to_its_python(tmp_path, monkeypatch):
+    # The harness recognizes fixture-owned executables under the actual process TMPDIR.
+    with tempfile.TemporaryDirectory(prefix="fixture-native-decoy-") as temp:
+        parent = Path(temp) / "venv" / "bin"
+        parent.mkdir(parents=True)
+        marker = tmp_path / "adjacent-native-called"
+        python = parent / "python"
+        python.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} "$@"\n')
+        python.chmod(0o755)
+        decoy = parent / "tmux"
+        decoy.write_text(f'#!/bin/sh\nprintf "decoy\\n" >> {shlex.quote(str(marker))}\nexit 82\n')
+        decoy.chmod(0o755)
+        monkeypatch.setattr(sys, "executable", str(python))
+        work = tmp_path / "work"
+        work.mkdir()
+        observed = run(["/bin/sh", "-c", "tmux; tmux; tmux"], work)
+        assert observed.returncode == 97, observed.stderr
+        assert not marker.exists()
+        assert "test isolation: unmocked native executable" in observed.stderr
+        explicit = Path(temp) / "explicit"
+        explicit.mkdir()
+        marker2 = tmp_path / "explicit-native-called"
+        stub = explicit / "tmux"
+        stub.write_text(f'#!/bin/sh\ntouch {shlex.quote(str(marker2))}\nexit 0\n')
+        stub.chmod(0o755)
+        observed = run(["/bin/sh", "-c", "tmux"], work, {"PATH": f"{explicit}:/usr/bin:/bin"})
+        assert observed.returncode == 0, observed.stderr
+        assert marker2.exists() and not marker.exists()
