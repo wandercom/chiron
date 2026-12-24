@@ -175,7 +175,12 @@ before external IO and refuses repeat launch of the same run, attempt or scope.
 A retry can retrieve status or observe the exact provider job/key, never
 relaunch it. Cancel requires an existing job ID and current admission; only an
 exact exited receipt releases the charge. Lost or contradictory observations
-remain unknown and charged. A replaced or lost journal is not an empty pool;
+remain unknown and charged. An identity-bound rejected receipt advances a
+separate durable conflict watermark; recovery must be strictly newer than
+that watermark, not merely newer than the last accepted receipt. The last
+accepted observation remains intact. Foreign or missing receipts cannot
+advance the watermark. Version 1 journals lack this evidence and are refused,
+not silently upgraded or reset. A replaced or lost journal is not an empty pool;
 reconcile it with the provider before provisioning another. Pool budget covers
 this journal only, not unmanaged provider jobs or arbitrary local processes.
 

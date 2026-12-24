@@ -27,10 +27,11 @@ CREATE TABLE jobs (
     state TEXT NOT NULL CHECK(state IN ('unknown','queued','running','exited')),
     reason TEXT NOT NULL,
     job_id TEXT UNIQUE, seq INTEGER, receipt_digest TEXT, receipt_state TEXT,
+    conflict_seq INTEGER NOT NULL DEFAULT 0 CHECK(conflict_seq>=0),
     exit_code INTEGER, cancel_requested INTEGER NOT NULL DEFAULT 0
         CHECK(cancel_requested IN (0,1))
 );
-PRAGMA user_version=1;
+PRAGMA user_version=2;
 """
 
 
@@ -202,7 +203,7 @@ class RemoteScheduler:
         row = db.execute("SELECT * FROM pool").fetchall()
         expected = (self._pool.host, self._pool.boot, self._pool.max_units,
                     self._pool.timeout_s, self._stamp, self._instance)
-        if (db.execute("PRAGMA user_version").fetchone()[0] != 1
+        if (db.execute("PRAGMA user_version").fetchone()[0] != 2
                 or len(row) != 1 or tuple(row[0]) != expected):
             raise RemoteError("remote pool binding changed")
 
@@ -336,13 +337,18 @@ class RemoteScheduler:
                receipt: Receipt | None) -> None:
         if row["state"] == "exited":
             return
-        if not self._valid_receipt(db, assignment, row, receipt):
+        bound = self._bound_receipt(db, assignment, row, receipt)
+        if not bound or receipt is None or not self._valid_receipt(row, receipt):
+            # Preserve accepted evidence separately from the sequence of a
+            # contradictory observation of this exact known job. A foreign or
+            # malformed receipt cannot poison its sequence namespace.
+            conflict = receipt.seq if bound and receipt is not None and row["job_id"] else 0
             db.execute(
-                "UPDATE jobs SET state='unknown',reason='observation-unverified' WHERE key=?",
-                (assignment.key,),
+                "UPDATE jobs SET state='unknown',reason='observation-unverified',"
+                "conflict_seq=MAX(conflict_seq,?) WHERE key=?",
+                (conflict, assignment.key),
             )
             return
-        assert receipt is not None
         db.execute(
             "UPDATE jobs SET state=?,reason='receipt-observed',job_id=?,seq=?,"
             "receipt_digest=?,receipt_state=?,exit_code=? WHERE key=?",
@@ -350,7 +356,7 @@ class RemoteScheduler:
              receipt.exit_code, assignment.key),
         )
 
-    def _valid_receipt(self, db: sqlite3.Connection, assignment: Assignment, row: sqlite3.Row,
+    def _bound_receipt(self, db: sqlite3.Connection, assignment: Assignment, row: sqlite3.Row,
                        receipt: Receipt | None) -> bool:
         if type(receipt) is not Receipt or receipt.key != assignment.key:
             return False
@@ -358,6 +364,11 @@ class RemoteScheduler:
             return False
         if db.execute("SELECT 1 FROM jobs WHERE job_id=? AND key!=?",
                       (receipt.job_id, assignment.key)).fetchone():
+            return False
+        return True
+
+    def _valid_receipt(self, row: sqlite3.Row, receipt: Receipt) -> bool:
+        if receipt.seq <= row["conflict_seq"]:
             return False
         if row["seq"] is None:
             return True
