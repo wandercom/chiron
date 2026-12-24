@@ -31,8 +31,11 @@ ordered observation obligation is covered. `reporting_due` identifies an unresol
 ordered obligation; `last_due` retains its cause (a startup receipt cannot clear a
 blocker or exit). `reporting_coverage: observed-only` covers only explicit ordered
 observations, not arbitrary activity; `unsequenced-observations` means an origin
-observation or ordering marker lacks its exact event-identity counterpart, or ordering was unavailable and is degraded even after a
-delivered report. Other seats
+material observation or ordering marker lacks its exact event-identity counterpart
+and is degraded even after a delivered report. A retained `ordering_unavailable`
+flag records the historical access failure, not a permanent obligation: once the
+ledgers are readable and every material event and marker matches, an ordinary
+startup or progress observation no longer degrades coverage. Other seats
 have no agent reports and always show `degraded: false`. Session end does not imply
 task completion. An unreadable ledger yields `"dash": {"error": "unreadable"}` while
 the rest of run status remains available. New runs pin role instructions with

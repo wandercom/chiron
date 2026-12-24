@@ -520,8 +520,9 @@ def status(root) -> dict:
                     item["last_" + source] = row
                     if source == "observed":
                         observed_count += 1
-                        if seat != "validator" and row.get("ordering_unavailable"):
-                            unsequenced += 1
+                        # A historical ordering access failure is not itself
+                        # an obligation. A readable snapshot reconciles it only
+                        # by checking every material event and marker below.
                         if seat != "validator" and row["state"] in _CROSS_SEAT_DUE:
                             identifier = (seat, row.get("event_id"))
                             expected = (row["state"], observed_count, row["ts"])

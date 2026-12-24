@@ -349,3 +349,80 @@ def test_malformed_validator_ledger_does_not_drop_unrelated_lane_start(tmp_path)
         "observed-only",
         "unsequenced-observations",
     }
+
+
+@pytest.mark.parametrize("seat", ["coder", "tester", "orchestrator"])
+def test_contended_ordinary_lane_start_does_not_poison_confirmed_completion(tmp_path, seat):
+    import fcntl
+
+    root, _ = start(tmp_path)
+    with seat_log(root, "validator").open("r+") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        try:
+            dash_status.observe(root, seat, "started")
+        finally:
+            fcntl.flock(stream, fcntl.LOCK_UN)
+    origin = dash_status.status(root)[seat]["last_observed"]
+    assert origin["state"] == "started" and origin["source"] == "observed"
+    completed = dash_status.record(
+        root, "validator", "completed", "Fixture accepted", delivered=True
+    )
+    result = status(root)
+    assert result["last_agent"] == completed
+    assert not result["degraded"] and not result["reporting_due"]
+    assert dash_status.status(root)[seat]["last_observed"] == origin
+
+
+def test_matched_obligation_after_ordinary_contention_can_complete(tmp_path):
+    import fcntl
+
+    root, _ = start(tmp_path)
+    with seat_log(root, "validator").open("r+") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        try:
+            dash_status.observe(root, "coder", "started")
+        finally:
+            fcntl.flock(stream, fcntl.LOCK_UN)
+    dash_status.observe(root, "coder", "blocked")
+    assert status(root)["degraded"] and status(root)["reporting_due"]
+    completed = dash_status.record(
+        root, "validator", "completed", "Fixture accepted", delivered=True
+    )
+    result = status(root)
+    assert result["last_agent"] == completed
+    assert not result["degraded"] and not result["reporting_due"]
+
+
+@pytest.mark.parametrize("state", ["blocked", "ended"])
+def test_unmatched_obligation_not_cleared_by_completed_after_contention(tmp_path, state):
+    import fcntl
+
+    root, _ = start(tmp_path)
+    with seat_log(root, "validator").open("r+") as stream:
+        fcntl.flock(stream, fcntl.LOCK_EX)
+        try:
+            dash_status.observe(root, "coder", state)
+        finally:
+            fcntl.flock(stream, fcntl.LOCK_UN)
+    origin = dash_status.status(root)["coder"]["last_observed"]
+    assert origin["state"] == state
+    completed = dash_status.record(
+        root, "validator", "completed", "Fixture accepted", delivered=True
+    )
+    result = status(root)
+    assert result["last_agent"] == completed
+    assert result["degraded"]
+    assert result["reporting_coverage"] == "unsequenced-observations"
+
+
+def test_confirmed_completion_does_not_hide_malformed_ledger(tmp_path):
+    root, _ = start(tmp_path)
+    dash_status.observe(root, "coder", "blocked")
+    dash_status.record(root, "validator", "completed", "Fixture accepted", delivered=True)
+    assert not status(root)["degraded"]
+    path = seat_log(root, "validator")
+    rows = read_rows(path)
+    marker = next(row for row in rows if row["source"] == "due")
+    marker["state"] = {}
+    path.write_text("".join(json.dumps(row) + "\n" for row in rows))
+    assert_unreadable(root)
