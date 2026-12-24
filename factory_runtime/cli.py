@@ -63,7 +63,8 @@ def _parser(
     feedback = commands.add_parser(
         "arch-feedback", allow_abbrev=False, help="report synthetic architecture feedback fixtures",
     )
-    feedback.add_argument("--fixture", required=True, type=Path, help="regular synthetic JSON file")
+    feedback.add_argument("--fixture", required=True, type=Path, action="append",
+                          help="one regular synthetic JSON file")
     advisory = commands.add_parser("advisory-scan", help="review changed code and test patterns")
     review = commands.add_parser(
         "review-scan", allow_abbrev=False, help="report pinned PR or portfolio evidence",
@@ -758,7 +759,11 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(advisory_report(arguments), sort_keys=True))
             return 0
         if arguments.command == "arch-feedback":
-            print(json.dumps(_feedback_fixture(arguments.fixture), sort_keys=True, allow_nan=False))
+            if len(arguments.fixture) != 1:
+                raise ValueError("arch-feedback requires exactly one --fixture")
+            print(json.dumps(
+                _feedback_fixture(arguments.fixture[0]), sort_keys=True, allow_nan=False,
+            ))
             return 0
         if arguments.command == "arch-scan":
             from factory_runtime.arch_scan import report

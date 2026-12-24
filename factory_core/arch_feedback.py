@@ -352,7 +352,7 @@ def _route(
     if status != "fixture-adequate":
         return "review_required", "insufficient-calibration", status
     verdict = prediction["verdict"]
-    if verdict == "uncertain" or any(active[v] for v in _VERDICTS if v != verdict):
+    if any(active[v] for v in _VERDICTS if v != verdict):
         return "review_required", "prediction-disagreement", status
     reason = "fixture-consensus-calibrated" if active[verdict] else "fixture-model-calibrated"
     return "known_" + verdict, reason, status
