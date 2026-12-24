@@ -36,8 +36,10 @@ import time
 import uuid
 from collections.abc import Callable
 
-agents = importlib.import_module("harness.agents" if __package__ else "agents")
-dash_status = importlib.import_module("harness.dash_status" if __package__ else "dash_status")
+agents = (importlib.import_module("harness.agents") if __package__
+          else importlib.import_module("agents"))
+dash_status = (importlib.import_module("harness.dash_status") if __package__
+               else importlib.import_module("dash_status"))
 
 SCHEMA = "factory-persistent-lane/2"
 #: Records a still-running wrapper of an earlier version wrote remain readable.
@@ -121,9 +123,9 @@ def state_path(root: pathlib.Path, slot: str) -> pathlib.Path:
 
 
 def inspect(root: pathlib.Path, slot: str) -> dict:
-    process_snapshot = importlib.import_module(
-        "harness.lane_watchdog" if __package__ else "lane_watchdog"
-    ).process_snapshot
+    watchdog = (importlib.import_module("harness.lane_watchdog") if __package__
+                else importlib.import_module("lane_watchdog"))
+    process_snapshot = watchdog.process_snapshot
 
     value = read(state_path(root, slot))
     if (
