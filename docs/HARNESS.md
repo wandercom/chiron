@@ -158,6 +158,45 @@ does not authenticate a database whose owner rewrites its identity fields or swa
 individual SQLite sidecars. No CLI flag, role,
 model, task label or PR title grants Unity priority, diagnostic access or a worker permit.
 
+### Remote dispatch handoff (transport adapter prerequisite)
+
+The local host preview above does **not** admit or launch real work. The remote
+dispatch journal in [capacity_remote.py](../harness/capacity_remote.py) is a
+separate handoff for one already allocated whole-run lease on an explicitly
+provisioned remote pool. It uses the existing retained lease identity; the work
+digest identifies an exact assignment resolved by the external transport, not
+a command. It does not confer access, grant allocation or verify provider
+identity. A real adapter must supply current trusted admission, exact receipt
+provenance and bounded network calls. No live backend is bundled.
+
+One owner-private durable journal per pool accounts for weighted nonterminal
+jobs, including a launch whose response was lost. It retains the launch intent
+before external IO and refuses repeat launch of the same run, attempt or scope.
+A retry can retrieve status or observe the exact provider job/key, never
+relaunch it. Cancel requires an existing job ID and current admission; only an
+exact exited receipt releases the charge. Lost or contradictory observations
+remain unknown and charged. A replaced or lost journal is not an empty pool;
+reconcile it with the provider before provisioning another. Pool budget covers
+this journal only, not unmanaged provider jobs or arbitrary local processes.
+
+The return value is last observed remote state, not instantaneous liveness,
+Validator acceptance, or delivery. Validator remains the sole Dash workstream
+reporter; the Orchestrator must independently oversee and observe actual work.
+This seam does not write Dash updates or imitate a heartbeat. Existing native
+start and local host shadow paths are unchanged.
+
+Execute the same handoff with a disposable synthetic transport:
+
+```sh
+python scripts/remote_capacity_drill.py
+```
+
+Expect queued, duplicate queued, capacity deferred, running, exited, ambiguous
+launch unknown, duplicate unknown, and exact reconciliation running. Both
+assignments launch exactly once. This developer drill makes no remote requests
+and does not prove real provider eligibility, identity, deadlines or remote
+containment.
+
 ### Reproduce the reservation invariant offline
 
 From the Factory checkout, use its existing Python 3.12+ interpreter and dependencies.
