@@ -341,7 +341,8 @@ def _append(stream, row):
 
 def _due_row(run, origin, state, occurrence, ts):
     """Host obligation, not a Validator update or completion."""
-    if (origin not in SEATS or origin == "validator" or state not in _CROSS_SEAT_DUE
+    if (type(origin) is not str or type(state) is not str
+            or origin not in SEATS or origin == "validator" or state not in _CROSS_SEAT_DUE
             or type(occurrence) is not int or occurrence < 1):
         raise ValueError("invalid reporting due marker")
     name, binding, instance = run
@@ -378,23 +379,41 @@ def _parse(line, run, seat):
     return row
 
 
-def _mark_cross_seat_due(directory, run, seat, state, occurrence, ts):
-    # The Validator's existing ledger is the common ordering authority. The
-    # obligation is durable before releasing the origin observation lock;
-    # no cross-ledger timestamp comparison. On partial append, repeating
-    # the same observed ordinal cannot mint a second due marker.
+def _mark_cross_seat_due(stream, run, seat, state, occurrence, ts):
     marker = _due_row(run, seat, state, occurrence, ts)
-    with _ledger(directory, "validator", write=True) as stream:
-        existing = None
-        for line in stream:
-            row = _parse(line, run, "validator")
-            if (row["source"] == "due" and row["origin_seat"] == seat
-                    and row["occurrence"] == occurrence):
-                if existing is not None or row["state"] != state:
-                    raise ValueError("conflicting reporting due marker")
-                existing = row
-        if existing is None:
-            _append(stream, marker)
+    stream.seek(0)
+    existing = None
+    for line in stream:
+        row = _parse(line, run, "validator")
+        if (row["source"] == "due" and row["origin_seat"] == seat
+                and row["occurrence"] == occurrence):
+            if existing is not None or row["state"] != state:
+                raise ValueError("conflicting reporting due marker")
+            existing = row
+    if existing is None:
+        _append(stream, marker)
+
+
+def _recover_orphans(origin_stream, validator_stream, run, seat, occurrence, last):
+    # A marker is evidence that the host observed this state. Recover only
+    # contiguous orphan ordinals; missing ordering is never invented.
+    markers = {}
+    for line in validator_stream:
+        marker = _parse(line, run, "validator")
+        if marker["source"] != "due" or marker["origin_seat"] != seat:
+            continue
+        ordinal = marker["occurrence"]
+        if ordinal in markers:
+            raise ValueError("duplicate reporting due marker")
+        markers[ordinal] = marker
+    while occurrence + 1 in markers:
+        marker = markers[occurrence + 1]
+        recovered = _row(run, seat, marker["state"], "", False, "not-attempted",
+                         "observed", marker["ts"])
+        _append(origin_stream, recovered)
+        occurrence += 1
+        last = recovered["state"]
+    return occurrence, last
 
 
 def _append_observation(root, run, seat, row, *, dedupe):
@@ -407,10 +426,25 @@ def _append_observation(root, run, seat, row, *, dedupe):
             if prior["source"] == "observed":
                 last = prior["state"]
                 occurrence += 1
+        if seat != "validator" and (row["state"] in _CROSS_SEAT_DUE
+                                    or (directory / "validator.jsonl").exists()):
+            try:
+                with _ledger(directory, "validator", write=True) as ordering:
+                    occurrence, last = _recover_orphans(
+                        stream, ordering, run, seat, occurrence, last
+                    )
+                    if dedupe and last == row["state"]:
+                        return None
+                    if row["state"] in _CROSS_SEAT_DUE:
+                        _mark_cross_seat_due(
+                            ordering, run, seat, row["state"], occurrence + 1, row["ts"]
+                        )
+            except LedgerBusy:
+                # Origin exit/blocker truth must survive Validator contention.
+                # Without an ordering marker status exposes degraded coverage.
+                pass
         if dedupe and last == row["state"]:
             return None
-        if seat != "validator" and row["state"] in _CROSS_SEAT_DUE:
-            _mark_cross_seat_due(directory, run, seat, row["state"], occurrence + 1, row["ts"])
         return _append(stream, row)
 
 
@@ -437,6 +471,7 @@ def status(root) -> dict:
     name, binding, instance = run
     result = {}
     due_ids = {}
+    matched_due = set()
     unsequenced = 0
     for seat in SEATS:
         item: dict = dict(task_id=task_id(name, seat, binding=binding, instance=instance), rows=0,
@@ -464,9 +499,12 @@ def status(root) -> dict:
                     item["last_" + source] = row
                     if source == "observed":
                         observed_count += 1
-                        if (seat != "validator" and row["state"] in _CROSS_SEAT_DUE
-                                and due_ids.get((seat, observed_count)) != row["state"]):
-                            unsequenced += 1
+                        if seat != "validator" and row["state"] in _CROSS_SEAT_DUE:
+                            identifier = (seat, observed_count)
+                            if due_ids.get(identifier) == row["state"]:
+                                matched_due.add(identifier)
+                            else:
+                                unsequenced += 1
                     if seat == "validator":
                         if source == "observed":
                             last_agent = item["last_agent"] or {}
@@ -475,10 +513,16 @@ def status(root) -> dict:
                                               and last_agent.get("delivered") is True)
                             if not matching_start and (row["state"] != "ended"
                                                        or not _delivered_completion(item)):
-                                last_due = row
+                                if not (due and last_due is not None
+                                        and last_due["state"] != "started"
+                                        and row["state"] == "started"):
+                                    last_due = row
                                 due = True
                         elif row["delivered"]:
-                            due = False
+                            if row["state"] != "started" or (
+                                last_due is not None and last_due["state"] == "started"
+                            ):
+                                due = False
         except FileNotFoundError:
             pass
         if seat == "validator":
@@ -489,6 +533,7 @@ def status(root) -> dict:
         ).get("delivered", False))
         result[seat] = item
     validator = result["validator"]
+    unsequenced += len(due_ids.keys() - matched_due)
     # Legacy rows or an inconsistent cross-ledger snapshot cannot establish
     # freshness. Never silently claim full coverage of arbitrary material
     # progress; only explicit observed obligations are ordered here.

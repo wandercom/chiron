@@ -26,7 +26,13 @@ retained regardless of that option.
 The `dash` section of `harness/status.sh` shows local observations for all four seats.
 Only the Validator records delivery results, under `dash-status/validator.jsonl` in the
 run. The Orchestrator checks `dash.validator.last_agent` and `dash.validator.degraded`.
-Delivery is degraded until the latest Validator report confirms success. Other seats
+Delivery is degraded until the latest Validator report confirms success and any
+ordered observation obligation is covered. `reporting_due` identifies an unresolved
+ordered obligation; `last_due` retains its cause (a startup receipt cannot clear a
+blocker or exit). `reporting_coverage: observed-only` covers only explicit ordered
+observations, not arbitrary activity; `unsequenced-observations` means an origin
+observation or ordering marker lacks its counterpart and is degraded even after a
+delivered report. Other seats
 have no agent reports and always show `degraded: false`. Session end does not imply
 task completion. An unreadable ledger yields `"dash": {"error": "unreadable"}` while
 the rest of run status remains available. New runs pin role instructions with
