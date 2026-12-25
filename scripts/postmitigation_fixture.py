@@ -131,6 +131,121 @@ def scanner_receipt(value, schema, *, required=False):
     return receipt
 
 
+def explicit_matches(row, expected):
+    """Only supplied, known bindings participate; absence is never filled."""
+    for key, value in expected.items():
+        if key in row and canonical(row[key]) != canonical(value):
+            raise ValueError("contradictory native evidence")
+
+
+def overlapping_equal(left, right):
+    """Compare common explicit fields of minimized native receipt objects."""
+    if isinstance(left, dict) and isinstance(right, dict):
+        for key in left.keys() & right.keys():
+            overlapping_equal(left[key], right[key])
+    elif canonical(left) != canonical(right):
+        raise ValueError("contradictory native receipt fields")
+
+
+def optional_object(row, key):
+    return need(row[key], "") if key in row else {}
+
+
+def native_policy(row):
+    if "sha256" in row and (
+        not isinstance(row["sha256"], str) or not re.fullmatch(r"[a-f0-9]{64}", row["sha256"])
+    ):
+        raise ValueError("native architecture policy digest")
+    if "revision" in row:
+        ident(row["revision"])
+    return row
+
+
+def native_receipts(plan, original, recheck=None):
+    """Check explicit scanner/graph pins without synthesizing missing evidence."""
+    delta = plan["delta"]
+    base_pins = set()
+    policies = []
+    phases = [(original, False)] if recheck is None else [(original, False), (recheck, True)]
+    for evidence, measured in phases:
+        head_tree = delta["after_tree"] if measured else plan["tree"]
+        for kind in ("advisory", "architecture", "owner_drift", "reachability"):
+            if kind not in evidence:
+                continue
+            receipt = need(evidence[kind], "")
+            scanner = kind in ("advisory", "architecture")
+            if scanner:
+                optional_object(receipt, "scanner")
+                summary = optional_object(receipt, "summary")
+                for count in summary.values():
+                    intv(count)
+            elif kind == "reachability" and "status" in receipt:
+                if receipt["status"] not in ("complete", "unknown"):
+                    raise ValueError("native reachability status")
+            elif kind == "owner_drift" and "policy" in receipt:
+                policies.append(native_policy(optional_object(receipt, "policy")))
+            snapshots = optional_object(receipt, "snapshots")
+            for side in ("base", "head"):
+                snapshot = optional_object(snapshots, side)
+                if side == "base":
+                    expected = dict(commit=plan["merge_base"], tree=plan["merge_base_tree"])
+                else:
+                    commit = (
+                        ("tree:" + head_tree if scanner else None) if measured else plan["head"]
+                    )
+                    expected = dict(commit=commit, tree=head_tree)
+                    if not scanner:
+                        expected["inventory_digest"] = delta[
+                            "after_inventory" if measured else "before_inventory"]
+                explicit_matches(snapshot, expected)
+                if not scanner and "inventory_digest" in snapshot:
+                    inventory = pin(snapshot["inventory_digest"])
+                    if side == "base":
+                        base_pins.add(inventory)
+                if scanner:
+                    scope = optional_object(snapshot, "scope")
+                    for key in ("files_scanned", "python_files"):
+                        if key in scope:
+                            intv(scope[key])
+                    if "policy" in snapshot:
+                        policies.append(native_policy(optional_object(snapshot, "policy")))
+    if len(base_pins) > 1:
+        raise ValueError("contradictory native base inventory")
+    for index, policy in enumerate(policies):
+        for other in policies[:index]:
+            overlapping_equal(policy, other)
+    if recheck is None:
+        return
+    for kind in ("advisory", "architecture"):
+        before = optional_object(original, kind)
+        after = optional_object(recheck, kind)
+        if "digest" in before and "digest" in after and before["digest"] == after["digest"]:
+            raise ValueError("unchanged full native report digest")
+        before_snapshots = optional_object(before, "snapshots")
+        after_snapshots = optional_object(after, "snapshots")
+        before_head = optional_object(before_snapshots, "head")
+        after_head = optional_object(after_snapshots, "head")
+        if kind == "architecture":
+            for key in ("scanner", "summary"):
+                overlapping_equal(optional_object(before, key), optional_object(after, key))
+            overlapping_equal(optional_object(before_snapshots, "base"),
+                              optional_object(after_snapshots, "base"))
+            for key in ("scope", "policy"):
+                overlapping_equal(
+                    optional_object(before_head, key), optional_object(after_head, key),
+                )
+        else:
+            before_scope = optional_object(before_head, "scope")
+            after_scope = optional_object(after_head, "scope")
+            for key in ("files_scanned", "python_files"):
+                if key in before_scope and key in after_scope:
+                    explicit_matches(after_scope, {key: before_scope[key]})
+    before_reach = optional_object(original, "reachability")
+    after_reach = optional_object(recheck, "reachability")
+    if "status" in before_reach and "status" in after_reach:
+        explicit_matches(after_reach, {"status": before_reach["status"]})
+
+
 def consistent_recheck(recheck, before_advisory):
     if not isinstance(recheck, dict) or recheck.get("selected_absent") is not True:
         return False
@@ -440,6 +555,8 @@ def plan_check(c, f, p, w):
             or patch.get("blob", patch.get("object_id")) != f["blob"]
         ):
             return False
+        explicit_matches(patch, {key: plan[key] for key in ("base", "merge_base", "head", "tree")})
+        explicit_matches(patch, {"blob": f["blob"], "object_id": f["blob"]})
         for k in (
             "source_sha256",
             "result_sha256",
@@ -477,6 +594,7 @@ def plan_check(c, f, p, w):
             oid(d[k])
         for k in ("before_inventory", "after_inventory"):
             pin(d[k])
+        native_receipts(plan, e)
         pw = w["plan_evidence"]
         return pw["authorized_fixture"] is True and pw == dict(
             plan_digest=p["plan_digest"],
@@ -554,6 +672,7 @@ def verification_check(p, v, w):
             e[k] != head for k in ("initial_head", "pre_edit_head", "final_head")
         ) or not consistent_recheck(e["recheck"], p["evidence"]["advisory"]):
             return False
+        native_receipts(plan, p["evidence"], e["recheck"])
         iso = need(e["isolation"], "backend read_denied write_denied network_denied limits")
         if (
             iso["backend"] != "macos-seatbelt"

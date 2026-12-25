@@ -64,6 +64,7 @@ jobs:
           python tests/fixtures/postmitigation/additive.py
           python tests/fixtures/postmitigation/accounting.py
           python tests/fixtures/postmitigation/count_schema.py
+          python tests/fixtures/postmitigation/cross_binding.py
 
       - name: Build and inspect published artifacts
         run: |
