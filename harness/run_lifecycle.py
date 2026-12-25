@@ -516,7 +516,13 @@ def _orchestrator_watch(root: Path, doc: dict[str, Any], state: dict[str, Any]) 
     # Native read failures do not erase a prior confirmation or a screen notice.
     # Other dialog kinds remain independently eligible for uncertain reporting.
     covered_digest, covered = state.get("screen_covered") or (None, ())
-    covered = set(covered) if covered_digest == digest else set()
+    if covered_digest != digest:
+        # A different raw dialog ends the previous episode, even if the
+        # new one is covered by a native report and has nothing to publish.
+        state["dialog_told"] = None
+        covered = set()
+    else:
+        covered = set(covered)
     if reported_kind in raw_kinds:
         covered.add(reported_kind)
     state["screen_covered"] = (digest, tuple(sorted(covered)))
