@@ -186,9 +186,14 @@ class RemoteScheduler:
                                          isolation_level=None, timeout=0)) as db:
                 self._bound()
                 db.row_factory = sqlite3.Row
+                # Setting synchronous can itself read/recover a hot rollback
+                # journal. Set the connection-local fullfsync flag first.
+                db.execute("PRAGMA fullfsync=ON")
+                fullfsync = db.execute("PRAGMA fullfsync").fetchone()
+                if fullfsync is None or len(fullfsync) != 1 or fullfsync[0] != 1:
+                    raise RemoteError("remote journal fullfsync unavailable")
                 db.execute("PRAGMA trusted_schema=OFF")
                 db.execute("PRAGMA synchronous=EXTRA")
-                db.execute("PRAGMA fullfsync=ON")
                 if readonly:
                     db.execute("PRAGMA query_only=ON")
                 if db.execute("PRAGMA journal_mode").fetchone()[0] != "delete":

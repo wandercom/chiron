@@ -216,7 +216,10 @@ Expect queued, duplicate queued, capacity deferred, running, exited, ambiguous
 launch unknown, duplicate unknown, and exact reconciliation running. Both
 assignments launch exactly once. This developer drill makes no remote requests
 and does not prove real provider eligibility, identity, deadlines or remote
-containment.
+containment. Each journal connection enables and checks SQLite's fullfsync
+flag before setting synchronous EXTRA, which can itself recover a hot journal.
+The pragma ordering and abrupt process-crash recovery checks do not prove
+physical power-loss durability on any storage stack.
 
 ### Reproduce the reservation invariant offline
 
