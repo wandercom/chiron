@@ -93,7 +93,10 @@ def fresh_agent_bin(directory: str) -> tuple[str, dict[str, str]]:
     if not Path(directory).is_absolute():
         raise ValueError(f"FACTORY_AGENT_BIN must name one absolute directory: {directory}")
     # Not strict: a missing directory is reported by name below, not as a bare OSError.
-    canonical = str(Path(directory).resolve())
+    try:
+        canonical = str(Path(directory).resolve())
+    except (OSError, RuntimeError):
+        raise ValueError("FACTORY_AGENT_BIN cannot be resolved") from None
     entries = agent_entrypoints(canonical)
     if not entries:
         raise ValueError(f"FACTORY_AGENT_BIN contains no agent entrypoints: {canonical}")

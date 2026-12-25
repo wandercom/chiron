@@ -157,7 +157,10 @@ class RoleSuccessor(unittest.TestCase):
             r = self.one(role, "--agent", agent, status=1)
             self.assertEqual(r["reason"], "native-adapter-unsupported")
         for agent in ("codex-interactive", "codex-ollama", "claude-ollama"):
-            r = self.one("coder", "--agent", agent)
+            args = ("--model", "fixture:latest") if agent.endswith("ollama") else ()
+            r = self.one(
+                "coder", "--agent", agent, *args, extra={"FACTORY_CLAUDE_LAUNCHER": "claude"}
+            )
             self.assertEqual(r["routing"], "compatible")
         self.no_calls()
 

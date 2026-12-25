@@ -138,6 +138,48 @@ def executable_on_path(name: str, path: str) -> str | None:
     return found if os.path.isabs(found) else os.path.join(os.getcwd(), found)
 
 
+def author_effort(agent: str, effort: str) -> None:
+    """The author-launch syntax, independent of provider availability."""
+    if effort not in {"", "minimal", "low", "medium", "high", "xhigh", "max"}:
+        raise RouteSelectionError(
+            "invalid-selection", "--effort must be minimal|low|medium|high|xhigh|max",
+        )
+    if agent in {"cursor-agent", "codex-ollama"} and effort:
+        raise RouteSelectionError(
+            "invalid-selection",
+            f"{agent} takes its effort from the model name or config, not --effort",
+        )
+
+
+def author_local_model(agent: str, model: str, legacy: str = "") -> str:
+    """Resolve only the local author model declaration, never pull or check availability."""
+    if agent == "codex-ollama":
+        if model and legacy and model != legacy:
+            raise RouteSelectionError(
+                "invalid-selection",
+                f"--model {model} contradicts FACTORY_LANE_OLLAMA_MODEL={legacy}",
+            )
+        model = model or legacy
+        if not model:
+            raise RouteSelectionError(
+                "invalid-selection", "set FACTORY_LANE_OLLAMA_MODEL to an Ollama model "
+                "this machine already has; the factory never picks or downloads a model",
+            )
+    elif agent == "claude-ollama" and not model:
+        raise RouteSelectionError(
+            "invalid-selection",
+            "claude-ollama needs --model (an Ollama model, e.g. glm-5.3:cloud)",
+        )
+    # Both author adapters send this identifier to Ollama. Apply the same coarse
+    # name grammar as the existing model availability guard, not a model catalog.
+    if agent in {"codex-ollama", "claude-ollama"} and not re.fullmatch(r"[A-Za-z0-9._:/-]+", model):
+        label = "FACTORY_LANE_OLLAMA_MODEL" if agent == "codex-ollama" else "claude-ollama model"
+        raise RouteSelectionError(
+            "invalid-selection", f"{label} is not a valid Ollama model name: {model}",
+        )
+    return model
+
+
 def resident_program(agent: str, model: str) -> str:
     """The program and minimum syntax the coordinator command builder supports."""
     require_native_model(agent, model)

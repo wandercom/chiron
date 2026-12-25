@@ -10,6 +10,7 @@ from typing import Any
 
 import lane_agent
 import model_settings
+import native_session
 import run_record
 
 from factory_runtime.version import build_identity
@@ -97,6 +98,17 @@ def _route(
             program = lane_agent.agent(agent_name).executable
         except lane_agent.PreflightRefused:
             return refuse("native-adapter-unsupported")
+        try:
+            model_settings.author_effort(agent_name, chosen["effort"])
+            local_model = model_settings.author_local_model(
+                agent_name, chosen["model"], env.get("FACTORY_LANE_OLLAMA_MODEL", ""),
+            )
+        except model_settings.RouteSelectionError as error:
+            return refuse(error.code)
+        if local_model != chosen["model"]:
+            chosen["model"] = local_model
+            origins["model"] = ("environment", False)
+            result["selection"] = _selection(chosen, origins)
         if lane_path is None:
             return refuse("runtime-path-invalid")
         path = os.pathsep.join((directory, lane_path)) if directory else lane_path
@@ -104,12 +116,31 @@ def _route(
 
     result["executable"]["name"] = program
     bound = bool(directory and program in entries and executable)
-    result["executable"].update(
-        path=executable,
-        provenance=(
-            "entrypoint-binding" if bound else "path-lookup" if executable else "not-found"
-        ),
-    )
+    provenance = "entrypoint-binding" if bound else "path-lookup" if executable else "not-found"
+    if agent_name in {"claude", "claude-ollama"}:
+        # A retained dedicated entrypoint takes precedence over a configured launcher;
+        # otherwise use the existing launcher selector, without executing a login profile.
+        launch_env = _catalog_environment(env, path)
+        requested = "claude" if bound else env.get(native_session.LAUNCHER_ENV, "")
+        if requested:
+            launch_env[native_session.LAUNCHER_ENV] = requested
+        name = os.path.basename(requested or native_session.DEFAULT_LAUNCHER)
+        try:
+            launcher = native_session.resolve_launcher(
+                launch_env, executable=executable or program, allow_login_shell=False,
+            )
+        except native_session.LauncherSelectionError as error:
+            result["executable"]["name"] = name if SAFE_ID.fullmatch(name) else None
+            if error.code == "launcher-not-evaluated":
+                return refuse(error.code, "not-evaluated")
+            if error.code == "executable-missing":
+                result["executable"]["provenance"] = "not-found"
+            return refuse(error.code)
+        executable = launcher.path
+        result["executable"]["name"] = launcher.name
+        provenance = ("entrypoint-binding" if bound else
+                      "native-launcher" if requested or launcher.name != program else "path-lookup")
+    result["executable"].update(path=executable, provenance=provenance)
     if not executable:
         if check_catalog:
             result["catalog"]["status"] = "unavailable"

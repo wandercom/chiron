@@ -223,9 +223,18 @@ def _literal_executable(path: str, name: str) -> bool:
             and pathlib.Path(path).is_file() and os.access(path, os.X_OK))
 
 
+class LauncherSelectionError(ValueError):
+    """A typed launcher refusal; the existing startup reason remains available."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
 def resolve_launcher(environ: Mapping[str, str], *, executable: str = CLAUDE_PROGRAM,
                      timeout: float = 30.0, cwd: pathlib.Path | None = None,
-                     shell_kinds: dict[tuple, str] | None = None) -> Launcher:
+                     shell_kinds: dict[tuple, str] | None = None,
+                     allow_login_shell: bool = True) -> Launcher:
     """Choose the launcher. A named one that cannot be run is an error, never a substitute.
 
     A launcher is an executable on PATH or a function the login shell defines. A shell alias
@@ -245,7 +254,9 @@ def resolve_launcher(environ: Mapping[str, str], *, executable: str = CLAUDE_PRO
     literal = pathlib.Path(wanted).is_absolute() and all(ord(ch) >= 32 and ord(ch) != 127
                                                         for ch in wanted)
     if not literal and not re.fullmatch(r"[A-Za-z0-9_./-]+", wanted):
-        raise ValueError(f"{LAUNCHER_ENV} must be one command name or path, not {wanted!r}")
+        raise LauncherSelectionError(
+            "invalid-selection", f"{LAUNCHER_ENV} must be one command name or path, not {wanted!r}",
+        )
     # Resolution depends on the environment it was given and nothing else: never this
     # process's own PATH (shutil.which would fall back to it), and never a login shell
     # unless that environment says whose it is. A lane's or seat's environment always
@@ -262,7 +273,7 @@ def resolve_launcher(environ: Mapping[str, str], *, executable: str = CLAUDE_PRO
     def direct() -> Launcher:
         own = which(executable)
         if not own:
-            raise ValueError(f"{executable} is not on PATH")
+            raise LauncherSelectionError("executable-missing", f"{executable} is not on PATH")
         return Launcher(pathlib.Path(executable).name, "executable",
                         path=str(pathlib.Path(own).absolute()))
 
@@ -275,6 +286,10 @@ def resolve_launcher(environ: Mapping[str, str], *, executable: str = CLAUDE_PRO
     shell = environ.get("SHELL") or "/bin/sh"
     kind = ""
     if "/" not in wanted and environ.get("HOME") and (found_shell := which(shell)):
+        if not allow_login_shell:
+            raise LauncherSelectionError(
+                "launcher-not-evaluated", "native login launcher discovery was not evaluated",
+            )
         shell = str(pathlib.Path(found_shell).absolute())
         key = (shell, wanted, str(cwd), tuple(sorted(environ.items())))
         if shell_kinds is not None and key in shell_kinds:
@@ -294,7 +309,8 @@ def resolve_launcher(environ: Mapping[str, str], *, executable: str = CLAUDE_PRO
         return Launcher(wanted, "login-shell-executable", path=path, shell=shell,
                         target=str(pathlib.Path(path).resolve()))
     if named:
-        raise ValueError(
+        raise LauncherSelectionError(
+            "invalid-selection" if kind == "alias" else "executable-missing",
             f"{LAUNCHER_ENV}={named} is a shell alias in {shell}, which cannot be given "
             "arguments by another program; name an executable or a shell function"
             if kind == "alias" else
