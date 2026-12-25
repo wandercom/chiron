@@ -20,9 +20,11 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from collections import deque
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -40,6 +42,31 @@ _machine = (importlib.import_module("harness.machine_invocation") if __package__
             else importlib.import_module("machine_invocation"))
 _native = (importlib.import_module("harness.native_session") if __package__
            else importlib.import_module("native_session"))
+
+
+_MACHINE_OBSERVATION_WAIT = 0.5
+
+
+def _read_machine_observation(
+    read: Callable[[], dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Bound optional identity I/O; a late reader cannot publish evidence."""
+    value: list[dict[str, Any]] = []
+
+    def observe() -> None:
+        try:
+            value.append(read())
+        except (OSError, ValueError, TypeError, KeyError, OverflowError, RuntimeError):
+            pass
+
+    deadline = time.monotonic() + _MACHINE_OBSERVATION_WAIT
+    try:
+        reader = threading.Thread(target=observe, daemon=True)
+        reader.start()
+        reader.join(timeout=max(0.0, deadline - time.monotonic()))
+    except RuntimeError:
+        return None
+    return value[0] if not reader.is_alive() and value else None
 
 
 class BaseUnavailable(RuntimeError):
@@ -381,25 +408,25 @@ def validate(
         mark_no_index(scratch)
         candidate.symlink_to(scratch / "candidate")
         candidate = scratch / "candidate"
-    observation_identity = None
+    observation_identity = _read_machine_observation(lambda: _machine.retained_identity(root))
+    if (observation_identity is not None
+            and observation_identity.get("task_digest") != task["task_digest"]):
+        observation_identity = None
     command_elapsed_ns: int | None = None
-    try:
-        identity = _machine.retained_identity(root)
-        if identity["task_digest"] == task["task_digest"]:
-            observation_identity = identity
-    except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
-        pass  # optional reporting cannot replace actual test evidence
 
     def retain_observed(result: dict[str, Any]) -> None:
-        if observation_identity is not None:
-            try:
-                result["machine_observation"] = _machine.validation_observation(
-                    root, result_root, result, observation_identity,
-                    observation_start_ns, time.monotonic_ns(), command_elapsed_ns)
-            except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
-                result["machine_observation_unavailable"] = True
-        else:
+        identity = observation_identity
+        observation = None
+        if identity is not None:
+            end_ns = time.monotonic_ns()
+            snapshot = dict(result)
+            elapsed_ns = command_elapsed_ns
+            observation = _read_machine_observation(lambda: _machine.validation_observation(
+                root, result_root, snapshot, identity, observation_start_ns, end_ns, elapsed_ns))
+        if observation is None:
             result["machine_observation_unavailable"] = True
+        else:
+            result["machine_observation"] = observation
         retain_result(root, result_root, result)
 
     observation_start_ns = time.monotonic_ns()

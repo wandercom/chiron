@@ -247,3 +247,42 @@ def test_validation_identity_setup_not_observed_elapsed(task, monkeypatch):
     assert rc == 0
     end = json.loads((path / "result.json").read_bytes())["machine_observation"]
     assert end["elapsed_ns"] == 0
+
+
+@pytest.mark.parametrize("stall_on_call", [1, 2])
+def test_optional_identity_read_cannot_stall_validation(task, monkeypatch, stall_on_call):
+    import threading
+
+    runs, _, repository, commit = task
+    original = validate_candidate._machine.retained_identity
+    started, release, finished = (threading.Event() for _ in range(3))
+    calls = 0
+
+    def slow_identity(root):
+        nonlocal calls
+        calls += 1
+        if calls != stall_on_call:
+            return original(root)
+        started.set()
+        try:
+            release.wait(2)
+            return original(root)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(validate_candidate._machine, "retained_identity", slow_identity)
+    try:
+        rc, folder = validate_candidate.validate(runs, "task", repository, commit, [
+            sys.executable, "-c", "raise SystemExit(19)"])
+        assert started.is_set()
+        assert not finished.is_set(), "validation waited for optional identity I/O"
+        assert rc == 19
+        result = json.loads((folder / "result.json").read_bytes())
+        assert result["status"] == "tests-failed"
+        assert result["machine_observation_unavailable"] is True
+        assert "machine_observation" not in result
+    finally:
+        release.set()
+        if started.is_set():
+            assert finished.wait(3)
+    assert json.loads((folder / "result.json").read_bytes()) == result

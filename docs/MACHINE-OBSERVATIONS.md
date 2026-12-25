@@ -46,7 +46,9 @@ materialization/dependency/setup/cleanup. `command_elapsed_ns` separately measur
 process-call-to-return interval if a child was obtained and reaped (including a timeout's
 termination/reap); null where no command was launched or observed. Neither says tests accepted
 the artifact. Model tokens, CPU, cost and human person-hours remain unknown unless measured by
-separate qualified evidence.
+separate qualified evidence. Each optional identity read has a 0.5s wait cap. A failed or
+stalled read leaves the observation unavailable without suppressing the ordinary test result.
+An abandoned reader cannot publish or revise that result.
 
 JSON metadata is bounded at 128 KiB. TASK.md identity is streamed separately in 64 KiB increments,
 up to 16 MiB, with regular-file/owner/no-symlink/link-count and before/after identity checks.
