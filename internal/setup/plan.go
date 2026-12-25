@@ -247,8 +247,6 @@ func BuildPlan(o Options) (*Plan, error) {
 		for _, id := range o.Agents {
 			a, _ := agentByID(id)
 			add(&agentInstallStep{agent: a})
-			add(&agentConfigureStep{agent: a})
-			add(&agentMemoryStep{agent: a})
 		}
 		if o.Has(ComponentFactory) && o.Seats.runs("cursor-agent") {
 			add(&cursorInstallStep{})
@@ -257,8 +255,16 @@ func BuildPlan(o Options) (*Plan, error) {
 	if o.Has(ComponentFactory) {
 		// Render the machine-specific seat checks after runtime tools and all
 		// selected agent installers have settled, including a skipped/conflicting
-		// Cursor install. A fresh successful install must not retain MISSING.
+		// Cursor install. Do so before agent configuration can bind permission
+		// paths: creating the skill's directory first preserves symlink identity.
 		add(&factorySkillStep{})
+	}
+	if o.Has(ComponentAgents) {
+		for _, id := range o.Agents {
+			a, _ := agentByID(id)
+			add(&agentConfigureStep{agent: a})
+			add(&agentMemoryStep{agent: a})
+		}
 	}
 	if o.Has(ComponentKindex) || o.Has(ComponentDevshell) {
 		// Last: it needs Doppler access and a browser sign-in, which not
