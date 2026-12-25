@@ -40,7 +40,7 @@ def build_identity() -> dict[str, Any]:
     try:
         result["revision"] = host_git.run_host_git(root, ["rev-parse", "HEAD"]).decode().strip()
         result["dirty"] = bool(host_git.run_host_git(
-            root, ["status", "--porcelain", "--untracked-files=normal"]
+            root, ["--no-optional-locks", "status", "--porcelain", "--untracked-files=normal"]
         ))
     except (OSError, RuntimeError, subprocess.SubprocessError):
         pass  # Installed distributions need not be Git checkouts; unknown is explicit.

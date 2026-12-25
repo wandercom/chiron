@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import shutil
 import sys
 import tomllib
 from collections.abc import Mapping
@@ -72,33 +73,68 @@ def _native_adapter(agent: str) -> str:
     # "codex-interactive" spelling. A spelling change is not a provider change.
     return "codex" if agent == "codex-interactive" else agent
 
+class RouteSelectionError(ValueError):
+    """A startup refusal with a stable diagnostic code, and the original operator reason."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def selection_with_origin(
+    role: str,
+    *,
+    explicit: Mapping[str, str] | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[dict[str, str], dict[str, tuple[str, bool]]]:
+    """Evaluate the same layers used by startup, retaining only selected field provenance."""
+    env = os.environ if environ is None else environ
+    chosen = dict(DEFAULTS[role])
+    origins = {field: ("shipped-default", False) for field in FIELDS}
+    for origin, layer in (
+        ("local-config", configuration(env).get("roles", {}).get(role, {})),
+        ("environment", {
+            field: env[f"FACTORY_{role.upper()}_{field.upper()}"]
+            for field in FIELDS
+            if f"FACTORY_{role.upper()}_{field.upper()}" in env
+        }),
+        ("explicit-run", explicit or {}),
+    ):
+        # Clear only inherited values, at each precedence boundary. An explicit
+        # agent cannot inherit a different CLI's model or reasoning flags.
+        if "agent" in layer and _native_adapter(layer["agent"]) != _native_adapter(chosen["agent"]):
+            chosen.update(model="", effort="")
+            origins.update(model=(origin, True), effort=(origin, True))
+        chosen.update(layer)
+        origins.update({field: (origin, False) for field in layer})
+    return chosen, origins
+
+
+def validate_selection(chosen: Mapping[str, str]) -> None:
+    if not chosen["agent"] or any("\0" in value for value in chosen.values()):
+        raise RouteSelectionError(
+            "invalid-selection", "role choices must name an agent and contain no NUL bytes",
+        )
+    require_native_model(chosen["agent"], chosen["model"])
+
+
 def resolve(
     role: str,
     *,
     explicit: Mapping[str, str] | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
-    env = os.environ if environ is None else environ
-    chosen = dict(DEFAULTS[role])
-    for layer in (
-        configuration(env).get("roles", {}).get(role, {}),
-        {
-            field: env[f"FACTORY_{role.upper()}_{field.upper()}"]
-            for field in FIELDS
-            if f"FACTORY_{role.upper()}_{field.upper()}" in env
-        },
-        explicit or {},
-    ):
-        # Clear only inherited values, at each precedence boundary. An explicit
-        # agent cannot inherit a different CLI's model or reasoning flags.
-        if "agent" in layer and _native_adapter(layer["agent"]) != _native_adapter(chosen["agent"]):
-            chosen.update(model="", effort="")
-        chosen.update(layer)
-    if not chosen["agent"] or any("\0" in value for value in chosen.values()):
-        raise ValueError("role choices must name an agent and contain no NUL bytes")
-    require_native_model(chosen["agent"], chosen["model"])
+    chosen, _ = selection_with_origin(role, explicit=explicit, environ=environ)
+    validate_selection(chosen)
     return chosen
 
+
+def executable_on_path(name: str, path: str) -> str | None:
+    """The OS traversal spelling used by native launch, without normpath across links."""
+    found = shutil.which(name, path=path)
+    if found is None:
+        return None
+    return found if os.path.isabs(found) else os.path.join(os.getcwd(), found)
 
 
 def require_native_model(agent: str, model: str) -> None:
@@ -108,7 +144,8 @@ def require_native_model(agent: str, model: str) -> None:
     An explicitly local Ollama route is separate from hosted family routing.
     """
     if agent == "grok":
-        raise ValueError(
+        raise RouteSelectionError(
+            "native-adapter-unsupported",
             f"Grok model {model!r} requires native Grok, but Factory has no Grok adapter; "
             "choose an explicitly supported native route or wait for its adapter"
         )
@@ -120,7 +157,8 @@ def require_native_model(agent: str, model: str) -> None:
                 and agent not in native):
             route = " or ".join(native)
             suffix = "; Factory has no Grok adapter" if native == ("grok",) else ""
-            raise ValueError(
+            raise RouteSelectionError(
+                "native-route-mismatch",
                 f"model {model!r} cannot run on {agent!r}; use native {route}{suffix}; "
                 "no model or harness was substituted"
             )

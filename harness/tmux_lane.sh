@@ -780,13 +780,14 @@ PY
   NATIVE_EXEC_ARGS=()
   case "$AGENT" in cursor-agent|agy)
     AGENT_EXECUTABLE=$("$FACTORY_PYTHON" - "$AGENT_EXECUTABLE" "$LANE_PATH" <<'PY_NATIVE'
-import os, shutil, sys
-path = shutil.which(sys.argv[1], path=sys.argv[2])
+import sys
+from model_settings import executable_on_path
+path = executable_on_path(sys.argv[1], sys.argv[2])
 if not path:
     raise SystemExit(69)
 # Making the spelling absolute must not collapse symlink/.. traversal.
 # The OS chooses the executable by traversing that spelling, not normpath.
-print(path if os.path.isabs(path) else os.path.join(os.getcwd(), path))
+print(path)
 PY_NATIVE
     ) || refuse 69 "$AGENT executable is unavailable on the effective lane PATH"
     NATIVE_EXEC_ARGS=(--executable "$AGENT_EXECUTABLE") ;;
