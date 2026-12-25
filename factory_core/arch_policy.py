@@ -29,8 +29,10 @@ def parse_policy(data: bytes) -> dict[str, Any]:
     policy = json.loads(data.decode(), object_pairs_hook=_unique)
     if (
         not isinstance(policy, dict)
-        or policy.keys() != {"schema", "revision", "rules"}
-        or policy["schema"] != "factory-arch-policy/1"
+        or policy.get("schema") not in ("factory-arch-policy/1", "factory-arch-policy/2")
+        or policy.keys() != ({"schema", "revision", "rules", "functional_core"}
+                             if policy.get("schema") == "factory-arch-policy/2"
+                             else {"schema", "revision", "rules"})
         or not _text(policy["revision"])
         or not isinstance(policy["rules"], list)
     ):
@@ -54,6 +56,18 @@ def parse_policy(data: bytes) -> dict[str, Any]:
                 _selector(v, key == "to_packages") for v in values
             ):
                 raise ValueError("invalid selector")
+    if policy["schema"] == "factory-arch-policy/2":
+        declaration = policy["functional_core"]
+        if (
+            not isinstance(declaration, dict)
+            or declaration.keys() != {"rule_id", "shell"}
+            or not _text(declaration["rule_id"])
+            or declaration["rule_id"] not in seen
+            or not isinstance(declaration["shell"], list)
+            or not declaration["shell"]
+            or not all(_selector(value, False) for value in declaration["shell"])
+        ):
+            raise ValueError("invalid functional core declaration")
     return policy
 
 
