@@ -337,6 +337,8 @@ def plan_check(c, f, p, w):
         oid(plan["merge_base_tree"])
         pin(plan["owner_policy_digest"])
         ident(plan["owner"])
+        if plan["owner"].casefold() == "unknown":
+            return False
         subject = {
             k: plan[k]
             for k in (
@@ -411,7 +413,7 @@ def plan_check(c, f, p, w):
         for k in ("before_inventory", "after_inventory"):
             pin(d[k])
         pw = w["plan_evidence"]
-        return pw == dict(
+        return pw["authorized_fixture"] is True and pw == dict(
             plan_digest=p["plan_digest"],
             owner=plan["owner"],
             scope_paths=c["scope_paths"],
@@ -455,7 +457,9 @@ def verification_check(p, v, w):
         if (
             v["schema"] != "factory-refactor-candidate/1"
             or v["status"] != "verified-patch"
-            or any(v[k] != p[k] for k in ("plan", "plan_digest", "evidence"))
+            or v["plan_digest"] != digest(v["plan"])
+            or v["plan"]["evidence_digest"] != digest(v["evidence"])
+            or any(canonical(v[k]) != canonical(p[k]) for k in ("plan", "plan_digest", "evidence"))
         ):
             return False
         plan = p["plan"]
@@ -473,9 +477,9 @@ def verification_check(p, v, w):
             e["schema"] != "factory-refactor-evidence/1"
             or e["candidate"] != p["plan_digest"]
             or ver["evidence_pin"] != digest(e)
-            or e["delta"] != d
-            or e["test_owner"] == plan["owner"]
+            or canonical(e["delta"]) != canonical(d)
             or not ident(e["test_owner"])
+            or e["test_owner"].casefold() in (plan["owner"].casefold(), "unknown")
         ):
             return False
         pin(e["recipe_sha256"])
@@ -505,8 +509,7 @@ def verification_check(p, v, w):
                 row = exact(
                     rows[name],
                     "status source_sha256 vector_digest termination returncode "
-                    "stdout_sha256 stderr_sha256 "
-                    + extra,
+                    "stdout_sha256 stderr_sha256 " + extra,
                 )
                 if (
                     row["status"] != "passed"
@@ -527,7 +530,9 @@ def verification_check(p, v, w):
                     challenges.append(ch)
         if len(set(challenges)) != 2:
             return False
-        return w["verification_evidence"] == dict(
+        return w["verification_evidence"]["independent_fixture"] is True and w[
+            "verification_evidence"
+        ] == dict(
             evidence_pin=ver["evidence_pin"],
             recipe_sha256=e["recipe_sha256"],
             tests_sha256=e["tests_sha256"],
@@ -567,6 +572,7 @@ def review_check(c, p, review, rawpin, w, now):
         if (
             r["repository"] != c["repo"]
             or r["head_sha"] != c["current_pr_head"]
+            or r["head_sha"] == p["plan"]["head"]
             or r["tree_sha"] != c["current_pr_tree"]
             or r["tree_sha"] != p["plan"]["delta"]["after_tree"]
             or r["base_sha"] != p["plan"]["head"]
@@ -575,7 +581,7 @@ def review_check(c, p, review, rawpin, w, now):
             or r["source_readback_at"] >= c["valid_until"]
         ):
             return "review-stale"
-        if w["review_authority"] != dict(
+        if w["review_authority"]["eligible_fixture"] is not True or w["review_authority"] != dict(
             repository=r["repository"],
             pr_number=r["pr_number"],
             head_sha=r["head_sha"],
@@ -592,7 +598,11 @@ def review_check(c, p, review, rawpin, w, now):
             or r["merge_state"] != "MERGED"
         ):
             return "review-outstanding"
-        if r["merged_tree"] != r["tree_sha"] or not oid(r["merged_commit"]):
+        if (
+            r["merged_tree"] != r["tree_sha"]
+            or not oid(r["merged_commit"])
+            or r["merged_commit"] == p["plan"]["head"]
+        ):
             return "review-stale"
         return "source-accepted"
     except (ValueError, TypeError, KeyError):

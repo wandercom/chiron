@@ -289,5 +289,72 @@ class Independent(unittest.TestCase):
         self.assertIsNone(self.invoke(b' ' * (4*1024*1024+1)))
 
 
+class StrictWitnessIndependent(unittest.TestCase):
+    """Additional independent receipt semantics; baseline fixture remains unchanged."""
+
+    invoke = Independent.invoke
+
+    def test_verified_embedded_plan_digest_not_python_numeric_equality(self):
+        p = fixture()
+        raw = json.loads(p["verified_receipt"]["raw"])
+        old_digest = raw["plan_digest"]
+        self.assertEqual(raw["plan"]["delta"]["changed_lines"], 5)
+        raw["plan"]["delta"]["changed_lines"] = 5.0
+        self.assertNotEqual(obj(raw["plan"]), old_digest)
+        # Preserve legitimate plan receipt, its witness and both claimed digests.
+        # Repin exact outer raw bytes only. Python == must not collapse JSON types.
+        set_receipt(p, "verified", raw)
+        self.assertNotIn(self.invoke(p)["stage"], {"tested", "accepted-source"})
+
+    def test_independent_owner_identity_not_case_variant_or_unknown(self):
+        for test_owner in ("OWNER-FIXTURE", "unknown", "UnKnOwN"):
+            with self.subTest(test_owner=test_owner):
+                p = fixture()
+                coherent_verify_change(p, lambda v, who=test_owner: v.update(test_owner=who))
+                p["witnesses"]["verification_evidence"]["test_owner"] = test_owner
+                self.assertNotIn(self.invoke(p)["stage"], {"tested", "accepted-source"})
+
+    def test_same_original_commit_cannot_bind_different_measured_tree(self):
+        for field in ("head", "merge"):
+            with self.subTest(field=field):
+                p = fixture()
+                original = p["context"]["head"]
+                self.assertNotEqual(p["context"]["tree"], p["context"]["current_pr_tree"])
+                if field == "head":
+                    p["context"]["current_pr_head"] = original
+                    coherent_review_change(p, lambda r, original=original: r.update(
+                        head_sha=original, reviewed_head_sha=original))
+                    p["witnesses"]["review_authority"]["head_sha"] = original
+                else:
+                    coherent_review_change(
+                        p, lambda r, original=original: r.update(merged_commit=original),
+                    )
+                self.assertNotEqual(self.invoke(p)["stage"], "accepted-source")
+
+    def test_three_fixture_witnesses_require_literal_json_true(self):
+        fields = (("plan_evidence", "authorized_fixture"),
+                  ("verification_evidence", "independent_fixture"),
+                  ("review_authority", "eligible_fixture"))
+        for field, key in fields:
+            with self.subTest(field=field):
+                p = fixture()
+                p["witnesses"][field][key] = 1
+                result = self.invoke(p)
+                self.assertIsNotNone(result)
+                forbidden = {"accepted-source"}
+                if field == "plan_evidence":
+                    forbidden.update({"proposed", "tested"})
+                elif field == "verification_evidence":
+                    forbidden.add("tested")
+                self.assertNotIn(result["stage"], forbidden)
+
+    def test_literal_true_distinct_owner_and_exact_commit_positive_retained(self):
+        p = fixture()
+        self.assertEqual(self.invoke(p)["stage"], "accepted-source")
+        proof = json.loads(p["verified_receipt"]["raw"])["verification"]["evidence"]
+        self.assertNotEqual(proof["test_owner"].casefold(),
+                            json.loads(p["plan_receipt"]["raw"])["plan"]["owner"].casefold())
+
+
 if __name__ == "__main__":
     unittest.main()
