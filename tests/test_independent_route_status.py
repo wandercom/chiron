@@ -1,7 +1,9 @@
 """Source-free synthetic CLI smoke: no actual provider, config or work records."""
 
+import ast
 import json
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -42,6 +44,33 @@ class RouteStatus(unittest.TestCase):
         self.record = self.root / "active-run.json"
         self.record.write_text('{"synthetic":"immutable"}')
 
+        # Only a disposable copy of the exact checkout receives this fixture path mapping.
+        # The production policy lookup and actual machine policy are never read or modified.
+        self.fixture_source = self.root / "source"
+        self.fixture_source.mkdir()
+        for dirname in ("factory_core", "factory_runtime", "harness"):
+            shutil.copytree(
+                SOURCE / dirname,
+                self.fixture_source / dirname,
+                ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+            )
+        shutil.copyfile(SOURCE / "pyproject.toml", self.fixture_source / "pyproject.toml")
+        fixture_module = self.fixture_source / "harness/agy_billing.py"
+        original = fixture_module.read_text()
+        tree = ast.parse(original)
+        function = next(
+            n
+            for n in tree.body
+            if isinstance(n, ast.FunctionDef) and n.name == "managed_policy_path"
+        )
+        lines = original.splitlines(keepends=True)
+        lines[function.lineno - 1 : function.end_lineno] = [
+            "def managed_policy_path() -> Path:\n",
+            '    return Path.home() / ".fixture-managed-antigravity.json"\n',
+        ]
+        fixture_module.write_text("".join(lines))
+        self.fixture_policy = self.home / ".fixture-managed-antigravity.json"
+
     def tearDown(self):
         self.tmp.cleanup()
 
@@ -68,10 +97,12 @@ class RouteStatus(unittest.TestCase):
         )
 
     def proc(self, *args, extra=None, baseline=False, timeout=30):
-        env = {**self.env, **(extra or {})}
+        env = {**self.env, **(extra or {}), "PYTHONPATH": str(self.fixture_source)}
+        # BASELINE equals SOURCE in this retained test suite; never execute an
+        # unmapped real-host policy lookup even for the baseline parity case.
         if baseline:
-            env["PYTHONPATH"] = str(BASELINE)
-        cwd = BASELINE if baseline else SOURCE
+            self.assertEqual(BASELINE, SOURCE)
+        cwd = self.fixture_source
         command = [PYTHON, "-m", "factory_runtime.cli", *args]
         return subprocess.run(
             command, check=False, cwd=cwd, env=env, capture_output=True, timeout=timeout

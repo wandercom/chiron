@@ -153,9 +153,8 @@ def _route(
         result["catalog"]["status"] = "not-applicable"
         return result
 
-    # Never pass an unsafe selection to a provider, even a listing does not need it.
-    if any(field["redacted"] for field in result["selection"].values()):
-        return refuse("invalid-selection")
+    # The listing receives no selected model or effort. Keep the validated original
+    # selection for exact membership, independently of the redacted receipt display.
     try:
         observed = lane_agent.probe_native_catalog(
             agent_name, executable, environ=_catalog_environment(env, path), cwd=None,

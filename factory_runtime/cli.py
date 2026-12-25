@@ -863,9 +863,10 @@ def main(argv: list[str] | None = None) -> int:
             for field in ("role", "agent", "model", "effort"):
                 value = getattr(arguments, field)
                 if value is not None:
-                    command.extend([f"--{field}", value])
+                    # Values beginning with '-' remain data, not inner parser options.
+                    command.append(f"--{field}={value}")
             for directory in arguments.runtime_dir:
-                command.extend(["--runtime-dir", directory])
+                command.append(f"--runtime-dir={directory}")
             if arguments.check_catalog:
                 command.append("--check-catalog")
             return subprocess.run(command, check=False, env=env).returncode

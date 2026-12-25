@@ -89,8 +89,6 @@ class TestAdmission(unittest.TestCase):
             ):
                 with self.subTest(name=name, role=role, agent=agent):
                     args = ["--agent", agent]
-                    if agent.endswith("ollama"):
-                        args += ["--model", "fixture:latest"]
                     r = self.one(
                         role, *args, extra={"FACTORY_CLAUDE_LAUNCHER": name, "SHELL": str(shell)}
                     )
