@@ -82,6 +82,17 @@ class RouteSelectionError(ValueError):
         self.code = code
 
 
+def startup_explicit(role: str, explicit: Mapping[str, str]) -> dict[str, str]:
+    """Match tmux author argument forwarding; empty CLI fields are omitted.
+
+    Coordinator role selection and the direct resolver retain explicit empty fields.
+    Empty config/environment fields are also retained in either role.
+    """
+    if role in {"coder", "tester"}:
+        return {key: value for key, value in explicit.items() if value}
+    return dict(explicit)
+
+
 def selection_with_origin(
     role: str,
     *,

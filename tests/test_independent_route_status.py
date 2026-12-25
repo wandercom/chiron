@@ -153,9 +153,11 @@ class RouteStatus(unittest.TestCase):
         }
         r = self.role("--model", "", extra=extra)
         self.field(r, "agent", "codex-interactive", "environment")
-        self.field(r, "model", "", "explicit-run")
+        # Actual tmux startup omits empty explicit model flags; the raw resolver
+        # API's distinct explicit-empty behavior is covered in the presence matrix.
+        self.field(r, "model", "gpt-fixture", "local-config")
         self.field(r, "effort", "medium", "environment")
-        self.startup(r, "--model", "", extra=extra)
+        self.startup(r, extra=extra)
         r = self.role("--agent", "agy", extra=extra)
         self.field(r, "agent", "agy", "explicit-run")
         self.field(r, "model", "", "explicit-run", True)

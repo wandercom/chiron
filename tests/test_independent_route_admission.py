@@ -85,7 +85,7 @@ class TestAdmission(unittest.TestCase):
             for role, agent in (
                 ("validator", "claude"),
                 ("coder", "claude"),
-                ("tester", "claude-ollama"),
+                ("tester", "claude"),
             ):
                 with self.subTest(name=name, role=role, agent=agent):
                     args = ["--agent", agent]

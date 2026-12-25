@@ -369,7 +369,10 @@ An installed Factory harness checkout can also report its fresh native route sel
 `factory route-status --json`. Add `--role coder` and optional `--agent`, `--model`, or
 `--effort` to inspect one invocation. Each field identifies its startup layer (including a
 native-family reset); the receipt reports the selected executable spelling and refusal without
-launching it. Empty model/effort remains delegated to the native CLI, not a guessed value.
+launching it. As in an author lane, empty explicit Coder/Tester flags are omitted; use an
+empty role environment/config field to clear an inherited model or effort. A selected empty
+model/effort remains delegated to the native CLI, not a guessed value. Hosted Claude may
+use its configured launcher; the local Claude/Ollama author route instead uses direct Claude.
 By default no catalog is queried. Explicit `--check-catalog` may run only the selected native
 Agy/Cursor catalog listing for a named model, with a bounded read-only probe; it does not prove
 sign-in, entitlement, billing, or actual launch, and the provider may maintain its own caches.

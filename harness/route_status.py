@@ -68,7 +68,9 @@ def _route(
         return result
 
     try:
-        chosen, origins = model_settings.selection_with_origin(role, explicit=explicit, environ=env)
+        chosen, origins = model_settings.selection_with_origin(
+            role, explicit=model_settings.startup_explicit(role, explicit), environ=env,
+        )
     except (OSError, ValueError):
         return refuse("configuration-invalid", "configuration-invalid")
     result["selection"] = _selection(chosen, origins)
@@ -117,7 +119,7 @@ def _route(
     result["executable"]["name"] = program
     bound = bool(directory and program in entries and executable)
     provenance = "entrypoint-binding" if bound else "path-lookup" if executable else "not-found"
-    if agent_name in {"claude", "claude-ollama"}:
+    if agent_name == "claude":
         # A retained dedicated entrypoint takes precedence over a configured launcher;
         # otherwise use the existing launcher selector, without executing a login profile.
         launch_env = _catalog_environment(env, path)
