@@ -1,0 +1,147 @@
+"""Prepare an exact task from a source witness and a skill-authored brief, without dispatch.
+
+The input source witness is caller custody, not authentication or approval. This
+adapter renders the existing Factory task's three concerns; it does not choose
+product parameters, a target, commands, roles or models.
+"""
+
+from __future__ import annotations
+
+import json
+import re
+from pathlib import Path
+from typing import Any
+
+from factory_core.manifest import digest_bytes, digest_obj
+from factory_runtime.state_admission import read_stable_regular_bytes
+
+_MAX_BYTES = 65_536
+_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,127}")
+_SHA256 = re.compile(r"[a-f0-9]{64}")
+_GIT_OBJECT = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})")
+_STATES = frozenset({"verified", "unknown", "conflict", "unavailable", "tombstone"})
+
+
+def _object(value: object, fields: set[str]) -> dict[str, Any]:
+    if not isinstance(value, dict) or value.keys() != fields:
+        raise ValueError("prepared request has invalid fields")
+    return value
+
+
+def _matches(value: object, pattern: re.Pattern[str]) -> str:
+    if not isinstance(value, str) or pattern.fullmatch(value) is None:
+        raise ValueError("prepared request has invalid identity or digest")
+    return value
+
+
+def _text(value: object) -> str:
+    if not isinstance(value, str) or not value.strip() or len(value) > 8192:
+        raise ValueError("prepared request has invalid plan text")
+    if any(ord(char) < 32 and char not in "\n\t" for char in value):
+        raise ValueError("prepared request has invalid plan text")
+    try:
+        value.encode("utf-8", errors="strict")
+    except UnicodeError:
+        raise ValueError("prepared request has invalid plan text") from None
+    return value
+
+
+def prepare_request(document: object) -> dict[str, Any]:
+    """Return a deterministic task handoff or fixed held disposition, never a run."""
+    data = _object(document, {"schema", "request", "target", "plan"})
+    if data["schema"] != "factory-prepared-request/1":
+        raise ValueError("prepared request schema is unsupported")
+    request = _object(data["request"], {"id", "source_ref", "source_state", "evidence_sha256"})
+    request_id = _matches(request["id"], _ID)
+    source_ref = _matches(request["source_ref"], _ID)
+    state = request["source_state"]
+    if not isinstance(state, str) or state not in _STATES:
+        raise ValueError("prepared request has invalid source state")
+    witness = request["evidence_sha256"]
+    if witness is not None:
+        witness = _matches(witness, _SHA256)
+    target = None
+    if data["target"] is not None:
+        supplied = _object(data["target"], {"repository_id", "commit", "tree"})
+        target = {
+            "repository_id": _matches(supplied["repository_id"], _ID),
+            "commit": _matches(supplied["commit"], _GIT_OBJECT),
+            "tree": _matches(supplied["tree"], _GIT_OBJECT),
+        }
+        if len(target["commit"]) != len(target["tree"]):
+            raise ValueError("prepared request target object formats differ")
+    plan = None
+    if data["plan"] is not None:
+        supplied = _object(data["plan"], {"capability", "architecture", "testing"})
+        plan = {
+            field: _text(supplied[field]) for field in ("capability", "architecture", "testing")
+        }
+    result: dict[str, Any] = {
+        "schema": "factory-prepared-handoff/1",
+        "disposition": "held",
+        "reason": None,
+        "request_id": request_id,
+        "source_ref": source_ref,
+        "source_evidence_sha256": witness,
+        "target": None,
+        "task_markdown": None,
+        "task_sha256": None,
+        "handoff_sha256": None,
+        "run_id": None,
+        "authority": "none",
+        "dispatch": False,
+        "acceptance": "not-evaluated",
+    }
+    if state != "verified" or witness is None:
+        result["reason"] = "source-unverified"
+    elif target is None:
+        result["reason"] = "target-missing"
+    elif plan is None:
+        result["reason"] = "plan-missing"
+    else:
+        # These are the Factory's existing task concerns, not a new approval
+        # or stage gate. The supplied plan remains verbatim within each section.
+        task = (
+            f"# Prepared request {request_id}\n\n"
+            f"Source reference: {source_ref}\nSource evidence SHA-256: {witness}\n"
+            f"Target repository: {target['repository_id']}\n"
+            f"Target commit: {target['commit']}\nTarget tree: {target['tree']}\n\n"
+            f"## Capability\n\n{plan['capability']}\n\n"
+            f"## Architecture guidance\n\n{plan['architecture']}\n\n"
+            f"## Testing and monitoring\n\n{plan['testing']}\n"
+        )
+        address = digest_obj(data).removeprefix("sha256:")
+        result.update(
+            disposition="prepared",
+            target=target,
+            task_markdown=task,
+            task_sha256=digest_bytes(task.encode("utf-8")).removeprefix("sha256:"),
+            handoff_sha256=address,
+            run_id=f"prepared-{address}",
+        )
+    return result
+
+
+def read_fixture(path: Path) -> object:
+    """Read one bounded strict UTF-8 document without writing or starting."""
+
+    def unique(items: list[tuple[str, Any]]) -> dict[str, Any]:
+        if len(dict(items)) != len(items):
+            raise ValueError("duplicate prepared request member")
+        return dict(items)
+
+    def constant(_value: str) -> Any:
+        raise ValueError("nonfinite prepared request value")
+
+    try:
+        raw = read_stable_regular_bytes(
+            path, label="prepared request fixture", max_bytes=_MAX_BYTES
+        )
+        document = json.loads(
+            raw.decode("utf-8"), object_pairs_hook=unique, parse_constant=constant
+        )
+    except (OSError, ValueError, RecursionError):
+        raise ValueError(
+            "prepared request fixture must be one bounded strict UTF-8 JSON file"
+        ) from None
+    return document
