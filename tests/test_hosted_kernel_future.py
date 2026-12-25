@@ -200,6 +200,8 @@ def test_kernel_only_hosted_launch_live_message_and_retained_restart(
     provider = case["bin_dir"] / agent
     # Public captured built-in account status shapes; deterministic and no network.
     auth = """
+if args == ['login', '--status']:
+    print('Synthetic native account signed in'); sys.exit(0)
 if args == ['models']:
     print('gemini-4-carbon-medium\\tGemini 4 Carbon (Medium)'); sys.exit()
 if args and args[0] == 'usage':
