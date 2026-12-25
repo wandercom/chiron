@@ -20,6 +20,7 @@ args=sys.argv[1:]
 def record(**data):
     with log.open('a') as out: out.write(json.dumps(data)+'\n')
 if args==['--version']: print('2026.11.13-synthetic'); raise SystemExit
+if args==['models']: print('synthetic-model - Synthetic fixture'); raise SystemExit
 if '--help' in args:
     sandbox = '' if (folder/'no-sandbox-flag').exists() else ' --sandbox'
     print('--model --workspace --resume --trust' + sandbox + ' --output-format --approve-mcps')
@@ -124,7 +125,7 @@ def test_ended_native_cursor_resumes_marked_followup_without_replaying_initial(
     }
     case["env"] = {k: v for k, v in case["env"].items() if k in allowed}
     launch(case)
-    provider = case["bin_dir"] / "agent"
+    provider = case["bin_dir"] / "cursor-agent"
     provider.write_text(f"#!{sys.executable}\n" + PROVIDER)
     provider.chmod(0o755)
     prepared = execute(
@@ -276,7 +277,7 @@ def test_default_cursor_lane_uses_its_sandbox_only_where_the_cli_has_one(
     # Cursor's sandbox is on; an older CLI without the flag must still start.
     case = owned_cursor
     launch(case)
-    provider = case["bin_dir"] / "agent"
+    provider = case["bin_dir"] / "cursor-agent"
     provider.write_text(f"#!{sys.executable}\n" + PROVIDER)
     provider.chmod(0o755)
     if not cli_has_sandbox:

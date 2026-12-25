@@ -685,6 +685,7 @@ if [ "$PERSISTENT" = 1 ]; then
   case "$(lane_pane_state)" in
     0) deliver_hosted ;;
     1|missing)
+      [ "$AGENT" != cursor-agent ] || factory_require_dedicated_cursor_binding || exit $?
       DESCRIBED=$("$FACTORY_PYTHON" "$D/agents.py" describe --agent "$AGENT" | tr '\0' ' ') || exit 70
       case "$DESCRIBED" in
         # resumable: the watcher may also end and continue it. restartable: only this, a
@@ -940,14 +941,15 @@ record = json.load(open(sys.argv[1], encoding="utf-8"))
 if record.get("schema_version") != "factory-lane-turn/1" or record.get("agent") != sys.argv[2]:
     raise SystemExit("lane-message: the turn record does not match this lane")
 fields = [record.get("model", ""), record.get("effort", ""), record.get("billing", ""),
-          record.get("env_file", ""), *record.get("extra", [])]
+          record.get("env_file", ""), record.get("executable", ""), *record.get("extra", [])]
 if any(not isinstance(field, str) or "\0" in field for field in fields):
     raise SystemExit("lane-message: the turn record is malformed")
 sys.stdout.write("".join(field + "\0" for field in fields))
 PY
 )
       { IFS= read -r -d '' TURN_MODEL <&5 && IFS= read -r -d '' TURN_EFFORT <&5 &&
-        IFS= read -r -d '' TURN_BILLING <&5 && IFS= read -r -d '' TURN_ENV_FILE <&5; } || {
+        IFS= read -r -d '' TURN_BILLING <&5 && IFS= read -r -d '' TURN_ENV_FILE <&5 &&
+        IFS= read -r -d '' TURN_EXECUTABLE <&5; } || {
         echo "lane-message: the turn record could not be read" >&2; exit 70;
       }
       TURN_EXTRA=()
@@ -962,6 +964,16 @@ PY
           ${HOSTED_TURN_ARGS[@]+"${HOSTED_TURN_ARGS[@]}"} \
           ${TURN_EXTRA[@]+"${TURN_EXTRA[@]}"})
       [ "${#TURN[@]}" -ge 2 ] || { echo "lane-message: the agent registry built no resume turn" >&2; exit 70; }
+      if [ -n "$TURN_EXECUTABLE" ]; then
+        case "$AGENT:$TURN_EXECUTABLE" in
+          cursor-agent:/*/cursor-agent|agy:/*/agy) ;;
+          *) echo "lane-message: retained native executable is invalid; nothing was started" >&2; exit 70 ;;
+        esac
+        [ -x "$TURN_EXECUTABLE" ] || {
+          echo "lane-message: retained native executable is unavailable; nothing was started" >&2; exit 70;
+        }
+        TURN[1]="$TURN_EXECUTABLE"
+      fi
       QUOTED_TURN=""
       for PART in "${TURN[@]:1}"; do printf -v QUOTED_TURN '%s %q' "$QUOTED_TURN" "$PART"; done
       PLAN_FLAG=""

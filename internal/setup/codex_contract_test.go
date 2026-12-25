@@ -51,7 +51,7 @@ func newSandbox(t *testing.T, binary, real string, current, selfUpdate bool) san
 	must(t, os.MkdirAll(sb.bin, 0o755))
 	must(t, os.Symlink(realPath, filepath.Join(sb.bin, binary)))
 	write(t, filepath.Join(sb.factory, agentContract), "#!/bin/sh\n"+
-		`b="${2:-$1}"; [ "$1" = cursor-agent ] && b=agent; "$b" contract || { echo "$1 falls short ($(command -v "$b"))" >&2; exit 70; }; echo contract; "$b" --version`+"\n")
+		`b="${2:-$1}"; "$b" contract || { echo "$1 falls short ($(command -v "$b"))" >&2; exit 70; }; echo contract; "$b" --version`+"\n")
 	pm := "echo \"$(basename \"$0\") $*\" >> " + sb.log + "\nsed -i.bak 's/then exit 1; fi/then exit 0; fi/' " + realPath + "\n"
 	write(t, filepath.Join(sb.bin, "brew"), "#!/bin/sh\n"+pm)
 	write(t, filepath.Join(sb.bin, "npm"), sb.npmRoot()+pm)
@@ -88,7 +88,7 @@ func TestPreflightUpdatesAnAgentThatFallsShortThenChecksAgain(t *testing.T) {
 		{"codex too old to self-update, npm", "codex", "codex", "lib/node_modules/@openai/codex/bin/codex.js", false, "npm install -g @openai/codex@latest"},
 		{"codex that updates itself", "codex", "codex", "opt/codex/codex", true, "self-update"},
 		{"claude too old to self-update, npm", "claude", "claude", "lib/node_modules/@anthropic-ai/claude-code/cli.js", false, "npm install -g @anthropic-ai/claude-code@latest"},
-		{"cursor-agent updates itself", "cursor-agent", "agent", "share/cursor-agent/agent", true, "self-update"},
+		{"cursor-agent updates itself", "cursor-agent", "cursor-agent", "share/cursor-agent/cursor-agent", true, "self-update"},
 		{"agy updates itself", "agy", "agy", "share/agy/agy", true, "self-update"},
 	} {
 		t.Run(c.name, func(t *testing.T) {
@@ -130,11 +130,21 @@ func TestPreflightNamesACopyItCannotUpdate(t *testing.T) {
 
 func TestSeatPreflightChecksEachSeatAgentOnce(t *testing.T) {
 	env := testEnv(t, allComponents())
-	got := strings.Join(seatPreflight(env, DefaultSeats()), "\n")
-	for _, agent := range []string{"claude", "agy", "codex", "cursor-agent"} {
+	native := filepath.Join(env.Opts.Home, ".local", "share", "cursor-agent", "versions", "1", "cursor-agent")
+	write(t, native, "#!/bin/sh\nexit 91\n")
+	dedicated := env.Opts.LocalBin("cursor-agent")
+	must(t, os.MkdirAll(filepath.Dir(dedicated), 0o755))
+	must(t, os.Symlink(native, dedicated))
+	env.searchDirs = []string{filepath.Dir(dedicated)}
+	got := strings.Join(seatPreflight(env, env.Opts.Seats), "\n")
+	for _, agent := range []string{"claude", "agy", "codex"} {
 		if n := strings.Count(got, contractPreflight(agent)); n != 1 {
 			t.Fatalf("%s checked %d times:\n%s", agent, n, got)
 		}
+	}
+	const cursorCheck = `"$FACTORY_HOME/harness/agent_contract.sh" cursor-agent cursor-agent`
+	if n := strings.Count(got, cursorCheck); n != 1 || strings.Contains(got, contractPreflight("cursor-agent")) {
+		t.Fatalf("Cursor must have one native contract check and no automatic update, got %d checks:\n%s", n, got)
 	}
 	claudeOnly := Seats{Validator: Seat{Agent: "claude"}, Orchestrator: Seat{Agent: "claude"},
 		Coder: Seat{Agent: "claude"}, Tester: Seat{Agent: "claude"}}
