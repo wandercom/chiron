@@ -76,6 +76,10 @@ def same_base_tree_packet(which):
 
     repin_plan(p, before)
     old.coherent_verify_change(p, after)
+    if which == "after":
+        # Exact measured tree equal to merge-base has zero remaining novel branches.
+        mutate(p, "before", ("advisory", "patch_count"), 1)
+        mutate(p, "after", ("advisory", "patch_count"), 0)
     return p
 
 
@@ -222,7 +226,10 @@ class NativeAcceptanceIndependent(unittest.TestCase):
             p = same_base_tree_packet(which)
             plan = get_plan(p)
             self.assertNotEqual(plan["merge_base"], plan["head"])
-            self.assertEqual(self.invoke(p)["stage"], "accepted-source")
+            if which == "before":
+                self.refused(p)  # original selected novelty requires a distinct base tree
+            else:
+                self.assertEqual(self.invoke(p)["stage"], "accepted-source")
             for phase in ("before", "after"):
                 for kind in GRAPHS:
                     for missing_tree in (False, True):
@@ -244,7 +251,10 @@ class NativeAcceptanceIndependent(unittest.TestCase):
                     with self.subTest(which=which, phase=phase, kind=kind, control="omitted-tree"):
                         p = same_base_tree_packet(which)
                         omit(p, phase, (kind, "snapshots", "base", "tree"))
-                        self.assertEqual(self.invoke(p)["stage"], "accepted-source")
+                        if which == "before":
+                            self.refused(p)
+                        else:
+                            self.assertEqual(self.invoke(p)["stage"], "accepted-source")
             # Coherent all graphs share a wrong base pin: old cross-graph checks pass,
             # but seeded plan+delta inventory proves this same tree has a different pin.
             with self.subTest(which=which, control="wrong-shared-inventory"):

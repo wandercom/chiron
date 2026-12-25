@@ -66,6 +66,7 @@ jobs:
           python tests/fixtures/postmitigation/count_schema.py
           python tests/fixtures/postmitigation/cross_binding.py
           python tests/fixtures/postmitigation/native_acceptance.py
+          python tests/fixtures/postmitigation/novel_branch.py
 
       - name: Build and inspect published artifacts
         run: |

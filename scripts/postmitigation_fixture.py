@@ -161,21 +161,28 @@ def native_policy(row):
     return row
 
 
-def native_advisory_scope(scope, side):
+def native_advisory_scope(scope, side, selected_path):
     """The selected native rule needs complete bounded advisory source coverage."""
     explicit_matches(scope, {"status": "bounded-static-only", "excluded_files": 0,
                              "unmatched_paths": [], "unknowns": []})
     for key in ("files_scanned", "python_files", "source_bytes", "comparison_bodies"):
         if key in scope:
             count = intv(scope[key])
-            if side == "head" and key in ("files_scanned", "python_files") and count == 0:
+            if (side == "head" and key in ("files_scanned", "python_files", "source_bytes")
+                    and count == 0):
                 raise ValueError("missing selected Python source coverage")
     if ("python_files" in scope and "files_scanned" in scope
             and scope["python_files"] > scope["files_scanned"]):
         raise ValueError("contradictory advisory source count")
     for key in ("proven_absent", "non_source"):
-        if key in scope and not isinstance(scope[key], list):
-            raise ValueError("native advisory scope list")
+        if key in scope:
+            if not isinstance(scope[key], list):
+                raise ValueError("native advisory scope list")
+            for row in scope[key]:
+                if not isinstance(row, dict) or not isinstance(row.get("path"), str):
+                    raise ValueError("native advisory scope path")
+                if side == "head" and row["path"] == selected_path:
+                    raise ValueError("selected Python source absent from head coverage")
 
 
 def native_arch_scope(scope):
@@ -195,6 +202,19 @@ def native_arch_scope(scope):
 def native_receipts(plan, original, recheck=None):
     """Check explicit scanner/graph pins without synthesizing missing evidence."""
     delta = plan["delta"]
+    base_tree = plan["merge_base_tree"]
+    # Native branch suggestions are novel against the merge base. A selected
+    # suggestion cannot originate in the identical tree, even if counts were omitted.
+    if plan["tree"] == base_tree:
+        raise ValueError("selected native branch not novel")
+    if delta["after_tree"] == base_tree:
+        before_count = original["advisory"].get("patch_count")
+        measured_advisory = optional_object(recheck, "advisory") if recheck is not None else {}
+        # An identical measured tree has no remaining novel branches. Native
+        # recheck removes exactly one; omitted counts do not add a proof obligation.
+        if ((before_count is not None and before_count > 1)
+                or measured_advisory.get("patch_count", 0) > 0):
+            raise ValueError("remaining native branches contradict identical base tree")
     inventories = {plan["tree"]: delta["before_inventory"],
                    delta["after_tree"]: delta["after_inventory"]}
     policies = []
@@ -247,7 +267,7 @@ def native_receipts(plan, original, recheck=None):
                 if scanner:
                     scope = optional_object(snapshot, "scope")
                     if kind == "advisory":
-                        native_advisory_scope(scope, side)
+                        native_advisory_scope(scope, side, plan["patch"]["path"])
                     else:
                         native_arch_scope(scope)
                     if "policy" in snapshot:
@@ -593,6 +613,7 @@ def plan_check(c, f, p, w):
             patch["kind"] != "simplify-boolean-return"
             or patch["digest"] != f["candidate_digest"]
             or patch["path"] != f["path"]
+            or not patch["path"].endswith(".py")
             or patch.get("blob", patch.get("object_id")) != f["blob"]
         ):
             return False
