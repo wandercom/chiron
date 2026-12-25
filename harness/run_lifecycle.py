@@ -217,6 +217,18 @@ def _validator(root: Path) -> dict[str, Any] | None:
     return None
 
 
+def _same_validator_generation(root: Path, kickoff: bool, native: dict[str, Any] | None) -> bool:
+    """Check the startup identity again under lifecycle custody, never adopt a replacement."""
+    if kickoff:
+        return True  # external Validator handoff has its own custody protocol
+    if native is None:
+        return False  # an unbound watcher cannot acquire retirement authority later
+    current = _validator(root)
+    if current is None:
+        raise ValueError("native Validator generation cannot be established")
+    return current == native
+
+
 def _tmux(doc: dict[str, Any], *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [*run_record.tmux_command(doc), *args], text=True, capture_output=True, timeout=8,
@@ -460,6 +472,11 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
                 with run_storage_lock(root, lifecycle=True):
                     terminal = run_record.read_json(root / TERMINAL)
                     if terminal["teardown"] != "stopped":
+                        if not _same_validator_generation(root, kickoff, validator):
+                            return
+                        if (not kickoff and terminal.get("reason") == "validator-exited"
+                                and terminal.get("evidence", {}).get("validator") != validator):
+                            raise ValueError("terminal belongs to another Validator generation")
                         _retire(root, doc, terminal)
                     return
             # The run's tmux session going away while the run is unfinished stops every seat
@@ -503,6 +520,8 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
                         print(f"lifecycle: unattended check: {error}", file=sys.stderr,
                               flush=True)
                 with run_storage_lock(root, lifecycle=True):
+                    if not _same_validator_generation(root, kickoff, validator):
+                        return
                     finishing = _validator_terminal(root, kickoff, validator, table)
                 ci_evidence = None
                 if finishing is None and time.monotonic() >= next_ci and (root / TRACK).is_file():
@@ -510,6 +529,10 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
                     next_ci = time.monotonic() + ci_interval
                 if finishing is not None or ci_evidence is not None:
                     with run_storage_lock(root, lifecycle=True):
+                        # Startup holds this same lock through replacement
+                        # registration. An old watcher may not retire its successors.
+                        if not _same_validator_generation(root, kickoff, validator):
+                            return
                         if os.path.lexists(root / TERMINAL):
                             continue
                         table = lane_watchdog.process_snapshot()
