@@ -86,6 +86,20 @@ def agent_entrypoints(directory: str, *, legacy_recorded_agent: bool = False) ->
     return entries
 
 
+def fresh_agent_bin(directory: str) -> tuple[str, dict[str, str]]:
+    """Read and validate a new entrypoint directory; no run/target state is created."""
+    if not directory:
+        return "", {}
+    if not Path(directory).is_absolute():
+        raise ValueError(f"FACTORY_AGENT_BIN must name one absolute directory: {directory}")
+    # Not strict: a missing directory is reported by name below, not as a bare OSError.
+    canonical = str(Path(directory).resolve())
+    entries = agent_entrypoints(canonical)
+    if not entries:
+        raise ValueError(f"FACTORY_AGENT_BIN contains no agent entrypoints: {canonical}")
+    return canonical, entries
+
+
 def retained_agent_bin(doc: dict) -> tuple[str, bool]:
     binding = doc.get("agent_bin")
     if binding is None:
@@ -166,13 +180,7 @@ def create(
     agent_bin = os.environ.get("FACTORY_AGENT_BIN", "")
     agent_binding = None
     if agent_bin:
-        if not Path(agent_bin).is_absolute():
-            raise ValueError(f"FACTORY_AGENT_BIN must name one absolute directory: {agent_bin}")
-        # Not strict: a missing directory is reported by name below, not as a bare OSError.
-        directory = str(Path(agent_bin).resolve())
-        entries = agent_entrypoints(directory)
-        if not entries:
-            raise ValueError(f"FACTORY_AGENT_BIN contains no agent entrypoints: {directory}")
+        directory, entries = fresh_agent_bin(agent_bin)
         for candidate in (directory, *entries.values()):
             path = Path(candidate)
             if path.is_relative_to(repository) or path.is_relative_to(root.parent):
@@ -802,7 +810,7 @@ def resident_command(agent: str, model: str, effort: str, prompt: str, root: Pat
                      settings: str = "") -> list[str]:
     """CLI adapters describe syntax, never an approved-model list."""
     settings_module = importlib.import_module("harness.model_settings")
-    settings_module.require_native_model(agent, model)
+    settings_module.resident_program(agent, model)
     sandbox = os.environ.get("FACTORY_LANE_SANDBOX", "on")
     if sandbox not in {"on", "off"}:
         raise ValueError("FACTORY_LANE_SANDBOX must be on or off")
@@ -850,10 +858,6 @@ def resident_command(agent: str, model: str, effort: str, prompt: str, root: Pat
             prompt,
         ]
     if agent == "ollama":
-        if not model:
-            raise ValueError("ollama requires an explicit installed model")
-        if not re.fullmatch(r"[A-Za-z0-9._:/-]+", model):
-            raise ValueError("invalid Ollama model name")
         return [
             "ollama",
             "launch",
@@ -1326,25 +1330,31 @@ def _coordinator_choices() -> dict[str, dict[str, str]]:
     return {role: settings.resolve(role) for role in settings.ROLES}
 
 
-def _coordinator_executable(role: str, program: str, agent_bin: str, doc: dict) -> str:
-    import shutil
-
-    executable: str | None
-    if (agent_bin and program == "cursor-agent"
-            and "agent" in doc["agent_bin"]["entries"]
-            and "cursor-agent" not in doc["agent_bin"]["entries"]):
+def coordinator_executable_on_path(
+    program: str, agent_bin: str, entries: dict[str, str], path: str,
+) -> str | None:
+    """The coordinator uses a retained binding, then ordinary PATH (never lane runtime dirs)."""
+    if agent_bin and program == "cursor-agent" and "agent" in entries and program not in entries:
         raise ValueError(
             "retained Cursor binding uses ambiguous agent; select a new run with dedicated "
             "cursor-agent; nothing was started"
         )
-    if agent_bin and program in doc["agent_bin"]["entries"]:
-        executable = str(Path(agent_bin) / program)
-    else:
-        executable = shutil.which(program)
+    if agent_bin and program in entries:
+        return str(Path(agent_bin) / program)
+    settings = (importlib.import_module("harness.model_settings") if __package__
+                else importlib.import_module("model_settings"))
+    return settings.executable_on_path(program, path)
+
+
+def _coordinator_executable(role: str, program: str, agent_bin: str, doc: dict) -> str:
+    executable = coordinator_executable_on_path(
+        program, agent_bin, doc["agent_bin"]["entries"] if agent_bin else {},
+        os.environ.get("PATH", os.defpath),
+    )
     if executable is None:
         raise ValueError(f"{role} executable is unavailable: {program}")
     # A bare name could fall through PATH after ENOENT from a missing interpreter.
-    return str(Path(executable).absolute())
+    return executable
 
 
 def _coordinator_seat_env(root: Path, doc: dict, resources: Path,

@@ -10,6 +10,7 @@ from typing import Any
 
 import lane_agent
 import model_settings
+import run_record
 
 from factory_runtime.version import build_identity
 
@@ -50,7 +51,7 @@ def _catalog_environment(env: dict[str, str], path: str) -> dict[str, str]:
 
 def _route(
     role: str, explicit: dict[str, str], env: dict[str, str],
-    path: str | None, check_catalog: bool,
+    lane_path: str | None, binding: tuple[str, dict[str, str]] | None, check_catalog: bool,
 ) -> dict[str, Any]:
     result: dict[str, Any] = {
         "role": role,
@@ -74,18 +75,40 @@ def _route(
         model_settings.validate_selection(chosen)
     except model_settings.RouteSelectionError as error:
         return refuse(error.code)
-    try:
-        native = lane_agent.agent(chosen["agent"])
-    except lane_agent.PreflightRefused:
-        return refuse("native-adapter-unsupported")
+    if binding is None:
+        return refuse("entrypoint-binding-invalid")
+    directory, entries = binding
+    coordinator = role in {"validator", "orchestrator"}
+    agent_name = chosen["agent"]
+    ambient = env.get("PATH", os.defpath)
+    if coordinator:
+        if role == "validator" and agent_name == "kickoff":
+            if check_catalog:
+                result["catalog"]["status"] = "not-applicable"
+            return result
+        try:
+            program = model_settings.resident_program(agent_name, chosen["model"])
+        except model_settings.RouteSelectionError as error:
+            return refuse(error.code)
+        executable = run_record.coordinator_executable_on_path(program, directory, entries, ambient)
+        path = os.pathsep.join((directory, ambient)) if directory else ambient
+    else:
+        try:
+            program = lane_agent.agent(agent_name).executable
+        except lane_agent.PreflightRefused:
+            return refuse("native-adapter-unsupported")
+        if lane_path is None:
+            return refuse("runtime-path-invalid")
+        path = os.pathsep.join((directory, lane_path)) if directory else lane_path
+        executable = model_settings.executable_on_path(program, path)
 
-    # The registry names the provider executable; never choose a foreign alias.
-    result["executable"]["name"] = native.executable
-    if path is None:
-        return refuse("runtime-path-invalid")
-    executable = model_settings.executable_on_path(native.executable, path)
+    result["executable"]["name"] = program
+    bound = bool(directory and program in entries and executable)
     result["executable"].update(
-        path=executable, provenance="path-lookup" if executable else "not-found",
+        path=executable,
+        provenance=(
+            "entrypoint-binding" if bound else "path-lookup" if executable else "not-found"
+        ),
     )
     if not executable:
         if check_catalog:
@@ -93,7 +116,7 @@ def _route(
         return refuse("executable-missing")
     if not check_catalog:
         return result
-    if not chosen["model"] or native.name not in {"agy", "cursor-agent"}:
+    if not chosen["model"] or agent_name not in {"agy", "cursor-agent"}:
         result["catalog"]["status"] = "not-applicable"
         return result
 
@@ -102,7 +125,7 @@ def _route(
         return refuse("invalid-selection")
     try:
         observed = lane_agent.probe_native_catalog(
-            native.name, executable, environ=_catalog_environment(env, path), cwd=None,
+            agent_name, executable, environ=_catalog_environment(env, path), cwd=None,
         )
     except lane_agent.PreflightRefused:
         result["catalog"]["status"] = "probe-failed"
@@ -110,8 +133,8 @@ def _route(
     if observed.returncode != 0:
         result["catalog"]["status"] = "probe-failed"
         return refuse("catalog-probe-failed")
-    ids = lane_agent.native_catalog_ids(native.name, observed)
-    result["catalog"]["models"] = lane_agent.native_catalog_choices(native.name, ids)
+    ids = lane_agent.native_catalog_ids(agent_name, observed)
+    result["catalog"]["models"] = lane_agent.native_catalog_choices(agent_name, ids)
     if chosen["model"] not in ids:
         result["catalog"]["status"] = "not-listed"
         return refuse("catalog-not-listed")
@@ -138,8 +161,12 @@ def main() -> int:
         path = lane_agent.lane_environment([], args.runtime_dir).path(env.get("PATH", os.defpath))
     except (OSError, ValueError):
         path = None
+    try:
+        binding = run_record.fresh_agent_bin(env.get("FACTORY_AGENT_BIN", ""))
+    except (OSError, ValueError):
+        binding = None
     roles = (args.role,) if args.role else model_settings.ROLES
-    routes = [_route(role, explicit, env, path, args.check_catalog) for role in roles]
+    routes = [_route(role, explicit, env, path, binding, args.check_catalog) for role in roles]
     receipt = {
         "schema": "factory-native-route/1",
         "build": build_identity(),

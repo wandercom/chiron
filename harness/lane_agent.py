@@ -514,11 +514,16 @@ def probe_native_catalog(name: str, executable: str, *,
                          timeout: float = 20, runner: Runner = subprocess.run,
                          ) -> subprocess.CompletedProcess[str]:
     """The same bounded provider listing for startup and explicit diagnostics."""
-    return _status(
-        [executable, "models"], timeout=timeout, runner=runner,
-        remediation=f"check {name} models", label=f"{name} models",
-        env=environ, cwd=cwd,
-    )
+    try:
+        return _status(
+            [executable, "models"], timeout=timeout, runner=runner,
+            remediation=f"check {name} models", label=f"{name} models",
+            env=environ, cwd=cwd,
+        )
+    except UnicodeError:
+        raise PreflightRefused(
+            f"{name} models output was not valid UTF-8", f"check {name} models",
+        ) from None
 
 
 def verify_native_catalog(name: str, model: str, executable: str, *,

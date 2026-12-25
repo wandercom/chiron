@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
 import shutil
 import sys
 import tomllib
@@ -135,6 +136,25 @@ def executable_on_path(name: str, path: str) -> str | None:
     if found is None:
         return None
     return found if os.path.isabs(found) else os.path.join(os.getcwd(), found)
+
+
+def resident_program(agent: str, model: str) -> str:
+    """The program and minimum syntax the coordinator command builder supports."""
+    require_native_model(agent, model)
+    if agent == "ollama":
+        if not model:
+            raise RouteSelectionError(
+                "invalid-selection", "ollama requires an explicit installed model",
+            )
+        if not re.fullmatch(r"[A-Za-z0-9._:/-]+", model):
+            raise RouteSelectionError("invalid-selection", "invalid Ollama model name")
+        return "ollama"
+    if agent in {"codex", "claude", "agy", "muse", "cursor-agent", "prime-agent"}:
+        return agent
+    raise RouteSelectionError(
+        "native-adapter-unsupported",
+        f"no resident CLI adapter for {agent}; add its invocation syntax, not a model approval",
+    )
 
 
 def require_native_model(agent: str, model: str) -> None:
