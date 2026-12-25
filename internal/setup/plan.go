@@ -233,7 +233,6 @@ func BuildPlan(o Options) (*Plan, error) {
 			&cloneStep{id: "factory.clone", title: "Clone the Software Factory", repo: o.FactoryRepo, ref: o.FactoryRef, dest: o.FactoryDir()},
 			&contractStep{c: factoryContract()},
 			&factoryVenvStep{},
-			&factorySkillStep{},
 			&runtimeToolsStep{},
 		)
 	}
@@ -254,6 +253,12 @@ func BuildPlan(o Options) (*Plan, error) {
 		if o.Has(ComponentFactory) && o.Seats.runs("cursor-agent") {
 			add(&cursorInstallStep{})
 		}
+	}
+	if o.Has(ComponentFactory) {
+		// Render the machine-specific seat checks after runtime tools and all
+		// selected agent installers have settled, including a skipped/conflicting
+		// Cursor install. A fresh successful install must not retain MISSING.
+		add(&factorySkillStep{})
 	}
 	if o.Has(ComponentKindex) || o.Has(ComponentDevshell) {
 		// Last: it needs Doppler access and a browser sign-in, which not

@@ -273,6 +273,16 @@ func TestFactorySkillRendersBindingsAndIsIdempotent(t *testing.T) {
 	o := allComponents()
 	o.Agents = []AgentID{AgentClaude, AgentCodex}
 	env := testEnv(t, o)
+	// Use only a fixture-owned native distribution; never discover the host CLI.
+	native := filepath.Join(env.Opts.Home, ".local", "share", "cursor-agent", "versions", "1", "cursor-agent")
+	write(t, native, "#!/bin/sh\nexit 91\n")
+	env.searchDirs = []string{}
+	env.lookPath = func(name string) (string, error) {
+		if name == "cursor-agent" {
+			return native, nil
+		}
+		return "", exec.ErrNotFound
+	}
 	s := factorySkillStep{}
 	if st, _, _ := s.Check(context.Background(), env); st != StatusMissing {
 		t.Fatalf("expected missing, got %v", st)
