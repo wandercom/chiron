@@ -522,6 +522,7 @@ def preflight(
     runner: Runner = subprocess.run,
     billing: str = "plan",
     model: str = "",
+    executable: str = "",
     boundary_record: object = None,
     boundary_role: str = "",
     cwd: pathlib.Path | None = None,
@@ -541,6 +542,11 @@ def preflight(
     except ValueError as error:
         raise PreflightRefused(str(error), "select the model's own native harness") from None
     chosen = agent(name)
+    if executable:
+        if name not in {"agy", "cursor-agent"} or not pathlib.Path(executable).is_absolute():
+            raise PreflightRefused("invalid selected native executable",
+                                   "resolve the dedicated executable on the lane PATH")
+        chosen = dataclasses.replace(chosen, executable=executable)
     if name in ("muse", "agy"):
         # A hosted session has no guard and no custody (protocol_host). Where one is required
         # the lane is refused as such, before the provider's own account command is run.
@@ -1840,6 +1846,7 @@ def main(argv: list[str] | None = None) -> int:
     check = commands.add_parser("preflight")
     check.add_argument("--agent", required=True)
     check.add_argument("--model", default="")
+    check.add_argument("--executable", default="")
     check.add_argument("--timeout", type=float, default=20.0)
     check.add_argument("--billing", choices=("plan", "metered"), default="plan")
     check.add_argument("--boundary-record", type=json.loads, default=None)
@@ -1925,6 +1932,7 @@ def main(argv: list[str] | None = None) -> int:
         if arguments.command == "preflight":
             how = preflight(arguments.agent, environ=os.environ, timeout=arguments.timeout,
                             billing=arguments.billing, model=arguments.model,
+                            executable=arguments.executable,
                             boundary_record=arguments.boundary_record,
                             boundary_role=arguments.boundary_role, cwd=arguments.cwd,
                             control=arguments.control)

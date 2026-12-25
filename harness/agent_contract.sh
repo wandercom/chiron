@@ -59,14 +59,16 @@ case "$AGENT" in
     needs "$QUEUE_HELP" "codex queue" "$VERSION" --thread --message
     CONTRACT="codex-native-terminal-v1" ;;
   cursor-agent)
-    VERSION=$(cursor-agent --version 2>/dev/null) || \
-      fail "cursor-agent CLI is not runnable ($(at cursor-agent))"
-    HELP=$(cursor-agent --help 2>/dev/null) || HELP=""
+    CURSOR_EXEC="${EXECUTABLE:-cursor-agent}"
+    [ "${CURSOR_EXEC##*/}" = cursor-agent ] || fail "Cursor requires the dedicated cursor-agent executable"
+    VERSION=$("$CURSOR_EXEC" --version 2>/dev/null) || \
+      fail "cursor-agent CLI is not runnable ($(at "$CURSOR_EXEC"))"
+    HELP=$("$CURSOR_EXEC" --help 2>/dev/null) || HELP=""
     # The interactive program; no print-mode flag is required because none is used.
     # Nor any blanket approval flag; --trust (every turn passes it) trusts only the lane's clone.
     for REQUIRED in --model --workspace --resume --trust; do
       printf '%s' "$HELP" | grep -q -- "$REQUIRED" || \
-        fail "cursor-agent CLI contract lacks $REQUIRED ($VERSION at $(at cursor-agent))"
+        fail "cursor-agent CLI contract lacks $REQUIRED ($VERSION at $(at "$CURSOR_EXEC"))"
     done
     CONTRACT="cursor-agent-native-terminal-v1" ;;
   claude|claude-ollama)
@@ -90,7 +92,9 @@ case "$AGENT" in
     # server start uses is required; its print mode is not, because it is never used.
     # For a lane under the kernel boundary the launcher names that boundary, and these runs
     # of Antigravity go inside it like every other: its start-up is the provider's code.
-    RUN_AGY=(agy)
+    AGY_EXEC="${EXECUTABLE:-agy}"
+    [ "${AGY_EXEC##*/}" = agy ] || fail "Agy requires the native agy executable"
+    RUN_AGY=("$AGY_EXEC")
     if [ -n "${FACTORY_CONTRACT_BOUNDARY_RECORD:-}" ] && [ "$FACTORY_CONTRACT_BOUNDARY_RECORD" != null ]; then
       RUN_AGY=("${TRUSTED_PYTHON[@]}" "$D/protocol_host.py" confined-run
                --boundary-record "$FACTORY_CONTRACT_BOUNDARY_RECORD"
@@ -101,7 +105,7 @@ case "$AGENT" in
       while IFS= read -r CONTROL_DIR; do
         [ -z "$CONTROL_DIR" ] || RUN_AGY+=(--control "$CONTROL_DIR")
       done <<< "${FACTORY_CONTRACT_CONTROL:-}"
-      RUN_AGY+=(-- agy)
+      RUN_AGY+=(-- "$AGY_EXEC")
     fi
     VERSION=$("${RUN_AGY[@]}" --version 2>/dev/null | head -1) || fail "agy CLI is not runnable ($(at agy))"
     HELP=$("${RUN_AGY[@]}" acp --help 2>&1) || HELP=""

@@ -162,7 +162,8 @@ def test_cursor_agent_lane_runs_native_terminal_preserving_operator_settings(
     assert launched.returncode == 0, launched.stdout + launched.stderr
     lane = lanes.clone("coder").resolve()
     [call] = lanes.windows("coder")
-    assert f"-- cursor-agent --workspace {lane} --trust --model composer-fixture" in call
+    executable = (lanes.stub / "cursor-agent").resolve()
+    assert f"-- {executable} --workspace {lane} --trust --model composer-fixture" in call
     for forbidden in (" -p ", "--output-format", "--force", "--approve-mcps"):
         assert forbidden not in call
     assert "--persistent" in call
@@ -229,7 +230,8 @@ def test_cursor_agent_without_a_named_model_runs_its_own_default(tmp_path: Path)
     launched = lanes.lane("coder", "--agent", "cursor-agent")
     assert launched.returncode == 0, launched.stdout + launched.stderr
     [call] = lanes.windows("coder")
-    assert "-- cursor-agent --workspace" in call and "--model" not in call
+    executable = (lanes.stub / "cursor-agent").resolve()
+    assert f"-- {executable} --workspace" in call and "--model" not in call
     assert " -p " not in call and "--force" not in call
     row = read_chain(lanes.root / "tmux-lanes" / "coder-launch.jsonl")[-1]
     assert (row["model"], row["model_source"]) == ("", "agent")

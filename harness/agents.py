@@ -1069,6 +1069,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     record.add_argument("--output", required=True, type=Path)
     record.add_argument("--agent", required=True)
     record.add_argument("--model", default="")
+    record.add_argument("--executable", default="")
     record.add_argument("--effort", default="")
     record.add_argument("--persistent", action="store_true")
     record.add_argument("--billing", choices=BILLINGS, required=True)
@@ -1086,6 +1087,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             document = {"schema_version": TURN_RECORD, "agent": args.agent,
                         "model": args.model, "effort": args.effort, "billing": args.billing,
                         "env_file": args.env_file, "extra": extra}
+            if args.executable:
+                if (args.agent not in {"agy", "cursor-agent"}
+                        or not Path(args.executable).is_absolute()):
+                    raise ValueError("invalid selected native executable")
+                document["executable"] = args.executable
             if args.persistent:
                 document["persistent"] = True
             # The record holds no secret; the env file it names does, owner-only.

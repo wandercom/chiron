@@ -329,7 +329,7 @@ commit origin lacks; then the human decides. Never delete ` + "`<work>`" + ` any
 
 {{range .Agents}}- {{.}}
 {{end}}
-Regenerate this file with ` + "`factory-setup --components factory`" + ` after changing runners or
+Regenerate this file with ` + "`factory-setup --components factory --validator {{seatArg .Seats.Validator}} --orchestrator {{seatArg .Seats.Orchestrator}} --coder {{seatArg .Seats.Coder}} --tester {{seatArg .Seats.Tester}}`" + ` after changing runners or
 paths. ` + "`$FACTORY_HOME`" + ` is defined in ` + "`{{.PromptsReadme}}`" + `, Locations.
 `))
 
@@ -386,6 +386,7 @@ var skillFuncs = template.FuncMap{
 		}
 		return "`" + s.Agent + "` on `" + s.Model + "`"
 	},
+	"seatArg": func(s Seat) string { return shq(s.String()) },
 	"laneFlags": func(s Seat) string {
 		if s.Model == "" {
 			return "--agent " + s.Agent

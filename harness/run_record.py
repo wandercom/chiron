@@ -518,7 +518,10 @@ def context(runs: Path, run: str, *, with_agent_bin: bool = False) -> None:
     ]
     if with_agent_bin:
         agent_bin, custom_claude = retained_agent_bin(doc)
-        fields.extend((agent_bin, "claude" if custom_claude else ""))
+        entries = (doc.get("agent_bin") or {}).get("entries", {})
+        legacy_cursor = "agent" in entries and "cursor-agent" not in entries
+        fields.extend((agent_bin, "claude" if custom_claude else "",
+                       "1" if legacy_cursor else ""))
     for value in fields:
         if not isinstance(value, str) or "\0" in value:
             raise ValueError("invalid context field")
