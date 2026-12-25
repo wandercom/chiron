@@ -236,15 +236,30 @@ func MissingSeatTools(env *Env) []NextStep {
 	return out
 }
 
-// isCursorAgent reports whether an agent executable is Cursor's: its
-// installer keeps every version under a cursor-agent directory and links
-// agent and cursor-agent to it.
+// isCursorAgent recognizes the actual versioned Cursor distribution locations.
+// A filename or substring alone cannot identify its owner, and an unknown copy
+// is not a reason to execute it or overwrite an installed foreign binary.
 func isCursorAgent(path string) bool {
 	real, err := filepath.EvalSymlinks(path)
 	if err != nil {
-		real = path
+		return false
 	}
-	return strings.Contains(real, "cursor")
+	info, err := os.Stat(real)
+	if err != nil || !info.Mode().IsRegular() || info.Mode()&0o111 == 0 {
+		return false
+	}
+	parts := strings.Split(filepath.ToSlash(real), "/")
+	if len(parts) < 5 {
+		return false
+	}
+	last := parts[len(parts)-5:]
+	if last[4] != "cursor-agent" && last[4] != "agent" {
+		return false
+	}
+	// Native installer: share/cursor-agent/versions/<release>/<executable>.
+	// Homebrew cask: Caskroom/cursor-cli/<release>/dist-package/<executable>.
+	return (last[0] == "share" && last[1] == "cursor-agent" && last[2] == "versions" && last[3] != "") ||
+		(last[0] == "Caskroom" && last[1] == "cursor-cli" && last[2] != "" && last[3] == "dist-package")
 }
 
 // cursorInstallConflict preserves both the dedicated executable and any

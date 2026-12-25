@@ -130,11 +130,21 @@ func TestPreflightNamesACopyItCannotUpdate(t *testing.T) {
 
 func TestSeatPreflightChecksEachSeatAgentOnce(t *testing.T) {
 	env := testEnv(t, allComponents())
+	native := filepath.Join(env.Opts.Home, ".local", "share", "cursor-agent", "versions", "1", "cursor-agent")
+	write(t, native, "#!/bin/sh\nexit 91\n")
+	dedicated := env.Opts.LocalBin("cursor-agent")
+	must(t, os.MkdirAll(filepath.Dir(dedicated), 0o755))
+	must(t, os.Symlink(native, dedicated))
+	env.searchDirs = []string{filepath.Dir(dedicated)}
 	got := strings.Join(seatPreflight(env, env.Opts.Seats), "\n")
-	for _, agent := range []string{"claude", "agy", "codex", "cursor-agent"} {
+	for _, agent := range []string{"claude", "agy", "codex"} {
 		if n := strings.Count(got, contractPreflight(agent)); n != 1 {
 			t.Fatalf("%s checked %d times:\n%s", agent, n, got)
 		}
+	}
+	const cursorCheck = `"$FACTORY_HOME/harness/agent_contract.sh" cursor-agent cursor-agent`
+	if n := strings.Count(got, cursorCheck); n != 1 || strings.Contains(got, contractPreflight("cursor-agent")) {
+		t.Fatalf("Cursor must have one native contract check and no automatic update, got %d checks:\n%s", n, got)
 	}
 	claudeOnly := Seats{Validator: Seat{Agent: "claude"}, Orchestrator: Seat{Agent: "claude"},
 		Coder: Seat{Agent: "claude"}, Tester: Seat{Agent: "claude"}}

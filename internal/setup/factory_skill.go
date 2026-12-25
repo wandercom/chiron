@@ -409,25 +409,47 @@ func seatPreflight(env *Env, s Seats) []string {
 		}
 	}
 	var out []string
+	cursorReady := false
 	for _, b := range bins {
 		state := "present"
-		if _, ok := env.Have(b); !ok {
+		path, ok := env.Have(b)
+		if b == "cursor-agent" {
+			cursorReady = ok && isCursorAgent(path)
+			if !cursorReady {
+				// The generated shell must not execute a foreign binary or pipe its
+				// stdout into the install command. Installer guidance lives in the
+				// collision-aware setup check.
+				if cursorInstallConflict(env) != "" {
+					out = append(out, "# Cursor executable unverified or foreign alias occupied: preserve it; install dedicated cursor-agent separately")
+				} else {
+					out = append(out, "# MISSING dedicated cursor-agent: install Cursor separately, then rerun setup")
+				}
+				continue
+			}
+		}
+		if !ok {
 			state = "MISSING: " + seatInstall(b)
 		}
-		out = append(out, fmt.Sprintf("%-48s# %s", "command -v "+b+" && "+b+" --version", state))
+		out = append(out, fmt.Sprintf("%-48s # %s", "command -v "+b+" && "+b+" --version", state))
 	}
-	// This session's PATH is the run's: hold each seat agent to the pinned Factory's
-	// contract, updating one that falls short.
+	// The generated check must not update Cursor over a potentially occupied
+	// generic alias. For other seats preserve the existing upgrade preflight.
 	var checked []string
 	for _, seat := range []Seat{s.Validator, s.Orchestrator, s.Coder, s.Tester} {
 		if contractAgents[seat.Agent] && !slices.Contains(checked, seat.Agent) {
 			checked = append(checked, seat.Agent)
+			if seat.Agent == "cursor-agent" {
+				if cursorReady {
+					out = append(out, `command -v cursor-agent >/dev/null && "$FACTORY_HOME/harness/agent_contract.sh" cursor-agent cursor-agent  # if short, use a dedicated Cursor update that preserves other aliases`)
+				}
+				continue
+			}
 			out = append(out, contractPreflight(seat.Agent)+"  # runs "+seat.Agent+"'s own update, brew or npm if it falls short of this Factory; report it if still short")
 		}
 	}
 	for _, model := range agyModelsRun(s) {
 		check := `"$(command -v timeout || command -v gtimeout)" 60 agy models </dev/null | cut -f1 | grep -Fx ` + model
-		out = append(out, fmt.Sprintf("%-48s# if absent: sign out of agy, %s", check+" ", agySignIn(model)))
+		out = append(out, fmt.Sprintf("%-48s # if absent: sign out of agy, %s", check+" ", agySignIn(model)))
 	}
 	return out
 }

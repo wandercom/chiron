@@ -196,6 +196,7 @@ REPO_ROOT="$(cd "$D/.." && pwd -P)"
 source "$D/run_context.sh"
 if [ "$ACTION" = launch ] || [ "$ACTION" = qualify ]; then
   factory_load_context "$RUN" "$RUNS_ARG" --agent-entrypoints
+  [ "$AGENT" != cursor-agent ] || factory_require_dedicated_cursor_binding || exit $?
 else
   factory_load_context "$RUN" "$RUNS_ARG"
 fi

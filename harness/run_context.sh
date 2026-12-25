@@ -35,6 +35,16 @@ factory_load_context() {
   export FACTORY_RUNS_DIR FACTORY_HARNESS_ROOT FACTORY_HARNESS_META FACTORY_SOURCE_ROOT FACTORY_GENERATION
 }
 
+# Old runs may retain a bare agent binding only for integrity. They cannot
+# start/restart a Cursor process through a different ambient executable.
+factory_require_dedicated_cursor_binding() {
+  if [ -n "$FACTORY_RUN_AGENT_BIN" ] && [ -e "$FACTORY_RUN_AGENT_BIN/agent" ] \
+      && [ ! -e "$FACTORY_RUN_AGENT_BIN/cursor-agent" ]; then
+    echo "factory: retained Cursor binding uses ambiguous agent; select a new run with dedicated cursor-agent; nothing was started" >&2
+    return 70
+  fi
+}
+
 factory_resolve_tmux() {
   # Pane launchers call this before constructing commands that will change cwd.
   local selected_tmux

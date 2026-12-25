@@ -55,7 +55,7 @@ def _dash_required(root: Path, doc: dict) -> bool:
             or _dash_requested())
 
 
-def agent_entrypoints(directory: str) -> dict[str, str]:
+def agent_entrypoints(directory: str, *, legacy_recorded_agent: bool = False) -> dict[str, str]:
     path = Path(directory)
     if not path.is_absolute() or os.pathsep in directory:
         raise ValueError(f"FACTORY_AGENT_BIN must name one absolute directory: {directory}")
@@ -70,6 +70,10 @@ def agent_entrypoints(directory: str) -> dict[str, str]:
     agents = (importlib.import_module("harness.agents") if __package__
               else importlib.import_module("agents"))
     names = {agent.executable for agent in agents.HARNESSES.values()} | {"ollama"}
+    if legacy_recorded_agent:
+        # Integrity only: an old immutable binding may name bare agent.
+        # New bindings and native launch selection never admit that alias.
+        names.add("agent")
     entries = {}
     for entry in path.iterdir():
         if entry.name not in names:
@@ -90,7 +94,7 @@ def retained_agent_bin(doc: dict) -> tuple[str, bool]:
             or not isinstance(binding.get("entries"), dict)):
         raise ValueError("invalid retained agent entrypoints")
     directory, recorded = binding["directory"], binding["entries"]
-    entries = agent_entrypoints(directory)
+    entries = agent_entrypoints(directory, legacy_recorded_agent="agent" in recorded)
     if entries != recorded:
         # Name each difference: the operator restores entries, not a directory.
         changes = [f"added {name}" for name in sorted(entries.keys() - recorded.keys())]
@@ -1323,6 +1327,13 @@ def _coordinator_executable(role: str, program: str, agent_bin: str, doc: dict) 
     import shutil
 
     executable: str | None
+    if (agent_bin and program == "cursor-agent"
+            and "agent" in doc["agent_bin"]["entries"]
+            and "cursor-agent" not in doc["agent_bin"]["entries"]):
+        raise ValueError(
+            "retained Cursor binding uses ambiguous agent; select a new run with dedicated "
+            "cursor-agent; nothing was started"
+        )
     if agent_bin and program in doc["agent_bin"]["entries"]:
         executable = str(Path(agent_bin) / program)
     else:

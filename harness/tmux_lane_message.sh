@@ -685,6 +685,7 @@ if [ "$PERSISTENT" = 1 ]; then
   case "$(lane_pane_state)" in
     0) deliver_hosted ;;
     1|missing)
+      [ "$AGENT" != cursor-agent ] || factory_require_dedicated_cursor_binding || exit $?
       DESCRIBED=$("$FACTORY_PYTHON" "$D/agents.py" describe --agent "$AGENT" | tr '\0' ' ') || exit 70
       case "$DESCRIBED" in
         # resumable: the watcher may also end and continue it. restartable: only this, a
