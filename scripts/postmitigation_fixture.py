@@ -122,10 +122,28 @@ def consistent_owner_drift(value):
     return all(key not in drift or drift[key] == [] for key in ("reasons", "findings"))
 
 
-def consistent_recheck(recheck):
+def scanner_receipt(value, schema, *, required=False):
+    receipt = need(value, "schema digest" if required else "")
+    if "schema" in receipt and receipt["schema"] != schema:
+        raise ValueError("scanner schema")
+    if "digest" in receipt:
+        pin(receipt["digest"])
+    return receipt
+
+
+def consistent_recheck(recheck, before_advisory):
     if not isinstance(recheck, dict) or recheck.get("selected_absent") is not True:
         return False
-    # Retain the explicit minimized fixture shape.
+    # Retain the explicit minimized fixture shape, but never treat explicit
+    # contradictory native receipt fields as if they were absent.
+    if "architecture" in recheck:
+        scanner_receipt(recheck["architecture"], "factory-arch-scan/1")
+    if "advisory" in recheck:
+        after = scanner_receipt(recheck["advisory"], "factory-advisory-scan/1")
+        if "patch_count" in after:
+            remaining = intv(after["patch_count"])
+            if "patch_count" in before_advisory and remaining != before_advisory["patch_count"] - 1:
+                return False
     return "owner_drift" not in recheck or consistent_owner_drift(recheck["owner_drift"])
 
 
@@ -406,7 +424,8 @@ def plan_check(c, f, p, w):
             return False
         if not consistent_owner_drift(e["owner_drift"]):
             return False
-        advisory = need(e["advisory"], "schema digest")
+        scanner_receipt(e["architecture"], "factory-arch-scan/1", required=True)
+        advisory = scanner_receipt(e["advisory"], "factory-advisory-scan/1", required=True)
         if "patch_count" in advisory and intv(advisory["patch_count"]) == 0:
             return False
         patch = need(
@@ -533,7 +552,7 @@ def verification_check(p, v, w):
         head = {k: plan[k] for k in ("repo", "ref", "binding", "head")}
         if any(
             e[k] != head for k in ("initial_head", "pre_edit_head", "final_head")
-        ) or not consistent_recheck(e["recheck"]):
+        ) or not consistent_recheck(e["recheck"], p["evidence"]["advisory"]):
             return False
         iso = need(e["isolation"], "backend read_denied write_denied network_denied limits")
         if (
