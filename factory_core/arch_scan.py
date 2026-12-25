@@ -5,6 +5,7 @@ from collections import defaultdict
 from collections.abc import Callable, Iterable
 from typing import Any, NamedTuple
 
+from factory_core.arch_functional_core import CoreEvidence
 from factory_core.arch_lexer import edges
 from factory_core.arch_policy import forbids, matches
 
@@ -56,6 +57,7 @@ def scan(
     *,
     observe: Callable[[Edge], None] | None = None,
 ) -> dict[str, Any]:
+    core_evidence = CoreEvidence(entries, policy, SUFFIXES) if "functional_core" in policy else None
     regular = {p for p, (_, size) in entries.items() if size is not None}
     partial: list[dict[str, Any]] = []
     groups: dict[Identity, list[dict[str, Any]]] = defaultdict(list)
@@ -85,6 +87,8 @@ def scan(
                 target = _resolve(path, spec, regular) if spec is not None else None
                 if observe is not None:
                     observe(Edge(path, kind, spec, span, target))
+                if core_evidence is not None:
+                    core_evidence.observe(path, kind, spec, span, target)
                 if spec is None:
                     partial.append(dict(path=path, blob=oid, reason=kind, span=span))
                     continue
@@ -100,7 +104,7 @@ def scan(
                             dict(commit=commit, tree=tree, blob=oid, span=span, specifier=spec)
                         )
     partial.sort(key=lambda item: item["path"])
-    return dict(
+    report = dict(
         commit=commit,
         tree=tree,
         policy=dict(sha256=policy["sha256"], revision=policy["revision"]),
@@ -111,3 +115,6 @@ def scan(
         ),
         findings=[dict(identity=k._asdict(), occurrences=groups[k]) for k in sorted(groups)],
     )
+    if core_evidence is not None:
+        report["functional_core"] = core_evidence.report(partial)
+    return report
