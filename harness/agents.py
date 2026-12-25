@@ -19,8 +19,8 @@ Each harness is data here; launchers (``tmux_lane.sh``, ``factory.sh``,
 harness is one entry.
 
 Each model runs in its own vendor's harness where one exists (it was trained there): Claude in
-Claude Code, GPT in Codex, Gemini in Antigravity, Muse in Muse Code, Grok in Cursor's agent CLI,
-and GLM in Claude Code pointed at the local Ollama server (``ollama launch claude``'s shape).
+Claude Code, GPT in Codex, Gemini in Antigravity, Muse in Muse Code, Grok in its native CLI
+(not yet adapted), and GLM in Claude Code pointed at the local Ollama server.
 
 Billing (founder direction, 2026-10-16): a seat runs on the operator's signed-in plan, never on a
 per-use API key, unless the operator launches it metered. ``api_env`` names the variables that
@@ -55,6 +55,7 @@ from pathlib import Path
 _HARNESS_ROOT = str(Path(__file__).resolve().parent)
 if _HARNESS_ROOT not in sys.path:
     sys.path.insert(0, _HARNESS_ROOT)
+import model_settings  # noqa: E402
 import native_session  # noqa: E402
 import signet_hooks  # noqa: E402
 
@@ -159,6 +160,7 @@ class Harness:
         if self.name not in ("claude", "claude-ollama", "cursor-agent", "muse", "agy",
                              "codex-interactive"):
             raise ValueError(f"{self.name} does not support persistent native input")
+        model_settings.require_native_model(self.name, model)
         built = self.turn(model=model, effort=effort, cwd=cwd, resume=resume, extra=extra)
         if built.prompt_via != "terminal":
             raise ValueError(f"{self.name} has no native terminal turn")
@@ -588,7 +590,8 @@ class CursorAgent(Harness):
         # The interactive program and no approval of anything: see the class note.
         # `--trust` answers only the lane clone's workspace-trust question, which the
         # Factory created; observed on cursor-agent 2026.11.19 interactively (no prompt).
-        argv = ["agent", "--workspace", str(cwd), "--trust"]
+        model_settings.require_native_model(self.name, model)
+        argv = [self.executable, "--workspace", str(cwd), "--trust"]
         argv += ["--model", model] if model else []
         argv += [f"--resume={resume}"] if resume else []
         argv += list(extra)
@@ -879,7 +882,7 @@ HARNESSES: Mapping[str, Harness] = {
     # was not run, so `resumable` stays false and no pause is offered. A message to a
     # running session is typed into it, as before.
     "cursor-agent": CursorAgent(
-        "cursor-agent", "agent", (), False, api_env=("CURSOR_API_KEY",),
+        "cursor-agent", "cursor-agent", (), False, api_env=("CURSOR_API_KEY",),
         restart_by_message=True,
         memory="beside-operator", dialect="cursor", native_blocker=_BLOCKERS["cursor-agent"],
         protocol_note=(
@@ -899,7 +902,7 @@ HARNESSES: Mapping[str, Harness] = {
             "Cursor's sandbox instead of asking, and allowlisted ones still run outside it "
             "(FACTORY_LANE_SANDBOX=off passes `--sandbox disabled` instead). "
             "Before launch the Factory "
-            f"runs `agent mcp enable {CURSOR_LANE_SERVER}` in the clone, approving that one "
+            f"runs `cursor-agent mcp enable {CURSOR_LANE_SERVER}` in the clone, approving that one "
             "server for this workspace only; if that fails and Cursor asks, answer it in the "
             "lane's window. "
             "A commit-msg hook in the clone drops Cursor's co-author trailer, unless the clone "
@@ -1121,6 +1124,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             sys.stdout.write("".join(part + "\0" for part in built.argv))
         else:
             chosen = harness(args.agent)
+            model_settings.require_native_model(args.agent, args.model)
             build = chosen.persistent_turn if args.persistent else chosen.turn
             made = build(model=args.model, effort=args.effort, cwd=args.cwd,
                          resume=args.resume, extra=args.extra_arg)

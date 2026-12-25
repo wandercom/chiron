@@ -88,7 +88,7 @@ HTTP request headers.
 
 ### Choosing models
 
-User choices win: lane `--agent/--model/--effort`, then `FACTORY_<ROLE>_AGENT/MODEL/EFFORT`, then role defaults in `~/.config/factory/config.toml` (or `FACTORY_CONFIG`), then shipped defaults. Shipped adapters are Codex for Validator/Coder/Tester and Agy for Orchestrator; no model name is mandated. An empty model uses the selected CLI's configured model, then that CLI's built-in default. A malformed or explicitly missing configuration reports an error instead of silently falling back.
+User choices win: lane `--agent/--model/--effort`, then `FACTORY_<ROLE>_AGENT/MODEL/EFFORT`, then role defaults in `~/.config/factory/config.toml` (or `FACTORY_CONFIG`), then shipped defaults. Shipped adapters are Codex for Validator/Coder/Tester and Agy for Orchestrator; no model name is mandated. An empty model uses the selected CLI's configured model, then that CLI's built-in default. A malformed or explicitly missing configuration reports an error instead of silently falling back. Recognized hosted model families must use their own native harness; a model unavailable on that harness is not routed to another provider. Cursor uses the dedicated `cursor-agent` executable, never the ambiguous `agent` alias. The former setup Tester default was Grok through Cursor; native Grok is not yet a qualified Factory adapter, so setup requires an explicit supported `--tester <native-agent>:<exact-model>` choice rather than substituting one.
 
 For example, local defaults may contain:
 

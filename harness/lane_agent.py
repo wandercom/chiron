@@ -78,6 +78,7 @@ if __name__ == "__main__":
 
 import agents  # noqa: E402  (harness/agents.py, the harness registry)
 import machine_invocation  # noqa: E402
+import model_settings  # noqa: E402
 import validator_boundary  # noqa: E402
 
 EXIT_SCHEMA = "factory-lane-exit/1"
@@ -131,7 +132,7 @@ AGENTS: Mapping[str, Agent] = {
     "codex-ollama": Agent("codex-ollama", "codex", "stdin", False, "ollama-model", metered=True),
     # Cursor's agent CLI, interactive, hosted like Claude Code on a terminal the wrapper owns:
     # `agent --workspace <lane> [--model <m>]`, with no approval flag of any kind. Never `-p`.
-    "cursor-agent": Agent("cursor-agent", "agent", "terminal", False, "cursor-status"),
+    "cursor-agent": Agent("cursor-agent", "cursor-agent", "terminal", False, "cursor-status"),
     # Claude Code: the operator's own interactive session on a terminal the lane wrapper owns
     # (harness/native_session.py), signed in to their subscription. Never print mode, never an
     # API key. ``terminal`` stays False: the wrapper, not the pane, holds the program's terminal.
@@ -181,7 +182,8 @@ MODEL_FAMILIES = (
     ("haiku", "anthropic"), ("fable", "anthropic"),
     ("gpt", "openai"), ("codex", "openai"), ("sol", "openai"),
     ("gemini", "google"), ("argon", "google"),
-    ("grok", "xai"), ("glm", "zhipu"), ("qwen", "alibaba"), ("deepseek", "deepseek"),
+    ("grok", "xai"), ("composer", "cursor"), ("glm", "zhipu"),
+    ("qwen", "alibaba"), ("deepseek", "deepseek"),
     ("kimi", "moonshot"), ("llama", "meta"), ("muse", "meta"),
 )
 AGENT_FAMILIES = {
@@ -379,6 +381,7 @@ def claim_seat(root: pathlib.Path, *, role: str, slot: str, agent_name: str, mod
     metadata describes the selection; it never approves it or overrides the operator. Separate
     repositories, prompts and sessions provide the Coder/Tester boundary.
     """
+    model_settings.require_native_model(agent_name, model)
     family = lane_family(agent_name, model, codex_home)
     other = SEATED_ROLES[role]
     with _locked_seats(root) as seats:
@@ -466,6 +469,51 @@ def _status(argv: Sequence[str], *, timeout: float, runner: Runner, remediation:
         ) from None
 
 
+
+def require_catalog_model(name: str, model: str, result: subprocess.CompletedProcess[str]) -> None:
+    """Check an exact native model ID from the CLI's own successful listing."""
+    if name == "agy":
+        ids = {line.split("\t", 1)[0].strip() for line in result.stdout.splitlines()
+               if "\t" in line}
+    elif name == "cursor-agent":
+        ids = {line.split(" - ", 1)[0].strip() for line in result.stdout.splitlines()
+               if " - " in line}
+    else:
+        raise ValueError(f"no native catalog parser for {name}")
+    if result.returncode or model not in ids:
+        choices = []
+        if result.returncode == 0:
+            for item in sorted(ids):
+                if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}", item):
+                    continue
+                try:
+                    model_settings.require_native_model(name, item)
+                except ValueError:
+                    continue
+                choices.append(item)
+                if len(choices) == 16:
+                    break
+        available = ", ".join(choices) if choices else "none verified"
+        raise PreflightRefused(
+            f"{name} does not list exact model {model!r}; no model was substituted "
+            f"(listed native choices: {available})",
+            f"run {name} models and explicitly select an available native model",
+        )
+
+
+def verify_native_catalog(name: str, model: str, executable: str, *,
+                          environ: Mapping[str, str], cwd: pathlib.Path | None,
+                          timeout: float = 20, runner: Runner = subprocess.run) -> None:
+    """Perform the catalog probe with no prompt or model turn, using the exact seat executable."""
+    if not model or name not in {"agy", "cursor-agent"}:
+        return
+    result = _status(
+        [executable, "models"], timeout=timeout, runner=runner,
+        remediation=f"check {name} models", label=f"{name} models",
+        env=environ, cwd=cwd,
+    )
+    require_catalog_model(name, model, result)
+
 def preflight(
     name: str,
     *,
@@ -473,6 +521,7 @@ def preflight(
     timeout: float = 20.0,
     runner: Runner = subprocess.run,
     billing: str = "plan",
+    model: str = "",
     boundary_record: object = None,
     boundary_role: str = "",
     cwd: pathlib.Path | None = None,
@@ -487,6 +536,10 @@ def preflight(
     to what a hosted lane needs of it (``protocol_host.confinement``, with the lane's
     ``control`` directories when given), here as everywhere."""
 
+    try:
+        model_settings.require_native_model(name, model)
+    except ValueError as error:
+        raise PreflightRefused(str(error), "select the model's own native harness") from None
     chosen = agent(name)
     if name in ("muse", "agy"):
         # A hosted session has no guard and no custody (protocol_host). Where one is required
@@ -534,7 +587,7 @@ def preflight(
             )
         return "codex-login-status"
     if chosen.auth == "cursor-status":
-        remediation = "agent login   (once, as this user; or put CURSOR_API_KEY in agent's config)"
+        remediation = ("cursor-agent login (once, as this user; or use its own configured key)")
         result = _status(
             [chosen.executable, "status", "--format", "json"],
             timeout=timeout, runner=runner, remediation=remediation, label="cursor-agent",
@@ -552,6 +605,8 @@ def preflight(
                 f"cursor-agent is not signed in (status: {str(document.get('status'))[:40]})",
                 remediation,
             )
+        verify_native_catalog(name, model, chosen.executable, environ=environ, cwd=cwd,
+                              timeout=timeout, runner=runner)
         return "cursor-agent-status"
     if chosen.auth == "claude-plan":
         import native_session
@@ -630,10 +685,12 @@ def preflight(
                 raise PreflightRefused(str(error), "supply a boundary contract and digest "
                                        "that validate for this lane") from None
         result = _status(check, timeout=timeout, runner=runner,
-                         remediation=remediation, label="agy", cwd=cwd)
+                         remediation=remediation, label="agy", env=environ, cwd=cwd)
         shown = result.stdout + result.stderr
         if result.returncode != 0 or "sign in" in shown.lower():
             raise PreflightRefused("agy is not signed in", remediation)
+        if model:
+            require_catalog_model(name, model, result)
         return "agy-models"
     if chosen.auth == "muse-usage":
         # Muse's own account command says whether it is signed in ("no model turn", by its
@@ -1782,6 +1839,7 @@ def main(argv: list[str] | None = None) -> int:
     agy_source.add_argument("--model")
     check = commands.add_parser("preflight")
     check.add_argument("--agent", required=True)
+    check.add_argument("--model", default="")
     check.add_argument("--timeout", type=float, default=20.0)
     check.add_argument("--billing", choices=("plan", "metered"), default="plan")
     check.add_argument("--boundary-record", type=json.loads, default=None)
@@ -1866,7 +1924,7 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if arguments.command == "preflight":
             how = preflight(arguments.agent, environ=os.environ, timeout=arguments.timeout,
-                            billing=arguments.billing,
+                            billing=arguments.billing, model=arguments.model,
                             boundary_record=arguments.boundary_record,
                             boundary_role=arguments.boundary_role, cwd=arguments.cwd,
                             control=arguments.control)

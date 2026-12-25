@@ -780,7 +780,7 @@ PY
     --boundary-role "$ROLE" --cwd "$REPOSITORY" \
     --control "$TMUX_ROOT" --control "$TMUX_ROOT/$SLOT-agent-home")
   AUTH=$("${LANE_ENV[@]}" "$FACTORY_PYTHON" "$D/lane_agent.py" preflight --agent "$AGENT" \
-    --billing "$PREFLIGHT_BILLING" ${CONFINED_PREFLIGHT[@]+"${CONFINED_PREFLIGHT[@]}"} 2>&1)
+    --billing "$PREFLIGHT_BILLING" --model "$MODEL" ${CONFINED_PREFLIGHT[@]+"${CONFINED_PREFLIGHT[@]}"} 2>&1)
   AUTH_RC=$?
   set -e
   if [ "$AUTH_RC" -ne 0 ]; then
@@ -1373,7 +1373,7 @@ PY
         # Retain the explicit choice with the turn, so later resumes do not fall back to
         # the user's unrelated Cursor configuration.
         printf '%s\0' '--sandbox' 'disabled' >> "$SETUP_OUT"
-      elif [ "$AGENT" = cursor-agent ] && CURSOR_HELP=$(factory_without_otel agent --help 2>/dev/null) \
+      elif [ "$AGENT" = cursor-agent ] && CURSOR_HELP=$(factory_without_otel "$AGENT_EXECUTABLE" --help 2>/dev/null) \
           && [[ "$CURSOR_HELP" == *--sandbox* ]]; then
         # Cursor's allowlist never approves a redirect it cannot resolve (`> "$d/x"`), so
         # Shell(*) alone still stops the lane on a prompt (cursor-agent 2026.11.22 and

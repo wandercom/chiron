@@ -36,6 +36,8 @@ func testEnv(t *testing.T, o Options) *Env {
 func allComponents() Options {
 	o := DefaultOptions()
 	o.Components = AllComponents
+	// Explicit fixture-native Tester; the shipped Grok intent is currently unsupported.
+	o.Seats.Tester = Seat{Agent: "cursor-agent", Model: "composer-fixture"}
 	return o
 }
 
@@ -313,14 +315,14 @@ func TestFactorySkillRendersBindingsAndIsIdempotent(t *testing.T) {
 		"| Validator seat | you, the agent your `/factory` loader names (setup's default: `claude` on `claude-opus-5-5`)",
 		"| Orchestrator | `agy` on `gemini-4-carbon-high` |",
 		"| Coder lane | `codex` on `gpt-6.2-sol` |",
-		"| Tester lane | `cursor-agent` on `grok-4.7-high` |",
+		"| Tester lane | `cursor-agent` on `composer-fixture` |",
 		"not a fixed rule",
 		`FACTORY_CODER_AGENT="codex" FACTORY_CODER_MODEL="gpt-6.2-sol"`,
-		`FACTORY_TESTER_AGENT="cursor-agent" FACTORY_TESTER_MODEL="grok-4.7-high"`,
+		`FACTORY_TESTER_AGENT="cursor-agent" FACTORY_TESTER_MODEL="composer-fixture"`,
 		`FACTORY_ORCHESTRATOR_AGENT="agy" FACTORY_ORCHESTRATOR_MODEL="gemini-4-carbon-high"`,
 		"coder  launch --repo <coder tree>  --prompt coder-brief.md  --agent codex --model gpt-6.2-sol",
-		"tester launch --repo <tester tree> --prompt tester-brief.md --agent cursor-agent --model grok-4.7-high",
-		"command -v agent && agent --version",
+		"tester launch --repo <tester tree> --prompt tester-brief.md --agent cursor-agent --model composer-fixture",
+		"command -v cursor-agent && cursor-agent --version",
 		"never post, comment or send\n  anything as them",
 		"1. One ticket per run. Never hand a run the list, a backlog, or several tickets",
 		"words for that one ticket: the part of their message naming it, plus any",
@@ -363,7 +365,7 @@ func TestFactorySkillRendersBindingsAndIsIdempotent(t *testing.T) {
 	}
 	// An agent the harness cannot launch blocks with the reason.
 	env.Opts.Seats.Coder = ParseSeat("gpt:gpt-6.2-sol")
-	if st, detail, _ := s.Check(context.Background(), env); st != StatusBlocked || !strings.Contains(detail, "coder agent") {
+	if st, detail, _ := s.Check(context.Background(), env); st != StatusBlocked || !strings.Contains(detail, "coder:") || !strings.Contains(detail, "native codex") {
 		t.Fatalf("expected blocked on bad seat, got %v %q", st, detail)
 	}
 }

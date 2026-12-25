@@ -794,6 +794,8 @@ def agy_seat_support(executable: str | None, root: Path) -> str:
 def resident_command(agent: str, model: str, effort: str, prompt: str, root: Path,
                      settings: str = "") -> list[str]:
     """CLI adapters describe syntax, never an approved-model list."""
+    settings_module = importlib.import_module("harness.model_settings")
+    settings_module.require_native_model(agent, model)
     sandbox = os.environ.get("FACTORY_LANE_SANDBOX", "on")
     if sandbox not in {"on", "off"}:
         raise ValueError("FACTORY_LANE_SANDBOX must be on or off")
@@ -830,7 +832,7 @@ def resident_command(agent: str, model: str, effort: str, prompt: str, root: Pat
         return ["muse", *(["--yolo"] if unrestricted else []), *model_args,
                 *(["--reasoning-effort", effort] if effort else []), prompt]
     if agent == "cursor-agent":
-        return ["agent", *(["--yolo", "--sandbox", "disabled", "--trust"]
+        return ["cursor-agent", *(["--yolo", "--sandbox", "disabled", "--trust"]
                            if unrestricted else []), *model_args, prompt]
     if agent == "prime-agent":
         return [
@@ -1525,7 +1527,22 @@ def _coordinator_readiness(
             )
         else:
             path = _coordinator_executable(role, program, agent_bin, doc)
-        executables[role] = (program, path, str(Path(path).resolve()))
+        resolved = str(Path(path).resolve())
+        if model and agent in {"agy", "cursor-agent"}:
+            key = ("native-model", role, path, resolved, model)
+            if key not in probe_cache:
+                lane_agent = importlib.import_module("harness.lane_agent")
+                budget = min(20.0, remaining())
+                if budget <= 0:
+                    raise ValueError("native model availability deadline elapsed")
+                lane_agent.verify_native_catalog(
+                    agent, model, path, cwd=Path(doc["repository"]), timeout=budget,
+                    environ=_coordinator_seat_env(
+                        root, doc, resources, choices, agent, agent_bin, custom_claude,
+                    ),
+                )
+                probe_cache[key] = model
+        executables[role] = (program, path, resolved)
     return _CoordinatorReadiness(
         choices, agent_bin, custom_claude, resources, declaration, required, executables, sessions,
         deliveries, launchers, probe_cache, prompts, remaining,
@@ -1830,6 +1847,11 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
                 raise ValueError(available.stderr.strip() or "Ollama model is unavailable")
         env = _coordinator_seat_env(root, doc, resources, choices, agent, agent_bin,
                                     custom_claude, seat_settings=seat_settings)
+        if readiness is None and model and agent in {"agy", "cursor-agent"}:
+            lane_agent = importlib.import_module("harness.lane_agent")
+            lane_agent.verify_native_catalog(
+                agent, model, argv[0], environ=env, cwd=Path(doc["repository"]),
+            )
         # Only the Validator receives the existing, explicit GitHub environment.
         if role == "validator":
             env.update({key: os.environ[key] for key in GITHUB_ENV if key in os.environ})

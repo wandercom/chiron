@@ -18,6 +18,8 @@ func TestOnlineFactoryInstallation(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
 	o := DefaultOptions()
+	// Explicit supported fixture route; never install or invoke unsupported Grok.
+	o.Seats.Tester = Seat{Agent: "codex", Model: "gpt-fixture"}
 	root := t.TempDir()
 	o.Home = filepath.Join(root, "profile")
 	o.CodeDir = filepath.Join(root, "Code")

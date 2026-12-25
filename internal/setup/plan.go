@@ -155,6 +155,11 @@ func (o Options) Validate() error {
 	if len(o.Components) == 0 {
 		return errors.New("nothing selected")
 	}
+	if o.Has(ComponentFactory) {
+		if err := o.Seats.Validate(); err != nil {
+			return err
+		}
+	}
 	if o.Has(ComponentAgents) && len(o.Agents) == 0 {
 		return errors.New("agents component selected but no agent chosen")
 	}
