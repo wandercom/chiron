@@ -50,7 +50,9 @@ def retained_case(tmp_path, monkeypatch):
 
     def tmux(_doc, *argv):
         if argv[0] == "display-message":
-            return subprocess.CompletedProcess([], 0, "$1 @2 %3 900102 80\n", "")
+            return subprocess.CompletedProcess(
+                [], 0, "$1\t@2\t%3\t900102\t80\trun\torchestrator\n", ""
+            )
         if argv[0] == "capture-pane":
             case.captures += 1
             return subprocess.CompletedProcess(
