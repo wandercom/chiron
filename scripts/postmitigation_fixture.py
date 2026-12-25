@@ -107,12 +107,8 @@ def consistent_git_pairs(*pairs):
     return True
 
 
-def consistent_recheck(recheck):
-    if not isinstance(recheck, dict) or recheck.get("selected_absent") is not True:
-        return False
-    if "owner_drift" not in recheck:
-        return True  # Retain the explicit minimized fixture shape.
-    drift = need(recheck["owner_drift"], "status")
+def consistent_owner_drift(value):
+    drift = need(value, "status")
     if drift["status"] == "complete":
         if intv(drift["new"]) != 0 or intv(drift["worsened"]) != 0:
             return False
@@ -124,6 +120,13 @@ def consistent_recheck(recheck):
     else:
         return False
     return all(key not in drift or drift[key] == [] for key in ("reasons", "findings"))
+
+
+def consistent_recheck(recheck):
+    if not isinstance(recheck, dict) or recheck.get("selected_absent") is not True:
+        return False
+    # Retain the explicit minimized fixture shape.
+    return "owner_drift" not in recheck or consistent_owner_drift(recheck["owner_drift"])
 
 
 def literal(x):
@@ -401,14 +404,10 @@ def plan_check(c, f, p, w):
         e = need(p["evidence"], "subject owner_drift reachability architecture advisory")
         if e["subject"] != subject:
             return False
-        drift = need(e["owner_drift"], "status new worsened")
-        if (
-            drift["status"] != "complete"
-            or type(drift["new"]) is not int
-            or type(drift["worsened"]) is not int
-            or drift["new"] != 0
-            or drift["worsened"] != 0
-        ):
+        if not consistent_owner_drift(e["owner_drift"]):
+            return False
+        advisory = need(e["advisory"], "schema digest")
+        if "patch_count" in advisory and intv(advisory["patch_count"]) == 0:
             return False
         patch = need(
             plan["patch"],
@@ -433,9 +432,13 @@ def plan_check(c, f, p, w):
         if patch["source_sha256"] == patch["result_sha256"]:
             return False
         span = need(patch["span"], "start_byte end_byte line end_line")
-        if any(intv(span[k]) != f["span"][k] for k in ("start_byte", "end_byte")) or intv(
-            span["end_line"]
-        ) < intv(span["line"]):
+        # The sole supported native rule consumes four branch lines and emits
+        # one replacement line (advisory_python._suggest, refactor_plan).
+        if (
+            any(intv(span[k]) != f["span"][k] for k in ("start_byte", "end_byte"))
+            or intv(span["line"]) == 0
+            or intv(span["end_line"]) != intv(span["line"]) + 3
+        ):
             return False
         d = exact(
             plan["delta"],
@@ -447,7 +450,8 @@ def plan_check(c, f, p, w):
             or d["before_blob"] != f["blob"]
             or d["before_blob"] == d["after_blob"]
             or d["after_tree"] == plan["tree"]
-            or intv(d["changed_lines"]) < 1
+            or intv(d["changed_lines"]) != 5
+            or d["before_inventory"] == d["after_inventory"]
         ):
             return False
         for k in ("before_blob", "after_blob", "after_tree"):
