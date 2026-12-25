@@ -286,6 +286,7 @@ def run(
     prompt: str,
     session_file: pathlib.Path,
     emit,
+    on_child_exit=None,
 ) -> int:
     """Own one native process until its actual exit; idle is a live input boundary."""
     path = state_path(root, slot)
@@ -675,6 +676,8 @@ def run(
                                         )
                                     except OSError:
                                         pass
+                if on_child_exit is not None:
+                    on_child_exit()
                 rest = child.stdout.read()
                 for line in (buffer + rest).splitlines(keepends=True):
                     event(line)
@@ -985,6 +988,7 @@ def run_terminal(
     queue_env=None,
     reports_on_take=False,
     expected_delivery=None,
+    on_child_exit=None,
 ) -> int:
     """Own one native terminal session until its actual exit.
 
@@ -1808,6 +1812,8 @@ def run_terminal(
                                     )
                                 except OSError:
                                     pass
+                if on_child_exit is not None:
+                    on_child_exit()
                 # What it wrote last, as it ended: its reason, if it never started.
                 terminal.drain(None if state["session_started"] else remember)
                 for row in events.read():

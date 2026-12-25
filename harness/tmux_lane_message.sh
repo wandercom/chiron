@@ -909,8 +909,8 @@ elif [ "$PANE_DEAD" = "1" ] || [ "$PANE_DEAD" = "missing" ]; then
   # and like the launch never in a login shell (allow_login_shell=false, tmux_lane.sh).
   RESUME_POLICY="--ask-for-approval never"
   [ "$LANE_SANDBOX" != off ] || RESUME_POLICY="--dangerously-bypass-approvals-and-sandbox"
-  printf -v RESUME_CMD '%s %q %q run --slot %q --log %q --exits %q -- %q %q --prompt %q --thread-file %q --events %q --root %q --role %q%s -- codex %s %s -C %q exec --json resume -c %q -c %q -c %q %s -c allow_login_shell=false %q -' \
-    "$ENV_PREFIX" "$FACTORY_PYTHON" "$D/lane_agent.py" "$SLOT" "$LANE_LOG" "$LANE_EXITS" \
+  printf -v RESUME_CMD '%s %q %q run --slot %q --log %q --exits %q --run-root %q -- %q %q --prompt %q --thread-file %q --events %q --root %q --role %q%s -- codex %s %s -C %q exec --json resume -c %q -c %q -c %q %s -c allow_login_shell=false %q -' \
+    "$ENV_PREFIX" "$FACTORY_PYTHON" "$D/lane_agent.py" "$SLOT" "$LANE_LOG" "$LANE_EXITS" "$ROOT" \
     "$FACTORY_PYTHON" "$D/codex_lane_session.py" \
     "$RETAINED_MESSAGE" "$THREAD_FILE" "$CODEX_EVENTS" "$ROOT" "$WINDOW" "$BOUNDARY_CODEX_ARGS" "$RESUME_ARGS" "$RESUME_POLICY" "$REPOSITORY" \
     'default_permissions="factory-lane"' "$PERMISSION_PROFILE" "$SHELL_POLICY" "$KINDEX_C" "$THREAD_ID" ;;
@@ -985,8 +985,8 @@ PY
           "$ROOT" "$NATIVE_DIR" \
           "$BOUNDARY_MODEL_ARGS" "$TURN_ENV_FILE" "$AGENT" "$THREAD_FILE" "$PLAN_FLAG" "$LAUNCH_PROMPT" "$QUOTED_TURN"
       else
-      printf -v RESUME_CMD '%s %q %q run --slot %q --log %q --exits %q%s --env-file %q --session-agent %q --session-file %q %s --prompt-arg %q --%s' \
-        "$ENV_PREFIX" "$FACTORY_PYTHON" "$D/lane_agent.py" "$SLOT" "$LANE_LOG" "$LANE_EXITS" \
+      printf -v RESUME_CMD '%s %q %q run --slot %q --log %q --exits %q --run-root %q%s --env-file %q --session-agent %q --session-file %q %s --prompt-arg %q --%s' \
+        "$ENV_PREFIX" "$FACTORY_PYTHON" "$D/lane_agent.py" "$SLOT" "$LANE_LOG" "$LANE_EXITS" "$ROOT" \
         "$BOUNDARY_MODEL_ARGS" "$TURN_ENV_FILE" "$AGENT" "$THREAD_FILE" "$PLAN_FLAG" "$RETAINED_MESSAGE" "$QUOTED_TURN"
       fi ;;
   esac
