@@ -434,12 +434,14 @@ Runner = Callable[..., subprocess.CompletedProcess[str]]
 
 def _status(argv: Sequence[str], *, timeout: float, runner: Runner, remediation: str,
             label: str, env: Mapping[str, str] | None = None,
-            cwd: pathlib.Path | None = None,
+            cwd: pathlib.Path | None = None, prepared_env: bool = False,
             ) -> subprocess.CompletedProcess[str]:
     # ``env``: the environment the check is about. Without it the runner uses this process's
     # own, which is the lane's when a launcher runs this under the lane's environment.
     # ``cwd``: where the check runs, when it must be somewhere in particular.
-    extra: dict[str, Any] = {} if env is None else {"env": provider_environment(env)}
+    extra: dict[str, Any] = {} if env is None else {
+        "env": dict(env) if prepared_env else provider_environment(env),
+    }
     if env is None and (any(os.environ.get(name) == value
                             for name, value in TRUSTED_STARTUP.items())
                         or any(name in os.environ for name in trusted_start.OTEL_ENV)):
@@ -502,6 +504,16 @@ def require_catalog_model(name: str, model: str, result: subprocess.CompletedPro
         )
 
 
+def _agy_plan_child_env(environ: Mapping[str, str], cwd: pathlib.Path | None) -> dict[str, str]:
+    # Carried provider settings can override ambient names. Expand exactly once,
+    # then filter and inspect the same final environment given to the native child.
+    env = agy_billing.plan_environment(provider_environment(environ))
+    route = agy_billing.inspect_plan_routes(env, cwd=cwd)
+    if route.state == "incompatible":
+        raise PreflightRefused(agy_billing.mismatch(route), agy_billing.REMEDIATION)
+    return env
+
+
 def verify_native_catalog(name: str, model: str, executable: str, *,
                           environ: Mapping[str, str], cwd: pathlib.Path | None,
                           timeout: float = 20, runner: Runner = subprocess.run) -> None:
@@ -511,7 +523,8 @@ def verify_native_catalog(name: str, model: str, executable: str, *,
     result = _status(
         [executable, "models"], timeout=timeout, runner=runner,
         remediation=f"check {name} models", label=f"{name} models",
-        env=environ, cwd=cwd,
+        env=_agy_plan_child_env(environ, cwd) if name == "agy" else environ, cwd=cwd,
+        prepared_env=name == "agy",
     )
     require_catalog_model(name, model, result)
 
@@ -683,10 +696,7 @@ def preflight(
         if billing == "metered":
             raise PreflightRefused("Agy hosted sessions are native plan-only",
                                    "launch the lane without --metered")
-        env = agy_billing.plan_environment(environ)
-        route = agy_billing.inspect_plan_routes(env)
-        if route.state == "incompatible":
-            raise PreflightRefused(agy_billing.mismatch(route), agy_billing.REMEDIATION)
+        env = _agy_plan_child_env(environ, cwd)
 
         def native_check(arguments: list[str], label: str) -> subprocess.CompletedProcess[str]:
             check = [chosen.executable, *arguments]
@@ -702,7 +712,7 @@ def preflight(
                         str(error), "supply a boundary contract and digest that validate for "
                         "this lane") from None
             return _status(check, timeout=timeout, runner=runner, remediation=remediation,
-                           label=label, env=env, cwd=cwd)
+                           label=label, env=env, cwd=cwd, prepared_env=True)
 
         status = native_check(["login", "--status"], "agy login status")
         if status.returncode != 0:

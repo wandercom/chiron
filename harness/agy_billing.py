@@ -84,7 +84,8 @@ class _RouteParser:
         self.index = 0
         self.selected = selected
         self.prefixes = {path[:length] for path in selected for length in range(len(path))}
-        self.reasons: set[str] = set()
+        self.reasons: dict[tuple[str, ...], str] = {}
+        self.duplicates: set[tuple[str, ...]] = set()
         self.ambiguous = False
 
     def _space(self) -> None:
@@ -114,16 +115,17 @@ class _RouteParser:
         if self._peek() == '"':
             token = self._string()
             if selector is not None:
+                assert path is not None
                 expected, reason = selector
                 if expected == "presence":
                     # URL/key presence is enough: never decode or return its value.
                     if token != '""':
-                        self.reasons.add(reason)
+                        self.reasons[path] = reason
                 elif expected in ("gemini", "gateway"):
                     # Only these documented enum values have meaning. An unexpected string
                     # is not a route assertion; never emit it.
                     if len(token) <= 64 and json.loads(token) == expected:
-                        self.reasons.add(reason)
+                        self.reasons[path] = reason
                 else:
                     self.ambiguous = True
         else:
@@ -132,9 +134,10 @@ class _RouteParser:
                 raise ValueError("metadata")
             self.index = match.end()
             if selector is not None:
+                assert path is not None
                 expected, reason = selector
                 if expected == "true" and match.group() == "true":
-                    self.reasons.add(reason)
+                    self.reasons[path] = reason
                 elif (expected == "true" and match.group() != "false"
                         or expected != "true" and match.group() != "null"):
                     self.ambiguous = True
@@ -160,6 +163,7 @@ class _RouteParser:
                         if follow in self.prefixes or follow in self.selected:
                             if name in seen:
                                 self.ambiguous = True
+                                self.duplicates.add(follow)
                             seen.add(name)
                             child = follow
                     self._eat(":")
@@ -188,10 +192,16 @@ class _RouteParser:
         if self._peek() != "{":
             raise ValueError("metadata")
         self._value((), 0)
-        if self._peek() or self.ambiguous:
+        if self._peek():
             return RoutingEvidence("unknown", ("metadata-unavailable",))
-        if self.reasons:
-            return RoutingEvidence("incompatible", tuple(sorted(self.reasons)))
+        # A duplicate selector or ancestor makes only that indicator ambiguous.
+        # A distinct, unambiguous positive route is still an explicit mismatch.
+        reasons = {reason for path, reason in self.reasons.items()
+                   if not any(path[:len(prefix)] == prefix for prefix in self.duplicates)}
+        if reasons:
+            return RoutingEvidence("incompatible", tuple(sorted(reasons)))
+        if self.ambiguous:
+            return RoutingEvidence("unknown", ("metadata-unavailable",))
         return RoutingEvidence("clear")
 
 
@@ -214,19 +224,23 @@ def inspect_routing_file(path: Path, *, kind: Kind) -> RoutingEvidence:
         return RoutingEvidence("unknown", ("metadata-unavailable",))
 
 
-def inspect_plan_routes(environ: Mapping[str, str]) -> RoutingEvidence:
-    """Check documented selected paths; no override of managed policy or user settings."""
+def inspect_plan_routes(environ: Mapping[str, str], *, cwd: Path | None = None) -> RoutingEvidence:
+    """Inspect selected metadata relative to the actual provider workspace."""
+    workspace = Path.cwd() if cwd is None else cwd
     home = environ.get("HOME")
+    gemini = environ.get("GEMINI_HOME")
     routes = [inspect_routing_file(managed_policy_path(), kind="managed")]
     if home:
-        gemini = Path(environ.get("GEMINI_HOME") or str(Path(home) / ".gemini"))
-        routes.extend((
-            inspect_routing_file(gemini / "antigravity-cli/settings.json", kind="cli"),
-            inspect_routing_file(Path(home) / ".gemini/config/config.json", kind="shared"),
-            inspect_routing_file(gemini / "antigravity-acp/settings.json", kind="acp"),
-        ))
+        routes.append(inspect_routing_file(
+            workspace / home / ".gemini/config/config.json", kind="shared"))
     else:
         routes.append(RoutingEvidence("unknown", ("metadata-unavailable",)))
+    if gemini or home:
+        selected = workspace / gemini if gemini else workspace / (home or "") / ".gemini"
+        routes.extend((
+            inspect_routing_file(selected / "antigravity-cli/settings.json", kind="cli"),
+            inspect_routing_file(selected / "antigravity-acp/settings.json", kind="acp"),
+        ))
     reasons = tuple(sorted({reason for item in routes for reason in item.reasons}))
     if any(item.state == "incompatible" for item in routes):
         return RoutingEvidence("incompatible", reasons)

@@ -677,7 +677,7 @@ class Host:
                        if key not in withheld}
         if self.protocol == PROTOCOL["agy"]:
             environment = agy_billing.plan_environment(environment)
-            route = agy_billing.inspect_plan_routes(environment)
+            route = agy_billing.inspect_plan_routes(environment, cwd=pathlib.Path(self.workspace))
             if route.state == "incompatible":
                 raise Refused(agy_billing.mismatch(route))
         self.secret = secrets.token_hex(24)
