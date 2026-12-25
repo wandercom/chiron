@@ -8,7 +8,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 
 import pytest
 
@@ -300,7 +299,8 @@ for index,spelling in enumerate(('synthetic original', 'synthetic reworded')):
 
             def signal_listen(sock, backlog=0):
                 result = original_listen(sock, backlog)
-                if sock.family == lane_custody.socket.AF_UNIX and sock.getsockname() == str(address):
+                if (sock.family == lane_custody.socket.AF_UNIX
+                        and sock.getsockname() == str(address)):
                     listening.set()
                 return result
 
