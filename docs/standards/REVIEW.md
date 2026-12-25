@@ -105,6 +105,7 @@ The verdict is **Merge**, **Merge with dated exceptions** or **Block**. Any unre
 - Steps ordered so that money can be captured against something unconfirmed.
 - Availability and price checked in separate calls.
 - Check-then-act, or a decision taken from a cache.
+- A returned intent treated as a committed effect, or applied after its prerequisites can change without an atomic claim or owner-side recheck (W7, W10–W12).
 - An obligation (an audit record or an external effect) on the lossy notification path.
 - A flow the guest waits on routed through queues or events.
 - An effect without a deterministic idempotency key.
@@ -186,7 +187,7 @@ The verdict is **Merge**, **Merge with dated exceptions** or **Block**. Any unre
 - A composition mixing levels: delegation beside a query, a loop or an assignment.
 - A branch on a derived value or a dialect; absent collapsed into empty.
 - A single-item API where callers will loop.
-- Network, database, clock or randomness inside core logic.
+- A domain decision that hides an input or effect behind a global, repository, clock, random source or injected callback (W7).
 - A wrapper, interface or layer with no boundary and no second implementation.
 - An abstraction's output adjusted after the fact.
 
