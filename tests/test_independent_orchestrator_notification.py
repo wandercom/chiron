@@ -18,7 +18,7 @@ PROMPT = (
     "> 1. Yes, run command\n  4. No, cancel\n"
     "  ctrl+g edit/expand command\n"
 )
-META = "$1 @2 %3 12345 80\n"
+META = "$1\t@2\t%3\t12345\t80"
 
 
 def notices(root):
@@ -34,10 +34,10 @@ def kinds(root):
     return [text.split(" ", 1)[0] for text in notices(root)]
 
 
-def fake_screen(monkeypatch, capture):
+def fake_screen(monkeypatch, capture, session="native"):
     def tmux(_doc, *args):
         if args[0] == "display-message":
-            return subprocess.CompletedProcess([], 0, META, "")
+            return subprocess.CompletedProcess([], 0, f"{META}\t{session}\torchestrator\n", "")
         if args[0] == "capture-pane":
             value = capture()
             return subprocess.CompletedProcess([], 0 if value is not None else 1, value or "", "")
@@ -172,7 +172,7 @@ def test_unreadable_intervening_screen_cannot_be_consecutive(tmp_path, monkeypat
     doc = {"run_id": "run", "tmux_socket": "fixture"}
     state = {"exits": 0}
     screens = iter([PROMPT, None, PROMPT, PROMPT])
-    fake_screen(monkeypatch, lambda: next(screens))
+    fake_screen(monkeypatch, lambda: next(screens), session=root.name)
     sample(root, doc, state, 3)
     assert not notices(root)
     sample(root, doc, state)

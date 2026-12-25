@@ -335,7 +335,7 @@ def _native_dialog_state(value: dict[str, Any]) -> tuple[str, tuple[Any, ...] | 
     session_id = value.get("session_id")
     if (value.get("transport") != lane.TERMINAL
             or not isinstance(session_id, str) or not session_id.strip()
-            or value.get("observed_session_id") or value.get("session_started") is not True):
+            or "observed_session_id" in value or value.get("session_started") is not True):
         return "unknown", None
     worker, wrapper = value["worker"], value["wrapper"]
     last = value.get("last_native_event")
@@ -361,11 +361,20 @@ def _native_dialog_state(value: dict[str, Any]) -> tuple[str, tuple[Any, ...] | 
     return "reported", identity
 
 
+def _coordinator_session_matches(root: Path, value: dict[str, Any]) -> bool:
+    """A retained coordinator marker, when present, must bind this report exactly."""
+    retained = run_record._coordinator_session(root, "orchestrator")
+    return retained is None or retained == value.get("session_id")
+
+
 def _native_asking(root: Path) -> tuple[str, tuple[Any, ...] | None]:
     """Observe only a currently owned native report; unknown is not a clear or a blocker."""
     try:
         lane = importlib.import_module("harness.persistent_lane")
-        return _native_dialog_state(lane.inspect(root, "orchestrator"))
+        value = lane.inspect(root, "orchestrator")
+        if not _coordinator_session_matches(root, value):
+            return "unknown", None
+        return _native_dialog_state(value)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, ImportError,
             subprocess.SubprocessError):
         return "unknown", None
@@ -389,6 +398,7 @@ def _native_report_current(root: Path, report: tuple[Any, ...]) -> bool:
                 and receipt.get("slot") == "orchestrator"
                 and receipt.get("status") == "running"
                 and all(value[key] == receipt[key] for key in ("worker", "wrapper"))
+                and _coordinator_session_matches(root, value)
                 and _native_dialog_state(value) == ("reported", report))
     except (OSError, ValueError, KeyError, TypeError, AttributeError, ImportError):
         return False
@@ -398,11 +408,15 @@ def _screen_generation(
     doc: dict[str, Any], target: str,
 ) -> tuple[str, str, str, str, int, int] | None:
     shown = _tmux(doc, "display-message", "-p", "-t", target,
-                  "#{session_id} #{window_id} #{pane_id} #{pane_pid} #{pane_width}")
-    fields = shown.stdout.strip().split()
-    if (shown.returncode or len(fields) != 5 or not re.fullmatch(r"\$[0-9]+", fields[0])
+                  "#{session_id}\t#{window_id}\t#{pane_id}\t#{pane_pid}\t#{pane_width}"
+                  "\t#{session_name}\t#{window_name}")
+    fields = shown.stdout.rstrip("\r\n").split("\t")
+    # tmux may resolve a missing named window to the active window instead of
+    # rejecting the request. Verify the actual resolved session and window.
+    if (shown.returncode or len(fields) != 7 or not re.fullmatch(r"\$[0-9]+", fields[0])
             or not re.fullmatch(r"@[0-9]+", fields[1]) or not re.fullmatch(r"%[0-9]+", fields[2])
-            or not all(item.isdigit() for item in fields[3:]) or int(fields[3]) <= 1):
+            or not all(item.isdigit() for item in fields[3:5]) or int(fields[3]) <= 1
+            or fields[6] != "orchestrator" or target != f"={fields[5]}:={fields[6]}"):
         return None
     return (str(doc["tmux_socket"]), fields[0], fields[1], fields[2],
             int(fields[3]), int(fields[4]))
@@ -485,22 +499,41 @@ def _orchestrator_watch(root: Path, doc: dict[str, Any], state: dict[str, Any]) 
     # Width is presentation, not identity. A resize alone does not start an episode.
     identity = generation[:-1]
     if state.get("screen_generation") != identity:
-        state.update(screen_generation=identity, dialog_seen=None, dialog_told=None)
+        state.update(screen_generation=identity, dialog_seen=None, dialog_told=None,
+                     screen_covered=None)
     dialog = lane_watchdog.LaneWatch._dialog(shown.stdout, generation[-1]) or {}
-    kinds = [kind for kind in dialog.get("kinds", [])
-             if kind in (*lane_watchdog.HELD_DIALOGS, "usage_limit") and kind != reported_kind]
+    raw_kinds = [kind for kind in dialog.get("kinds", [])
+                 if kind in (*lane_watchdog.HELD_DIALOGS, "usage_limit")]
+    digest = dialog.get("digest")
     screen = hashlib.sha256(shown.stdout.encode()).hexdigest()
-    key = (dialog.get("digest"), screen) if kinds else None
+    key = (digest, screen) if raw_kinds else None
     seen, state["dialog_seen"] = state.get("dialog_seen"), key
     if key is None:
         state["dialog_told"] = None
-    elif seen == key and state.get("dialog_told") != dialog.get("digest") and publish(
+        state["screen_covered"] = None
+        return
+    # A native notice covers its own observed screen kind for this episode.
+    # Native read failures do not erase a prior confirmation or a screen notice.
+    # Other dialog kinds remain independently eligible for uncertain reporting.
+    covered_digest, covered = state.get("screen_covered") or (None, ())
+    if covered_digest != digest:
+        # A different raw dialog ends the previous episode, even if the
+        # new one is covered by a native report and has nothing to publish.
+        state["dialog_told"] = None
+        covered = set()
+    else:
+        covered = set(covered)
+    if reported_kind in raw_kinds:
+        covered.add(reported_kind)
+    state["screen_covered"] = (digest, tuple(sorted(covered)))
+    kinds = [kind for kind in raw_kinds if kind not in covered]
+    if kinds and seen == key and state.get("dialog_told") != digest and publish(
             f"FACTORY_SEAT_DIALOG_POSSIBLE (from host): run {run}'s Orchestrator screen "
             f"resembles a possible dialog or usage limit ({', '.join(kinds)}); whether the "
             "agent is blocked or asking the human is unverified. If needed, inspect its "
             f"window (`factory attach {run} --runs {root.parent}`, window orchestrator). "
             "Nothing here answers a prompt."):
-        state["dialog_told"] = dialog.get("digest")
+        state["dialog_told"] = digest
 
 
 def _tell(root: Path, doc: dict[str, Any], text: str) -> None:

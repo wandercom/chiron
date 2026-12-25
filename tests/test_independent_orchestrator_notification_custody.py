@@ -78,7 +78,7 @@ def test_pane_replacement_cannot_complete_previous_samples(tmp_path, monkeypatch
     root.mkdir()
     doc = {"run_id": "run", "tmux_socket": "fixture"}
     state = {"exits": 0}
-    meta = ["$1 @2 %3 12345 80\n"]
+    meta = ["$1\t@2\t%3\t12345\t80\trun\torchestrator\n"]
 
     def tmux(_doc, *args):
         if args[0] == "display-message":
@@ -90,7 +90,7 @@ def test_pane_replacement_cannot_complete_previous_samples(tmp_path, monkeypatch
     monkeypatch.setattr(run_lifecycle, "_tmux", tmux)
     sample(root, doc, state)
     assert not notices(root)
-    meta[0] = "$1 @2 %4 12346 80\n"
+    meta[0] = "$1\t@2\t%4\t12346\t80\trun\torchestrator\n"
     sample(root, doc, state)
     assert not notices(root)
     sample(root, doc, state)
