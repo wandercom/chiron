@@ -1300,10 +1300,10 @@ PY
   fi
   # Every lane process runs under lane_agent.py run: it tees output to the lane log and records
   # the process's end in the exits journal the watcher reads.
-  printf -v WRAP '%q %q run --slot %q --log %q --exits %q' \
-    "$FACTORY_PYTHON" "$D/lane_agent.py" "$SLOT" "$LANE_LOG" "$LANE_EXITS"
+  printf -v WRAP '%q %q run --slot %q --log %q --exits %q --run-root %q' \
+    "$FACTORY_PYTHON" "$D/lane_agent.py" "$SLOT" "$LANE_LOG" "$LANE_EXITS" "$ROOT"
   if [ "$PERSISTENT" = 1 ]; then
-    printf -v PERSISTENT_WRAP ' --persistent --run-root %q' "$ROOT"
+    PERSISTENT_WRAP=' --persistent'
     WRAP+="$PERSISTENT_WRAP"
     case "$AGENT" in claude|claude-ollama|cursor-agent|muse|agy|codex-interactive)
       # The session's own hook commands write its lifecycle journal here, so it is the lane's
