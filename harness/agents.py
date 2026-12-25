@@ -55,6 +55,7 @@ from pathlib import Path
 _HARNESS_ROOT = str(Path(__file__).resolve().parent)
 if _HARNESS_ROOT not in sys.path:
     sys.path.insert(0, _HARNESS_ROOT)
+import agy_billing  # noqa: E402
 import model_settings  # noqa: E402
 import native_session  # noqa: E402
 import signet_hooks  # noqa: E402
@@ -846,7 +847,7 @@ HARNESSES: Mapping[str, Harness] = {
     # lane message, never stopped and continued by the watcher.
     "agy": Antigravity(
         "agy", "agy", (), False,
-        api_env=("GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_LLM_GATEWAY_API_KEY"),
+        api_env=agy_billing.ROUTE_ENV, metered=False,
         memory="beside-operator", dialect="agy", native_blocker=_BLOCKERS["agy"],
         restart_by_message=True,
         protocol_note=(
