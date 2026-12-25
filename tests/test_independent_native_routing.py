@@ -244,6 +244,8 @@ class NativeRoutingTests(unittest.TestCase):
         def runner(argv, **kwargs):
             calls.append(list(argv))
             cmd = [Path(argv[0]).name, *argv[1:]]
+            if cmd == ["agy", "login", "--status"]:
+                return subprocess.CompletedProcess(argv, 0, stdout="Signed in (fixture)", stderr="")
             if cmd == ["agy", "models"]:
                 return subprocess.CompletedProcess(
                     argv,
@@ -269,7 +271,10 @@ class NativeRoutingTests(unittest.TestCase):
                 "agy", model="gemini-4-hydrogen-high", environ=env, runner=runner, cwd=self.root
             )
         )
-        self.assertEqual([[Path(a[0]).name, *a[1:]] for a in calls], [["agy", "models"]])
+        self.assertEqual(
+            [[Path(a[0]).name, *a[1:]] for a in calls],
+            [["agy", "login", "--status"], ["agy", "models"]],
+        )
         calls.clear()
         with self.assertRaises(PreflightRefused) as missing:
             preflight(
@@ -278,7 +283,10 @@ class NativeRoutingTests(unittest.TestCase):
         err = str(missing.exception) + " " + missing.exception.remediation
         self.assertIn("gemini-4-carbon-high", err)
         self.assertIn("gemini-4-hydrogen-high", err)
-        self.assertEqual([[Path(a[0]).name, *a[1:]] for a in calls], [["agy", "models"]])
+        self.assertEqual(
+            [[Path(a[0]).name, *a[1:]] for a in calls],
+            [["agy", "login", "--status"], ["agy", "models"]],
+        )
         calls.clear()
         self.assertTrue(
             preflight(

@@ -64,6 +64,7 @@ if __name__ == "__main__":
     sys.path[:] = [os.path.dirname(os.path.abspath(__file__)),
                    *(entry for entry in sys.path if os.path.isabs(entry))]
 
+import agy_billing  # noqa: E402
 import native_session  # noqa: E402
 import trusted_start  # noqa: E402
 import validator_boundary  # noqa: E402
@@ -674,6 +675,11 @@ class Host:
         environment = {key: value
                        for key, value in trusted_start.provider_environment(os.environ).items()
                        if key not in withheld}
+        if self.protocol == PROTOCOL["agy"]:
+            environment = agy_billing.plan_environment(environment)
+            route = agy_billing.inspect_plan_routes(environment, cwd=pathlib.Path(self.workspace))
+            if route.state == "incompatible":
+                raise Refused(agy_billing.mismatch(route))
         self.secret = secrets.token_hex(24)
         self.confined: dict | None = None
         self.socket_dir = ""

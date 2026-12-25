@@ -77,6 +77,7 @@ if __name__ == "__main__":
     sys.path[:] = [entry for entry in sys.path if os.path.isabs(entry)]
 
 import agents  # noqa: E402  (harness/agents.py, the harness registry)
+import agy_billing  # noqa: E402
 import machine_invocation  # noqa: E402
 import model_settings  # noqa: E402
 import validator_boundary  # noqa: E402
@@ -433,12 +434,14 @@ Runner = Callable[..., subprocess.CompletedProcess[str]]
 
 def _status(argv: Sequence[str], *, timeout: float, runner: Runner, remediation: str,
             label: str, env: Mapping[str, str] | None = None,
-            cwd: pathlib.Path | None = None,
+            cwd: pathlib.Path | None = None, prepared_env: bool = False,
             ) -> subprocess.CompletedProcess[str]:
     # ``env``: the environment the check is about. Without it the runner uses this process's
     # own, which is the lane's when a launcher runs this under the lane's environment.
     # ``cwd``: where the check runs, when it must be somewhere in particular.
-    extra: dict[str, Any] = {} if env is None else {"env": provider_environment(env)}
+    extra: dict[str, Any] = {} if env is None else {
+        "env": dict(env) if prepared_env else provider_environment(env),
+    }
     if env is None and (any(os.environ.get(name) == value
                             for name, value in TRUSTED_STARTUP.items())
                         or any(name in os.environ for name in trusted_start.OTEL_ENV)):
@@ -501,6 +504,16 @@ def require_catalog_model(name: str, model: str, result: subprocess.CompletedPro
         )
 
 
+def _agy_plan_child_env(environ: Mapping[str, str], cwd: pathlib.Path | None) -> dict[str, str]:
+    # Carried provider settings can override ambient names. Expand exactly once,
+    # then filter and inspect the same final environment given to the native child.
+    env = agy_billing.plan_environment(provider_environment(environ))
+    route = agy_billing.inspect_plan_routes(env, cwd=cwd)
+    if route.state == "incompatible":
+        raise PreflightRefused(agy_billing.mismatch(route), agy_billing.REMEDIATION)
+    return env
+
+
 def verify_native_catalog(name: str, model: str, executable: str, *,
                           environ: Mapping[str, str], cwd: pathlib.Path | None,
                           timeout: float = 20, runner: Runner = subprocess.run) -> None:
@@ -510,7 +523,8 @@ def verify_native_catalog(name: str, model: str, executable: str, *,
     result = _status(
         [executable, "models"], timeout=timeout, runner=runner,
         remediation=f"check {name} models", label=f"{name} models",
-        env=environ, cwd=cwd,
+        env=_agy_plan_child_env(environ, cwd) if name == "agy" else environ, cwd=cwd,
+        prepared_env=name == "agy",
     )
     require_catalog_model(name, model, result)
 
@@ -678,26 +692,38 @@ def preflight(
                                    remediation) from None
         return "ollama-server-answers"
     if chosen.auth == "agy-plan":
-        remediation = "agy   (run it once interactively, as this user, to sign in)"
-        check = [chosen.executable, "models"]
-        if boundary_record is not None:
-            import protocol_host
+        remediation = "agy login   (once, as this user, with the intended native Google account)"
+        if billing == "metered":
+            raise PreflightRefused("Agy hosted sessions are native plan-only",
+                                   "launch the lane without --metered")
+        env = _agy_plan_child_env(environ, cwd)
 
-            try:
-                check = protocol_host.confined_argv(
-                    check, boundary_record, boundary_role, cwd or pathlib.Path.cwd(),
-                    control)
-            except protocol_host.BoundaryUnusable as error:
-                raise PreflightRefused(str(error), "supply a boundary contract and digest "
-                                       "that validate for this lane") from None
-        result = _status(check, timeout=timeout, runner=runner,
-                         remediation=remediation, label="agy", env=environ, cwd=cwd)
-        shown = result.stdout + result.stderr
-        if result.returncode != 0 or "sign in" in shown.lower():
+        def native_check(arguments: list[str], label: str) -> subprocess.CompletedProcess[str]:
+            check = [chosen.executable, *arguments]
+            if boundary_record is not None:
+                import protocol_host
+
+                try:
+                    check = protocol_host.confined_argv(
+                        check, boundary_record, boundary_role, cwd or pathlib.Path.cwd(),
+                        control)
+                except protocol_host.BoundaryUnusable as error:
+                    raise PreflightRefused(
+                        str(error), "supply a boundary contract and digest that validate for "
+                        "this lane") from None
+            return _status(check, timeout=timeout, runner=runner, remediation=remediation,
+                           label=label, env=env, cwd=cwd, prepared_env=True)
+
+        status = native_check(["login", "--status"], "agy login status")
+        if status.returncode != 0:
             raise PreflightRefused("agy is not signed in", remediation)
+        active_route = agy_billing.status_route(status.stdout + "\n" + status.stderr)
+        if active_route.state == "incompatible":
+            raise PreflightRefused(agy_billing.mismatch(active_route), agy_billing.REMEDIATION)
         if model:
-            require_catalog_model(name, model, result)
-        return "agy-models"
+            require_catalog_model(name, model, native_check(["models"], "agy models"))
+        # Login and the model catalog do not identify a commercial seat or its remaining quota.
+        return agy_billing.SIGNED_IN
     if chosen.auth == "muse-usage":
         # Muse's own account command says whether it is signed in ("no model turn", by its
         # help). Its sign-in file is never opened here.
@@ -1017,6 +1043,8 @@ def run_lane(
     # this wrapper has them only in the one variable they are carried in.
     provider_settings = trusted_start.carried(os.environ)
     child_env = provider_environment(os.environ)
+    if session_agent == "agy":
+        child_env = agy_billing.plan_environment(child_env)
     if session_agent == "claude":
         # The operator's launcher on their subscription ("unset ANTHROPIC_API_KEY && cl"): no
         # API-billing variable the launching shell happened to export reaches Claude Code,
@@ -1047,12 +1075,16 @@ def run_lane(
                     "Code: " + ", ".join(explicit) + ". Claude Code runs only on the "
                     "operator's subscription and is never given an API key or another "
                     "endpoint")
-    if plan_only and chosen is not None:
+    if (plan_only or session_agent == "agy") and chosen is not None:
         forbidden = sorted(name for name in chosen.api_env if child_env.get(name))
         if forbidden:
             # Inspect the final environment, including env_file overrides. Never log values.
             raise ValueError("plan-only lane contains API-routing variables: "
                              + ", ".join(forbidden))
+    if session_agent == "agy":
+        route = agy_billing.inspect_plan_routes(child_env)
+        if route.state == "incompatible":
+            raise ValueError(agy_billing.mismatch(route))
     child_env = trusted_start.without_otel(child_env)
     # Credentials are judged first, so a contaminated file is named for what it is whatever
     # else is wrong with the request. Then: a Claude lane is a resident native session or
