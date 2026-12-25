@@ -189,7 +189,8 @@ class RemoteScheduler:
                 # Setting synchronous can itself read/recover a hot rollback
                 # journal. Set the connection-local fullfsync flag first.
                 db.execute("PRAGMA fullfsync=ON")
-                if db.execute("PRAGMA fullfsync").fetchone()[0] != 1:
+                fullfsync = db.execute("PRAGMA fullfsync").fetchone()
+                if fullfsync is None or len(fullfsync) != 1 or fullfsync[0] != 1:
                     raise RemoteError("remote journal fullfsync unavailable")
                 db.execute("PRAGMA trusted_schema=OFF")
                 db.execute("PRAGMA synchronous=EXTRA")
