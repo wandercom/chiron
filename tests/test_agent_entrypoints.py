@@ -32,7 +32,7 @@ def executable(path: Path, body: str = REPORT) -> Path:
 
 
 @pytest.fixture
-def entrypoints(tmp_path, monkeypatch):
+def entrypoints(tmp_path, monkeypatch, fixture_coordinator_env):
     """Requested before ``launch``, so the run it creates records this directory."""
     directory = tmp_path / "entrypoints"
     executable(directory / "claude")
@@ -217,7 +217,9 @@ def test_coordinators_carry_the_operator_path_for_endgame_without_using_it(
     assert "/operator/rustup/bin" not in environment["PATH"].split(os.pathsep)
 
 
-def test_the_ollama_guard_asks_the_recorded_entry(tmp_path, monkeypatch, request):
+def test_the_ollama_guard_asks_the_recorded_entry(
+    tmp_path, monkeypatch, request, fixture_coordinator_env,
+):
     directory = tmp_path / "entrypoints"
     log = tmp_path / "ollama.calls"
     executable(directory / "ollama", (
@@ -235,14 +237,13 @@ def test_the_ollama_guard_asks_the_recorded_entry(tmp_path, monkeypatch, request
     assert json.loads(log.read_text().splitlines()[0]) == ["show", "chosen-local:latest"]
 
 
-def test_a_live_ollama_lane_queues_through_the_recorded_codex_entry(tmp_path, monkeypatch):
+def test_a_live_ollama_lane_queues_through_the_recorded_codex_entry(tmp_path):
     observed = tmp_path / "queue.json"
     wrapper = executable(tmp_path / "entrypoints" / "codex", (
         f"#!{sys.executable}\nimport json, pathlib, sys\n"
         f"pathlib.Path({str(observed)!r}).write_text(json.dumps(sys.argv[1:]))\n"
     ))
-    monkeypatch.setenv("FACTORY_AGENT_BIN", str(wrapper.parent))
-    operator, root, env, _ = ordinary_message_fixture(tmp_path)
+    operator, root, env, _ = ordinary_message_fixture(tmp_path, entrypoints=wrapper.parent)
     binary = tmp_path / "factory-bin"
     executable(binary / "ollama", '#!/bin/sh\n[ "$1" = show ] && [ "$2" = chosen-local:latest ]\n')
     # The tmux stand-in reports a live pane. Queueing itself runs the chosen executable.

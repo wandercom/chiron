@@ -24,6 +24,7 @@ from pathlib import Path
 import pytest
 
 from harness import lane_agent, lane_watchdog, testing_standard
+from tests.fixture_environment import establish_fixture_environment
 from tests.test_harness_scripts import (
     HARNESS,
     METERED_CAPS,
@@ -84,19 +85,19 @@ class Lanes:
         self.tmp = tmp_path
         self.operator = tmp_path / "operator"
         self.operator.mkdir()
+        self.root = tmp_path / "runs" / "r1"
+        env, self.tmux_log = factory_ignition_env(tmp_path, self.root)
+        self.env = env
         self.inputs = inputs or {}
         for name, content in self.inputs.items():
             path = self.operator / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(content)
-        subprocess.run(["git", "init", "-q", str(self.operator)], check=True)
-        subprocess.run(["git", "-C", str(self.operator), "add", "."], check=True)
+        subprocess.run(["git", "init", "-q", str(self.operator)], check=True, env=env)
+        subprocess.run(["git", "-C", str(self.operator), "add", "."], check=True, env=env)
         subprocess.run(["git", "-C", str(self.operator), "-c", "user.name=Fixture",
                         "-c", "user.email=fixture@example.invalid", "commit",
-                        "--allow-empty", "-qm", "base"], check=True)
-        self.root = tmp_path / "runs" / "r1"
-        env, self.tmux_log = factory_ignition_env(tmp_path, self.root)
-        self.env = env
+                        "--allow-empty", "-qm", "base"], check=True, env=env)
         self.stub = Path(env["PATH"].split(os.pathsep)[0])
         tmux = self.stub / "tmux"
         tmux.write_text(tmux.read_text().replace(
@@ -119,9 +120,12 @@ class Lanes:
             from harness.role_inputs import prepare
             if name in {"coder", "tester"}:
                 includes = list(self.inputs) if name == "tester" else []
-                prepare(self.root.parent, "r1", name, lane, includes, [])
+                with pytest.MonkeyPatch.context() as isolated:
+                    establish_fixture_environment(isolated, self.env)
+                    prepare(self.root.parent, "r1", name, lane, includes, [])
             else:
-                subprocess.run(["git", "init", "-q", "-b", "main", str(lane)], check=True)
+                subprocess.run(["git", "init", "-q", "-b", "main", str(lane)],
+                               check=True, env=self.env)
         return lane
 
     def lane(self, role: str, *extra: str, action: str = "launch", repo: Path | None = None,
@@ -581,7 +585,8 @@ def test_claude_sign_in_is_checked_in_the_operators_profile(tmp_path: Path) -> N
         "exit 0\n"
     ))
     launched = lanes.lane("coder", "--agent", "claude", "--model", "claude-opus-5-5",
-                          env={"CLAUDE_CONFIG_DIR": str(profile)})
+                          env={"CLAUDE_CONFIG_DIR": str(profile),
+                               "FACTORY_CLAUDE_LAUNCHER": str(lanes.stub / "claude")})
     assert launched.returncode == 0, launched.stdout + launched.stderr
 
 
@@ -605,7 +610,9 @@ def test_certificate_trust_paths_reach_the_lane_only_when_opted_in(tmp_path: Pat
             '  exit 0\nfi\n'
             "exit 0\n"
         ))
-        launched = lanes.lane("coder", "--agent", "claude", "--model", "claude-opus-5-5", env=env)
+        launched = lanes.lane(
+            "coder", "--agent", "claude", "--model", "claude-opus-5-5",
+            env={**env, "FACTORY_CLAUDE_LAUNCHER": str(lanes.stub / "claude")})
         assert launched.returncode == 0, launched.stdout + launched.stderr
         [commands[name]] = lanes.windows("coder")
     on = commands["on"]
@@ -630,7 +637,9 @@ def test_seat_trust_switch_reaches_the_lane_only_when_opted_in(tmp_path: Path) -
             'if [ "${1:-}" = auth ]; then echo \'{"loggedIn": true, "authMethod": "claude.ai"}\'; '
             "exit 0; fi\nexit 0\n"
         ))
-        launched = lanes.lane("coder", "--agent", "claude", "--model", "claude-opus-5-5", env=env)
+        launched = lanes.lane(
+            "coder", "--agent", "claude", "--model", "claude-opus-5-5",
+            env={**env, "FACTORY_CLAUDE_LAUNCHER": str(lanes.stub / "claude")})
         assert launched.returncode == 0, launched.stdout + launched.stderr
         [commands[name]] = lanes.windows("coder")
     assert " FACTORY_SEAT_TRUST=1" in commands["on"]
