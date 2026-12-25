@@ -161,10 +161,42 @@ def native_policy(row):
     return row
 
 
+def native_advisory_scope(scope, side):
+    """The selected native rule needs complete bounded advisory source coverage."""
+    explicit_matches(scope, {"status": "bounded-static-only", "excluded_files": 0,
+                             "unmatched_paths": [], "unknowns": []})
+    for key in ("files_scanned", "python_files", "source_bytes", "comparison_bodies"):
+        if key in scope:
+            count = intv(scope[key])
+            if side == "head" and key in ("files_scanned", "python_files") and count == 0:
+                raise ValueError("missing selected Python source coverage")
+    if ("python_files" in scope and "files_scanned" in scope
+            and scope["python_files"] > scope["files_scanned"]):
+        raise ValueError("contradictory advisory source count")
+    for key in ("proven_absent", "non_source"):
+        if key in scope and not isinstance(scope[key], list):
+            raise ValueError("native advisory scope list")
+
+
+def native_arch_scope(scope):
+    # Partial scan outside owner-policy rule sources can remain valid; never
+    # infer applicable policy paths from a partial scanner receipt.
+    if "files_scanned" in scope:
+        intv(scope["files_scanned"])
+    if "status" in scope and scope["status"] not in ("partial", "conclusive"):
+        raise ValueError("native architecture scope status")
+    if "partial" in scope:
+        partial = scope["partial"]
+        if not isinstance(partial, list):
+            raise ValueError("native architecture partial scope")
+        explicit_matches(scope, {"status": "partial" if partial else "conclusive"})
+
+
 def native_receipts(plan, original, recheck=None):
     """Check explicit scanner/graph pins without synthesizing missing evidence."""
     delta = plan["delta"]
-    base_pins = set()
+    inventories = {plan["tree"]: delta["before_inventory"],
+                   delta["after_tree"]: delta["after_inventory"]}
     policies = []
     phases = [(original, False)] if recheck is None else [(original, False), (recheck, True)]
     for evidence, measured in phases:
@@ -179,9 +211,17 @@ def native_receipts(plan, original, recheck=None):
                 summary = optional_object(receipt, "summary")
                 for count in summary.values():
                     intv(count)
-            elif kind == "reachability" and "status" in receipt:
-                if receipt["status"] not in ("complete", "unknown"):
+                if kind == "architecture":
+                    # Native code-differential owner-drift clearance is
+                    # inconsistent with new/worsened or uncertain comparisons.
+                    explicit_matches(summary, dict.fromkeys((
+                        "new", "worsened", "coverage_lost", "rename_ambiguous",
+                        "policy_introduced", "policy_retired",
+                    ), 0))
+            elif kind == "reachability":
+                if "status" in receipt and receipt["status"] not in ("complete", "unknown"):
                     raise ValueError("native reachability status")
+                explicit_matches(receipt, {"disposition": "report-only"})
             elif kind == "owner_drift" and "policy" in receipt:
                 policies.append(native_policy(optional_object(receipt, "policy")))
             snapshots = optional_object(receipt, "snapshots")
@@ -200,17 +240,18 @@ def native_receipts(plan, original, recheck=None):
                 explicit_matches(snapshot, expected)
                 if not scanner and "inventory_digest" in snapshot:
                     inventory = pin(snapshot["inventory_digest"])
-                    if side == "base":
-                        base_pins.add(inventory)
+                    # Use the already bound expected tree even when the
+                    # optional snapshot.tree itself was omitted.
+                    if inventories.setdefault(expected["tree"], inventory) != inventory:
+                        raise ValueError("contradictory whole-tree inventory")
                 if scanner:
                     scope = optional_object(snapshot, "scope")
-                    for key in ("files_scanned", "python_files"):
-                        if key in scope:
-                            intv(scope[key])
+                    if kind == "advisory":
+                        native_advisory_scope(scope, side)
+                    else:
+                        native_arch_scope(scope)
                     if "policy" in snapshot:
                         policies.append(native_policy(optional_object(snapshot, "policy")))
-    if len(base_pins) > 1:
-        raise ValueError("contradictory native base inventory")
     for index, policy in enumerate(policies):
         for other in policies[:index]:
             overlapping_equal(policy, other)
