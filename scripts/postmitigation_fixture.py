@@ -1,0 +1,694 @@
+#!/usr/bin/env python3
+"""Pure report-only classification of synthetic pinned post-mitigation evidence."""
+
+import argparse
+import hashlib
+import json
+import os
+import re
+import stat
+import sys
+from pathlib import Path
+
+MAX_PACKET = 4 * 1024 * 1024
+MAX_RECEIPT = 1024 * 1024
+HASH = re.compile(r"sha256:[a-f0-9]{64}\Z")
+OID = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})\Z")
+IDENT = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,255}\Z")
+SCHEMAS = {
+    "factory-advisory-scan/1",
+    "factory-arch-scan/1",
+    "factory-arch-layer-scan/1",
+    "arch-feedback-fixture-v2",
+}
+COVERAGE = {"complete", "partial", "unknown", "static-only", "not-core"}
+
+
+def canonical(x):
+    return json.dumps(x, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+
+
+def sha(b):
+    return "sha256:" + hashlib.sha256(b).hexdigest()
+
+
+def digest(x):
+    return sha(canonical(x))
+
+
+def pairs(xs):
+    d = dict(xs)
+    if len(d) != len(xs):
+        raise ValueError("duplicate")
+    return d
+
+
+def strict(raw):
+    return json.loads(
+        raw.decode("utf-8", "strict"),
+        object_pairs_hook=pairs,
+        parse_constant=lambda x: (_ for _ in ()).throw(ValueError("constant")),
+    )
+
+
+def exact(x, keys):
+    if not isinstance(x, dict) or set(x) != set(keys.split()):
+        raise ValueError("fields")
+    return x
+
+
+def need(x, keys):
+    if not isinstance(x, dict) or not set(keys.split()) <= set(x):
+        raise ValueError("missing fields")
+    return x
+
+
+def ident(x):
+    if not isinstance(x, str) or not IDENT.fullmatch(x):
+        raise ValueError("identity")
+    return x
+
+
+def pin(x):
+    if not isinstance(x, str) or not HASH.fullmatch(x):
+        raise ValueError("pin")
+    return x
+
+
+def oid(x):
+    if not isinstance(x, str) or not OID.fullmatch(x):
+        raise ValueError("git object")
+    return x
+
+
+def intv(x):
+    if type(x) is not int or x < 0 or x > 2**53 - 1:
+        raise ValueError("integer")
+    return x
+
+
+def literal(x):
+    if (
+        not isinstance(x, str)
+        or not x
+        or len(x) > 256
+        or x.startswith("/")
+        or "\\" in x
+        or any(p in (".", "..", "") for p in x.rstrip("/").split("/"))
+        or any(ord(c) < 32 for c in x)
+    ):
+        raise ValueError("literal path")
+    return x
+
+
+def envelope(x):
+    if x is None:
+        return None, None
+    exact(x, "raw sha256")
+    p = pin(x["sha256"])
+    raw = x["raw"]
+    if not isinstance(raw, str):
+        raise ValueError("raw type")
+    b = raw.encode("utf-8", "strict")
+    if len(b) > MAX_RECEIPT:
+        raise ValueError("raw bound")
+    if sha(b) != p:
+        return None, p
+    return strict(b), p
+
+
+def validate(packet, now):
+    exact(
+        packet,
+        "schema fixture_only context finding detector_report plan_receipt "
+        "verified_receipt review_receipt witnesses",
+    )
+    if packet["schema"] != "postmitigation-packet/1" or packet["fixture_only"] is not True:
+        raise ValueError("schema")
+    c = exact(
+        packet["context"],
+        "repo base merge_base head tree ref store_binding scope_paths policy_revision "
+        "owner_policy_sha256 architecture_policy_sha256 rule_id detector_schema "
+        "report_digest coverage_status source_observed_at valid_until current_pr_head "
+        "current_pr_tree",
+    )
+    for k in ("repo", "ref", "policy_revision", "rule_id"):
+        ident(c[k])
+    for k in ("base", "merge_base", "head", "tree"):
+        oid(c[k])
+    if len({len(c[k]) for k in ("base", "merge_base", "head", "tree")}) != 1:
+        raise ValueError("object size")
+    for k in (
+        "store_binding",
+        "owner_policy_sha256",
+        "architecture_policy_sha256",
+        "report_digest",
+    ):
+        pin(c[k])
+    if (
+        not isinstance(c["scope_paths"], list)
+        or not 1 <= len(c["scope_paths"]) <= 32
+        or sorted(set(c["scope_paths"])) != sorted(c["scope_paths"])
+    ):
+        raise ValueError("scope")
+    for p in c["scope_paths"]:
+        literal(p)
+    if (
+        not c["ref"].startswith(("refs/heads/", "refs/remotes/", "refs/pull/"))
+        or c["detector_schema"] not in SCHEMAS
+        or c["coverage_status"] not in COVERAGE
+    ):
+        raise ValueError("context enum")
+    intv(c["source_observed_at"])
+    intv(c["valid_until"])
+    intv(now)
+    for k in ("current_pr_head", "current_pr_tree"):
+        if c[k] is not None and len(oid(c[k])) != len(c["head"]):
+            raise ValueError("pr oid")
+    if (c["current_pr_head"] is None) != (c["current_pr_tree"] is None):
+        raise ValueError("pr pair")
+    f = exact(
+        packet["finding"],
+        "rule_id detector_schema report_digest commit tree blob path span "
+        "classification disposition candidate_digest",
+    )
+    ident(f["rule_id"])
+    literal(f["path"])
+    pin(f["report_digest"])
+    for k in ("commit", "tree", "blob"):
+        oid(f[k])
+    span = exact(f["span"], "start_byte end_byte")
+    intv(span["start_byte"])
+    intv(span["end_byte"])
+    if (
+        span["end_byte"] <= span["start_byte"]
+        or f["classification"]
+        not in ("new", "worsened", "inherited", "coverage-lost", "ambiguous", "observed", "unknown")
+        or f["disposition"] not in ("observed", "unknown", "ambiguous")
+        or f["detector_schema"] not in SCHEMAS
+    ):
+        raise ValueError("finding enum")
+    if f["candidate_digest"] is not None:
+        pin(f["candidate_digest"])
+    w = exact(
+        packet["witnesses"],
+        "detector_sha256 plan_sha256 plan_evidence verified_sha256 "
+        "verification_evidence review_sha256 review_authority",
+    )
+    for k in ("detector_sha256", "plan_sha256", "verified_sha256", "review_sha256"):
+        if w[k] is not None:
+            pin(w[k])
+    for k, keys in [
+        (
+            "plan_evidence",
+            "plan_digest owner scope_paths owner_policy_sha256 "
+            "architecture_policy_sha256 authorized_fixture",
+        ),
+        (
+            "verification_evidence",
+            "evidence_pin recipe_sha256 tests_sha256 test_owner plan_digest "
+            "after_tree independent_fixture",
+        ),
+        (
+            "review_authority",
+            "repository pr_number head_sha tree_sha review_actor review_id "
+            "source_sha256 eligible_fixture",
+        ),
+    ]:
+        if w[k] is not None:
+            exact(w[k], keys)
+    return c, f, w
+
+
+def output(
+    c, f, stage, reason, fresh="current", plan_ref=None, verification_ref=None, review_ref=None
+):
+    r = dict(
+        schema="postmitigation-report/1",
+        fixture_only=True,
+        context_ref=digest(c),
+        finding_ref=digest(f),
+        stage=stage,
+        reason_codes=[reason],
+        coverage=c["coverage_status"],
+        source_freshness=fresh,
+        plan_ref=plan_ref,
+        verification_ref=verification_ref,
+        review_ref=review_ref,
+        accepted_scope="source-only" if stage == "accepted-source" else "none",
+        production_acceptance="not-evaluated",
+        authority="none",
+        effects=0,
+        worker_activity="unconfirmed",
+    )
+    r["report_digest"] = digest(r)
+    return r
+
+
+def selected(c, f, rep, rep_pin, w):
+    if (
+        rep is None
+        or rep_pin != c["report_digest"]
+        or rep_pin != f["report_digest"]
+        or rep_pin != w["detector_sha256"]
+    ):
+        return False
+    try:
+        exact(
+            rep,
+            "schema repo base head tree policy_sha256 coverage_status findings "
+            "hard_finding advisory_recommendation",
+        )
+        if (
+            type(rep["hard_finding"]) is not bool
+            or rep["advisory_recommendation"] is not None
+            and not isinstance(rep["advisory_recommendation"], str)
+        ):
+            return False
+        if (
+            rep["schema"] != c["detector_schema"]
+            or rep["repo"] != c["repo"]
+            or rep["base"] != c["base"]
+            or rep["head"] != c["head"]
+            or rep["tree"] != c["tree"]
+            or rep["policy_sha256"] != c["architecture_policy_sha256"]
+            or rep["coverage_status"] != c["coverage_status"]
+        ):
+            return False
+        if (
+            f["rule_id"] != c["rule_id"]
+            or f["detector_schema"] != c["detector_schema"]
+            or f["commit"] != c["head"]
+            or f["tree"] != c["tree"]
+        ):
+            return False
+        if not any(
+            f["path"] == p
+            or p.endswith("/")
+            and f["path"].startswith(p)
+            or f["path"].startswith(p + "/")
+            for p in c["scope_paths"]
+        ):
+            return False
+        if not isinstance(rep["findings"], list) or len(rep["findings"]) > 4096:
+            return False
+        return (
+            sum(
+                row == {k: v for k, v in f.items() if k != "report_digest"}
+                for row in rep["findings"]
+            )
+            == 1
+        )
+    except (ValueError, TypeError, KeyError):
+        return False
+
+
+def plan_check(c, f, p, w):
+    try:
+        exact(p, "schema status plan plan_digest evidence")
+        if p["schema"] != "factory-refactor-candidate/1" or p["status"] != "plan":
+            return False
+        plan = exact(
+            p["plan"],
+            "schema repo binding ref base merge_base merge_base_tree head tree paths "
+            "owner_policy_sha256 owner_policy_revision owner_policy_digest owner "
+            "toolchain patch delta evidence_digest",
+        )
+        if (
+            plan["schema"] != "factory-refactor-plan/1"
+            or p["plan_digest"] != digest(plan)
+            or plan["evidence_digest"] != digest(p["evidence"])
+        ):
+            return False
+        mapping = {
+            "repo": "repo",
+            "binding": "store_binding",
+            "ref": "ref",
+            "base": "base",
+            "merge_base": "merge_base",
+            "head": "head",
+            "tree": "tree",
+            "paths": "scope_paths",
+            "owner_policy_sha256": "owner_policy_sha256",
+            "owner_policy_revision": "policy_revision",
+        }
+        if any(plan[k] != c[v] for k, v in mapping.items()):
+            return False
+        oid(plan["merge_base_tree"])
+        pin(plan["owner_policy_digest"])
+        ident(plan["owner"])
+        subject = {
+            k: plan[k]
+            for k in (
+                "repo",
+                "binding",
+                "ref",
+                "base",
+                "merge_base",
+                "merge_base_tree",
+                "head",
+                "tree",
+                "paths",
+                "owner_policy_sha256",
+                "owner_policy_revision",
+                "owner_policy_digest",
+            )
+        }
+        e = need(p["evidence"], "subject owner_drift reachability architecture advisory")
+        if e["subject"] != subject:
+            return False
+        drift = need(e["owner_drift"], "status new worsened")
+        if (
+            drift["status"] != "complete"
+            or type(drift["new"]) is not int
+            or type(drift["worsened"]) is not int
+            or drift["new"] != 0
+            or drift["worsened"] != 0
+        ):
+            return False
+        patch = need(
+            plan["patch"],
+            "kind digest path span source_sha256 result_sha256 span_sha256 "
+            "diff_sha256 replacement_sha256",
+        )
+        if (
+            patch["kind"] != "simplify-boolean-return"
+            or patch["digest"] != f["candidate_digest"]
+            or patch["path"] != f["path"]
+            or patch.get("blob", patch.get("object_id")) != f["blob"]
+        ):
+            return False
+        for k in (
+            "source_sha256",
+            "result_sha256",
+            "span_sha256",
+            "diff_sha256",
+            "replacement_sha256",
+        ):
+            pin(patch[k])
+        if patch["source_sha256"] == patch["result_sha256"]:
+            return False
+        span = need(patch["span"], "start_byte end_byte line end_line")
+        if any(span[k] != f["span"][k] for k in ("start_byte", "end_byte")) or intv(
+            span["end_line"]
+        ) < intv(span["line"]):
+            return False
+        d = exact(
+            plan["delta"],
+            "path changed_lines mode before_blob after_blob after_tree "
+            "before_inventory after_inventory",
+        )
+        if (
+            d["path"] != f["path"]
+            or d["before_blob"] != f["blob"]
+            or d["before_blob"] == d["after_blob"]
+            or d["after_tree"] == plan["tree"]
+            or intv(d["changed_lines"]) < 1
+        ):
+            return False
+        for k in ("before_blob", "after_blob", "after_tree"):
+            oid(d[k])
+        for k in ("before_inventory", "after_inventory"):
+            pin(d[k])
+        pw = w["plan_evidence"]
+        return pw == dict(
+            plan_digest=p["plan_digest"],
+            owner=plan["owner"],
+            scope_paths=c["scope_paths"],
+            owner_policy_sha256=c["owner_policy_sha256"],
+            architecture_policy_sha256=c["architecture_policy_sha256"],
+            authorized_fixture=True,
+        )
+    except (ValueError, TypeError, KeyError):
+        return False
+
+
+def observation(row, expected):
+    o = exact(row["observations"], "schema status challenge source_sha256 truthy falsy exception")
+    if (
+        o["schema"] != "factory-refactor-behavior/1"
+        or o["status"] != "passed"
+        or o["source_sha256"] != expected
+        or not isinstance(o["challenge"], str)
+        or not re.fullmatch("[a-f0-9]{64}", o["challenge"])
+    ):
+        return None
+    for k, b in [("truthy", True), ("falsy", False)]:
+        q = exact(o[k], "calls truth_conversions result")
+        if (
+            type(q["calls"]) is not int
+            or type(q["truth_conversions"]) is not int
+            or q["calls"] != 1
+            or q["truth_conversions"] != 1
+            or q["result"] is not b
+        ):
+            return None
+    q = exact(o["exception"], "calls propagated")
+    if type(q["calls"]) is not int or q["calls"] != 1 or q["propagated"] is not True:
+        return None
+    return o["challenge"]
+
+
+def verification_check(p, v, w):
+    try:
+        exact(v, "schema status plan plan_digest evidence verification patch")
+        if (
+            v["schema"] != "factory-refactor-candidate/1"
+            or v["status"] != "verified-patch"
+            or any(v[k] != p[k] for k in ("plan", "plan_digest", "evidence"))
+        ):
+            return False
+        plan = p["plan"]
+        patch = plan["patch"]
+        d = plan["delta"]
+        if not isinstance(v["patch"], str) or sha(v["patch"].encode()) != patch["diff_sha256"]:
+            return False
+        ver = exact(v["verification"], "evidence evidence_pin")
+        e = exact(
+            ver["evidence"],
+            "schema candidate recipe_sha256 tests_sha256 test_owner initial_head "
+            "pre_edit_head final_head checks isolation delta recheck",
+        )
+        if (
+            e["schema"] != "factory-refactor-evidence/1"
+            or e["candidate"] != p["plan_digest"]
+            or ver["evidence_pin"] != digest(e)
+            or e["delta"] != d
+            or e["test_owner"] == plan["owner"]
+            or not ident(e["test_owner"])
+        ):
+            return False
+        pin(e["recipe_sha256"])
+        pin(e["tests_sha256"])
+        head = {k: plan[k] for k in ("repo", "ref", "binding", "head")}
+        if (
+            any(e[k] != head for k in ("initial_head", "pre_edit_head", "final_head"))
+            or not isinstance(e["recheck"], dict)
+            or e["recheck"].get("selected_absent") is not True
+        ):
+            return False
+        iso = need(e["isolation"], "backend read_denied write_denied network_denied limits")
+        if (
+            iso["backend"] != "macos-seatbelt"
+            or any(iso[k] is not True for k in ("read_denied", "write_denied", "network_denied"))
+            or not isinstance(iso["limits"], dict)
+        ):
+            return False
+        challenges = []
+        checks = exact(e["checks"], "baseline patched")
+        for stage, expected in [
+            ("baseline", patch["source_sha256"]),
+            ("patched", patch["result_sha256"]),
+        ]:
+            rows = exact(checks[stage], "build behavior")
+            for name, extra in [("build", "bytecode_sha256"), ("behavior", "observations")]:
+                row = exact(
+                    rows[name],
+                    "status source_sha256 vector_digest termination returncode "
+                    "stdout_sha256 stderr_sha256 "
+                    + extra,
+                )
+                if (
+                    row["status"] != "passed"
+                    or row["source_sha256"] != expected
+                    or row["termination"] != "completed"
+                    or type(row["returncode"]) is not int
+                    or row["returncode"] != 0
+                ):
+                    return False
+                for k in ("vector_digest", "stdout_sha256", "stderr_sha256"):
+                    pin(row[k])
+                if name == "build":
+                    pin(row["bytecode_sha256"])
+                else:
+                    ch = observation(row, expected)
+                    if ch is None:
+                        return False
+                    challenges.append(ch)
+        if len(set(challenges)) != 2:
+            return False
+        return w["verification_evidence"] == dict(
+            evidence_pin=ver["evidence_pin"],
+            recipe_sha256=e["recipe_sha256"],
+            tests_sha256=e["tests_sha256"],
+            test_owner=e["test_owner"],
+            plan_digest=p["plan_digest"],
+            after_tree=d["after_tree"],
+            independent_fixture=True,
+        )
+    except (ValueError, TypeError, KeyError):
+        return False
+
+
+def review_check(c, p, review, rawpin, w, now):
+    try:
+        r = exact(
+            review,
+            "schema repository pr_number head_sha tree_sha base_sha reviewed_head_sha "
+            "review_state review_actor review_id submitted_at source_readback_at "
+            "checks_summary merge_state merged_commit merged_tree",
+        )
+        if r["schema"] != "postmitigation-review-witness/1":
+            return "review-unverified"
+        for k in ("head_sha", "tree_sha", "base_sha", "reviewed_head_sha"):
+            oid(r[k])
+        if intv(r["pr_number"]) == 0:
+            return "review-unverified"
+        ident(r["review_actor"])
+        ident(str(r["review_id"]))
+        intv(r["submitted_at"])
+        intv(r["source_readback_at"])
+        if (
+            r["review_state"] not in ("APPROVED", "CHANGES_REQUESTED", "REVIEW_REQUIRED", "UNKNOWN")
+            or r["checks_summary"] not in ("passed", "failed", "unknown")
+            or r["merge_state"] not in ("MERGED", "OPEN", "UNKNOWN")
+        ):
+            return "review-unverified"
+        if (
+            r["repository"] != c["repo"]
+            or r["head_sha"] != c["current_pr_head"]
+            or r["tree_sha"] != c["current_pr_tree"]
+            or r["tree_sha"] != p["plan"]["delta"]["after_tree"]
+            or r["base_sha"] != p["plan"]["head"]
+            or r["reviewed_head_sha"] != r["head_sha"]
+            or not r["submitted_at"] <= r["source_readback_at"] <= now
+            or r["source_readback_at"] >= c["valid_until"]
+        ):
+            return "review-stale"
+        if w["review_authority"] != dict(
+            repository=r["repository"],
+            pr_number=r["pr_number"],
+            head_sha=r["head_sha"],
+            tree_sha=r["tree_sha"],
+            review_actor=r["review_actor"],
+            review_id=r["review_id"],
+            source_sha256=rawpin,
+            eligible_fixture=True,
+        ):
+            return "review-unverified"
+        if (
+            r["review_state"] != "APPROVED"
+            or r["checks_summary"] != "passed"
+            or r["merge_state"] != "MERGED"
+        ):
+            return "review-outstanding"
+        if r["merged_tree"] != r["tree_sha"] or not oid(r["merged_commit"]):
+            return "review-stale"
+        return "source-accepted"
+    except (ValueError, TypeError, KeyError):
+        return "review-unverified"
+
+
+def project(packet, now):
+    c, f, w = validate(packet, now)
+    dr, dp = envelope(packet["detector_report"])
+    p, pp = envelope(packet["plan_receipt"])
+    v, vp = envelope(packet["verified_receipt"])
+    r, rp = envelope(packet["review_receipt"])
+    refs = dict(plan_ref=pp, verification_ref=vp, review_ref=rp)
+
+    def out(stage, reason, fresh="current"):
+        return output(c, f, stage, reason, fresh, **refs)
+
+    if c["source_observed_at"] > now or c["source_observed_at"] >= c["valid_until"]:
+        return out("unknown", "source-unverified", "unknown")
+    if now >= c["valid_until"]:
+        return out("held", "source-stale", "stale")
+    if not selected(c, f, dr, dp, w):
+        return out("held", "finding-unbound")
+    if (
+        c["coverage_status"] in ("partial", "unknown")
+        or f["classification"] in ("coverage-lost", "ambiguous", "unknown")
+        or f["disposition"] != "observed"
+    ):
+        return out("unknown", "coverage-incomplete")
+    if (
+        c["detector_schema"] != "factory-advisory-scan/1"
+        or c["rule_id"] != "simplify-boolean-return"
+        or f["candidate_digest"] is None
+        or c["coverage_status"] != "complete"
+    ):
+        return out("report-only", "rule-report-only")
+    if packet["plan_receipt"] is None:
+        return out("finding-observed", "plan-missing")
+    if p is None or pp != w["plan_sha256"] or w["plan_evidence"] is None:
+        return out("held", "plan-unverified")
+    if not plan_check(c, f, p, w):
+        return out("held", "plan-mismatch")
+    if packet["verified_receipt"] is None:
+        return out("proposed", "verification-missing")
+    if v is None or vp != w["verified_sha256"] or w["verification_evidence"] is None:
+        return out("held", "verification-unverified")
+    if not verification_check(p, v, w):
+        return out("held", "verification-mismatch")
+    if c["current_pr_head"] is None:
+        if packet["review_receipt"] is not None:
+            return out("held", "review-stale")
+        return out("tested", "review-missing")
+    if c["current_pr_tree"] != p["plan"]["delta"]["after_tree"]:
+        return out("held", "review-stale")
+    if packet["review_receipt"] is None:
+        return out("review-outstanding", "review-missing")
+    if r is None or rp != w["review_sha256"] or w["review_authority"] is None:
+        return out("held", "review-unverified")
+    rs = review_check(c, p, r, rp, w, now)
+    if rs == "source-accepted":
+        return out("accepted-source", rs)
+    return out("review-outstanding" if rs == "review-outstanding" else "held", rs)
+
+
+def main():
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--fixture", required=True)
+    parser.add_argument("--now", required=True, type=int)
+    a = parser.parse_args()
+    path = Path(a.fixture)
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags)
+    try:
+        s0 = os.fstat(fd)
+        if not stat.S_ISREG(s0.st_mode) or s0.st_nlink != 1 or s0.st_size > MAX_PACKET:
+            raise ValueError("input bound")
+        raw = b""
+        while len(raw) <= MAX_PACKET:
+            chunk = os.read(fd, min(65536, MAX_PACKET + 1 - len(raw)))
+            if not chunk:
+                break
+            raw += chunk
+        s1 = os.fstat(fd)
+        if (
+            len(raw) > MAX_PACKET
+            or len(raw) != s0.st_size
+            or (s0.st_ino, s0.st_size, s0.st_mtime_ns) != (s1.st_ino, s1.st_size, s1.st_mtime_ns)
+        ):
+            raise ValueError("stale input")
+    finally:
+        os.close(fd)
+    return project(strict(raw), a.now)
+
+
+if __name__ == "__main__":
+    try:
+        print(json.dumps(main(), sort_keys=True, separators=(",", ":")))
+    except (ValueError, TypeError, KeyError, OSError, RecursionError, OverflowError, UnicodeError):
+        sys.exit(2)

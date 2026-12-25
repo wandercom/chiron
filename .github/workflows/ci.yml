@@ -56,6 +56,11 @@ jobs:
         # One worker per core; oversubscribing starves the native-lane tests' 30s tmux timeouts.
         run: make ship PYTEST_ARGS="-n auto"
 
+      - name: Verify report-only mitigation evidence fixtures
+        env:
+          POSTMITIGATION_SCRIPT: ${{ github.workspace }}/scripts/postmitigation_fixture.py
+        run: python tests/fixtures/postmitigation/independent.py
+
       - name: Build and inspect published artifacts
         run: |
           python -m build --sdist --wheel --outdir "$RUNNER_TEMP/factory-dist"
