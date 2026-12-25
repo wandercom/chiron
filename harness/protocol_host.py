@@ -1552,6 +1552,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                                "version or help); the command follows --")
     confining.add_argument("--workspace", type=pathlib.Path, required=True)
     bounded(confining)
+    confining.add_argument("--provider-path", help="PATH of the provider program, after trusted "
+                           "boundary validation; defaults to the invoking environment")
     confining.add_argument("provider", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
     if args.command == "send":
@@ -1577,7 +1579,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 70
         os.chdir(args.workspace)
         # The provider's program gets none of the start-up isolation this one was given.
-        os.execve(wrapped[0], wrapped, trusted_start.provider_environment(os.environ))
+        env = trusted_start.provider_environment(os.environ)
+        if args.provider_path is not None:
+            env["PATH"] = args.provider_path
+        os.execve(wrapped[0], wrapped, env)
     # A start that is refused as such is refused first, whatever else is wrong with the
     # command line: nothing about a malformed request turns a refusal into a usage error.
     refused = _refusal(args)

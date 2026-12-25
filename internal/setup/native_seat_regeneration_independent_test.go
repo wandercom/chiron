@@ -7,6 +7,7 @@ import (
 
 func TestIndependentSkillRegenerationBindsSelectedSeats(t *testing.T) {
 	o := allComponents()
+	o.CoderChosen = true
 	o.Seats = Seats{
 		Validator:    Seat{Agent: "claude", Model: "claude-fixture"},
 		Orchestrator: Seat{Agent: "agy", Model: "gemini-fixture"},

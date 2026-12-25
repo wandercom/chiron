@@ -47,6 +47,7 @@ type skillData struct {
 	Agents        []string
 	PromptsReadme string
 	CoderSwap     *coderSwap
+	CoderChosen   bool
 }
 
 // coderSwap keeps the Coder off the Validator's model family: the Validator is
@@ -329,7 +330,7 @@ commit origin lacks; then the human decides. Never delete ` + "`<work>`" + ` any
 
 {{range .Agents}}- {{.}}
 {{end}}
-Regenerate this file with ` + "`factory-setup --components factory --validator {{seatArg .Seats.Validator}} --orchestrator {{seatArg .Seats.Orchestrator}} --coder {{seatArg .Seats.Coder}} --tester {{seatArg .Seats.Tester}}`" + ` after changing runners or
+Regenerate this file with ` + "`factory-setup --components factory --validator {{seatArg .Seats.Validator}} --orchestrator {{seatArg .Seats.Orchestrator}} {{if .CoderChosen}}--coder {{seatArg .Seats.Coder}} {{end}}--tester {{seatArg .Seats.Tester}}`" + ` after changing runners or
 paths. ` + "`$FACTORY_HOME`" + ` is defined in ` + "`{{.PromptsReadme}}`" + `, Locations.
 `))
 
@@ -481,6 +482,7 @@ func renderFactorySkill(env *Env) ([]byte, error) {
 		Agents:        agentNames,
 		PromptsReadme: filepath.Join(o.FactoryDir(), "prompts", "README.md"),
 		CoderSwap:     coderSwapFor(o.Seats, o.CoderChosen),
+		CoderChosen:   o.CoderChosen,
 	}
 	var b strings.Builder
 	if err := skillTemplate.Execute(&b, d); err != nil {

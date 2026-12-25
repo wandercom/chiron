@@ -784,7 +784,9 @@ import os, shutil, sys
 path = shutil.which(sys.argv[1], path=sys.argv[2])
 if not path:
     raise SystemExit(69)
-print(os.path.abspath(path))
+# Making the spelling absolute must not collapse symlink/.. traversal.
+# The OS chooses the executable by traversing that spelling, not normpath.
+print(path if os.path.isabs(path) else os.path.join(os.getcwd(), path))
 PY_NATIVE
     ) || refuse 69 "$AGENT executable is unavailable on the effective lane PATH"
     NATIVE_EXEC_ARGS=(--executable "$AGENT_EXECUTABLE") ;;
@@ -816,7 +818,7 @@ PY_NATIVE
 
   # The agent's CLI contract, before anything is written (harness/agent_contract.sh, which
   # setup also runs to confirm or update an agent before a run).
-  CONTRACT_REPORT=$(PATH="$LANE_PATH" FACTORY_CONTRACT_BOUNDARY_RECORD="$EARLY_BOUNDARY" \
+  CONTRACT_REPORT=$(FACTORY_CONTRACT_PROVIDER_PATH="$LANE_PATH" FACTORY_CONTRACT_BOUNDARY_RECORD="$EARLY_BOUNDARY" \
     FACTORY_CONTRACT_BOUNDARY_ROLE="$ROLE" FACTORY_CONTRACT_WORKSPACE="$REPOSITORY" \
     FACTORY_CONTRACT_CONTROL="$TMUX_ROOT"$'\n'"$TMUX_ROOT/$SLOT-agent-home" \
     "$D/agent_contract.sh" "$AGENT" "$AGENT_EXECUTABLE" "$PERSISTENT" 2>&1) || \
