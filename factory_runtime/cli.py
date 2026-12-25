@@ -70,6 +70,11 @@ def _parser(
     )
     prepared.add_argument("--fixture", required=True, type=Path, action="append",
                           help="one regular synthetic prepared request JSON file")
+    routing = commands.add_parser(
+        "product-routing", allow_abbrev=False, help="report synthetic product routing advice",
+    )
+    routing.add_argument("--fixture", required=True, type=Path, action="append",
+                         help="one regular synthetic product routing JSON file")
     layer = commands.add_parser(
         "arch-layer-scan", allow_abbrev=False, help="report declared TypeScript layer direction",
     )
@@ -369,6 +374,37 @@ def _feedback_fixture(path: Path) -> dict[str, Any]:
     except (ValueError, RecursionError) as exc:
         raise ValueError("architecture feedback fixture is not strict UTF-8 JSON") from exc
     return evaluate(case)
+
+
+def _product_routing_fixture(paths: list[Path]) -> int:
+    """Admit one synthetic file and invoke the pure advisory resolver."""
+    from factory_runtime.product_routing import resolve
+
+    def unique_object(items: list[tuple[str, Any]]) -> dict[str, Any]:
+        if len(dict(items)) != len(items):
+            raise ValueError("duplicate JSON member")
+        return dict(items)
+
+    def reject_number(_value: str) -> Any:
+        raise ValueError("unsupported JSON number")
+
+    try:
+        if len(paths) != 1:
+            raise ValueError("one fixture required")
+        raw = read_stable_regular_bytes(
+            paths[0], label="product routing fixture", max_bytes=65_536,
+        )
+        case = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object,
+                          parse_constant=reject_number, parse_float=reject_number)
+        # JSON escape sequences can decode to lone Unicode surrogates. Refuse
+        # them even in otherwise ignored foreign fixture evidence.
+        json.dumps(case, ensure_ascii=False, allow_nan=False).encode("utf-8", errors="strict")
+        report = json.dumps(resolve(case), sort_keys=True, allow_nan=False)
+    except (OSError, ValueError, RecursionError):
+        print('{"error":"invalid-product-routing-fixture"}', file=sys.stderr)
+        return 2
+    print(report)
+    return 0
 
 
 def _read_object(path: str) -> dict[str, Any]:
@@ -780,6 +816,8 @@ def main(argv: list[str] | None = None) -> int:
             from factory_runtime.advisory_scan import advisory_report
             print(json.dumps(advisory_report(arguments), sort_keys=True))
             return 0
+        if arguments.command == "product-routing":
+            return _product_routing_fixture(arguments.fixture)
         if arguments.command == "prepare-request":
             if len(arguments.fixture) != 1:
                 raise ValueError("prepare-request requires exactly one --fixture")
