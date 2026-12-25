@@ -26,7 +26,16 @@ retained regardless of that option.
 The `dash` section of `harness/status.sh` shows local observations for all four seats.
 Only the Validator records delivery results, under `dash-status/validator.jsonl` in the
 run. The Orchestrator checks `dash.validator.last_agent` and `dash.validator.degraded`.
-Delivery is degraded until the latest Validator report confirms success. Other seats
+Delivery is degraded until the latest Validator report confirms success and any
+ordered observation obligation is covered. `reporting_due` identifies an unresolved
+ordered obligation; `last_due` retains its cause (a startup receipt cannot clear a
+blocker or exit). `reporting_coverage: observed-only` covers only explicit ordered
+observations, not arbitrary activity; `unsequenced-observations` means an origin
+material observation or ordering marker lacks its exact event-identity counterpart
+and is degraded even after a delivered report. A retained `ordering_unavailable`
+flag records the historical access failure, not a permanent obligation: once the
+ledgers are readable and every material event and marker matches, an ordinary
+startup or progress observation no longer degrades coverage. Other seats
 have no agent reports and always show `degraded: false`. Session end does not imply
 task completion. An unreadable ledger yields `"dash": {"error": "unreadable"}` while
 the rest of run status remains available. New runs pin role instructions with
@@ -71,6 +80,13 @@ the same sources as that wake (`inbox_wake.events`): it returns as soon as an in
 message or a lane exit is past the cursors, one from before the wait included, or
 `inbox_wake.py stop` has run. `N` may be up to 3600 for a wait run in the background, and
 stays at most 60 without `--inbox`.
+
+The Orchestrator observer distinguishes a current, identity-verified native report of an
+operator question (`FACTORY_SEAT_DIALOG`) from a stable pane that resembles a prompt or
+usage limit (`FACTORY_SEAT_DIALOG_POSSIBLE`). Two identical screen captures do not establish
+that the agent itself is blocked. Possible indications are unverified inbox notices, not
+new Dash blocked events. The observer never answers a prompt or changes the agent's
+permission settings; a person may inspect the actual seat if needed.
 
 The launcher reports a run started only after each seat has registered its process. A
 seat that stops or never registers fails the start: the launcher closes the run's tmux

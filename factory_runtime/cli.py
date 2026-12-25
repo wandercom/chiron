@@ -65,6 +65,10 @@ def _parser(
     )
     feedback.add_argument("--fixture", required=True, type=Path, action="append",
                           help="one regular synthetic JSON file")
+    layer = commands.add_parser(
+        "arch-layer-scan", allow_abbrev=False, help="report declared TypeScript layer direction",
+    )
+    layer.register("action", None, _SinglePin)
     advisory = commands.add_parser("advisory-scan", help="review changed code and test patterns")
     review = commands.add_parser(
         "review-scan", allow_abbrev=False, help="report pinned PR or portfolio evidence",
@@ -75,7 +79,7 @@ def _parser(
         help="plan one pinned advisory edit or verify it in private scratch",
     )
     refactor.register("action", None, _SinglePin)
-    for scanner in (arch, advisory, refactor, review):
+    for scanner in (arch, layer, advisory, refactor, review):
         scanner.add_argument("--repo", type=Path, required=True)
         scanner.add_argument("--base", required=True)
         scanner.add_argument("--head", required=True)
@@ -83,6 +87,10 @@ def _parser(
     arch.add_argument("--policy-sha256", required=True)
     arch.add_argument("--base-policy", type=Path)
     arch.add_argument("--base-policy-sha256")
+    layer.add_argument("--declaration", type=Path, required=True)
+    layer.add_argument("--declaration-sha256", required=True)
+    layer.add_argument("--base-declaration", type=Path)
+    layer.add_argument("--base-declaration-sha256")
     advisory.add_argument("--path", action="append", required=True, help="literal file or dir")
     advisory.add_argument("--expect-patch", help="refuse unless this suggestion digest recurs")
     review.add_argument("--repo-id", required=True, help="opaque public repository identifier")
@@ -768,6 +776,10 @@ def main(argv: list[str] | None = None) -> int:
         if arguments.command == "arch-scan":
             from factory_runtime.arch_scan import report
             print(json.dumps(report(arguments), sort_keys=True))
+            return 0
+        if arguments.command == "arch-layer-scan":
+            from factory_runtime.arch_layers import report as layer_report
+            print(json.dumps(layer_report(arguments), sort_keys=True))
             return 0
         if arguments.command == "version":
             from factory_runtime.version import format_version
