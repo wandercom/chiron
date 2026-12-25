@@ -65,6 +65,11 @@ def _parser(
     )
     feedback.add_argument("--fixture", required=True, type=Path, action="append",
                           help="one regular synthetic JSON file")
+    prepared = commands.add_parser(
+        "prepare-request", allow_abbrev=False, help="render a synthetic source-bound task handoff",
+    )
+    prepared.add_argument("--fixture", required=True, type=Path, action="append",
+                          help="one regular synthetic prepared request JSON file")
     layer = commands.add_parser(
         "arch-layer-scan", allow_abbrev=False, help="report declared TypeScript layer direction",
     )
@@ -765,6 +770,13 @@ def main(argv: list[str] | None = None) -> int:
         if arguments.command == "advisory-scan":
             from factory_runtime.advisory_scan import advisory_report
             print(json.dumps(advisory_report(arguments), sort_keys=True))
+            return 0
+        if arguments.command == "prepare-request":
+            if len(arguments.fixture) != 1:
+                raise ValueError("prepare-request requires exactly one --fixture")
+            from factory_runtime.prepared_request import prepare_request, read_fixture
+            print(json.dumps(prepare_request(read_fixture(arguments.fixture[0])),
+                             sort_keys=True, allow_nan=False))
             return 0
         if arguments.command == "arch-feedback":
             if len(arguments.fixture) != 1:
