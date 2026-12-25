@@ -239,7 +239,8 @@ python -B -m factory_runtime.cli advisory-scan --repo /path/to/repo \
 
 `advisory-scan` compares the unique merge base with the pinned head. It reads
 Git objects only. It never runs the target or applies a patch. The separate
-`arch-scan` command still checks pinned forbidden TypeScript dependencies.
+[`arch-scan`](docs/ARCH-SCAN.md) command still checks pinned forbidden TypeScript
+dependencies, with optional declared functional-core/effect coverage.
 
 * `clone_leads` matches undecorated top-level Python functions with the same
   signature and body AST apart from name and positions. Ordinary functions
