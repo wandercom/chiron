@@ -88,7 +88,7 @@ HTTP request headers.
 
 ### Choosing models
 
-User choices win: lane `--agent/--model/--effort`, then `FACTORY_<ROLE>_AGENT/MODEL/EFFORT`, then role defaults in `~/.config/factory/config.toml` (or `FACTORY_CONFIG`), then shipped defaults. Shipped adapters are Codex for Validator/Coder/Tester and Agy for Orchestrator; no model name is mandated. An empty model uses the selected CLI's configured model, then that CLI's built-in default. A malformed or explicitly missing configuration reports an error instead of silently falling back.
+User choices win: lane `--agent/--model/--effort`, then `FACTORY_<ROLE>_AGENT/MODEL/EFFORT`, then role defaults in `~/.config/factory/config.toml` (or `FACTORY_CONFIG`), then shipped defaults. Shipped adapters are Codex for Validator/Coder/Tester and Agy for Orchestrator; no model name is mandated. An empty model uses the selected CLI's configured model, then that CLI's built-in default. A malformed or explicitly missing configuration reports an error instead of silently falling back. Recognized hosted model families must use their own native harness; a model unavailable on that harness is not routed to another provider. Cursor uses the dedicated `cursor-agent` executable, never the ambiguous `agent` alias. The former setup Tester default was Grok through Cursor; native Grok is not yet a qualified Factory adapter, so setup requires an explicit supported `--tester <native-agent>:<exact-model>` choice rather than substituting one.
 
 For example, local defaults may contain:
 
@@ -146,7 +146,7 @@ ask before doing it.
 
 Set `FACTORY_AGENT_BIN` before `factory run` to an absolute, trusted directory
 whose executable entries are provider wrappers or links to them. Use the CLI's
-command name for each entry: `codex`, `claude`, `agent` (Cursor), `agy`, `muse`,
+command name for each entry: `codex`, `claude`, `cursor-agent` (Cursor), `agy`, `muse`,
 `prime-agent`, or `ollama`. Each wrapper can prepare its own environment and
 then forward its arguments directly to the provider, for example
 `exec /absolute/path/to/real/codex "$@"`. Use the real executable's absolute
@@ -159,7 +159,10 @@ Factory records the directory and the resolved wrapper paths for the run. Those
 entries take precedence over PATH for coordinator startup and the author lane's
 checks, start, message delivery and resume. A `claude` entry also takes precedence
 over `FACTORY_CLAUDE_LAUNCHER` for that run. Unlisted commands use the usual
-lookup. Use a separate directory for a different set of wrappers. Adding,
+lookup. A historical recorded bare `agent` binding can be checked for unchanged integrity
+only; new bindings reject it, and a Cursor start or restart cannot substitute an
+ambient dedicated executable for that old alias. Use a separate directory and new
+run with dedicated `cursor-agent` instead. Adding,
 removing, or retargeting an executable entry makes dependent operations fail,
 and the refusal names each changed entry. A link is recorded by the file it
 resolves to, so link to a stable path: a link into a versioned install directory

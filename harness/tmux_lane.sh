@@ -131,49 +131,56 @@ for FAMILY in BOUNDARY SIGNET AUTHOR_CUSTODY; do
     export "FACTORY_REQUIRE_${FAMILY}=1"
   fi
 done
-CHOICE_ARGS=()
-[ -z "$AGENT_ARG" ] || CHOICE_ARGS+=(--agent "$AGENT_ARG")
-[ -z "$MODEL_ARG" ] || CHOICE_ARGS+=(--model "$MODEL_ARG")
-[ -z "$EFFORT" ] || CHOICE_ARGS+=(--effort "$EFFORT")
-exec 4< <("$FACTORY_PYTHON" "$(dirname "${BASH_SOURCE[0]}")/model_settings.py" "$ROLE" ${CHOICE_ARGS[@]+"${CHOICE_ARGS[@]}"})
-{ IFS= read -r -d '' AGENT <&4 && IFS= read -r -d '' MODEL_ARG <&4 &&
-  IFS= read -r -d '' EFFORT <&4; } || exit 64
-exec 4<&-
-# An author lane on Codex is Codex's own interactive session, hosted by the lane wrapper: the
-# adapter the lane agent `codex-interactive` names. `codex`, the default, is that adapter, and
-# everything from here on, the launch record included, says `codex-interactive`. No author
-# lane runs `codex exec` for it, and nothing falls back to it. `codex-ollama` is a different
-# lane agent and is unchanged: Codex on a local Ollama model has not been run interactively.
-[ "$AGENT" != codex ] || AGENT=codex-interactive
-# Claude Code is a resident native terminal session for every action: it has no print mode here.
-# So is Cursor's agent: its interactive program, never `-p`. So is Muse Code: its interactive
-# session, never `muse exec`. So is Antigravity: its interactive session, never `--print`.
-# So is Codex (`codex`, which is the lane agent codex-interactive): its interactive session,
-# hosted by the wrapper, never `codex exec`.
-case "$ACTION:$AGENT" in
-  launch:claude|qualify:claude|launch:claude-ollama|qualify:claude-ollama|\
-  launch:cursor-agent|qualify:cursor-agent|launch:muse|qualify:muse|launch:agy|qualify:agy|\
-  launch:codex-interactive|qualify:codex-interactive)
-    PERSISTENT=1; PERSISTENT_ARGS=(--persistent) ;;
-esac
-case "$AGENT" in codex|codex-interactive|codex-ollama|cursor-agent|claude|claude-ollama|agy|muse|prime-agent) ;;
-  *) echo "tmux-lane: agent must be codex|codex-interactive|codex-ollama|cursor-agent|claude|claude-ollama|agy|muse|prime-agent" >&2; exit 64 ;;
-esac
-if [ "$PERSISTENT" = 1 ]; then
+AGENT=""
+if [ "$ACTION" = retire-probe ]; then
+  echo "tmux-lane: retire-probe is not implemented; nothing was started" >&2
+  exit 64
+fi
+if [ "$ACTION" = launch ] || [ "$ACTION" = qualify ]; then
+  CHOICE_ARGS=()
+  [ -z "$AGENT_ARG" ] || CHOICE_ARGS+=(--agent "$AGENT_ARG")
+  [ -z "$MODEL_ARG" ] || CHOICE_ARGS+=(--model "$MODEL_ARG")
+  [ -z "$EFFORT" ] || CHOICE_ARGS+=(--effort "$EFFORT")
+  exec 4< <("$FACTORY_PYTHON" "$(dirname "${BASH_SOURCE[0]}")/model_settings.py" "$ROLE" ${CHOICE_ARGS[@]+"${CHOICE_ARGS[@]}"})
+  { IFS= read -r -d '' AGENT <&4 && IFS= read -r -d '' MODEL_ARG <&4 &&
+    IFS= read -r -d '' EFFORT <&4; } || exit 64
+  exec 4<&-
+  # An author lane on Codex is Codex's own interactive session, hosted by the lane wrapper: the
+  # adapter the lane agent `codex-interactive` names. `codex`, the default, is that adapter, and
+  # everything from here on, the launch record included, says `codex-interactive`. No author
+  # lane runs `codex exec` for it, and nothing falls back to it. `codex-ollama` is a different
+  # lane agent and is unchanged: Codex on a local Ollama model has not been run interactively.
+  [ "$AGENT" != codex ] || AGENT=codex-interactive
+  # Claude Code is a resident native terminal session for every action: it has no print mode here.
+  # So is Cursor's agent: its interactive program, never `-p`. So is Muse Code: its interactive
+  # session, never `muse exec`. So is Antigravity: its interactive session, never `--print`.
+  # So is Codex (`codex`, which is the lane agent codex-interactive): its interactive session,
+  # hosted by the wrapper, never `codex exec`.
   case "$ACTION:$AGENT" in
     launch:claude|qualify:claude|launch:claude-ollama|qualify:claude-ollama|\
     launch:cursor-agent|qualify:cursor-agent|launch:muse|qualify:muse|launch:agy|qualify:agy|\
-    launch:codex-interactive|qualify:codex-interactive) ;;
-    *) echo "tmux-lane: --persistent requires --agent claude, claude-ollama, cursor-agent, muse, agy or codex-interactive" >&2; exit 64 ;;
+    launch:codex-interactive|qualify:codex-interactive)
+      PERSISTENT=1; PERSISTENT_ARGS=(--persistent) ;;
+  esac
+  case "$AGENT" in codex|codex-interactive|codex-ollama|cursor-agent|claude|claude-ollama|agy|muse|prime-agent) ;;
+    *) echo "tmux-lane: agent must be codex|codex-interactive|codex-ollama|cursor-agent|claude|claude-ollama|agy|muse|prime-agent" >&2; exit 64 ;;
+  esac
+  if [ "$PERSISTENT" = 1 ]; then
+    case "$ACTION:$AGENT" in
+      launch:claude|qualify:claude|launch:claude-ollama|qualify:claude-ollama|\
+      launch:cursor-agent|qualify:cursor-agent|launch:muse|qualify:muse|launch:agy|qualify:agy|\
+      launch:codex-interactive|qualify:codex-interactive) ;;
+      *) echo "tmux-lane: --persistent requires --agent claude, claude-ollama, cursor-agent, muse, agy or codex-interactive" >&2; exit 64 ;;
+    esac
+  fi
+  case "$EFFORT" in ""|minimal|low|medium|high|xhigh|max) ;;
+    *) echo "tmux-lane: --effort must be minimal|low|medium|high|xhigh|max" >&2; exit 64 ;;
+  esac
+  # cursor-agent names the effort in the model (grok-4.7-xhigh); codex-ollama's is the model's own.
+  case "$AGENT" in cursor-agent|codex-ollama)
+    [ -z "$EFFORT" ] || { echo "tmux-lane: $AGENT takes its effort from the model name or config, not --effort" >&2; exit 64; } ;;
   esac
 fi
-case "$EFFORT" in ""|minimal|low|medium|high|xhigh|max) ;;
-  *) echo "tmux-lane: --effort must be minimal|low|medium|high|xhigh|max" >&2; exit 64 ;;
-esac
-# cursor-agent names the effort in the model (grok-4.7-xhigh); codex-ollama's is the model's own.
-case "$AGENT" in cursor-agent|codex-ollama)
-  [ -z "$EFFORT" ] || { echo "tmux-lane: $AGENT takes its effort from the model name or config, not --effort" >&2; exit 64; } ;;
-esac
 [ -z "$INSTANCE" ] || [[ "$INSTANCE" =~ ^[a-z0-9][a-z0-9-]{0,15}$ ]] || {
   echo "tmux-lane: --instance must be 1-16 lowercase letters, digits or '-'" >&2; exit 64;
 }
@@ -196,6 +203,7 @@ REPO_ROOT="$(cd "$D/.." && pwd -P)"
 source "$D/run_context.sh"
 if [ "$ACTION" = launch ] || [ "$ACTION" = qualify ]; then
   factory_load_context "$RUN" "$RUNS_ARG" --agent-entrypoints
+  [ "$AGENT" != cursor-agent ] || factory_require_dedicated_cursor_binding || exit $?
 else
   factory_load_context "$RUN" "$RUNS_ARG"
 fi
@@ -766,6 +774,23 @@ PY
   rm -f "$ENV_OUT"
   # Runtime directories lead LANE_PATH; the run's entrypoints outrank them as well.
   if [ -n "$FACTORY_RUN_AGENT_BIN" ]; then LANE_PATH="$FACTORY_RUN_AGENT_BIN:$LANE_PATH"; fi
+  # Verify named native catalogs against the actual effective launch path, not
+  # the ambient executable. Reuse that exact selected executable in argv.
+  LANE_ENV+=(PATH="$LANE_PATH")
+  NATIVE_EXEC_ARGS=()
+  case "$AGENT" in cursor-agent|agy)
+    AGENT_EXECUTABLE=$("$FACTORY_PYTHON" - "$AGENT_EXECUTABLE" "$LANE_PATH" <<'PY_NATIVE'
+import os, shutil, sys
+path = shutil.which(sys.argv[1], path=sys.argv[2])
+if not path:
+    raise SystemExit(69)
+# Making the spelling absolute must not collapse symlink/.. traversal.
+# The OS chooses the executable by traversing that spelling, not normpath.
+print(path if os.path.isabs(path) else os.path.join(os.getcwd(), path))
+PY_NATIVE
+    ) || refuse 69 "$AGENT executable is unavailable on the effective lane PATH"
+    NATIVE_EXEC_ARGS=(--executable "$AGENT_EXECUTABLE") ;;
+  esac
 
   # Sign-in, checked the way the lane will run: the same scrubbed environment, stdin closed,
   # bounded time. An agent that is signed out, or whose check waits for a person, would sit on
@@ -780,7 +805,7 @@ PY
     --boundary-role "$ROLE" --cwd "$REPOSITORY" \
     --control "$TMUX_ROOT" --control "$TMUX_ROOT/$SLOT-agent-home")
   AUTH=$("${LANE_ENV[@]}" "$FACTORY_PYTHON" "$D/lane_agent.py" preflight --agent "$AGENT" \
-    --billing "$PREFLIGHT_BILLING" ${CONFINED_PREFLIGHT[@]+"${CONFINED_PREFLIGHT[@]}"} 2>&1)
+    --billing "$PREFLIGHT_BILLING" --model "$MODEL" ${NATIVE_EXEC_ARGS[@]+"${NATIVE_EXEC_ARGS[@]}"} ${CONFINED_PREFLIGHT[@]+"${CONFINED_PREFLIGHT[@]}"} 2>&1)
   AUTH_RC=$?
   set -e
   if [ "$AUTH_RC" -ne 0 ]; then
@@ -793,7 +818,7 @@ PY
 
   # The agent's CLI contract, before anything is written (harness/agent_contract.sh, which
   # setup also runs to confirm or update an agent before a run).
-  CONTRACT_REPORT=$(FACTORY_CONTRACT_BOUNDARY_RECORD="$EARLY_BOUNDARY" \
+  CONTRACT_REPORT=$(FACTORY_CONTRACT_PROVIDER_PATH="$LANE_PATH" FACTORY_CONTRACT_BOUNDARY_RECORD="$EARLY_BOUNDARY" \
     FACTORY_CONTRACT_BOUNDARY_ROLE="$ROLE" FACTORY_CONTRACT_WORKSPACE="$REPOSITORY" \
     FACTORY_CONTRACT_CONTROL="$TMUX_ROOT"$'\n'"$TMUX_ROOT/$SLOT-agent-home" \
     "$D/agent_contract.sh" "$AGENT" "$AGENT_EXECUTABLE" "$PERSISTENT" 2>&1) || \
@@ -1373,7 +1398,7 @@ PY
         # Retain the explicit choice with the turn, so later resumes do not fall back to
         # the user's unrelated Cursor configuration.
         printf '%s\0' '--sandbox' 'disabled' >> "$SETUP_OUT"
-      elif [ "$AGENT" = cursor-agent ] && CURSOR_HELP=$(factory_without_otel agent --help 2>/dev/null) \
+      elif [ "$AGENT" = cursor-agent ] && CURSOR_HELP=$(factory_without_otel "$AGENT_EXECUTABLE" --help 2>/dev/null) \
           && [[ "$CURSOR_HELP" == *--sandbox* ]]; then
         # Cursor's allowlist never approves a redirect it cannot resolve (`> "$d/x"`), so
         # Shell(*) alone still stops the lane on a prompt (cursor-agent 2026.11.22 and
@@ -1400,10 +1425,11 @@ PY
           --effort "$EFFORT" --cwd "$REPOSITORY" ${PERSISTENT_ARGS[@]+"${PERSISTENT_ARGS[@]}"} \
           ${SETUP_ARGS[@]+"${SETUP_ARGS[@]}"})
       [ "${#TURN[@]}" -ge 2 ] || refuse 70 "the agent registry built no turn for $AGENT"
+      case "$AGENT" in cursor-agent|agy) TURN[1]="$AGENT_EXECUTABLE" ;; esac
       # What a lane message needs to resume this session the same way (tmux_lane_message.sh).
       "$FACTORY_PYTHON" "$D/agents.py" turn-record --output "$TMUX_ROOT/$SLOT-turn.json" \
         --agent "$AGENT" --model "$MODEL" --effort "$EFFORT" --billing "$BILLING" \
-        --env-file "$CREDENTIALS" --setup "$SETUP_OUT" ${PERSISTENT_ARGS[@]+"${PERSISTENT_ARGS[@]}"} || \
+        --env-file "$CREDENTIALS" --setup "$SETUP_OUT" ${NATIVE_EXEC_ARGS[@]+"${NATIVE_EXEC_ARGS[@]}"} ${PERSISTENT_ARGS[@]+"${PERSISTENT_ARGS[@]}"} || \
         refuse 70 "the lane's turn record could not be written"
       QUOTED_TURN=""
       for PART in "${TURN[@]:1}"; do printf -v QUOTED_TURN '%s %q' "$QUOTED_TURN" "$PART"; done

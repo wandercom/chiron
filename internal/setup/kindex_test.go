@@ -45,6 +45,7 @@ func fakeTools(t *testing.T, env *Env, versions map[string]string) *[][]string {
 
 func kindexOptions() Options {
 	o := DefaultOptions()
+	o.Seats.Tester = Seat{Agent: "codex", Model: "gpt-fixture"}
 	o.Components = []Component{ComponentFactory, ComponentKindex, ComponentAgents}
 	o.Agents = []AgentID{AgentClaude}
 	return o

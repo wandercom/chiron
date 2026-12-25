@@ -59,7 +59,9 @@ jobs:
       - name: Verify report-only mitigation evidence fixtures
         env:
           POSTMITIGATION_SCRIPT: ${{ github.workspace }}/scripts/postmitigation_fixture.py
-        run: python tests/fixtures/postmitigation/independent.py
+        run: |
+          python tests/fixtures/postmitigation/independent.py
+          python tests/fixtures/postmitigation/additive.py
 
       - name: Build and inspect published artifacts
         run: |

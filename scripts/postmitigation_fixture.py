@@ -87,6 +87,45 @@ def intv(x):
     return x
 
 
+def review_id(x):
+    if isinstance(x, str):
+        return ident(x)
+    if intv(x) == 0:
+        raise ValueError("review identity")
+    return x
+
+
+def consistent_git_pairs(*pairs):
+    known = {}
+    for commit, tree in pairs:
+        oid(commit)
+        oid(tree)
+        if len(commit) != len(tree):
+            return False
+        if known.setdefault(commit, tree) != tree:
+            return False
+    return True
+
+
+def consistent_recheck(recheck):
+    if not isinstance(recheck, dict) or recheck.get("selected_absent") is not True:
+        return False
+    if "owner_drift" not in recheck:
+        return True  # Retain the explicit minimized fixture shape.
+    drift = need(recheck["owner_drift"], "status")
+    if drift["status"] == "complete":
+        if intv(drift["new"]) != 0 or intv(drift["worsened"]) != 0:
+            return False
+    elif drift["status"] == "no-new-findings":
+        need(drift, "reasons findings")
+        for key in ("new", "worsened"):
+            if key in drift and intv(drift[key]) != 0:
+                return False
+    else:
+        return False
+    return all(key not in drift or drift[key] == [] for key in ("reasons", "findings"))
+
+
 def literal(x):
     if (
         not isinstance(x, str)
@@ -294,7 +333,7 @@ def selected(c, f, rep, rep_pin, w):
             return False
         return (
             sum(
-                row == {k: v for k, v in f.items() if k != "report_digest"}
+                canonical(row) == canonical({k: v for k, v in f.items() if k != "report_digest"})
                 for row in rep["findings"]
             )
             == 1
@@ -334,7 +373,10 @@ def plan_check(c, f, p, w):
         }
         if any(plan[k] != c[v] for k, v in mapping.items()):
             return False
-        oid(plan["merge_base_tree"])
+        if not consistent_git_pairs(
+            (plan["merge_base"], plan["merge_base_tree"]), (plan["head"], plan["tree"])
+        ):
+            return False
         pin(plan["owner_policy_digest"])
         ident(plan["owner"])
         if plan["owner"].casefold() == "unknown":
@@ -391,7 +433,7 @@ def plan_check(c, f, p, w):
         if patch["source_sha256"] == patch["result_sha256"]:
             return False
         span = need(patch["span"], "start_byte end_byte line end_line")
-        if any(span[k] != f["span"][k] for k in ("start_byte", "end_byte")) or intv(
+        if any(intv(span[k]) != f["span"][k] for k in ("start_byte", "end_byte")) or intv(
             span["end_line"]
         ) < intv(span["line"]):
             return False
@@ -485,11 +527,9 @@ def verification_check(p, v, w):
         pin(e["recipe_sha256"])
         pin(e["tests_sha256"])
         head = {k: plan[k] for k in ("repo", "ref", "binding", "head")}
-        if (
-            any(e[k] != head for k in ("initial_head", "pre_edit_head", "final_head"))
-            or not isinstance(e["recheck"], dict)
-            or e["recheck"].get("selected_absent") is not True
-        ):
+        if any(
+            e[k] != head for k in ("initial_head", "pre_edit_head", "final_head")
+        ) or not consistent_recheck(e["recheck"]):
             return False
         iso = need(e["isolation"], "backend read_denied write_denied network_denied limits")
         if (
@@ -560,7 +600,13 @@ def review_check(c, p, review, rawpin, w, now):
         if intv(r["pr_number"]) == 0:
             return "review-unverified"
         ident(r["review_actor"])
-        ident(str(r["review_id"]))
+        review_id(r["review_id"])
+        authority = w["review_authority"]
+        if intv(authority["pr_number"]) == 0:
+            return "review-unverified"
+        review_id(authority["review_id"])
+        if type(authority["review_id"]) is not type(r["review_id"]):
+            return "review-unverified"
         intv(r["submitted_at"])
         intv(r["source_readback_at"])
         if (
@@ -581,7 +627,7 @@ def review_check(c, p, review, rawpin, w, now):
             or r["source_readback_at"] >= c["valid_until"]
         ):
             return "review-stale"
-        if w["review_authority"]["eligible_fixture"] is not True or w["review_authority"] != dict(
+        if authority["eligible_fixture"] is not True or authority != dict(
             repository=r["repository"],
             pr_number=r["pr_number"],
             head_sha=r["head_sha"],
@@ -592,6 +638,16 @@ def review_check(c, p, review, rawpin, w, now):
             eligible_fixture=True,
         ):
             return "review-unverified"
+        plan = p["plan"]
+        pairs = [
+            (plan["head"], plan["tree"]),
+            (plan["merge_base"], plan["merge_base_tree"]),
+            (r["head_sha"], r["tree_sha"]),
+        ]
+        if r["merge_state"] == "MERGED":
+            pairs.append((r["merged_commit"], r["merged_tree"]))
+        if not consistent_git_pairs(*pairs):
+            return "review-stale"
         if (
             r["review_state"] != "APPROVED"
             or r["checks_summary"] != "passed"

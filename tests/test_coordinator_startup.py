@@ -277,8 +277,16 @@ def test_native_coordinator_gets_a_usable_terminal(launch, monkeypatch, terminal
     ("EFFORT", "high"),
 ])
 def test_user_model_and_effort_reach_agy_unchanged(launch, monkeypatch, field, value):
-    _, repository, _, capture, _, execute = launch
+    _, repository, binary, capture, _, execute = launch
     monkeypatch.setenv(f"FACTORY_ORCHESTRATOR_{field}", value)
+    if field == "MODEL":
+        agy = binary / "agy"
+        lines = agy.read_text().splitlines(keepends=True)
+        catalog = value + "\tFixture model"
+        lines.insert(
+            2, f"if sys.argv[1:] == ['models']: print({catalog!r}); raise SystemExit(0)\n",
+        )
+        agy.write_text("".join(lines))
     result = execute(capture(), "orchestrator")
     assert result["argv"][result["argv"].index("--" + field.lower()) + 1] == value
     assert result["env"][f"FACTORY_ORCHESTRATOR_{field}"] == value
@@ -314,6 +322,8 @@ def test_unsupported_native_flag_records_failure_without_model_substitution(laun
     receipt = binary / "invocations.jsonl"
     agy.write_text(
         f"#!{sys.executable}\nimport json, sys\n"
+        "if sys.argv[1:] == ['models']:\n"
+        "    print('operator-selected\\tFixture model'); raise SystemExit(0)\n"
         f"with open({str(receipt)!r}, 'a') as out: out.write(json.dumps(sys.argv[1:]) + '\\n')\n"
         "print('unsupported option --model', file=sys.stderr)\nraise SystemExit(64)\n"
     )
@@ -513,7 +523,7 @@ def test_codex_startup_preserves_user_selected_native_permission_mode(launch, mo
     ("claude", "claude", "--dangerously-skip-permissions"),
     ("agy", "agy", "--dangerously-skip-permissions"),
     ("muse", "muse", "--yolo"),
-    ("cursor-agent", "agent", "--yolo"),
+    ("cursor-agent", "cursor-agent", "--yolo"),
 ])
 def test_native_permission_choice_reaches_other_coordinators(
     launch, monkeypatch, agent, executable, flag,

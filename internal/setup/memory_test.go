@@ -95,7 +95,9 @@ func TestSeats(t *testing.T) {
 	if s := ParseSeat("codex"); s.Agent != "codex" || s.Model != "" || s.String() != "codex" {
 		t.Fatalf("agent only: %+v", s)
 	}
-	must(t, DefaultSeats().Validate())
+	supported := DefaultSeats()
+	supported.Tester = Seat{Agent: "codex", Model: "gpt-fixture"}
+	must(t, supported.Validate())
 	for _, c := range []struct {
 		mutate func(*Seats)
 		want   string
@@ -104,7 +106,7 @@ func TestSeats(t *testing.T) {
 		{func(s *Seats) { s.Tester = ParseSeat("gemini") }, "tester agent"},
 		{func(s *Seats) { s.Validator = ParseSeat("claude-ollama") }, "needs a model"},
 	} {
-		s := DefaultSeats()
+		s := supported
 		c.mutate(&s)
 		if err := s.Validate(); err == nil || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("want %q, got %v", c.want, err)

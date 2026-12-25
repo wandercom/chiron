@@ -55,7 +55,7 @@ def _dash_required(root: Path, doc: dict) -> bool:
             or _dash_requested())
 
 
-def agent_entrypoints(directory: str) -> dict[str, str]:
+def agent_entrypoints(directory: str, *, legacy_recorded_agent: bool = False) -> dict[str, str]:
     path = Path(directory)
     if not path.is_absolute() or os.pathsep in directory:
         raise ValueError(f"FACTORY_AGENT_BIN must name one absolute directory: {directory}")
@@ -70,6 +70,10 @@ def agent_entrypoints(directory: str) -> dict[str, str]:
     agents = (importlib.import_module("harness.agents") if __package__
               else importlib.import_module("agents"))
     names = {agent.executable for agent in agents.HARNESSES.values()} | {"ollama"}
+    if legacy_recorded_agent:
+        # Integrity only: an old immutable binding may name bare agent.
+        # New bindings and native launch selection never admit that alias.
+        names.add("agent")
     entries = {}
     for entry in path.iterdir():
         if entry.name not in names:
@@ -90,7 +94,7 @@ def retained_agent_bin(doc: dict) -> tuple[str, bool]:
             or not isinstance(binding.get("entries"), dict)):
         raise ValueError("invalid retained agent entrypoints")
     directory, recorded = binding["directory"], binding["entries"]
-    entries = agent_entrypoints(directory)
+    entries = agent_entrypoints(directory, legacy_recorded_agent="agent" in recorded)
     if entries != recorded:
         # Name each difference: the operator restores entries, not a directory.
         changes = [f"added {name}" for name in sorted(entries.keys() - recorded.keys())]
@@ -514,7 +518,10 @@ def context(runs: Path, run: str, *, with_agent_bin: bool = False) -> None:
     ]
     if with_agent_bin:
         agent_bin, custom_claude = retained_agent_bin(doc)
-        fields.extend((agent_bin, "claude" if custom_claude else ""))
+        entries = (doc.get("agent_bin") or {}).get("entries", {})
+        legacy_cursor = "agent" in entries and "cursor-agent" not in entries
+        fields.extend((agent_bin, "claude" if custom_claude else "",
+                       "1" if legacy_cursor else ""))
     for value in fields:
         if not isinstance(value, str) or "\0" in value:
             raise ValueError("invalid context field")
@@ -794,6 +801,8 @@ def agy_seat_support(executable: str | None, root: Path) -> str:
 def resident_command(agent: str, model: str, effort: str, prompt: str, root: Path,
                      settings: str = "") -> list[str]:
     """CLI adapters describe syntax, never an approved-model list."""
+    settings_module = importlib.import_module("harness.model_settings")
+    settings_module.require_native_model(agent, model)
     sandbox = os.environ.get("FACTORY_LANE_SANDBOX", "on")
     if sandbox not in {"on", "off"}:
         raise ValueError("FACTORY_LANE_SANDBOX must be on or off")
@@ -830,7 +839,7 @@ def resident_command(agent: str, model: str, effort: str, prompt: str, root: Pat
         return ["muse", *(["--yolo"] if unrestricted else []), *model_args,
                 *(["--reasoning-effort", effort] if effort else []), prompt]
     if agent == "cursor-agent":
-        return ["agent", *(["--yolo", "--sandbox", "disabled", "--trust"]
+        return ["cursor-agent", *(["--yolo", "--sandbox", "disabled", "--trust"]
                            if unrestricted else []), *model_args, prompt]
     if agent == "prime-agent":
         return [
@@ -1321,6 +1330,13 @@ def _coordinator_executable(role: str, program: str, agent_bin: str, doc: dict) 
     import shutil
 
     executable: str | None
+    if (agent_bin and program == "cursor-agent"
+            and "agent" in doc["agent_bin"]["entries"]
+            and "cursor-agent" not in doc["agent_bin"]["entries"]):
+        raise ValueError(
+            "retained Cursor binding uses ambiguous agent; select a new run with dedicated "
+            "cursor-agent; nothing was started"
+        )
     if agent_bin and program in doc["agent_bin"]["entries"]:
         executable = str(Path(agent_bin) / program)
     else:
@@ -1525,7 +1541,22 @@ def _coordinator_readiness(
             )
         else:
             path = _coordinator_executable(role, program, agent_bin, doc)
-        executables[role] = (program, path, str(Path(path).resolve()))
+        resolved = str(Path(path).resolve())
+        if model and agent in {"agy", "cursor-agent"}:
+            key = ("native-model", role, path, resolved, model)
+            if key not in probe_cache:
+                lane_agent = importlib.import_module("harness.lane_agent")
+                budget = min(20.0, remaining())
+                if budget <= 0:
+                    raise ValueError("native model availability deadline elapsed")
+                lane_agent.verify_native_catalog(
+                    agent, model, path, cwd=Path(doc["repository"]), timeout=budget,
+                    environ=_coordinator_seat_env(
+                        root, doc, resources, choices, agent, agent_bin, custom_claude,
+                    ),
+                )
+                probe_cache[key] = model
+        executables[role] = (program, path, resolved)
     return _CoordinatorReadiness(
         choices, agent_bin, custom_claude, resources, declaration, required, executables, sessions,
         deliveries, launchers, probe_cache, prompts, remaining,
@@ -1830,6 +1861,11 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
                 raise ValueError(available.stderr.strip() or "Ollama model is unavailable")
         env = _coordinator_seat_env(root, doc, resources, choices, agent, agent_bin,
                                     custom_claude, seat_settings=seat_settings)
+        if readiness is None and model and agent in {"agy", "cursor-agent"}:
+            lane_agent = importlib.import_module("harness.lane_agent")
+            lane_agent.verify_native_catalog(
+                agent, model, argv[0], environ=env, cwd=Path(doc["repository"]),
+            )
         # Only the Validator receives the existing, explicit GitHub environment.
         if role == "validator":
             env.update({key: os.environ[key] for key in GITHUB_ENV if key in os.environ})

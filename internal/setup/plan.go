@@ -155,6 +155,11 @@ func (o Options) Validate() error {
 	if len(o.Components) == 0 {
 		return errors.New("nothing selected")
 	}
+	if o.Has(ComponentFactory) {
+		if err := o.Seats.Validate(); err != nil {
+			return err
+		}
+	}
 	if o.Has(ComponentAgents) && len(o.Agents) == 0 {
 		return errors.New("agents component selected but no agent chosen")
 	}
@@ -228,7 +233,6 @@ func BuildPlan(o Options) (*Plan, error) {
 			&cloneStep{id: "factory.clone", title: "Clone the Software Factory", repo: o.FactoryRepo, ref: o.FactoryRef, dest: o.FactoryDir()},
 			&contractStep{c: factoryContract()},
 			&factoryVenvStep{},
-			&factorySkillStep{},
 			&runtimeToolsStep{},
 		)
 	}
@@ -243,11 +247,23 @@ func BuildPlan(o Options) (*Plan, error) {
 		for _, id := range o.Agents {
 			a, _ := agentByID(id)
 			add(&agentInstallStep{agent: a})
-			add(&agentConfigureStep{agent: a})
-			add(&agentMemoryStep{agent: a})
 		}
 		if o.Has(ComponentFactory) && o.Seats.runs("cursor-agent") {
 			add(&cursorInstallStep{})
+		}
+	}
+	if o.Has(ComponentFactory) {
+		// Render the machine-specific seat checks after runtime tools and all
+		// selected agent installers have settled, including a skipped/conflicting
+		// Cursor install. Do so before agent configuration can bind permission
+		// paths: creating the skill's directory first preserves symlink identity.
+		add(&factorySkillStep{})
+	}
+	if o.Has(ComponentAgents) {
+		for _, id := range o.Agents {
+			a, _ := agentByID(id)
+			add(&agentConfigureStep{agent: a})
+			add(&agentMemoryStep{agent: a})
 		}
 	}
 	if o.Has(ComponentKindex) || o.Has(ComponentDevshell) {

@@ -15,6 +15,15 @@ from pathlib import Path
 
 ROLES = ("validator", "orchestrator", "coder", "tester")
 FIELDS = ("agent", "model", "effort")
+LOCAL_ADAPTERS = frozenset({"ollama", "claude-ollama", "codex-ollama"})
+NATIVE_FAMILIES = (
+    (("claude", "opus", "sonnet", "haiku", "fable"), ("claude",)),
+    (("gpt", "codex", "sol", "o1", "o3", "o4"), ("codex", "codex-interactive")),
+    (("gemini", "argon"), ("agy",)),
+    (("grok",), ("grok",)),
+    (("composer",), ("cursor-agent",)),
+    (("muse", "llama"), ("muse",)),
+)
 DEFAULTS = {
     role: {"agent": "agy" if role == "orchestrator" else "codex", "model": "", "effort": ""}
     for role in ROLES
@@ -57,6 +66,12 @@ def system_one_profile(environ: Mapping[str, str] | None = None) -> bool:
     return configured
 
 
+
+def _native_adapter(agent: str) -> str:
+    # "codex" is the same hosted native terminal adapter as its explicit
+    # "codex-interactive" spelling. A spelling change is not a provider change.
+    return "codex" if agent == "codex-interactive" else agent
+
 def resolve(
     role: str,
     *,
@@ -65,21 +80,50 @@ def resolve(
 ) -> dict[str, str]:
     env = os.environ if environ is None else environ
     chosen = dict(DEFAULTS[role])
-    chosen.update(configuration(env).get("roles", {}).get(role, {}))
-    overrides = {
-        field: env[f"FACTORY_{role.upper()}_{field.upper()}"]
-        for field in FIELDS
-        if f"FACTORY_{role.upper()}_{field.upper()}" in env
-    }
-    overrides.update(explicit or {})
-    # A model default for one CLI must not accidentally select a model on another.
-    if "agent" in overrides and overrides["agent"] != chosen["agent"]:
-        chosen.update(model="", effort="")
-    chosen.update(overrides)
+    for layer in (
+        configuration(env).get("roles", {}).get(role, {}),
+        {
+            field: env[f"FACTORY_{role.upper()}_{field.upper()}"]
+            for field in FIELDS
+            if f"FACTORY_{role.upper()}_{field.upper()}" in env
+        },
+        explicit or {},
+    ):
+        # Clear only inherited values, at each precedence boundary. An explicit
+        # agent cannot inherit a different CLI's model or reasoning flags.
+        if "agent" in layer and _native_adapter(layer["agent"]) != _native_adapter(chosen["agent"]):
+            chosen.update(model="", effort="")
+        chosen.update(layer)
     if not chosen["agent"] or any("\0" in value for value in chosen.values()):
         raise ValueError("role choices must name an agent and contain no NUL bytes")
+    require_native_model(chosen["agent"], chosen["model"])
     return chosen
 
+
+
+def require_native_model(agent: str, model: str) -> None:
+    """Reject known cross-family routing, never select a replacement model/CLI.
+
+    Unknown IDs remain provider-owned; this is not a model availability catalog.
+    An explicitly local Ollama route is separate from hosted family routing.
+    """
+    if agent == "grok":
+        raise ValueError(
+            f"Grok model {model!r} requires native Grok, but Factory has no Grok adapter; "
+            "choose an explicitly supported native route or wait for its adapter"
+        )
+    if agent in LOCAL_ADAPTERS or agent == "kickoff" or not model:
+        return
+    name = model.lower().rsplit("/", 1)[-1]
+    for prefixes, native in NATIVE_FAMILIES:
+        if (any(name == prefix or name.startswith(prefix + "-") for prefix in prefixes)
+                and agent not in native):
+            route = " or ".join(native)
+            suffix = "; Factory has no Grok adapter" if native == ("grok",) else ""
+            raise ValueError(
+                f"model {model!r} cannot run on {agent!r}; use native {route}{suffix}; "
+                "no model or harness was substituted"
+            )
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
