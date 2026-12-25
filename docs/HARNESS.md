@@ -81,6 +81,13 @@ message or a lane exit is past the cursors, one from before the wait included, o
 `inbox_wake.py stop` has run. `N` may be up to 3600 for a wait run in the background, and
 stays at most 60 without `--inbox`.
 
+The Orchestrator observer distinguishes a current, identity-verified native report of an
+operator question (`FACTORY_SEAT_DIALOG`) from a stable pane that resembles a prompt or
+usage limit (`FACTORY_SEAT_DIALOG_POSSIBLE`). Two identical screen captures do not establish
+that the agent itself is blocked. Possible indications are unverified inbox notices, not
+new Dash blocked events. The observer never answers a prompt or changes the agent's
+permission settings; a person may inspect the actual seat if needed.
+
 The launcher reports a run started only after each seat has registered its process. A
 seat that stops or never registers fails the start: the launcher closes the run's tmux
 session, keeps the task record, and queues the seat's last wrapper line for the Validator
