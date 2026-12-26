@@ -45,13 +45,14 @@ jobs:
       - name: Install startup script fetched from GitHub
         env:
           GH_TOKEN: ${{ github.token }}
+          FACTORY_SETUP_REPO: ${{ github.event.pull_request.head.repo.full_name || github.repository }}
           FACTORY_SETUP_REF: ${{ github.head_ref || github.ref_name }}
           FACTORY_SETUP_FORCE_SOURCE: "1"
           FACTORY_SETUP_BIN_DIR: ${{ runner.temp }}/chiron-startup/bin
         run: |
           gh auth setup-git
           gh api --method GET -H 'Accept: application/vnd.github.raw' \
-            "repos/$GITHUB_REPOSITORY/contents/install.sh" \
+            "repos/$FACTORY_SETUP_REPO/contents/install.sh" \
             --raw-field "ref=$FACTORY_SETUP_REF" > "$RUNNER_TEMP/chiron-startup.sh"
           bash "$RUNNER_TEMP/chiron-startup.sh" --version
       - name: Fresh online Factory install with Python 3.14

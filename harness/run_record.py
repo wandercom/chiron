@@ -36,6 +36,8 @@ if TYPE_CHECKING:
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from factory_runtime.runs_location import prepare_runs  # noqa: E402
+
 dash_status = (importlib.import_module("harness.dash_status") if __package__
                else importlib.import_module("dash_status"))
 
@@ -178,8 +180,15 @@ def create(
     from factory_runtime.host_git import run_host_git
 
     resource_home()  # Refuse invalid resource selection before creating any run state.
-    root = run_root(runs, run)
+    run_root(runs, run)  # Refuse a bad run name before touching the runs directory.
+    if not task.strip():
+        raise ValueError("task is empty")
+    task.decode("utf-8")
+    if budget is not None and (not math.isfinite(budget) or budget <= 0):
+        raise ValueError("budget must be positive and finite")
     repository = repository.resolve(strict=True)
+    prepare_runs(runs)
+    root = run_root(runs, run)
     agent_bin = os.environ.get("FACTORY_AGENT_BIN", "")
     agent_binding = None
     if agent_bin:
@@ -189,11 +198,6 @@ def create(
             if path.is_relative_to(repository) or path.is_relative_to(root.parent):
                 raise ValueError(f"agent entrypoint must be outside the target and runs: {path}")
         agent_binding = {"directory": directory, "entries": entries}
-    if not task.strip():
-        raise ValueError("task is empty")
-    task.decode("utf-8")
-    if budget is not None and (not math.isfinite(budget) or budget <= 0):
-        raise ValueError("budget must be positive and finite")
     if log != os.devnull and not Path(log).is_absolute():
         log = str(Path(log).resolve())
     # Pin inputs without checking out, cleaning, signing or modifying the user's repository.
