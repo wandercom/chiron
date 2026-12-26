@@ -1,0 +1,19 @@
+# Factory attendance receipt report
+
+Run `python -m harness.attendance_report < metadata.json` from the accepted
+source checkout. It is a read-only JSON projection of explicitly exported
+nonsecret metadata, not a new status collector or a worker monitor.
+
+Input is a closed subset of the existing run-record status fields: optional
+`seats` keyed by role (phase, process_state, session_started), `dash` keyed by
+role (last_observed with state and ts), and `validation` entries (status,
+finished_at, candidate.commit or requested_commit). Export only these fields
+from an already authorized receipt source. Do not pipe a full run record,
+pane, prompt, dialogue, or report summary. Those fields are refused.
+
+The result separates recorded process/phase, last explicit observed state/time,
+and latest terminal validation result with exact commit. A running process,
+prompt observation, stop report or started event does not establish current
+inference, meaningful work or idleness. Those remain unknown without a trusted
+source capable of establishing them. The report makes no acceptance claim.
+No native session, provider call, timer, credential access or write is made.

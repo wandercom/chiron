@@ -1,0 +1,116 @@
+"""Report-only projection of explicitly exported nonsecret Factory receipt metadata."""
+
+from __future__ import annotations
+
+import json
+import re
+import sys
+from datetime import datetime
+from typing import Any
+
+ROLES = ("validator", "orchestrator", "coder", "tester")
+STATES = {"started", "progress", "blocked", "completed", "ended"}
+PHASES = {"starting", "started", "prompt-observed", "stop-reported"}
+PROCESSES = {"alive", "running", "unavailable", "exited", "dead"}
+TERMINAL = {
+    "tests-passed",
+    "tests-failed",
+    "command-not-found",
+    "command-not-executable",
+    "tests-timed-out",
+}
+
+
+def _time(value: Any) -> datetime | None:
+    if not isinstance(value, str) or len(value) > 40:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+        if parsed.tzinfo is None or parsed.utcoffset() is None:
+            return None
+        return parsed
+    except ValueError:
+        return None
+
+
+def _object(value: Any, allowed: set[str]) -> dict[str, Any]:
+    if not isinstance(value, dict) or set(value) - allowed:
+        raise ValueError("invalid metadata shape")
+    return value
+
+
+def report(raw: Any) -> dict[str, Any]:
+    data = _object(raw, {"seats", "dash", "validation"})
+    seats = _object(data.get("seats", {}), set(ROLES))
+    dash = _object(data.get("dash", {}), set(ROLES))
+    results = []
+    for role in ROLES:
+        seat = _object(seats.get(role, {}), {"phase", "process_state", "session_started"})
+        row = _object(dash.get(role, {}), {"last_observed"})
+        observed = _object(row.get("last_observed") or {}, {"state", "ts"})
+        process = seat.get("process_state")
+        phase = seat.get("phase")
+        state = observed.get("state")
+        timestamp = observed.get("ts")
+        process = process if isinstance(process, str) and process in PROCESSES else "unknown"
+        phase = phase if isinstance(phase, str) and phase in PHASES else "unknown"
+        valid_observation = (
+            isinstance(state, str) and state in STATES and _time(timestamp) is not None
+        )
+        results.append(
+            {
+                "role": role,
+                "recorded_process": process,
+                "recorded_session_phase": phase,
+                "last_observed_state": state if valid_observation else "unknown",
+                "last_observed_at": timestamp if valid_observation else None,
+                "inference_activity": "unknown",
+                "idle": "unknown",
+            }
+        )
+    validation = data.get("validation", [])
+    if not isinstance(validation, list) or len(validation) > 1000:
+        raise ValueError("invalid receipt count")
+    artifacts = []
+    for raw_row in validation:
+        row = _object(raw_row, {"status", "finished_at", "candidate", "requested_commit"})
+        candidate = _object(row.get("candidate") or {}, {"commit"})
+        commit = candidate.get("commit") or row.get("requested_commit")
+        status = row.get("status")
+        finished = _time(row.get("finished_at"))
+        if (
+            finished is not None
+            and isinstance(status, str)
+            and status in TERMINAL
+            and isinstance(commit, str)
+            and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit)
+        ):
+            artifacts.append((finished, row["finished_at"], status, commit))
+    latest = max(artifacts, default=None)
+    return {
+        "schema": "factory-attendance/1",
+        "coverage": "exported-receipt-metadata-only",
+        "workers": results,
+        "last_terminal_validation": (
+            {"finished_at": latest[1], "status": latest[2], "commit": latest[3]} if latest else None
+        ),
+        "live_worker_activity": "unknown",
+    }
+
+
+def main() -> int:
+    if sys.argv[1:]:
+        return 64
+    try:
+        raw = sys.stdin.buffer.read(256 * 1024 + 1)
+        if len(raw) > 256 * 1024:
+            raise ValueError("metadata too large")
+        print(json.dumps(report(json.loads(raw)), sort_keys=True))
+    except (ValueError, TypeError, UnicodeError):
+        print("factory attendance: metadata unavailable", file=sys.stderr)
+        return 65
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
