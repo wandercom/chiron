@@ -12,6 +12,16 @@ public API is still pre-1.0.
 - `FACTORY_AGENT_BIN` lets an operator select provider entrypoints retained across
   coordinator starts and author-lane launches and resumes.
 
+## [0.8.32] - 2026-12-26
+
+### Fixed
+
+- Unattended lane Kindex version and local load helpers now receive EOF instead of
+  inheriting the caller's stdin, and refuse on finite 10-second and 60-second
+  per-command deadlines respectively. Failed fresh lane preparation retains its
+  existing cleanup behavior. Isolated commands without explicit input also
+  receive EOF; explicit binary input and the lane discovery protocol are unchanged.
+
 ## [0.8.31] - 2026-11-18
 
 ### Changed
