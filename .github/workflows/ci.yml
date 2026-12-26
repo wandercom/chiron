@@ -125,6 +125,9 @@ jobs:
       - name: Prove kernel-enforced lane separation
         run: make test-isolation
 
+      - name: Prove unattended macOS wrapper input and deadlines
+        run: python -m pytest tests/test_unattended_helpers.py -k sandbox
+
       - name: Install hosted lifecycle test transport
         run: command -v tmux >/dev/null || brew install tmux
 
