@@ -6,6 +6,7 @@ factory_load_context() {
   local run="${1:?run required}" runs="${2:?runs directory required}"
   local d values_file socket_dir explicit_claude=""
   FACTORY_RUN_AGENT_BIN=""
+  FACTORY_LEGACY_CURSOR_BINDING=""
   d="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
   values_file="$(mktemp "${TMPDIR:-/tmp}/factory-context.XXXXXX")" || return
   PYTHONPATH="$d/.." "$FACTORY_PYTHON" -P -m harness.run_record context --run "$run" --runs "$runs" ${3:+"$3"} > "$values_file" || {
@@ -16,7 +17,8 @@ factory_load_context() {
     IFS= read -r -d '' FACTORY_SOURCE_DIGEST && IFS= read -r -d '' FACTORY_TMUX_SOCKET &&
     IFS= read -r -d '' FACTORY_LOG && IFS= read -r -d '' socket_dir && {
       [ -z "${3:-}" ] || {
-        IFS= read -r -d '' FACTORY_RUN_AGENT_BIN && IFS= read -r -d '' explicit_claude
+        IFS= read -r -d '' FACTORY_RUN_AGENT_BIN && IFS= read -r -d '' explicit_claude &&
+        IFS= read -r -d '' FACTORY_LEGACY_CURSOR_BINDING
       }
     }; } < "$values_file" || { rm -f "$values_file"; return 70; }
   rm -f "$values_file"
@@ -33,6 +35,15 @@ factory_load_context() {
   export FACTORY_CONTROL_ROOT FACTORY_WORKDIR FACTORY_BASE_COMMIT FACTORY_BASE_TREE
   export FACTORY_SOURCE_DIGEST FACTORY_TMUX_SOCKET FACTORY_LOG FACTORY_RUNS_ROOT
   export FACTORY_RUNS_DIR FACTORY_HARNESS_ROOT FACTORY_HARNESS_META FACTORY_SOURCE_ROOT FACTORY_GENERATION
+}
+
+# Old runs may retain a bare agent binding only for integrity. They cannot
+# start/restart a Cursor process through a different ambient executable.
+factory_require_dedicated_cursor_binding() {
+  if [ "$FACTORY_LEGACY_CURSOR_BINDING" = 1 ]; then
+    echo "factory: retained Cursor binding uses ambiguous agent; select a new run with dedicated cursor-agent; nothing was started" >&2
+    return 70
+  fi
 }
 
 factory_resolve_tmux() {

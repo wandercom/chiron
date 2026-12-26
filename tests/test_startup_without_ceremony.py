@@ -60,7 +60,7 @@ def test_shell_startup_needs_no_authorization_or_os_schedule_registry(
     )
     tmux.chmod(0o755)
     # Never invoke the user's agents: startup hands commands to the session recorder.
-    for agent in ("codex", "agy", "claude", "ollama", "agent", "muse", "prime-agent"):
+    for agent in ("codex", "agy", "claude", "ollama", "cursor-agent", "muse", "prime-agent"):
         executable = binary / agent
         executable.write_text("#!/bin/sh\necho unexpected-native-agent >&2\nexit 97\n")
         executable.chmod(0o755)

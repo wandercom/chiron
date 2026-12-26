@@ -8,6 +8,8 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
+import shutil
 import sys
 import tomllib
 from collections.abc import Mapping
@@ -15,6 +17,15 @@ from pathlib import Path
 
 ROLES = ("validator", "orchestrator", "coder", "tester")
 FIELDS = ("agent", "model", "effort")
+LOCAL_ADAPTERS = frozenset({"ollama", "claude-ollama", "codex-ollama"})
+NATIVE_FAMILIES = (
+    (("claude", "opus", "sonnet", "haiku", "fable"), ("claude",)),
+    (("gpt", "codex", "sol", "o1", "o3", "o4"), ("codex", "codex-interactive")),
+    (("gemini", "argon"), ("agy",)),
+    (("grok",), ("grok",)),
+    (("composer",), ("cursor-agent",)),
+    (("muse", "llama"), ("muse",)),
+)
 DEFAULTS = {
     role: {"agent": "agy" if role == "orchestrator" else "codex", "model": "", "effort": ""}
     for role in ROLES
@@ -57,29 +68,173 @@ def system_one_profile(environ: Mapping[str, str] | None = None) -> bool:
     return configured
 
 
+
+def _native_adapter(agent: str) -> str:
+    # "codex" is the same hosted native terminal adapter as its explicit
+    # "codex-interactive" spelling. A spelling change is not a provider change.
+    return "codex" if agent == "codex-interactive" else agent
+
+class RouteSelectionError(ValueError):
+    """A startup refusal with a stable diagnostic code, and the original operator reason."""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+
+
+def startup_explicit(role: str, explicit: Mapping[str, str]) -> dict[str, str]:
+    """Match tmux author argument forwarding; empty CLI fields are omitted.
+
+    Coordinator role selection and the direct resolver retain explicit empty fields.
+    Empty config/environment fields are also retained in either role.
+    """
+    if role in {"coder", "tester"}:
+        return {key: value for key, value in explicit.items() if value}
+    return dict(explicit)
+
+
+def selection_with_origin(
+    role: str,
+    *,
+    explicit: Mapping[str, str] | None = None,
+    environ: Mapping[str, str] | None = None,
+) -> tuple[dict[str, str], dict[str, tuple[str, bool]]]:
+    """Evaluate the same layers used by startup, retaining only selected field provenance."""
+    env = os.environ if environ is None else environ
+    chosen = dict(DEFAULTS[role])
+    origins = {field: ("shipped-default", False) for field in FIELDS}
+    for origin, layer in (
+        ("local-config", configuration(env).get("roles", {}).get(role, {})),
+        ("environment", {
+            field: env[f"FACTORY_{role.upper()}_{field.upper()}"]
+            for field in FIELDS
+            if f"FACTORY_{role.upper()}_{field.upper()}" in env
+        }),
+        ("explicit-run", explicit or {}),
+    ):
+        # Clear only inherited values, at each precedence boundary. An explicit
+        # agent cannot inherit a different CLI's model or reasoning flags.
+        if "agent" in layer and _native_adapter(layer["agent"]) != _native_adapter(chosen["agent"]):
+            chosen.update(model="", effort="")
+            origins.update(model=(origin, True), effort=(origin, True))
+        chosen.update(layer)
+        origins.update({field: (origin, False) for field in layer})
+    return chosen, origins
+
+
+def validate_selection(chosen: Mapping[str, str]) -> None:
+    if not chosen["agent"] or any("\0" in value for value in chosen.values()):
+        raise RouteSelectionError(
+            "invalid-selection", "role choices must name an agent and contain no NUL bytes",
+        )
+    require_native_model(chosen["agent"], chosen["model"])
+
+
 def resolve(
     role: str,
     *,
     explicit: Mapping[str, str] | None = None,
     environ: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
-    env = os.environ if environ is None else environ
-    chosen = dict(DEFAULTS[role])
-    chosen.update(configuration(env).get("roles", {}).get(role, {}))
-    overrides = {
-        field: env[f"FACTORY_{role.upper()}_{field.upper()}"]
-        for field in FIELDS
-        if f"FACTORY_{role.upper()}_{field.upper()}" in env
-    }
-    overrides.update(explicit or {})
-    # A model default for one CLI must not accidentally select a model on another.
-    if "agent" in overrides and overrides["agent"] != chosen["agent"]:
-        chosen.update(model="", effort="")
-    chosen.update(overrides)
-    if not chosen["agent"] or any("\0" in value for value in chosen.values()):
-        raise ValueError("role choices must name an agent and contain no NUL bytes")
+    chosen, _ = selection_with_origin(role, explicit=explicit, environ=environ)
+    validate_selection(chosen)
     return chosen
 
+
+def executable_on_path(name: str, path: str) -> str | None:
+    """The OS traversal spelling used by native launch, without normpath across links."""
+    found = shutil.which(name, path=path)
+    if found is None:
+        return None
+    return found if os.path.isabs(found) else os.path.join(os.getcwd(), found)
+
+
+def author_effort(agent: str, effort: str) -> None:
+    """The author-launch syntax, independent of provider availability."""
+    if effort not in {"", "minimal", "low", "medium", "high", "xhigh", "max"}:
+        raise RouteSelectionError(
+            "invalid-selection", "--effort must be minimal|low|medium|high|xhigh|max",
+        )
+    if agent in {"cursor-agent", "codex-ollama"} and effort:
+        raise RouteSelectionError(
+            "invalid-selection",
+            f"{agent} takes its effort from the model name or config, not --effort",
+        )
+
+
+def author_local_model(agent: str, model: str, legacy: str = "") -> str:
+    """Resolve only the local author model declaration, never pull or check availability."""
+    if agent == "codex-ollama":
+        if model and legacy and model != legacy:
+            raise RouteSelectionError(
+                "invalid-selection",
+                f"--model {model} contradicts FACTORY_LANE_OLLAMA_MODEL={legacy}",
+            )
+        model = model or legacy
+        if not model:
+            raise RouteSelectionError(
+                "invalid-selection", "set FACTORY_LANE_OLLAMA_MODEL to an Ollama model "
+                "this machine already has; the factory never picks or downloads a model",
+            )
+    elif agent == "claude-ollama" and not model:
+        raise RouteSelectionError(
+            "invalid-selection",
+            "claude-ollama needs --model (an Ollama model, e.g. glm-5.3:cloud)",
+        )
+    # Both author adapters send this identifier to Ollama. Apply the same coarse
+    # name grammar as the existing model availability guard, not a model catalog.
+    if agent in {"codex-ollama", "claude-ollama"} and not re.fullmatch(r"[A-Za-z0-9._:/-]+", model):
+        label = "FACTORY_LANE_OLLAMA_MODEL" if agent == "codex-ollama" else "claude-ollama model"
+        raise RouteSelectionError(
+            "invalid-selection", f"{label} is not a valid Ollama model name: {model}",
+        )
+    return model
+
+
+def resident_program(agent: str, model: str) -> str:
+    """The program and minimum syntax the coordinator command builder supports."""
+    require_native_model(agent, model)
+    if agent == "ollama":
+        if not model:
+            raise RouteSelectionError(
+                "invalid-selection", "ollama requires an explicit installed model",
+            )
+        if not re.fullmatch(r"[A-Za-z0-9._:/-]+", model):
+            raise RouteSelectionError("invalid-selection", "invalid Ollama model name")
+        return "ollama"
+    if agent in {"codex", "claude", "agy", "muse", "cursor-agent", "prime-agent"}:
+        return agent
+    raise RouteSelectionError(
+        "native-adapter-unsupported",
+        f"no resident CLI adapter for {agent}; add its invocation syntax, not a model approval",
+    )
+
+
+def require_native_model(agent: str, model: str) -> None:
+    """Reject known cross-family routing, never select a replacement model/CLI.
+
+    Unknown IDs remain provider-owned; this is not a model availability catalog.
+    An explicitly local Ollama route is separate from hosted family routing.
+    """
+    if agent == "grok":
+        raise RouteSelectionError(
+            "native-adapter-unsupported",
+            f"Grok model {model!r} requires native Grok, but Factory has no Grok adapter; "
+            "choose an explicitly supported native route or wait for its adapter"
+        )
+    if agent in LOCAL_ADAPTERS or agent == "kickoff" or not model:
+        return
+    name = model.lower().rsplit("/", 1)[-1]
+    for prefixes, native in NATIVE_FAMILIES:
+        if (any(name == prefix or name.startswith(prefix + "-") for prefix in prefixes)
+                and agent not in native):
+            route = " or ".join(native)
+            suffix = "; Factory has no Grok adapter" if native == ("grok",) else ""
+            raise RouteSelectionError(
+                "native-route-mismatch",
+                f"model {model!r} cannot run on {agent!r}; use native {route}{suffix}; "
+                "no model or harness was substituted"
+            )
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)

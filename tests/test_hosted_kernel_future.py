@@ -200,6 +200,8 @@ def test_kernel_only_hosted_launch_live_message_and_retained_restart(
     provider = case["bin_dir"] / agent
     # Public captured built-in account status shapes; deterministic and no network.
     auth = """
+if args == ['login', '--status']:
+    print('Synthetic native account signed in'); sys.exit(0)
 if args == ['models']:
     print('gemini-4-carbon-medium\\tGemini 4 Carbon (Medium)'); sys.exit()
 if args and args[0] == 'usage':
@@ -432,7 +434,8 @@ log(invocation_guarded=guarded_invocation, invocation_args=args)
         # An unprotected changed startup directory may be refused safely.
         assert len([r for r in rows() if r.get("spawn")]) == before
         assert len([r for r in rows() if "prompt" in r]) == 2
-        assert "not restarted" in resumed.stderr or "Nothing was started" in resumed.stderr
+        stderr = resumed.stderr.casefold()
+        assert "not restarted" in stderr or "nothing was started" in stderr
         return
     if tamper != "none" and not tamper.endswith("injection"):
         assert len([r for r in rows() if r.get("spawn")]) == before

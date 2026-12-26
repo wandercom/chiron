@@ -38,7 +38,7 @@ def test_fresh_launch_keeps_previous_native_hooks_until_owner_has_exited(
     case["env"] = {k: v for k, v in case["env"].items() if k in allowed}
     launch(case)
     release = case["bin_dir"] / "release-old-owner"
-    provider = case["bin_dir"] / "agent"
+    provider = case["bin_dir"] / "cursor-agent"
     source = PROVIDER.replace(
         "import hashlib, json, os, pathlib, subprocess, sys, time, tty",
         "import hashlib, json, os, pathlib, signal, subprocess, sys, time, tty",

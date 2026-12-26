@@ -87,12 +87,20 @@ print("LAST", flush=True)
         run_record.start(runs, "output")
         server = subprocess.check_output([*tmux, "display-message", "-p", "#{pid}"])
         deadline = time.monotonic() + 8
+        log = root / "validator-lane.log"
+        orchestrator_log = root / "orchestrator-lane.log"
+        ready = False
         while time.monotonic() < deadline:
-            log = root / "validator-lane.log"
-            if log.exists() and b"x" * 100 in log.read_bytes():
+            if all(
+                seat_log.exists()
+                and b"FIRST $(touch SHOULD_NOT_EXIST)" in seat_log.read_bytes()
+                and b"x" * 20000 in seat_log.read_bytes()
+                for seat_log in (log, orchestrator_log)
+            ):
+                ready = True
                 break
             time.sleep(0.05)
-        assert log.exists(), "interactive coordinator output was not retained"
+        assert ready, "interactive coordinator output was not retained for both seats"
         cursor, output = {}, ""
         while True:
             result = observe(root, cursor)

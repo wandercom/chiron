@@ -308,7 +308,7 @@ def test_partial_start_failure_stops_only_its_session_and_retains_failure(tmp_pa
         return subprocess.CompletedProcess(argv, 1 if "has-session" in argv else 0)
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(shutil, "which", lambda _: "/fixture/agent")
+    monkeypatch.setattr(shutil, "which", lambda _, path=None: "/fixture/agent")
     with pytest.raises(ValueError, match="startup failed with exit 7"):
         run_record.start(runs, "task")
     _, record = run_record.load(runs, "task")

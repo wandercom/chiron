@@ -64,6 +64,7 @@ if __name__ == "__main__":
     sys.path[:] = [os.path.dirname(os.path.abspath(__file__)),
                    *(entry for entry in sys.path if os.path.isabs(entry))]
 
+import agy_billing  # noqa: E402
 import native_session  # noqa: E402
 import trusted_start  # noqa: E402
 import validator_boundary  # noqa: E402
@@ -674,6 +675,11 @@ class Host:
         environment = {key: value
                        for key, value in trusted_start.provider_environment(os.environ).items()
                        if key not in withheld}
+        if self.protocol == PROTOCOL["agy"]:
+            environment = agy_billing.plan_environment(environment)
+            route = agy_billing.inspect_plan_routes(environment, cwd=pathlib.Path(self.workspace))
+            if route.state == "incompatible":
+                raise Refused(agy_billing.mismatch(route))
         self.secret = secrets.token_hex(24)
         self.confined: dict | None = None
         self.socket_dir = ""
@@ -1552,6 +1558,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                                "version or help); the command follows --")
     confining.add_argument("--workspace", type=pathlib.Path, required=True)
     bounded(confining)
+    confining.add_argument("--provider-path", help="PATH of the provider program, after trusted "
+                           "boundary validation; defaults to the invoking environment")
     confining.add_argument("provider", nargs=argparse.REMAINDER)
     args = parser.parse_args(argv)
     if args.command == "send":
@@ -1577,7 +1585,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             return 70
         os.chdir(args.workspace)
         # The provider's program gets none of the start-up isolation this one was given.
-        os.execve(wrapped[0], wrapped, trusted_start.provider_environment(os.environ))
+        env = trusted_start.provider_environment(os.environ)
+        if args.provider_path is not None:
+            env["PATH"] = args.provider_path
+        os.execve(wrapped[0], wrapped, env)
     # A start that is refused as such is refused first, whatever else is wrong with the
     # command line: nothing about a malformed request turns a refusal into a usage error.
     refused = _refusal(args)

@@ -19,6 +19,7 @@ import subprocess
 import sys
 import time
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
 from pathlib import Path
 
 from factory_core.manifest import digest_bytes, digest_obj
@@ -478,6 +479,41 @@ print(json.dumps(result, sort_keys=True))
             termination_reason=process.termination_reason,
         )
 
+    @staticmethod
+    def _profile(
+        *,
+        readable_paths: Sequence[Path],
+        writable_paths: Sequence[Path],
+        allowed_executables: Sequence[Path],
+    ) -> str:
+        reads = "\n    ".join(_filter(path) for path in (*readable_paths, *writable_paths))
+        writes = "\n    ".join(_filter(path) for path in writable_paths)
+        executions = "\n    ".join(
+            f"(literal {_scheme_string(str(path.resolve()))})" for path in allowed_executables
+        )
+        return f"""(version 1)
+(deny default)
+(import "system.sb")
+(allow process-fork)
+(allow process-exec
+    {executions})
+(allow file-read-metadata)
+(allow file-read* file-map-executable
+    (subpath "/System")
+    (subpath "/usr/lib")
+    (subpath "/usr/share")
+    (subpath "/private/etc")
+    (subpath "/private/var/db/dyld")
+    (subpath "/opt/homebrew")
+    (literal "/dev/null")
+    (literal "/dev/urandom")
+    {reads})
+(allow file-write*
+    (literal "/dev/null")
+    {writes})
+(allow network-outbound)
+"""
+
     def _supervised(
         self,
         command: Sequence[str],
@@ -489,6 +525,34 @@ print(json.dumps(result, sort_keys=True))
         stdin: bytes,
         limits: RunnerLimits,
         allowed_executables: Sequence[Path],
+        counts_as_model_attempt: bool = False,
+    ) -> RunnerProcessResult:
+        profile = self._profile(
+            readable_paths=tuple(readable_paths),
+            writable_paths=tuple(writable_paths),
+            allowed_executables=tuple(allowed_executables),
+        )
+        return SeatbeltSupervisor(self.executable, profile).run(
+            command, cwd=cwd, environment=environment, stdin=stdin, limits=limits,
+            counts_as_model_attempt=counts_as_model_attempt,
+        )
+
+
+@dataclass(frozen=True)
+class SeatbeltSupervisor:
+    """Bound a process group independently of the caller's network and file policy."""
+
+    executable: Path
+    profile: str
+
+    def run(
+        self,
+        command: Sequence[str],
+        *,
+        cwd: Path,
+        environment: Mapping[str, str],
+        stdin: bytes,
+        limits: RunnerLimits,
         counts_as_model_attempt: bool = False,
     ) -> RunnerProcessResult:
         if len(stdin) > _MAX_STDIN_BYTES:
@@ -504,13 +568,8 @@ print(json.dumps(result, sort_keys=True))
                 "SHELLOPTS",
             }:
                 raise RunnerError(f"runner environment contains a loader/shell control: {key}")
-        profile = self._profile(
-            readable_paths=tuple(readable_paths),
-            writable_paths=tuple(writable_paths),
-            allowed_executables=tuple(allowed_executables),
-        )
         profile_path = cwd / f".runner-{os.getpid()}-{time.monotonic_ns()}.sb"
-        _write_regular_once(profile_path, profile.encode("utf-8"))
+        _write_regular_once(profile_path, self.profile.encode("utf-8"))
         started = time.monotonic()
         last_activity = started
         stdout = bytearray()
@@ -649,40 +708,5 @@ print(json.dumps(result, sort_keys=True))
             termination_reason=reason,
         )
 
-    @staticmethod
-    def _profile(
-        *,
-        readable_paths: Sequence[Path],
-        writable_paths: Sequence[Path],
-        allowed_executables: Sequence[Path],
-    ) -> str:
-        reads = "\n    ".join(_filter(path) for path in (*readable_paths, *writable_paths))
-        writes = "\n    ".join(_filter(path) for path in writable_paths)
-        executions = "\n    ".join(
-            f"(literal {_scheme_string(str(path.resolve()))})" for path in allowed_executables
-        )
-        return f"""(version 1)
-(deny default)
-(import "system.sb")
-(allow process-fork)
-(allow process-exec
-    {executions})
-(allow file-read-metadata)
-(allow file-read* file-map-executable
-    (subpath "/System")
-    (subpath "/usr/lib")
-    (subpath "/usr/share")
-    (subpath "/private/etc")
-    (subpath "/private/var/db/dyld")
-    (subpath "/opt/homebrew")
-    (literal "/dev/null")
-    (literal "/dev/urandom")
-    {reads})
-(allow file-write*
-    (literal "/dev/null")
-    {writes})
-(allow network-outbound)
-"""
 
-
-__all__ = ["MacOSNetworkedRunner"]
+__all__ = ["MacOSNetworkedRunner", "SeatbeltSupervisor"]

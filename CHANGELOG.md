@@ -7,6 +7,9 @@ public API is still pre-1.0.
 
 ### Added
 
+- The Validator reports run progress on one Dash task. The Orchestrator checks delivery
+  from local status. Authors share progress and evidence internally through commits and
+  the lane protocol. Run status retains local observations for all four seats.
 - `factory validator-context` (in a seat, `run_record.py validator-context`) gives a resumed
   Validator a bounded exact-candidate index of retained mechanical validation and raw
   evidence references, without changing its native conversation, permissions, or acceptance

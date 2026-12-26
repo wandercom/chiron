@@ -401,14 +401,14 @@ func TestTheShippedCommandInstallsTheTesterSeatsCursorCLI(t *testing.T) {
 		t.Fatalf("ran %q", *scripts)
 	}
 
-	// Cursor's installer links agent to a version under cursor-agent.
+	// A dedicated Cursor executable resolves to the native version.
 	env = testEnv(t, allComponents())
 	real := filepath.Join(env.Opts.Home, ".local", "share", "cursor-agent", "versions", "1", "cursor-agent")
 	writeTree(t, filepath.Dir(real), map[string]string{"cursor-agent": "#!/bin/sh\n"})
 	must(t, os.Chmod(real, 0o755))
-	must(t, os.MkdirAll(filepath.Dir(env.Opts.LocalBin("agent")), 0o755))
-	must(t, os.Symlink(real, env.Opts.LocalBin("agent")))
-	env.searchDirs = []string{filepath.Dir(env.Opts.LocalBin("agent"))}
+	must(t, os.MkdirAll(filepath.Dir(env.Opts.LocalBin("cursor-agent")), 0o755))
+	must(t, os.Symlink(real, env.Opts.LocalBin("cursor-agent")))
+	env.searchDirs = []string{filepath.Dir(env.Opts.LocalBin("cursor-agent"))}
 	if st, _, _ := (cursorInstallStep{}).Check(context.Background(), env); st != StatusDone {
 		t.Fatalf("Cursor's agent is installed, yet %v", st)
 	}
@@ -431,7 +431,8 @@ func TestTheCursorCLINeverReplacesAnotherAgent(t *testing.T) {
 		t.Fatalf("got %v %q", st, detail)
 	}
 	next := MissingSeatTools(env)
-	if len(next) != 1 || !strings.Contains(next[0].Title, "Put the Cursor CLI first") || !strings.Contains(next[0].Text, "Cursor's installer replaces "+env.Opts.LocalBin("agent")) {
+	if len(next) != 1 || !strings.Contains(next[0].Title, "Put the Cursor CLI first") || !strings.Contains(next[0].Text, env.Opts.LocalBin("agent")) ||
+		!strings.Contains(next[0].Text, "without replacing that tool") || len(next[0].Cmds) != 0 {
 		t.Fatalf("no next step for it: %+v", next)
 	}
 }

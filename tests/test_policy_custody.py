@@ -8,7 +8,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 
 import pytest
 
@@ -293,6 +292,20 @@ for index,spelling in enumerate(('synthetic original', 'synthetic reworded')):
         with tempfile.TemporaryDirectory(prefix='f-policy-', dir='/tmp') as directory:
             address = pathlib.Path(directory) / 'fixture.sock'
 
+            # bind() creates the pathname before listen() makes it connectable.
+            # Observe successful real listen for this endpoint, not path existence.
+            listening = threading.Event()
+            original_listen = lane_custody.socket.socket.listen
+
+            def signal_listen(sock, backlog=0):
+                result = original_listen(sock, backlog)
+                if (sock.family == lane_custody.socket.AF_UNIX
+                        and sock.getsockname() == str(address)):
+                    listening.set()
+                return result
+
+            monkeypatch.setattr(lane_custody.socket.socket, 'listen', signal_listen)
+
             def server():
                 try:
                     lane_custody.serve(plan, address, receipts, once=True)
@@ -303,9 +316,7 @@ for index,spelling in enumerate(('synthetic original', 'synthetic reworded')):
             # only after the first endpoint has been re-established.
             worker = threading.Thread(target=server, daemon=True)
             worker.start()
-            deadline = time.monotonic() + 3
-            while not address.exists() and time.monotonic() < deadline:
-                time.sleep(.01)
+            assert listening.wait(timeout=3), errors
             assert address.exists()
             assert child.stdin is not None and child.stdout is not None
             child.stdin.write(json.dumps({'socket': str(address), 'digest': plan.digest}) + '\n')
@@ -315,11 +326,10 @@ for index,spelling in enumerate(('synthetic original', 'synthetic reworded')):
             first = child.stdout.readline()
             worker.join(timeout=3)
             assert not worker.is_alive() and not errors
+            listening.clear()
             worker = threading.Thread(target=server, daemon=True)
             worker.start()
-            deadline = time.monotonic() + 3
-            while not address.exists() and time.monotonic() < deadline:
-                time.sleep(.01)
+            assert listening.wait(timeout=3), errors
             assert address.exists()
             output, error = child.communicate('continue\n', timeout=10)
             worker.join(timeout=3)

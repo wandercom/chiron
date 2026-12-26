@@ -24,6 +24,7 @@ from pathlib import Path
 import pytest
 
 from harness import lane_agent, lane_watchdog, testing_standard
+from tests.fixture_environment import establish_fixture_environment
 from tests.test_harness_scripts import (
     HARNESS,
     METERED_CAPS,
@@ -63,12 +64,13 @@ def _cursor_stub(directory: Path, *, signed_in: bool) -> None:
         '{"status":"authenticated","isAuthenticated":true}' if signed_in
         else '{"status":"unauthenticated","isAuthenticated":false}'
     )
-    _stub(directory, "agent", (
+    _stub(directory, "cursor-agent", (
         'case "${1:-}" in\n'
         '  --version) echo "2026.10.01-test" ;;\n'
         '  --help) echo "-p, --print --model --force --trust --workspace --output-format '
         '--resume --approve-mcps" ;;\n'
         f"  status) echo '{state}' ;;\n"
+        '  models) echo "composer-fixture - Fixture model" ;;\n'
         "esac\n"
         "exit 0\n"
     ))
@@ -84,19 +86,19 @@ class Lanes:
         self.tmp = tmp_path
         self.operator = tmp_path / "operator"
         self.operator.mkdir()
+        self.root = tmp_path / "runs" / "r1"
+        env, self.tmux_log = factory_ignition_env(tmp_path, self.root)
+        self.env = env
         self.inputs = inputs or {}
         for name, content in self.inputs.items():
             path = self.operator / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_bytes(content)
-        subprocess.run(["git", "init", "-q", str(self.operator)], check=True)
-        subprocess.run(["git", "-C", str(self.operator), "add", "."], check=True)
+        subprocess.run(["git", "init", "-q", str(self.operator)], check=True, env=env)
+        subprocess.run(["git", "-C", str(self.operator), "add", "."], check=True, env=env)
         subprocess.run(["git", "-C", str(self.operator), "-c", "user.name=Fixture",
                         "-c", "user.email=fixture@example.invalid", "commit",
-                        "--allow-empty", "-qm", "base"], check=True)
-        self.root = tmp_path / "runs" / "r1"
-        env, self.tmux_log = factory_ignition_env(tmp_path, self.root)
-        self.env = env
+                        "--allow-empty", "-qm", "base"], check=True, env=env)
         self.stub = Path(env["PATH"].split(os.pathsep)[0])
         tmux = self.stub / "tmux"
         tmux.write_text(tmux.read_text().replace(
@@ -119,9 +121,12 @@ class Lanes:
             from harness.role_inputs import prepare
             if name in {"coder", "tester"}:
                 includes = list(self.inputs) if name == "tester" else []
-                prepare(self.root.parent, "r1", name, lane, includes, [])
+                with pytest.MonkeyPatch.context() as isolated:
+                    establish_fixture_environment(isolated, self.env)
+                    prepare(self.root.parent, "r1", name, lane, includes, [])
             else:
-                subprocess.run(["git", "init", "-q", "-b", "main", str(lane)], check=True)
+                subprocess.run(["git", "init", "-q", "-b", "main", str(lane)],
+                               check=True, env=self.env)
         return lane
 
     def lane(self, role: str, *extra: str, action: str = "launch", repo: Path | None = None,
@@ -153,11 +158,12 @@ def test_cursor_agent_lane_runs_native_terminal_preserving_operator_settings(
 ) -> None:
     lanes = Lanes(tmp_path)
     _cursor_stub(lanes.stub, signed_in=True)
-    launched = lanes.lane("coder", "--agent", "cursor-agent", "--model", "grok-4.7-xhigh")
+    launched = lanes.lane("coder", "--agent", "cursor-agent", "--model", "composer-fixture")
     assert launched.returncode == 0, launched.stdout + launched.stderr
     lane = lanes.clone("coder").resolve()
     [call] = lanes.windows("coder")
-    assert f"-- agent --workspace {lane} --trust --model grok-4.7-xhigh" in call
+    executable = (lanes.stub / "cursor-agent").resolve()
+    assert f"-- {executable} --workspace {lane} --trust --model composer-fixture" in call
     for forbidden in (" -p ", "--output-format", "--force", "--approve-mcps"):
         assert forbidden not in call
     assert "--persistent" in call
@@ -183,7 +189,7 @@ def test_cursor_agent_lane_runs_native_terminal_preserving_operator_settings(
     assert row["caps"]["wall_cap_s"] is None
     assert row["caps"]["enforcement"] == "none"
     assert row["status"] == "active" and row["agent"] == "cursor-agent"
-    assert row["model"] == "grok-4.7-xhigh" and row["prompt_via"] == "terminal"
+    assert row["model"] == "composer-fixture" and row["prompt_via"] == "terminal"
     assert row["cli_contract"] == "cursor-agent-native-terminal-v1"
     assert row["auth_preflight"] == "cursor-agent-status"
     watch = dict(row["watch"])
@@ -206,7 +212,7 @@ def test_cursor_agent_lane_runs_native_terminal_preserving_operator_settings(
 def test_cursor_explicit_no_sandbox_is_retained_for_resume(tmp_path: Path) -> None:
     lanes = Lanes(tmp_path)
     _cursor_stub(lanes.stub, signed_in=True)
-    launched = lanes.lane("coder", "--agent", "cursor-agent", "--model", "grok-4.7-xhigh",
+    launched = lanes.lane("coder", "--agent", "cursor-agent", "--model", "composer-fixture",
                           env={"FACTORY_LANE_SANDBOX": "off"})
     assert launched.returncode == 0, launched.stdout + launched.stderr
     [command] = lanes.windows("coder")
@@ -224,7 +230,8 @@ def test_cursor_agent_without_a_named_model_runs_its_own_default(tmp_path: Path)
     launched = lanes.lane("coder", "--agent", "cursor-agent")
     assert launched.returncode == 0, launched.stdout + launched.stderr
     [call] = lanes.windows("coder")
-    assert "-- agent --workspace" in call and "--model" not in call
+    executable = (lanes.stub / "cursor-agent").resolve()
+    assert f"-- {executable} --workspace" in call and "--model" not in call
     assert " -p " not in call and "--force" not in call
     row = read_chain(lanes.root / "tmux-lanes" / "coder-launch.jsonl")[-1]
     assert (row["model"], row["model_source"]) == ("", "agent")
@@ -259,7 +266,7 @@ def test_a_lane_names_its_model_family_from_the_model_first_then_a_single_vendor
 @pytest.mark.parametrize(("agent", "model", "family", "tier"), [
     ("codex", "", "openai", "same-family"),
     ("cursor-agent", "", None, "unknown-family"),
-    ("cursor-agent", "grok-4.7-xhigh", "xai", "cross-family"),
+    ("cursor-agent", "composer-fixture", "cursor", "cross-family"),
 ])
 def test_selected_tester_model_starts_without_factory_approval(
     tmp_path: Path, agent: str, model: str, family: str | None, tier: str,
@@ -278,9 +285,7 @@ def test_selected_tester_model_starts_without_factory_approval(
 
 
 def test_a_codex_lane_is_judged_by_the_model_its_config_runs(tmp_path: Path) -> None:
-    """A Codex lane with no --model runs the operator's config; a config that routes Codex to a
-    Claude model through a custom provider is Anthropic, not OpenAI."""
-
+    """Known Claude models must use their native harness, even with custom Codex config."""
     lanes = Lanes(tmp_path)
     lanes.env.pop("FACTORY_LANE_INDEPENDENCE_GAP")
     home = tmp_path / "codex-home"
@@ -290,13 +295,12 @@ def test_a_codex_lane_is_judged_by_the_model_its_config_runs(tmp_path: Path) -> 
         '[model_providers.proxy]\nname = "Proxy"\nbase_url = "http://127.0.0.1:9/v1"\n',
         encoding="utf-8")
     _cursor_stub(lanes.stub, signed_in=True)
-    assert lanes.lane("tester", "--agent", "cursor-agent", "--model",
-                      "claude-sonnet-5").returncode == 0
+    routed = lanes.lane("tester", "--agent", "cursor-agent", "--model", "claude-sonnet-5")
+    assert routed.returncode == 64 and "native claude" in routed.stderr
+    assert lanes.windows("tester") == []
     routed = lanes.lane("coder", env={"CODEX_HOME": str(home)})
-    assert routed.returncode == 0, routed.stdout + routed.stderr
-    row = read_chain(lanes.root / "tmux-lanes" / "coder-launch.jsonl")[-1]
-    assert row["independence"]["family"] == "anthropic"
-    assert row["independence"]["tier"] == "same-family"
+    assert routed.returncode != 0 and "native claude" in routed.stderr
+    assert lanes.windows("coder") == []
 
 
 def test_the_first_lane_accepts_an_unknown_family_and_records_it(tmp_path: Path) -> None:
@@ -317,7 +321,7 @@ def test_a_qualification_probe_takes_no_seat_and_masks_nothing(tmp_path: Path) -
     lanes.env.pop("FACTORY_LANE_INDEPENDENCE_GAP")
     assert lanes.lane("tester").returncode == 0
     _cursor_stub(lanes.stub, signed_in=True)
-    lanes.lane("tester", "--agent", "cursor-agent", "--model", "grok-4.7-xhigh", action="qualify",
+    lanes.lane("tester", "--agent", "cursor-agent", "--model", "composer-fixture", action="qualify",
                repo=lanes.clone("tester-probe"))
     seats = json.loads((lanes.root / "tmux-lanes" / "lane-seats.json").read_text())
     assert seats["tester"]["family"] == "openai"
@@ -336,14 +340,14 @@ def test_one_seated_launch_at_a_time_and_a_dead_one_falls_back(tmp_path: Path) -
           gap="", pid=os.getpid())
     for role, slot in (("coder", "coder"), ("tester", "tester.r2")):
         with pytest.raises(SystemExit, match="still starting"):
-            claim(root, role=role, slot=slot, agent_name="cursor-agent", model="grok-4.7-xhigh",
+            claim(root, role=role, slot=slot, agent_name="cursor-agent", model="composer-fixture",
                   codex_home=None, gap="", pid=os.getpid())
     lane_agent.confirm_seat(root, role="tester", slot="tester")
     dead = subprocess.Popen(["true"])
     dead.wait()
     # A failed replacement must not overwrite the identity of the original Tester.
     claim(root, role="tester", slot="tester.r2", agent_name="cursor-agent",
-          model="grok-4.7-xhigh", codex_home=None, gap="", pid=dead.pid)
+          model="composer-fixture", codex_home=None, gap="", pid=dead.pid)
     recorded = claim(root, role="coder", slot="coder", agent_name="codex", model="",
                      codex_home=None, gap="", pid=os.getpid())
     assert recorded["other_slot"] == "tester" and recorded["other_family"] == "openai"
@@ -581,7 +585,8 @@ def test_claude_sign_in_is_checked_in_the_operators_profile(tmp_path: Path) -> N
         "exit 0\n"
     ))
     launched = lanes.lane("coder", "--agent", "claude", "--model", "claude-opus-5-5",
-                          env={"CLAUDE_CONFIG_DIR": str(profile)})
+                          env={"CLAUDE_CONFIG_DIR": str(profile),
+                               "FACTORY_CLAUDE_LAUNCHER": str(lanes.stub / "claude")})
     assert launched.returncode == 0, launched.stdout + launched.stderr
 
 
@@ -605,7 +610,9 @@ def test_certificate_trust_paths_reach_the_lane_only_when_opted_in(tmp_path: Pat
             '  exit 0\nfi\n'
             "exit 0\n"
         ))
-        launched = lanes.lane("coder", "--agent", "claude", "--model", "claude-opus-5-5", env=env)
+        launched = lanes.lane(
+            "coder", "--agent", "claude", "--model", "claude-opus-5-5",
+            env={**env, "FACTORY_CLAUDE_LAUNCHER": str(lanes.stub / "claude")})
         assert launched.returncode == 0, launched.stdout + launched.stderr
         [commands[name]] = lanes.windows("coder")
     on = commands["on"]
@@ -630,7 +637,9 @@ def test_seat_trust_switch_reaches_the_lane_only_when_opted_in(tmp_path: Path) -
             'if [ "${1:-}" = auth ]; then echo \'{"loggedIn": true, "authMethod": "claude.ai"}\'; '
             "exit 0; fi\nexit 0\n"
         ))
-        launched = lanes.lane("coder", "--agent", "claude", "--model", "claude-opus-5-5", env=env)
+        launched = lanes.lane(
+            "coder", "--agent", "claude", "--model", "claude-opus-5-5",
+            env={**env, "FACTORY_CLAUDE_LAUNCHER": str(lanes.stub / "claude")})
         assert launched.returncode == 0, launched.stdout + launched.stderr
         [commands[name]] = lanes.windows("coder")
     assert " FACTORY_SEAT_TRUST=1" in commands["on"]
@@ -641,10 +650,10 @@ def test_seat_trust_switch_reaches_the_lane_only_when_opted_in(tmp_path: Path) -
 def test_signed_out_cursor_agent_is_refused(tmp_path: Path) -> None:
     lanes = Lanes(tmp_path)
     _cursor_stub(lanes.stub, signed_in=False)
-    refused = lanes.lane("tester", "--agent", "cursor-agent", "--model", "grok-4.7-xhigh")
+    refused = lanes.lane("tester", "--agent", "cursor-agent", "--model", "composer-fixture")
     assert refused.returncode == 77
     assert "cursor-agent is not signed in" in refused.stderr
-    assert "remediation: agent login" in refused.stderr
+    assert "remediation: cursor-agent login" in refused.stderr
     assert lanes.windows("tester") == []
 
 
@@ -705,9 +714,9 @@ def test_metered_launch_requires_cap_and_budget_but_not_model_qualification(
 def test_a_launch_the_operator_marks_metered_needs_a_cap(tmp_path: Path) -> None:
     lanes = Lanes(tmp_path)
     _cursor_stub(lanes.stub, signed_in=True)
-    refused = lanes.lane("tester", "--agent", "cursor-agent", "--model", "grok-4.7-xhigh",
+    refused = lanes.lane("tester", "--agent", "cursor-agent", "--model", "composer-fixture",
                          "--metered")
-    assert refused.returncode == 64 and "cursor-agent:grok-4.7-xhigh is metered" in refused.stderr
+    assert refused.returncode == 64 and "cursor-agent:composer-fixture is metered" in refused.stderr
     assert lanes.windows("tester") == []
 
 
@@ -1434,14 +1443,14 @@ def test_qualification_probe_records_time_to_first_commit_and_commit_count(
 def test_qualify_mode_launches_a_wall_capped_probe_slot(tmp_path: Path) -> None:
     lanes = Lanes(tmp_path)
     _cursor_stub(lanes.stub, signed_in=True)
-    metered = lanes.lane("tester", "--agent", "cursor-agent", "--model", "grok-4.7-xhigh",
+    metered = lanes.lane("tester", "--agent", "cursor-agent", "--model", "composer-fixture",
                          "--metered", action="qualify")
     assert metered.returncode == 64 and "spend cap" in metered.stderr
-    probed = lanes.lane("tester", "--agent", "cursor-agent", "--model", "grok-4.7-xhigh",
-                        "--round", "qualify-grok", action="qualify")
+    probed = lanes.lane("tester", "--agent", "cursor-agent", "--model", "composer-fixture",
+                        "--round", "qualify-composer", action="qualify")
     assert probed.returncode == 0, probed.stdout + probed.stderr
-    row = read_chain(lanes.root / "tmux-lanes" / "tester.qualify-grok-launch.jsonl")[-1]
-    assert row["mode"] == "qualify" and row["slot"] == "tester.qualify-grok"
+    row = read_chain(lanes.root / "tmux-lanes" / "tester.qualify-composer-launch.jsonl")[-1]
+    assert row["mode"] == "qualify" and row["slot"] == "tester.qualify-composer"
     assert row["caps"]["wall_cap_s"] == 1800  # a probe is always wall-capped
     assert row["qualify"]["first_commit_s"] == 900 and row["qualify"]["min_commits"] == 1
     ledger = lanes.root.resolve().parent / "lane-qualifications.jsonl"

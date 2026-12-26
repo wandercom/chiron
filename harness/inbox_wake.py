@@ -159,6 +159,102 @@ def stop(root: Path) -> None:
     store(folder(root) / "stop.json", {"stopped": True})
 
 
+def reopen(root: Path) -> Path | None:
+    """Move an earlier stop aside, kept as evidence, so a restarted run's seats are woken again.
+
+    Returns the kept record, or None when polling was never stopped. One rename, so a stop
+    written meanwhile is either the one kept or stays in place; never overwrites a kept one."""
+    base = folder(root)
+    stop = base / "stop.json"
+    for attempt in range(1000):
+        kept = base / f"stop.resumed-{attempt}.json"
+        if os.path.lexists(kept):
+            continue
+        try:
+            os.rename(stop, kept)
+        except FileNotFoundError:
+            return None
+        return kept
+    raise ValueError("too many resumed inbox stop records")
+
+
+def _sources(root: Path, recipient: str) -> list[Path]:
+    # The sources dispatcher.observe reads for an inbox wait, named as its cursors name them.
+    return [root / recipient / "inbox.jsonl", *(root / "tmux-lanes").glob("*-exits.jsonl")]
+
+
+def hand_off(root: Path, recipient: str, cursors: dict) -> None:
+    """Record that an inbox wait's output handed back everything before its cursors.
+
+    Only a kickoff Validator's handoffs are recorded and read (run_lifecycle._kickoff_unattended):
+    nothing else can tell when that outside conversation has received its notices."""
+    path = folder(root) / f"{recipient}-handoff.json"
+    # A background wait and a foreground poll may hand off at once: merge under a lock.
+    fd = os.open(folder(root) / f"{recipient}-handoff.lock",
+                 os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            done = read(path) if path.exists() else {}
+        except (OSError, ValueError):
+            done = {}
+        for source in _sources(root, recipient):
+            name = source.relative_to(root).as_posix()
+            cursor, prior = cursors.get(name), done.get(name)
+            if not isinstance(cursor, dict) or not isinstance(cursor.get("offset"), int):
+                continue
+            if (not isinstance(prior, dict) or prior.get("identity") != cursor.get("identity")
+                    or not isinstance(prior.get("offset"), int)
+                    or cursor["offset"] > prior["offset"]):
+                done[name] = {"identity": cursor.get("identity"), "offset": cursor["offset"]}
+        store(path, done)
+    finally:
+        os.close(fd)
+
+
+def unhanded(root: Path, recipient: str) -> int:
+    """Complete records no inbox wait has handed back, per hand_off. Opened like events()."""
+    import stat
+
+    try:
+        done = read(folder(root) / f"{recipient}-handoff.json")
+    except (OSError, ValueError):
+        done = {}  # none yet, or unreadable: nothing was handed off, so every record counts
+    total = 0
+    for path in _sources(root, recipient):
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except FileNotFoundError:
+            continue
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode):
+                raise ValueError("event journal is not regular")
+            prior = done.get(path.relative_to(root).as_posix())
+            offset = 0
+            if (isinstance(prior, dict) and prior.get("identity") == [info.st_dev, info.st_ino]
+                    and isinstance(prior.get("offset"), int)
+                    and 0 <= prior["offset"] <= info.st_size):
+                offset = prior["offset"]
+            stream.seek(offset)
+            while chunk := stream.read(1 << 20):
+                total += chunk.count(b"\n")
+    return total
+
+
+def restore(root: Path, kept: Path) -> bool:
+    """Put back a stop reopen() moved aside, for a start that then failed.
+
+    False when a newer stop was written meanwhile: it stays, and the kept one remains as
+    evidence. A link never replaces an existing stop."""
+    try:
+        os.link(kept, folder(root) / "stop.json", follow_symlinks=False)
+    except FileExistsError:
+        return False
+    kept.unlink()
+    return True
+
+
 def stopped(root: Path) -> bool:
     """Whether inbox polling was explicitly stopped. Read-only: creates nothing."""
     if root.is_symlink():

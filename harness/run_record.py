@@ -24,7 +24,13 @@ from collections.abc import Callable
 from io import BufferedReader
 from pathlib import Path
 from subprocess import CompletedProcess
-from typing import Any, NoReturn, cast
+from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, cast
+
+if TYPE_CHECKING:
+    from dash_admission import Controller
+
+    from harness.capacity_scope import Binding
+    from harness.host_capacity import Broker, Decision
 
 # Direct invocations use the Factory package beside this script.
 if not __package__:
@@ -32,10 +38,26 @@ if not __package__:
 
 from factory_runtime.runs_location import prepare_runs  # noqa: E402
 
+dash_status = (importlib.import_module("harness.dash_status") if __package__
+               else importlib.import_module("dash_status"))
+
 SCHEMA = "factory-harness/3"
 
 
-def agent_entrypoints(directory: str) -> dict[str, str]:
+def _dash_requested() -> bool:
+    if os.environ.get("FACTORY_REQUIRE_DASH") == "0":
+        return False
+    return ("FACTORY_DASH_CONTRACT" in os.environ or "FACTORY_DASH_DIGEST" in os.environ
+            or os.environ.get("FACTORY_REQUIRE_DASH", "0") != "0")
+
+
+def _dash_required(root: Path, doc: dict) -> bool:
+    # A missing selector on resume must never silently turn the pilot into an ordinary run.
+    return ("dash_admission" in doc or os.path.lexists(root / "lifecycle-dash.json")
+            or _dash_requested())
+
+
+def agent_entrypoints(directory: str, *, legacy_recorded_agent: bool = False) -> dict[str, str]:
     path = Path(directory)
     if not path.is_absolute() or os.pathsep in directory:
         raise ValueError(f"FACTORY_AGENT_BIN must name one absolute directory: {directory}")
@@ -50,6 +72,10 @@ def agent_entrypoints(directory: str) -> dict[str, str]:
     agents = (importlib.import_module("harness.agents") if __package__
               else importlib.import_module("agents"))
     names = {agent.executable for agent in agents.HARNESSES.values()} | {"ollama"}
+    if legacy_recorded_agent:
+        # Integrity only: an old immutable binding may name bare agent.
+        # New bindings and native launch selection never admit that alias.
+        names.add("agent")
     entries = {}
     for entry in path.iterdir():
         if entry.name not in names:
@@ -62,6 +88,23 @@ def agent_entrypoints(directory: str) -> dict[str, str]:
     return entries
 
 
+def fresh_agent_bin(directory: str) -> tuple[str, dict[str, str]]:
+    """Read and validate a new entrypoint directory; no run/target state is created."""
+    if not directory:
+        return "", {}
+    if not Path(directory).is_absolute():
+        raise ValueError(f"FACTORY_AGENT_BIN must name one absolute directory: {directory}")
+    # Not strict: a missing directory is reported by name below, not as a bare OSError.
+    try:
+        canonical = str(Path(directory).resolve())
+    except (OSError, RuntimeError):
+        raise ValueError("FACTORY_AGENT_BIN cannot be resolved") from None
+    entries = agent_entrypoints(canonical)
+    if not entries:
+        raise ValueError(f"FACTORY_AGENT_BIN contains no agent entrypoints: {canonical}")
+    return canonical, entries
+
+
 def retained_agent_bin(doc: dict) -> tuple[str, bool]:
     binding = doc.get("agent_bin")
     if binding is None:
@@ -70,7 +113,7 @@ def retained_agent_bin(doc: dict) -> tuple[str, bool]:
             or not isinstance(binding.get("entries"), dict)):
         raise ValueError("invalid retained agent entrypoints")
     directory, recorded = binding["directory"], binding["entries"]
-    entries = agent_entrypoints(directory)
+    entries = agent_entrypoints(directory, legacy_recorded_agent="agent" in recorded)
     if entries != recorded:
         # Name each difference: the operator restores entries, not a directory.
         changes = [f"added {name}" for name in sorted(entries.keys() - recorded.keys())]
@@ -149,13 +192,7 @@ def create(
     agent_bin = os.environ.get("FACTORY_AGENT_BIN", "")
     agent_binding = None
     if agent_bin:
-        if not Path(agent_bin).is_absolute():
-            raise ValueError(f"FACTORY_AGENT_BIN must name one absolute directory: {agent_bin}")
-        # Not strict: a missing directory is reported by name below, not as a bare OSError.
-        directory = str(Path(agent_bin).resolve())
-        entries = agent_entrypoints(directory)
-        if not entries:
-            raise ValueError(f"FACTORY_AGENT_BIN contains no agent entrypoints: {directory}")
+        directory, entries = fresh_agent_bin(agent_bin)
         for candidate in (directory, *entries.values()):
             path = Path(candidate)
             if path.is_relative_to(repository) or path.is_relative_to(root.parent):
@@ -182,6 +219,8 @@ def create(
     # even if the caller later changes TMUX_TMPDIR.
     socket_dir = Path(os.environ.get("TMUX_TMPDIR") or "/tmp").resolve()
     record = dict(
+        dash_instruction=dash_status.SCHEMA,
+        dash_reporting_instance=secrets.token_hex(24),
         factory_version=build_identity(),
         system_one_profile=settings.system_one_profile(),
         schema_version=SCHEMA,
@@ -198,12 +237,17 @@ def create(
     )
     if agent_binding is not None:
         record["agent_bin"] = agent_binding
+    owner = None
+    if _dash_requested():
+        owner = importlib.import_module("harness.dash_policy").policy(root, record)
     root.parent.mkdir(parents=True, exist_ok=True)
     root.mkdir(mode=0o700)  # Existing runs, including failed launches, are never overwritten.
     from factory_runtime.kindex_workspace import mark_no_index
 
     mark_no_index(root)
     write_new(root / "TASK.md", task)
+    if owner is not None:
+        importlib.import_module("harness.dash_admission").initialize(root, record, owner)
     write_new(root / "harness.json", (json.dumps(record, indent=2) + "\n").encode())
     return root
 
@@ -489,7 +533,10 @@ def context(runs: Path, run: str, *, with_agent_bin: bool = False) -> None:
     ]
     if with_agent_bin:
         agent_bin, custom_claude = retained_agent_bin(doc)
-        fields.extend((agent_bin, "claude" if custom_claude else ""))
+        entries = (doc.get("agent_bin") or {}).get("entries", {})
+        legacy_cursor = "agent" in entries and "cursor-agent" not in entries
+        fields.extend((agent_bin, "claude" if custom_claude else "",
+                       "1" if legacy_cursor else ""))
     for value in fields:
         if not isinstance(value, str) or "\0" in value:
             raise ValueError("invalid context field")
@@ -502,7 +549,8 @@ SUPERVISOR_WAIT_S = 5.0
 
 
 def append_record(path: Path, payload: bytes, *, wait_s: float | None = None,
-                  once: Callable[[bytes], bool] | None = None, since: int | None = None) -> bool:
+                  once: Callable[[bytes], bool] | None = None, since: int | None = None,
+                  at_offset: Callable[[int], None] | None = None) -> bool:
     """Serialize appends; retain a killed writer's fragment separately from later rows.
 
     With ``wait_s``, a writer that cannot take the lock within that long raises instead of
@@ -513,6 +561,9 @@ def append_record(path: Path, payload: bytes, *, wait_s: float | None = None,
     (or the last 64 KiB) hold it. When the complete rows do, nothing is written. When the
     unterminated tail is it whole (a writer killed before its newline), only the newline is
     written, which completes that row. Returns whether anything was written.
+
+    With ``at_offset``, report the durable payload's byte offset from this writer's own
+    file position. A size observed before taking the lock can belong to another event.
     """
     fd = os.open(
         path, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600
@@ -546,6 +597,8 @@ def append_record(path: Path, payload: bytes, *, wait_s: float | None = None,
             os.ftruncate(fd, start)
             os.fsync(fd)
             raise
+        if at_offset is not None:
+            position = os.lseek(fd, 0, os.SEEK_CUR) - len(payload) + int(bool(interrupted))
         if interrupted:
             print(f"factory: preserved interrupted message fragment in {path}", file=sys.stderr)
     finally:
@@ -555,6 +608,8 @@ def append_record(path: Path, payload: bytes, *, wait_s: float | None = None,
         os.fsync(parent)
     finally:
         os.close(parent)
+    if at_offset is not None:
+        at_offset(position)
     return True
 
 
@@ -761,6 +816,8 @@ def agy_seat_support(executable: str | None, root: Path) -> str:
 def resident_command(agent: str, model: str, effort: str, prompt: str, root: Path,
                      settings: str = "") -> list[str]:
     """CLI adapters describe syntax, never an approved-model list."""
+    settings_module = importlib.import_module("harness.model_settings")
+    settings_module.resident_program(agent, model)
     sandbox = os.environ.get("FACTORY_LANE_SANDBOX", "on")
     if sandbox not in {"on", "off"}:
         raise ValueError("FACTORY_LANE_SANDBOX must be on or off")
@@ -797,7 +854,7 @@ def resident_command(agent: str, model: str, effort: str, prompt: str, root: Pat
         return ["muse", *(["--yolo"] if unrestricted else []), *model_args,
                 *(["--reasoning-effort", effort] if effort else []), prompt]
     if agent == "cursor-agent":
-        return ["agent", *(["--yolo", "--sandbox", "disabled", "--trust"]
+        return ["cursor-agent", *(["--yolo", "--sandbox", "disabled", "--trust"]
                            if unrestricted else []), *model_args, prompt]
     if agent == "prime-agent":
         return [
@@ -808,8 +865,6 @@ def resident_command(agent: str, model: str, effort: str, prompt: str, root: Pat
             prompt,
         ]
     if agent == "ollama":
-        if not model:
-            raise ValueError("ollama requires an explicit installed model")
         return [
             "ollama",
             "launch",
@@ -903,7 +958,8 @@ CA_ENV = ("NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR", "REQUESTS_CA_B
 
 def _without_otel() -> dict[str, str]:
     return {key: value for key, value in os.environ.items()
-            if key != "FACTORY_OTEL" and not key.startswith("FACTORY_OTEL_")}
+            if key not in {"FACTORY_OTEL", "FACTORY_REQUIRE_DASH"}
+            and not key.startswith(("FACTORY_OTEL_", "FACTORY_DASH_"))}
 
 
 def seat_status(root: Path, role: str) -> dict[str, Any]:
@@ -1014,32 +1070,648 @@ def attach(runs: Path, run: str) -> NoReturn:
     os.execve(tmux[0], [*tmux, "attach", "-t", f"={run}"], env)
 
 
-def start(runs: Path, run: str, only: str = "") -> None:
+def _capacity_binding(root: Path) -> Binding:
+    """Read the original pins. Never retrofit a new identity or adopt untracked work."""
+    from harness.capacity_scope import Binding
+
+    # Reject non-regular entries before reading task bytes, including a FIFO.
+    with os.scandir(root) as entries:
+        names = set()
+        for entry in entries:
+            if not entry.is_file(follow_symlinks=False):
+                raise ValueError("unaccounted run state requires reconciliation")
+            names.add(entry.name)
+    _, doc = load(root.parent, root.name)
+    binding = Binding.retained(root, doc)
+    allowed = {"TASK.md", "harness.json", ".kindex-no-index"}
+    if "dash_admission" in doc:
+        # Only the provisioned marker and this simulation's fenced journal. Never
+        # treat an ordinary resident launch, or arbitrary files, as accounted work.
+        admission = importlib.import_module("harness.dash_admission")
+        allowed.update(admission.capacity_files(root, doc, binding.key))
+    if names - allowed:
+        raise ValueError("unaccounted run state requires reconciliation")
+    retained_agent_bin(doc)
+    return binding
+
+
+def _select_dispatch(root: Path, only: str, *, synthetic: bool = False) -> Controller | None:
+    """Freeze the owner selection under the resident locks, before preparing either launch."""
+    if only and os.path.lexists(root / "lifecycle-terminal.json"):
+        raise ValueError(f"run {root.name} has finished; nothing is restarted")
+    if not _dash_required(root, read_json(root / "harness.json")):
+        return None
+    _, doc = load(root.parent, root.name)
+    admission = importlib.import_module("harness.dash_admission")
+    controller = admission.Controller(root, doc)
+    controller.select(only, synthetic=synthetic)
+    return controller
+
+
+def _require_restart_window(tmux: list[str], run: str, only: str, env: dict[str, str]) -> None:
+    """Observe the exact retained server and window, without creating either."""
+    import subprocess
+
+    state = _session_state(tmux, run, env)
+    if state == "absent":
+        raise ValueError(f"run {run}'s session is gone; restart the whole run with "
+                         f"`factory resume {run}`")
+    if state != "live":
+        raise ValueError(f"run {run}'s session could not be read; nothing was started")
+    try:
+        windows = subprocess.run([*tmux, "list-windows", "-t", f"={run}", "-F", "#W"],
+                                 capture_output=True, text=True, env=env, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        raise ValueError(f"run {run}'s windows could not be read; nothing was started") from None
+    if windows.returncode:
+        raise ValueError(f"run {run}'s windows could not be read; nothing was started")
+    if only in windows.stdout.splitlines():
+        raise ValueError(f"run {run} still has its {only} window; nothing was started")
+
+
+def _require_new_session(tmux: list[str], run: str, env: dict[str, str]) -> None:
+    """A whole-run start must see the retained session absent without changing it."""
+    state = _session_state(tmux, run, env)
+    if state == "live":
+        raise ValueError("run session already exists; existing sessions are never replaced")
+    if state != "absent":
+        raise ValueError(f"run {run}'s session could not be read; nothing was started")
+
+
+def _coordinator_prompt(root: Path, doc: dict, resources: Path, role: str, agent: str,
+                        declaration: str = "") -> tuple[str, str]:
+    """Render the same selected seat text for read-only admission and startup."""
+    tools = Path(__file__).resolve().parent
+    run = root.name
+    directive = "validate" if role == "validator" else "orchestrate"
+    agy_observer = role == "orchestrator" and agent == "agy"
+    completion = (
+        "Remain in this conversation until the Validator completes the task. "
+        f"At completion run {sys.executable} {tools}/inbox_wake.py stop "
+        f"--root {root} to stop inbox polling. "
+    )
+    if agy_observer:
+        completion = (
+            "After giving a review, immediately return to the dispatcher loop. An assessment "
+            "or an empty observation leaves the run open for another review. Keep polling in "
+            "this same conversation until the Validator explicitly stops the run's inbox "
+            "polling. Use the dispatcher's inbox_stopped result to tell when to exit. "
+        )
+    waiting = ""
+    if role == "validator" and agent != "claude":
+        # Only a Validator seat Factory runs in Claude Code is woken (inbox_wake). Any other,
+        # the kickoff conversation included, sees a lane's question only if it waits for it.
+        wait = shlex.join([sys.executable, str(tools / "dispatcher.py"), "--run", run,
+                           "--root", str(root), "--observe", "--inbox", "validator",
+                           "--until-inbox-stopped", "--after", "CURSORS_JSON"])
+        waiting = (
+            "Nothing wakes you when a lane asks a question, reports or exits, so never stop "
+            f"without a wait running: {wait} --wait-seconds 30. It returns as soon as a "
+            "message reaches your inbox or a lane exits, or inbox_stopped is true. Begin "
+            "with {}; retain and pass the returned cursors to the next call. If you can run "
+            "a command in the background and be told when it exits, run it that way with "
+            "--wait-seconds 3600 and start it again after acting on each result; otherwise "
+            "call it again after each action. "
+        )
+        completion = waiting + completion
+    prompt = (
+        f"Act as Factory {role}. Read {resources}/prompts/{directive}.md, "
+        f"{resources}/docs/SOFTWARE-FACTORY.md and {root}/TASK.md. "
+        f"Run {run}; repository {doc['repository']}; commit {doc['resolved_commit']}. "
+        f"Use the harness at {tools}. Read {root}/{role}/inbox.jsonl when checking progress. "
+        "Both coordinators review actual code and tests at the initial approach, first useful "
+        "increment, material progress and each correction round under Regular quality "
+        "check-ins. Guide early; drop unproductive arguments immediately. Escalate an "
+        "unresolved issue or disputed importance to the user after three to four meaningful "
+        "correction rounds; consensus is not required. "
+        f"{completion}"
+        "Use relevant Kindex history before scans and material decisions. "
+        "Current user instructions govern. Preserve assigned agents and models. "
+        "Do not create a catalog, signatures, waivers or approval paperwork."
+    )
+    if doc.get("dash_instruction") == dash_status.SCHEMA:
+        prompt += f" Script {tools}/dash_status.py, run directory {root}. "
+        prompt += dash_status.instruction(
+            run, role, binding=doc.get("dash_admission"),
+            instance=dash_status.reporting_instance(doc),
+        )
+    # Old runs retain their exact initial prompt; upgrading must not break resume.
+    if declaration:
+        prompt += " " + declaration
+    if isinstance(doc.get("factory_version"), dict) and doc["factory_version"].get("name"):
+        prompt += f" Retained builder attribution: {json.dumps(builder_attribution(doc))}."
+    if role == "orchestrator":
+        until_stopped = " --until-inbox-stopped" if agy_observer else ""
+        prompt += (
+            f" Continuously read all lane activity using {tools}/dispatcher.py "
+            f"--run {run} --root {root} --observe{until_stopped} "
+            "--wait-seconds 30 --after CURSORS_JSON. "
+            "Begin with {}; retain and pass the returned cursors to the next call."
+        )
+        if not agy_observer:
+            prompt += " Keep observing and acting on concrete findings until task completion."
+    if agent == "agy":
+        # Only the harness commands are allowed for this seat (agy_seat_settings); a
+        # helper script it writes for itself asks a person, as the field runs showed.
+        prompt += (
+            f" Run harness programs as {sys.executable} {tools}/<program>, and read their "
+            "output directly: do not write or run helper scripts or python -c to parse it. "
+            f"Read any repository's git history only with {sys.executable} "
+            f"{tools}/git_read.py -C <path> <log|show|diff|status|rev-parse|merge-base|"
+            "ls-files|branch --list> [args]; it runs the same git read without asking."
+        )
+    return prompt, waiting
+
+
+def _coordinator_directory(root: Path, role: str) -> Path:
+    directory = root / role
+    if directory.is_symlink():
+        raise ValueError(f"{role} inbox directory is a symlink")
+    if os.path.lexists(directory) and not directory.is_dir():
+        raise FileExistsError(f"{role} inbox directory is not a directory")
+    return directory
+
+
+def _check_retained_prompt(path: Path, prompt: str, prior: str = "") -> bool:
+    """Check the retained input without creating it; kickoff accepts its earlier text."""
+    if not os.path.lexists(path):
+        return False
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("retained initial coordinator input is not a regular file")
+        if path.name == "BRIEF.md":
+            # Preserve the established compatibility with the pre-inbox-wait brief.
+            retained = stream.read(len(prompt.encode()) + 1)
+            if retained not in (prompt.encode(), prior.encode()):
+                raise ValueError("retained kickoff brief changed")
+        else:
+            # Match the original text comparison (including universal newlines)
+            # but refuse substituted files and avoid buffering an unbounded input.
+            data = stream.read(len(prompt.encode()) * 2 + 1)
+            if data.decode().replace("\r\n", "\n").replace("\r", "\n") != prompt:
+                raise ValueError("retained initial coordinator prompt changed")
+    return True
+
+
+def _coordinator_inputs(root: Path, doc: dict, resources: Path, role: str, agent: str,
+                        declaration: str = "", *, create: bool = False,
+                        required: bool = False) -> tuple[Path, str]:
+    directory = _coordinator_directory(root, role)
+    prompt, waiting = _coordinator_prompt(root, doc, resources, role, agent, declaration)
+    if create and not required:
+        directory.mkdir(mode=0o700, exist_ok=True)
+    if agent == "claude" or doc.get("dash_instruction") == dash_status.SCHEMA:
+        path = directory / "initial-prompt.txt"
+        if not _check_retained_prompt(path, prompt):
+            if required:
+                raise ValueError("missing retained initial coordinator prompt")
+            if create:
+                write_new(path, prompt.encode())
+    if agent == "kickoff" and role == "validator":
+        path = directory / "BRIEF.md"
+        if not _check_retained_prompt(path, prompt, prompt.replace(waiting, "", 1)):
+            if required:
+                raise ValueError("missing retained kickoff brief")
+            if not create:
+                return directory, prompt
+            try:
+                write_new(path, prompt.encode())
+            except FileExistsError:
+                # Preserve the existing exact validation of a concurrently retained brief.
+                if not _check_retained_prompt(path, prompt, prompt.replace(waiting, "", 1)):
+                    raise
+    return directory, prompt
+
+
+def _coordinator_session(root: Path, role: str) -> str | None:
+    """An absent id permits a new conversation; a retained id must be usable."""
+    import uuid
+
+    path = root / f"{role}-session-id"
+    if not os.path.lexists(path):
+        return None
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+            raise ValueError("retained coordinator session id is not a regular file")
+        data = stream.read(4097)
+        try:
+            if len(data) > 4096:
+                raise ValueError("oversized id")
+            session = data.decode("utf-8").strip()
+            uuid.UUID(session)
+        except ValueError:
+            raise ValueError("retained coordinator session id is malformed") from None
+    return session
+
+
+class _CoordinatorReadiness(NamedTuple):
+    choices: dict[str, dict[str, str]]
+    agent_bin: str
+    custom_claude: bool
+    resources: Path
+    declaration: str
+    required: bool
+    # The selected invocation path and its resolved local target are both significant.
+    executables: dict[str, tuple[str, str, str]]
+    sessions: dict[str, str | None]
+    deliveries: dict[str, dict]
+    launchers: dict[str, tuple[str, ...]]
+    probe_cache: dict[tuple, str]
+    prompts: dict[str, str]
+    remaining: Callable[[], float]
+
+
+def _coordinator_choices() -> dict[str, dict[str, str]]:
+    settings = (importlib.import_module("harness.model_settings") if __package__
+                else importlib.import_module("model_settings"))
+    billing = os.environ.get("FACTORY_SEAT_BILLING", "plan")
+    if billing not in {"plan", "metered"}:
+        raise ValueError("FACTORY_SEAT_BILLING must be plan or metered")
+    if billing == "metered":
+        raise ValueError(
+            "resident coordination uses the signed-in plan; "
+            "metered authors require explicit lane spend caps"
+        )
+    return {role: settings.resolve(role) for role in settings.ROLES}
+
+
+def coordinator_executable_on_path(
+    program: str, agent_bin: str, entries: dict[str, str], path: str,
+) -> str | None:
+    """The coordinator uses a retained binding, then ordinary PATH (never lane runtime dirs)."""
+    if agent_bin and program == "cursor-agent" and "agent" in entries and program not in entries:
+        raise ValueError(
+            "retained Cursor binding uses ambiguous agent; select a new run with dedicated "
+            "cursor-agent; nothing was started"
+        )
+    if agent_bin and program in entries:
+        return str(Path(agent_bin) / program)
+    settings = (importlib.import_module("harness.model_settings") if __package__
+                else importlib.import_module("model_settings"))
+    return settings.executable_on_path(program, path)
+
+
+def _coordinator_executable(role: str, program: str, agent_bin: str, doc: dict) -> str:
+    executable = coordinator_executable_on_path(
+        program, agent_bin, doc["agent_bin"]["entries"] if agent_bin else {},
+        os.environ.get("PATH", os.defpath),
+    )
+    if executable is None:
+        raise ValueError(f"{role} executable is unavailable: {program}")
+    # A bare name could fall through PATH after ENOENT from a missing interpreter.
+    return executable
+
+
+def _coordinator_seat_env(root: Path, doc: dict, resources: Path,
+                          choices: dict[str, dict[str, str]], agent: str,
+                          agent_bin: str, custom_claude: bool, *,
+                          seat_settings: str = "") -> dict[str, str]:
+    """Build the seat's shared non-secret invocation context, also used by discovery."""
+    agents = (importlib.import_module("harness.agents") if __package__
+              else importlib.import_module("agents"))
+    home = Path(__file__).resolve().parent.parent
+    tmux = tmux_command(doc)
+    socket_directory = doc.get("tmux_tmpdir")
+    agent_path = (os.pathsep.join((agent_bin, os.environ.get("PATH", os.defpath)))
+                  if agent_bin else None)
+    env = {
+        key: os.environ[key]
+        # TMUX_TMPDIR places the run's tmux socket; a seat without it reaches another server.
+        # CLAUDE_CONFIG_DIR and CODEX_HOME are the operator's agent profiles, and
+        # FACTORY_CLAUDE_LAUNCHER the command they start Claude Code with.
+        # FACTORY_OPERATOR_PATH reaches the Validator's endgame checks, never the seat's PATH.
+        for key in ("HOME", "USER", "PATH", "TMPDIR", "TMUX_TMPDIR", "TERM", "SHELL", "LANG",
+                    "CODEX_HOME", "CLAUDE_CONFIG_DIR", "FACTORY_CLAUDE_LAUNCHER",
+                    "FACTORY_OPERATOR_PATH")
+        if key in os.environ
+    }
+    # Certificate-trust paths (e.g. a TLS-inspecting network's CA bundle), opt-in only.
+    if os.environ.get("FACTORY_SEAT_TRUST") == "1":
+        env["FACTORY_SEAT_TRUST"] = "1"
+    if os.environ.get("FACTORY_PASS_CA_CERTS") == "1":
+        env["FACTORY_PASS_CA_CERTS"] = "1"
+        env.update({key: os.environ[key] for key in CA_ENV if os.environ.get(key)})
+    if agent_path is not None:
+        env["PATH"] = agent_path
+    if seat_settings:
+        # Its allow rules also accept `python3 <script>`; that must be this interpreter.
+        env["PATH"] = os.pathsep.join((str(Path(sys.executable).parent),
+                                       env.get("PATH", os.defpath)))
+    if custom_claude:
+        env["FACTORY_CLAUDE_LAUNCHER"] = "claude"
+    if socket_directory:
+        env["TMUX_TMPDIR"] = socket_directory
+    # Permission to source the profile reaches the trusted HTTP child; no key reaches seats.
+    if profile_for_run(doc):
+        env["FACTORY_SYSTEM_ONE_PROFILE"] = "1"
+    # Reuse the adapter's credential declarations. Plan mode never inherits API keys.
+    adapter = agents.harness("codex" if agent == "ollama" else agent)
+    for key in adapter.api_env:
+        env.pop(key, None)
+    env.update(
+        TERM=(env["TERM"] if env.get("TERM") not in {None, "", "dumb"} else "xterm-256color"),
+        FACTORY_HOME=str(resources),
+        FACTORY_TMUX=tmux[0],
+        PYTHONPATH=str(home),
+        FACTORY_PYTHON=sys.executable,
+        FACTORY_RUNS_DIR=str(root.parent),
+        FACTORY_CONTROL_ROOT=str(root),
+        FACTORY_TMUX_SOCKET=doc["tmux_socket"],
+        FACTORY_LANE_SANDBOX=os.environ.get("FACTORY_LANE_SANDBOX", "on"),
+        FACTORY_LOG=doc["log"],
+        CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION="false",
+    )
+    # Explicit role/model assignments reach the Validator so delegation preserves them.
+    for assigned_role, settings in choices.items():
+        for field, value in settings.items():
+            env[f"FACTORY_{assigned_role.upper()}_{field.upper()}"] = value
+    return env
+
+
+def _coordinator_launcher(program: str, agent_bin: str, custom_claude: bool,
+                          cwd: Path, remaining: Callable[[], float],
+                          probe_cache: dict[tuple, str], *,
+                          seat_env: dict[str, str] | None = None) -> tuple[str, ...]:
+    """Discover a launcher in its seat context, once per equivalent login-shell probe."""
+    native = (importlib.import_module("harness.native_session") if __package__
+              else importlib.import_module("native_session"))
+    # Direct callers may supply a minimal fixture context; production always
+    # supplies the shared seat environment, without role credentials.
+    env = dict(seat_env) if seat_env is not None else {
+        name: os.environ[name] for name in (
+            "HOME", "USER", "PATH", "TMPDIR", "TERM", "SHELL", "LANG",
+            "CODEX_HOME", "CLAUDE_CONFIG_DIR", "FACTORY_CLAUDE_LAUNCHER",
+            "FACTORY_OPERATOR_PATH",
+        ) if name in os.environ
+    }
+    if seat_env is None:
+        env["TERM"] = (env["TERM"] if env.get("TERM") not in {None, "", "dumb"}
+                       else "xterm-256color")
+        if agent_bin:
+            env["PATH"] = os.pathsep.join((agent_bin, env.get("PATH", os.defpath)))
+        if custom_claude:
+            env["FACTORY_CLAUDE_LAUNCHER"] = "claude"
+    timeout = min(30.0, remaining())
+    if timeout <= 0:
+        raise ValueError("expired prelaunch proof")
+    launcher = native.resolve_launcher(env, executable=program, cwd=cwd,
+                                       timeout=timeout, shell_kinds=probe_cache)
+    if remaining() <= 0:
+        raise ValueError("expired prelaunch proof")
+    # Bind the inputs even when a different environment would resolve to the
+    # same path. Rechecks still resolve PATH/executable/symlink locally, but
+    # cannot repeatedly source a profile for the same frozen selection.
+    context = hashlib.sha256(json.dumps([str(cwd), env], sort_keys=True).encode()).hexdigest()
+    return (*launcher.pin(), context)
+
+
+def _coordinator_readiness(
+    root: Path, doc: dict, only: str = "", declaration: str = "", *, required: bool = False,
+    binding: tuple[str, ...] = (), probe_cache: dict[tuple, str] | None = None,
+    remaining: Callable[[], float] = lambda: 30.0,
+) -> _CoordinatorReadiness:
+    """Resolve exact local coordinator inputs without starting native clients."""
+    choices = _coordinator_choices()
+    resources = resource_home()
+    lifecycle = importlib.import_module("harness.run_lifecycle")
+    lifecycle.check_validator_mode(root, choices["validator"]["agent"], required=required)
+    agent_bin, custom_claude = retained_agent_bin(doc)
+    agents = (importlib.import_module("harness.agents") if __package__
+              else importlib.import_module("agents"))
+    executables = {}
+    sessions = {}
+    deliveries = {}
+    launchers = {}
+    prompts = {}
+    if probe_cache is None:
+        probe_cache = {}
+    for role in ((only,) if only else ("validator", "orchestrator")):
+        chosen = choices[role]
+        agent, model, effort = (chosen[k] for k in ("agent", "model", "effort"))
+        directory, prompt = _coordinator_inputs(
+            root, doc, resources, role, agent, declaration, required=required,
+        )
+        if role == "validator" and agent == "kickoff":
+            # A human-held Validator has no local program to probe or launch.
+            continue
+        if agent == "claude":
+            prompt_path = directory / "initial-prompt.txt"
+            if os.path.lexists(prompt_path):
+                fd = os.open(prompt_path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                with os.fdopen(fd, "rb") as stream:
+                    if not stat.S_ISREG(os.fstat(stream.fileno()).st_mode):
+                        raise ValueError("retained coordinator prompt is not a regular file")
+                    raw = stream.read(len(prompt.encode()) * 2 + 1)
+                if raw.decode().replace("\r\n", "\n").replace("\r", "\n") != prompt:
+                    raise ValueError("retained initial coordinator prompt changed")
+            else:
+                raw = prompt.encode()
+            prompts[role] = hashlib.sha256(raw).hexdigest()
+            session = _coordinator_session(root, role)
+            lane = (importlib.import_module("harness.persistent_lane") if __package__
+                    else importlib.import_module("persistent_lane"))
+            try:
+                prior = lane.retained(root, role, session or "")
+            except (OSError, ValueError):
+                if role not in binding or session is not None:
+                    raise ValueError(
+                        "retained coordinator delivery record conflicts with session",
+                    ) from None
+                # A just-launched native seat can publish its marker and receive
+                # input between our two reads. Only that expected transition may
+                # be retried, and it must name the conversation in the receipt.
+                session = _coordinator_session(root, role)
+                try:
+                    prior = lane.retained(root, role, session or "")
+                    confirmed = session is not None and prior.get("session_id") == session
+                except (OSError, ValueError):
+                    confirmed = False
+                if not confirmed:
+                    raise ValueError(
+                        "retained coordinator delivery record conflicts with session",
+                    ) from None
+            if role in binding and session is not None:
+                if _coordinator_session(root, role) != session:
+                    raise ValueError("selected coordinator session changed")
+            sessions[role] = session
+            deliveries[role] = prior
+        argv = (
+            agents.harness(agent).persistent_turn(
+                model=model, effort=effort, cwd=Path(doc["repository"]),
+            ).argv if agent == "claude" else resident_command(agent, model, effort, "", root)
+        )
+        program = argv[0]
+        if agent == "claude":
+            # An explicit launcher or the default cl function may work without
+            # an independently discoverable claude program.
+            try:
+                path = _coordinator_executable(role, program, agent_bin, doc)
+            except ValueError:
+                path = program
+            launchers[role] = _coordinator_launcher(
+                path, agent_bin, custom_claude, Path(doc["repository"]), remaining, probe_cache,
+                seat_env=_coordinator_seat_env(
+                    root, doc, resources, choices, agent, agent_bin, custom_claude,
+                ),
+            )
+        else:
+            path = _coordinator_executable(role, program, agent_bin, doc)
+        resolved = str(Path(path).resolve())
+        if model and agent in {"agy", "cursor-agent"}:
+            key = ("native-model", role, path, resolved, model)
+            if key not in probe_cache:
+                lane_agent = importlib.import_module("harness.lane_agent")
+                budget = min(20.0, remaining())
+                if budget <= 0:
+                    raise ValueError("native model availability deadline elapsed")
+                lane_agent.verify_native_catalog(
+                    agent, model, path, cwd=Path(doc["repository"]), timeout=budget,
+                    environ=_coordinator_seat_env(
+                        root, doc, resources, choices, agent, agent_bin, custom_claude,
+                    ),
+                )
+                probe_cache[key] = model
+        executables[role] = (program, path, resolved)
+    return _CoordinatorReadiness(
+        choices, agent_bin, custom_claude, resources, declaration, required, executables, sessions,
+        deliveries, launchers, probe_cache, prompts, remaining,
+    )
+
+
+def _check_coordinator_readiness(
+    root: Path, doc: dict, expected: _CoordinatorReadiness, only: str = "", *,
+    materialized: bool = False, launched: tuple[str, ...] = (),
+) -> None:
+    current = _coordinator_readiness(
+        root, doc, only, expected.declaration, required=expected.required or materialized,
+        binding=tuple(role for role in launched
+                      if role in expected.sessions and expected.sessions[role] is None),
+        probe_cache=expected.probe_cache, remaining=expected.remaining,
+    )
+    # A newly launched client may choose its conversation. The first observed id
+    # becomes retained immediately; later observations cannot lose or replace it.
+    newly_bound = {
+        role: session for role, session in current.sessions.items()
+        if role in launched and role in expected.sessions
+        and expected.sessions[role] is None and session is not None
+    }
+    retained_sessions = {**expected.sessions, **newly_bound}
+    if (current._replace(required=expected.required, deliveries=expected.deliveries)
+            != expected._replace(sessions=retained_sessions)):
+        raise ValueError("selected coordinator inputs changed; nothing new was started")
+    lane = (importlib.import_module("harness.persistent_lane") if __package__
+            else importlib.import_module("persistent_lane"))
+    for role, prior in expected.deliveries.items():
+        lane.require_delivery_progress(prior, current.deliveries[role])
+    expected.sessions.update(newly_bound)
+    expected.deliveries.update(current.deliveries)
+
+
+def start(runs: Path, run: str, only: str = "", *,
+          capacity: Broker | None = None) -> Decision | None:
     """Start a run's coordinators, or with ``only`` just that one seat again, in the run's live
     session: the one way back for an Orchestrator that ended while lanes still work."""
+    mode = os.environ.get("FACTORY_HOST_CAPACITY", "off")
+    if capacity is not None or mode != "off":
+        from harness import host_capacity
+
+        # An exclusive preview or an injected offline simulation. Neither reaches
+        # tmux, agent setup or the native startup unwind, including on --seat.
+        try:
+            root = run_root(runs, run)
+        except (OSError, ValueError) as error:
+            return host_capacity.Decision("refused", str(error))
+        return host_capacity.start(root, only, lambda: _capacity_binding(root), capacity, mode)
+
     from factory_runtime.storage import run_storage_lock
 
     root = run_root(runs, run)
+    guard: Callable[[], None] | None = None
+    readiness: _CoordinatorReadiness | None = None
     with run_storage_lock(root), run_storage_lock(root, lifecycle=True):
+        controller = _select_dispatch(root, only)
+        if controller is None:
+            lifecycle = importlib.import_module("harness.run_lifecycle")
+            if not only and lifecycle.reopen_incomplete(root):
+                print(f"Factory {run}: resuming a run its Validator left incomplete",
+                      file=sys.stderr)
+            _start_locked(runs, run, only)
+            return None
+        tmux = tmux_command(controller.doc)
+        env = _without_otel()
+        if directory := controller.doc.get("tmux_tmpdir"):
+            env["TMUX_TMPDIR"] = directory
+
         if only:
-            if os.path.lexists(root / "lifecycle-terminal.json"):
-                raise ValueError(f"run {run} has finished; nothing is restarted")
-        elif importlib.import_module("harness.run_lifecycle").reopen_incomplete(root):
-            print(f"Factory {run}: resuming a run its Validator left incomplete", file=sys.stderr)
-        _start_locked(runs, run, only)
+            # Keep the existing zero-connection refusal for invalid restart windows.
+            _require_restart_window(tmux, run, only, env)
+
+        def budget() -> float:
+            wall = min(controller.operation["identity_expires_at"],
+                       controller.grant["expires_at"]) - time.time()
+            if controller.proof_deadline:
+                return min(wall, controller.proof_deadline - time.monotonic())
+            if controller.preclaim_deadline:
+                return min(wall, controller.preclaim_deadline - time.monotonic())
+            return wall
+
+        def check_eligibility() -> None:
+            nonlocal readiness
+            refusal = importlib.import_module("harness.dash_policy").DashError
+
+            if time.time() >= controller.operation["identity_expires_at"]:
+                raise refusal("expired prelaunch proof")
+            try:
+                if tmux_command(controller.doc) != tmux:
+                    raise ValueError("configured tmux changed; nothing was started")
+                if only:
+                    _require_restart_window(tmux, run, only, env)
+                else:
+                    _require_new_session(tmux, run, env)
+                if readiness is None:
+                    readiness = _coordinator_readiness(
+                        root, controller.doc, only, controller.owner.declaration,
+                        # A higher authorized generation follows a confirmed start.
+                        # Freeze this fact even while the claim updates local state.
+                        required=controller.operation["generation"] > 1, remaining=budget,
+                    )
+                else:
+                    _check_coordinator_readiness(root, controller.doc, readiness, only)
+            except (OSError, RuntimeError, ValueError) as error:
+                # Before this attempt's fence there is nothing to reconcile.
+                # Once fenced, the normal interrupted-dispatch path holds it.
+                if controller.state.get("operation_id") == controller.operation["operation_id"]:
+                    raise
+                raise refusal(str(error)) from None
+
+        guard = check_eligibility
+    # Recheck under the controller's locks just before spending the generation
+    # and at launch. An eligibility loss after claim is held, not retried.
+    with controller.dispatch(guard=guard):
+        print(controller.owner.declaration, flush=True)
+        _start_locked(runs, run, only, dispatch=controller, readiness=readiness)
+    return None
 
 
-def _start_locked(runs: Path, run: str, only: str = "") -> None:
+def _start_locked(runs: Path, run: str, only: str = "", *,
+                  dispatch: Controller | None = None,
+                  readiness: _CoordinatorReadiness | None = None) -> None:
     import importlib
     import shutil
     import subprocess
 
     agents = (importlib.import_module("harness.agents") if __package__
               else importlib.import_module("agents"))
-    model_settings = (importlib.import_module("harness.model_settings") if __package__
-                      else importlib.import_module("model_settings"))
 
     root, doc = load(runs, run)
+    if _dash_required(root, doc):
+        if dispatch is None or dispatch.root != root or dispatch.only != only:
+            raise ValueError("Dash admission held: missing dispatch proof")
+        if readiness is None:
+            raise ValueError("Dash admission held: missing coordinator readiness")
+        dispatch.require_dispatch()
     # A warning, not a refusal: stub seats in tests run anywhere. Real agents in a sandbox fail
     # when they save state outside it, so the operator hears it before they do.
     confined = sandboxed()
@@ -1048,8 +1720,10 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
               "server and every seat inherit; start runs from a shell outside it", file=sys.stderr)
     tools = Path(__file__).resolve().parent
     home = tools.parent
-    resources = resource_home()
-    agent_bin, custom_claude = retained_agent_bin(doc)
+    resources = readiness.resources if readiness else resource_home()
+    agent_bin, custom_claude = (
+        (readiness.agent_bin, readiness.custom_claude) if readiness else retained_agent_bin(doc)
+    )
     agent_path = (
         os.pathsep.join((agent_bin, os.environ.get("PATH", os.defpath))) if agent_bin else None
     )
@@ -1074,21 +1748,12 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
     retry = shlex.join([sys.executable, str(tools / "run_record.py"), "start",
                         "--runs", str(root.parent), "--run", run,
                         *(["--seat", only] if only else [])])
-    live = subprocess.run([*tmux, "has-session", "-t", f"={run}"],
-                          capture_output=True, env=tmux_env).returncode == 0
     if only:
-        # Only into the run's own live session, and never beside a window of that seat.
-        if not live:
-            raise ValueError(f"run {run}'s session is gone; restart the whole run with "
-                             f"`factory resume {run}`")
-        windows = subprocess.run([*tmux, "list-windows", "-t", f"={run}", "-F", "#W"],
-                                 capture_output=True, text=True, env=tmux_env)
-        if windows.returncode:
-            raise ValueError(f"run {run}'s windows could not be read "
-                             f"({windows.stderr.strip()}); nothing was started")
-        if only in windows.stdout.split():
-            raise ValueError(f"run {run} still has its {only} window; nothing was started")
-    elif live:
+        _require_restart_window(tmux, run, only, tmux_env)
+    elif dispatch is not None:
+        _require_new_session(tmux, run, tmux_env)
+    elif subprocess.run([*tmux, "has-session", "-t", f"={run}"],
+                        capture_output=True, env=tmux_env).returncode == 0:
         raise ValueError("run session already exists; existing sessions are never replaced")
     # A seat's earlier life may still be stopping although its tmux session is gone: a wrapper
     # that was signalled waits for its program and writes its exit record last. Below, a seat
@@ -1098,6 +1763,7 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
     # for a bounded time; if it is still stopping, nothing is started. It is never signalled.
     lane_watchdog = (importlib.import_module("harness.lane_watchdog") if __package__
                      else importlib.import_module("lane_watchdog"))
+    prior_workers: dict[str, dict] = {}
     for role in ((only,) if only else ("validator", "orchestrator")):
         receipt = root / f"{role}-process.json"
         earlier = lane_watchdog.await_previous_owner(receipt)
@@ -1111,6 +1777,8 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
                 f"the previous {role} is still stopping ({named}) after "
                 f"{lane_watchdog.PREVIOUS_OWNER_WAIT_S:g}s; nothing was started and it was not "
                 f"signalled. Retry once it has ended, with: {retry}")
+        if dispatch is not None and receipt.exists():
+            prior_workers[role] = read_json(receipt)["worker"]
     if os.path.isdir(root / "telemetry" / "open"):
         try:
             telemetry = importlib.import_module("harness.telemetry")
@@ -1118,112 +1786,33 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
             pass
         else:
             telemetry.close_abandoned(root)
-    billing = os.environ.get("FACTORY_SEAT_BILLING", "plan")
-    if billing not in {"plan", "metered"}:
-        raise ValueError("FACTORY_SEAT_BILLING must be plan or metered")
-    if billing == "metered":
-        raise ValueError(
-            "resident coordination uses the signed-in plan; "
-            "metered authors require explicit lane spend caps"
-        )
-    choices = {role: model_settings.resolve(role) for role in model_settings.ROLES}
+    choices = readiness.choices if readiness else _coordinator_choices()
     selected = {role: choices[role]["agent"] for role in ("validator", "orchestrator")}
     # The task record stays immutable; startup records the actual selected adapter separately.
     lifecycle = importlib.import_module("harness.run_lifecycle")
-    lifecycle.record_validator_mode(root, selected["validator"])
+    # A run recorded before validator-mode.json names its kickoff Validator only in harness.json.
+    kickoff = ("kickoff" in (selected["validator"], doc.get("validator_agent"))
+               or importlib.import_module("harness.seat_supervisor").kickoff_validator(root))
+    required = readiness is not None and readiness.required
+    if required:
+        lifecycle.check_validator_mode(root, selected["validator"], required=True)
+    else:
+        lifecycle.record_validator_mode(root, selected["validator"])
     commands = []
+    # Scripts are emitted only once the final role-specific dispatch guard has
+    # completed. Its retained delivery witness travels to the actual consumer.
+    launch_files: dict[str, tuple[Path, list[str], list[str], list[str], Path | None]] = {}
     for role, agent in selected.items():
         if only and role != only:
             continue
-        directory = root / role
-        if directory.is_symlink():
-            raise ValueError(f"{role} inbox directory is a symlink")
-        directory.mkdir(mode=0o700, exist_ok=True)
         model, effort = choices[role]["model"], choices[role]["effort"]
-        directive = "validate" if role == "validator" else "orchestrate"
-        agy_observer = role == "orchestrator" and agent == "agy"
-        completion = (
-            "Remain in this conversation until the Validator completes the task. "
-            f"At completion run {sys.executable} {tools}/inbox_wake.py stop "
-            f"--root {root} to stop inbox polling. "
+        directory, prompt = _coordinator_inputs(
+            root, doc, resources, role, agent,
+            dispatch.owner.declaration if dispatch is not None else "", create=True,
+            required=required,
         )
-        if agy_observer:
-            completion = (
-                "After giving a review, immediately return to the dispatcher loop. An assessment "
-                "or an empty observation leaves the run open for another review. Keep polling in "
-                "this same conversation until the Validator explicitly stops the run's inbox "
-                "polling. Use the dispatcher's inbox_stopped result to tell when to exit. "
-            )
-        waiting = ""
-        if role == "validator" and agent != "claude":
-            # Only a Validator seat Factory runs in Claude Code is woken (inbox_wake). Any other,
-            # the kickoff conversation included, sees a lane's question only if it waits for it.
-            wait = shlex.join([sys.executable, str(tools / "dispatcher.py"), "--run", run,
-                               "--root", str(root), "--observe", "--inbox", "validator",
-                               "--until-inbox-stopped", "--after", "CURSORS_JSON"])
-            waiting = (
-                "Nothing wakes you when a lane asks a question, reports or exits, so never stop "
-                f"without a wait running: {wait} --wait-seconds 30. It returns as soon as a "
-                "message reaches your inbox or a lane exits, or inbox_stopped is true. Begin "
-                "with {}; retain and pass the returned cursors to the next call. If you can run "
-                "a command in the background and be told when it exits, run it that way with "
-                "--wait-seconds 3600 and start it again after acting on each result; otherwise "
-                "call it again after each action. "
-            )
-            completion = waiting + completion
-        prompt = (
-            f"Act as Factory {role}. Read {resources}/prompts/{directive}.md, "
-            f"{resources}/docs/SOFTWARE-FACTORY.md and {root}/TASK.md. "
-            f"Run {run}; repository {doc['repository']}; commit {doc['resolved_commit']}. "
-            f"Use the harness at {tools}. Read {root}/{role}/inbox.jsonl when checking progress. "
-            "Both coordinators review actual code and tests at the initial approach, first useful "
-            "increment, material progress and each correction round under Regular quality "
-            "check-ins. Guide early; drop unproductive arguments immediately. Escalate an "
-            "unresolved issue or disputed importance to the user after three to four meaningful "
-            "correction rounds; consensus is not required. "
-            f"{completion}"
-            "Use relevant Kindex history before scans and material decisions. "
-            "Current user instructions govern. Preserve assigned agents and models. "
-            "Do not create a catalog, signatures, waivers or approval paperwork."
-        )
-        # Old runs retain their exact initial prompt; upgrading must not break resume.
-        if isinstance(doc.get("factory_version"), dict) and doc["factory_version"].get("name"):
-            prompt += f" Retained builder attribution: {json.dumps(builder_attribution(doc))}."
-        if role == "orchestrator":
-            until_stopped = " --until-inbox-stopped" if agy_observer else ""
-            prompt += (
-                f" Continuously read all lane activity using {tools}/dispatcher.py "
-                f"--run {run} --root {root} --observe{until_stopped} "
-                "--wait-seconds 30 --after CURSORS_JSON. "
-                "Begin with {}; retain and pass the returned cursors to the next call."
-            )
-            if not agy_observer:
-                prompt += " Keep observing and acting on concrete findings until task completion."
-        if agent == "agy":
-            # Only the harness commands are allowed for this seat (agy_seat_settings); a
-            # helper script it writes for itself asks a person, as the field runs showed.
-            prompt += (
-                f" Run harness programs as {sys.executable} {tools}/<program>, and read their "
-                "output directly: do not write or run helper scripts or python -c to parse it. "
-                f"Read any repository's git history only with {sys.executable} "
-                f"{tools}/git_read.py -C <path> <log|show|diff|status|rev-parse|merge-base|"
-                "ls-files|branch --list> [args]; it runs the same git read without asking."
-            )
+        prompt_file = directory / "initial-prompt.txt"
         if agent == "kickoff" and role == "validator":
-            brief = root / role / "BRIEF.md"
-            try:
-                write_new(brief, prompt.encode())
-            except FileExistsError:
-                # A failed coordinator start is retried with the same retained inputs.
-                # Do not overwrite a changed brief or follow a substituted file.
-                fd = os.open(brief, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-                with os.fdopen(fd, "rb") as stream:
-                    retained = stream.read(len(prompt.encode()) + 1)
-                    # A brief from before the inbox wait was added is the same run's brief.
-                    if (not stat.S_ISREG(os.fstat(stream.fileno()).st_mode)
-                            or retained not in (prompt.encode(),
-                                                prompt.replace(waiting, "", 1).encode())):
-                        raise ValueError("retained kickoff brief changed") from None
             continue
         # Claude Code's own files are never read or written here. A folder it has not seen asks
         # its trust question in the seat's window, for the operator to answer; until the session
@@ -1235,7 +1824,10 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
         seat_settings = ""
         if agent == "agy":
             selected_bin = agent_bin and "agy" in doc["agent_bin"]["entries"]
-            installed = str(Path(agent_bin) / "agy") if selected_bin else shutil.which("agy")
+            installed = (
+                readiness.executables[role][1] if readiness else
+                str(Path(agent_bin) / "agy") if selected_bin else shutil.which("agy")
+            )
             why = agy_seat_support(installed, root)
             if why:
                 print(f"Factory {run}: the {role} seat is Antigravity's own interactive session, "
@@ -1254,7 +1846,8 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
             # A retained session id means this start is a retry: resume that conversation, or the
             # lane refuses the new one as "native conversation changed".
             session = root / f"{role}-session-id"
-            resume = session.read_text().strip() if session.is_file() else ""
+            resume = ((readiness.sessions[role] or "") if readiness is not None else
+                      session.read_text().strip() if session.is_file() else "")
             built = agents.harness(agent).persistent_turn(
                 model=model, effort=effort, cwd=Path(doc['repository']), resume=resume,
                 extra=extra)
@@ -1262,22 +1855,15 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
             # Claude Code gets no permission mode from here: neither "default" forced over
             # the configured one, nor a bypass. FACTORY_LANE_SANDBOX=off is the configuration
             # that adds its native permissive flag (above).
-            prompt_file = directory / "initial-prompt.txt"
-            if not prompt_file.exists():
-                write_new(prompt_file, prompt.encode())
-            elif prompt_file.read_text() != prompt:
-                raise ValueError("retained initial coordinator prompt changed")
         else:
             argv = resident_command(agent, model, effort, prompt, root, settings=seat_settings)
-        if agent_bin and argv[0] in doc["agent_bin"]["entries"]:
-            executable = str(Path(agent_bin) / argv[0])
+        if readiness:
+            program, executable, _ = readiness.executables[role]
+            if argv[0] != program:
+                raise ValueError(f"{role} executable selection changed")
+            argv[0] = executable
         else:
-            executable = shutil.which(argv[0])
-        if executable is None:
-            raise ValueError(f"{role} executable is unavailable: {argv[0]}")
-        # A bare name can fall through PATH after ENOENT from a missing shebang
-        # interpreter. Launch the selected executable or fail, never a later agent.
-        argv[0] = str(Path(executable).absolute())
+            argv[0] = _coordinator_executable(role, argv[0], agent_bin, doc)
         if agent == "ollama":
             # Reuse the authors' availability guard: `ollama launch` can otherwise
             # download a missing model. Naming a model is not permission to install it.
@@ -1290,62 +1876,19 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
             )
             if available.returncode:
                 raise ValueError(available.stderr.strip() or "Ollama model is unavailable")
-        env = {
-            key: os.environ[key]
-            # TMUX_TMPDIR places the run's tmux socket; a seat without it reaches another server.
-            # CLAUDE_CONFIG_DIR and CODEX_HOME are the operator's agent profiles, and
-            # FACTORY_CLAUDE_LAUNCHER the command they start Claude Code with.
-            # FACTORY_OPERATOR_PATH reaches the Validator's endgame checks, never the seat's PATH.
-            for key in ("HOME", "USER", "PATH", "TMPDIR", "TMUX_TMPDIR", "TERM", "SHELL", "LANG",
-                        "CODEX_HOME", "CLAUDE_CONFIG_DIR", "FACTORY_CLAUDE_LAUNCHER",
-                        "FACTORY_OPERATOR_PATH")
-            if key in os.environ
-        }
-        # Certificate-trust paths (e.g. a TLS-inspecting network's CA bundle), opt-in only.
-        if os.environ.get("FACTORY_SEAT_TRUST") == "1":
-            env["FACTORY_SEAT_TRUST"] = "1"
-        if os.environ.get("FACTORY_PASS_CA_CERTS") == "1":
-            env["FACTORY_PASS_CA_CERTS"] = "1"
-            env.update({key: os.environ[key] for key in CA_ENV if os.environ.get(key)})
-        if agent_path is not None:
-            env["PATH"] = agent_path
-        if seat_settings:
-            # Its allow rules also accept `python3 <script>`; that must be this interpreter.
-            env["PATH"] = os.pathsep.join((str(Path(sys.executable).parent),
-                                           env.get("PATH", os.defpath)))
-        if custom_claude:
-            env["FACTORY_CLAUDE_LAUNCHER"] = "claude"
-        if socket_directory:
-            env["TMUX_TMPDIR"] = socket_directory
-        # The Validator opens authorized pull requests; gh auth held only in the environment
-        # reaches it. The Orchestrator and the authors keep no GitHub credential from here.
+        env = _coordinator_seat_env(root, doc, resources, choices, agent, agent_bin,
+                                    custom_claude, seat_settings=seat_settings)
+        if readiness is None and model and agent in {"agy", "cursor-agent"}:
+            lane_agent = importlib.import_module("harness.lane_agent")
+            lane_agent.verify_native_catalog(
+                agent, model, argv[0], environ=env, cwd=Path(doc["repository"]),
+            )
+        # Only the Validator receives the existing, explicit GitHub environment.
         if role == "validator":
             env.update({key: os.environ[key] for key in GITHUB_ENV if key in os.environ})
-        # Permission to source the profile reaches the trusted HTTP child; no key reaches seats.
-        if profile_for_run(doc):
-            env["FACTORY_SYSTEM_ONE_PROFILE"] = "1"
-        # Reuse the adapter's credential declarations. Plan mode never inherits API keys.
-        adapter = agents.harness("codex" if agent == "ollama" else agent)
-        for key in adapter.api_env:
-            env.pop(key, None)
-        env.update(
-            TERM=(env["TERM"] if env.get("TERM") not in {None, "", "dumb"} else "xterm-256color"),
-            FACTORY_HOME=str(resources),
-            FACTORY_TMUX=tmux[0],
-            PYTHONPATH=str(home),
-            FACTORY_PYTHON=sys.executable,
-            FACTORY_RUNS_DIR=str(root.parent),
-            FACTORY_CONTROL_ROOT=str(root),
-            FACTORY_TMUX_SOCKET=doc["tmux_socket"],
-            FACTORY_LANE_SANDBOX=os.environ.get("FACTORY_LANE_SANDBOX", "on"),
-            FACTORY_LOG=doc["log"],
-            CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION="false",
-        )
-        # Explicit role/model assignments reach the Validator so delegation preserves them.
-        for assigned_role, settings in choices.items():
-            for field, value in settings.items():
-                env[f"FACTORY_{assigned_role.upper()}_{field.upper()}"] = value
         channel = f"factory-ready-{role}-{secrets.token_hex(8)}"
+        handoff = (directory / f"handoff-{channel}.json"
+                   if native_stream and readiness is not None else None)
         exits = root / f"{role}-exits.jsonl"
         wrapper = [
             sys.executable,
@@ -1353,7 +1896,8 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
             "run",
             "--slot",
             role,
-            *(["--persistent", "--run-root", str(root), "--session-agent", agent,
+            "--run-root", str(root),
+            *(["--persistent", "--session-agent", agent,
                "--session-file", str(root / f"{role}-session-id"),
                "--prompt-arg", str(prompt_file), "--plan-only"]
               if native_stream else ["--terminal"]),
@@ -1363,8 +1907,6 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
             str(exits),
             "--ready-channel",
             channel,
-            "--",
-            *argv,
         ]
         capture = shlex.join([
             sys.executable, str(tools / "run_record.py"), "capture",
@@ -1380,11 +1922,10 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
         # credentials stay on the short tmux command, as before, and never reach the disk.
         secrets_here = [key for key in GITHUB_ENV if key in env]
         launcher = directory / f"launch-{channel}.sh"
-        write_new(launcher, ("#!/bin/sh\nexec " + " ".join(
-            [shlex.join(clean_env),
-             *(shlex.quote(f"{k}={v}") for k, v in env.items() if k not in secrets_here),
-             *(f'${{{key}+"{key}=${key}"}}' for key in secrets_here),
-             shlex.join(wrapper)]) + "\n").encode())
+        prefix = [shlex.join(clean_env),
+                  *(shlex.quote(f"{k}={v}") for k, v in env.items() if k not in secrets_here),
+                  *(f'${{{key}+"{key}=${key}"}}' for key in secrets_here)]
+        launch_files[role] = (launcher, prefix, wrapper, argv, handoff)
         start = shlex.join(["env", *(f"{key}={env[key]}" for key in secrets_here),
                             "/bin/sh", str(launcher)])
         commands.append((role, channel, exits.stat().st_size if exits.exists() else 0,
@@ -1396,10 +1937,33 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
                     f"{last_lane_line(root / f'{role}-lane.log')}")
         return ""
 
+    # A restarted run's seats wait on their inbox. A stop an earlier seat left at completion
+    # would keep the new ones from ever being woken (and end an agy Orchestrator's loop), so
+    # once nothing can refuse the start it moves aside, kept. A kickoff Validator's stop is its
+    # close, which stays final.
+    kept = None
     # A restarted seat joins the live session; only a whole start creates (and on failure ends) one.
     created = bool(only)
+    creating = False  # tmux may make the session before an interrupt reaches us
+    window_created = False
+    if dispatch is not None:
+        dispatch.require_dispatch()
+        if not only and lifecycle.reopen_incomplete(root):
+            dispatch.terminal = None
+            print(f"Factory {run}: resuming a run its Validator left incomplete", file=sys.stderr)
+    launched: list[str] = []
     try:
+        if not only and not kickoff:
+            if kept := importlib.import_module("harness.inbox_wake").reopen(root):
+                print(f"Factory {run}: inbox polling resumes; the earlier stop is kept as "
+                      f"inbox-wake/{kept.name}", file=sys.stderr)
         for role, _, _, shell_command in commands:
+            # The first pane creates the session and releases the absence guard;
+            # both exact executable selections must still hold for every pane.
+            if readiness is not None:
+                _check_coordinator_readiness(
+                    root, doc, readiness, only, materialized=True, launched=tuple(launched),
+                )
             args = (
                 ["new-session", "-d", "-s", run]
                 if not created
@@ -1409,12 +1973,45 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
             clear_otel = [arg for key in otel for arg in (
                 ";", "set-environment", "-u", "-t", f"={run}", key,
             )] if not created else []
+            if dispatch is not None:
+                dispatch.require_dispatch(role)
+            launcher, prefix, wrapper, argv, handoff = launch_files[role]
+            if handoff is not None:
+                assert readiness is not None
+                lane = (importlib.import_module("harness.persistent_lane") if __package__
+                        else importlib.import_module("persistent_lane"))
+                raw = json.dumps({
+                    "schema": "factory-native-handoff/1",
+                    "root": str(root.resolve()), "slot": role,
+                    "session_id": readiness.sessions[role],
+                    "launcher": list(readiness.launchers[role][:-1]),
+                    "delivery": lane.delivery_witness(readiness.deliveries[role]),
+                    "prompt_sha256": readiness.prompts[role],
+                }, sort_keys=True, separators=(",", ":")).encode()
+                if len(raw) > lane.LIMIT:
+                    raise ValueError("coordinator native handoff exceeds retained record bound")
+                write_new(handoff, raw)
+                wrapper = [*wrapper, "--coordinator-proof", str(handoff),
+                           "--coordinator-proof-sha", hashlib.sha256(raw).hexdigest()]
+            write_new(launcher, ("#!/bin/sh\nexec " + " ".join(
+                [*prefix, shlex.join([*wrapper, "--", *argv])]) + "\n").encode())
+            # Manifest and script creation must not stretch the authenticated deadline.
+            if readiness is not None and readiness.remaining() <= 0:
+                raise ValueError("expired prelaunch proof")
+            creating = not created
             subprocess.run(
                 [*tmux, *args, "-n", role, "-c", doc["repository"], *otel_args, shell_command,
                  *clear_otel],
                 check=True, env=tmux_env
             )
+            if creating and dispatch is not None:
+                # The first seat just created this whole run's session. Do not
+                # require absence for the remaining seats; dispatch and per-role
+                # proof checks still run, and restarts never use this branch.
+                dispatch.guard = None
             created = True
+            window_created = True
+            launched.append(role)
         # A window can outlive its seat: the wrapper stops an agent whose process it cannot
         # record. Each seat signals once it registers or ends, and its exits journal says which.
         for role, channel, before, _ in commands:
@@ -1430,6 +2027,12 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
                 raise SeatStartFailed(seat)
             if waited.returncode:
                 raise SeatStartFailed(f"the {role} did not register: {waited.stderr.strip()}")
+        if readiness is not None:
+            _check_coordinator_readiness(
+                root, doc, readiness, only, materialized=True, launched=tuple(launched),
+            )
+        if dispatch is not None:
+            dispatch.registered([role for role, _, _, _ in commands], prior_workers)
         if any(agent == "claude" for agent in selected.values()):
             wake = shlex.join([*(socket_env or ["env"]), f"FACTORY_TMUX={tmux[0]}",
                                sys.executable, str(tools / "inbox_wake.py"),
@@ -1451,6 +2054,8 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
             lifecycle_env = {key: os.environ[key] for key in (
                 "HOME", "USER", "PATH", "LANG", "LC_ALL", "TMPDIR", "XDG_CONFIG_HOME",
                 "GH_CONFIG_DIR", *GITHUB_ENV, *CA_ENV, *OTEL_ENV,
+                # A kickoff Validator's human is told through the desktop session.
+                "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR",
             ) if key in os.environ}
             lifecycle_env.update(FACTORY_TMUX=tmux[0], PYTHONPATH=str(home))
             fd = os.open(root / "lifecycle.log", os.O_CREAT | os.O_APPEND | os.O_WRONLY
@@ -1473,13 +2078,47 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
         if selected["validator"] == "kickoff":
             print(f"Existing Validator: read {root}/validator/BRIEF.md")
     except BaseException as error:
-        if only:
-            # Never the live session the lanes work in: only the window this attempt opened.
-            subprocess.run([*tmux, "kill-window", "-t", f"={run}:={only}"],
-                           capture_output=True, env=tmux_env)
-        elif created:
-            subprocess.run([*tmux, "kill-session", "-t", f"={run}"],
-                           capture_output=True, env=tmux_env)
+        unrestored = ""
+        close = shlex.join([*socket_env, *tmux, "kill-session", "-t", f"={run}"])
+        # Only a session this attempt is known to have made is ended. One tmux refused (a
+        # duplicate that appeared after the checks above), or one an interrupt left unconfirmed,
+        # may be someone else's: it is left running, and reported.
+        ours = created
+        state = "absent"
+        try:
+            if only and (dispatch is None or window_created):
+                # Never the live session the lanes work in: only the window this attempt opened.
+                subprocess.run([*tmux, "kill-window", "-t", f"={run}:={only}"],
+                               capture_output=True, env=tmux_env)
+            elif not only and ours:
+                subprocess.run([*tmux, "kill-session", "-t", f"={run}"],
+                               capture_output=True, env=tmux_env)
+        finally:
+            if not only and (ours or creating):
+                state = _session_state(tmux, run, tmux_env)
+            # No seat of this attempt runs: the run stays as stopped as it was before it. A
+            # session that outlived cleanup, or one that cannot be checked, keeps its seats'
+            # polling, and the stop stays aside, kept.
+            if state != "absent":
+                how = "is still running" if state == "live" else "could not be checked"
+                unrestored = (
+                    f"The run's tmux session {how}; close it with `{close}` before retrying. "
+                    + (f"Its inbox stays open; the earlier stop is kept as "
+                       f"inbox-wake/{kept.name}. " if kept else ""))
+                if dispatch is not None:
+                    unrestored = (f"The run's tmux session {how}. Reconcile its exact processes "
+                                  "and the named Dash task before any further dispatch.")
+                print(f"Factory {run}: {unrestored}", file=sys.stderr)
+            elif kept:
+                try:
+                    importlib.import_module("harness.inbox_wake").restore(root, kept)
+                except (OSError, ValueError) as restore_error:
+                    unrestored = (f"The earlier inbox stop could not be put back "
+                                  f"({restore_error}); it is kept as inbox-wake/{kept.name}. ")
+                    print(f"Factory {run}: {unrestored}", file=sys.stderr)
+        if dispatch is not None:
+            # The controller records a scoped hold. Never queue a blind retry after a claim.
+            raise
         if created and isinstance(error, subprocess.CalledProcessError):
             # A first window whose seat already exited took the session with it, so the next
             # window failed for want of one: report the seat, not tmux's exit status.
@@ -1492,9 +2131,10 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
             where = (" from a shell outside the macOS sandbox this one runs in, which the run's "
                      "tmux server and every seat inherited," if confined else "")
             notice = (
-                f"Coordinator startup failed {cause}. "
+                f"Coordinator startup failed {cause}. {unrestored}"
                 + (f"The {only} window was closed; the run's session and lanes are untouched"
-                   if only else "The run's tmux session is closed")
+                   if only else "The run's tmux session is not running" if state == "absent"
+                   else "Nothing else was changed")
                 + f" and its task inputs are preserved; correct the cause, then retry{where} "
                 f"with: {retry}"
             )
@@ -1503,11 +2143,26 @@ def _start_locked(runs: Path, run: str, only: str = "") -> None:
         raise
 
 
+def _session_state(tmux: list[str], run: str, env: dict[str, str]) -> str:
+    """"live", "absent" (tmux says so), or "unknown" (it could not be asked)."""
+    import subprocess
+
+    try:
+        shown = subprocess.run([*tmux, "has-session", "-t", f"={run}"], capture_output=True,
+                               text=True, env=env, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    if shown.returncode == 0:
+        return "live"
+    gone = ("can't find session", "no server running", "No such file or directory")
+    return "absent" if any(sign in (shown.stderr or "") for sign in gone) else "unknown"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["create", "start", "attach", "context", "status",
                                            "message", "notify", "capture", "provenance", "pr",
-                                           "validator-context"])
+                                           "validator-context", "dash-check"])
     parser.add_argument("--runs", type=Path, required=True)
     parser.add_argument("--run", required=True)
     parser.add_argument("--agent-entrypoints", action="store_true")
@@ -1558,11 +2213,23 @@ def main() -> int:
             )
         elif args.action == "start":
             try:
-                start(args.runs, args.run, args.seat or "")
+                decision = start(args.runs, args.run, args.seat or "")
+                if decision is not None:
+                    print(json.dumps(decision.report(), sort_keys=True), file=sys.stderr)
+                    return 75 if decision.status == "deferred" else 70
             except BlockingIOError:
                 # Another run operation (a candidate's validation, an archive) holds the run.
                 raise ValueError(f"run {args.run} is busy with another Factory operation (a "
                                  "validation or an archive); retry once it has finished") from None
+        elif args.action == "dash-check":
+            from factory_runtime.storage import run_storage_lock
+
+            root = run_root(args.runs, args.run)
+            with run_storage_lock(root), run_storage_lock(root, lifecycle=True):
+                _, doc = load(args.runs, args.run)
+                admission = importlib.import_module("harness.dash_admission")
+                controller = admission.Controller(root, doc)
+            print(json.dumps(controller.check(), sort_keys=True))
         elif args.action == "attach":
             attach(args.runs, args.run)
         elif args.action == "context":
@@ -1639,6 +2306,13 @@ def main() -> int:
                     return 75
                 print(f"factory: {args.notice_id} delivered to the Validator's inbox")
             else:
+                try:
+                    doc["dash"] = dash_status.status(root)
+                except dash_status.LedgerBusy:
+                    doc["dash"] = {"error": "reporting-unavailable"}
+                except (OSError, ValueError):
+                    # Optional reporting must never hide the authoritative run status.
+                    doc["dash"] = {"error": "unreadable"}
                 doc["validation"] = [
                     read_json(p) for p in sorted(root.glob("validation/*/result.json"))
                 ]

@@ -126,6 +126,20 @@ Create a catalog only when the particular operation needs one, and only then. Op
 
 For readable output, set `--log /absolute/path/status.jsonl` and ask your LLM to summarize that file or explain a particular event. The optional file contains structured records, not a polished narrative. Its default is `/dev/null`; required decisions and messages remain in the run inboxes. No extra log-processing service is required.
 
+The Validator, including a kickoff Validator, uses its own configured Dash MCP connector
+for the run's one official report at actual start, material progress or blockers, and
+completion. Summarize author progress without links, private evidence, test details,
+credentials or customer or production data. Record each delivery result locally and
+continue if reporting fails. Coder and Tester give progress and evidence to the Validator
+through commits and the lane protocol. Neither uses Dash.
+
+The Orchestrator verifies delivery from local status and makes no Dash writes. If its
+configured connector supports reading a single task by ID, it may confirm receipt on the
+Validator's task alone. Alert the Validator and escalate missing or undelivered updates
+to the operator through the existing escalation path. Local records remain authoritative.
+Dash provides no channel between lanes and grants no approval, acceptance, deployment
+or merge authority.
+
 Herald is optional outward reporting, not the transport between Factory roles and not a startup prerequisite. `harness/escalate.py` retains run status, attention items, questions and heartbeat results under the run's `orchestrator/` directory. `FACTORY_HERALD=auto` (default) also reports through the existing Herald MCP connection when `HERALD_FACTORY_TOKEN` or `~/.harness/secrets/HERALD_FACTORY_TOKEN` is configured. `HERALD_URL` selects its base URL (default `https://dash.herald.tools`). `FACTORY_HERALD=off` never reads that credential or contacts Herald; it does not remove the user's connector or credentials.
 
 Missing credentials, disabled reporting and a remote delivery failure do not stop Factory. Each result and local record explicitly says `delivered: false` and why (`not-configured`, `disabled`, `failed` or a local-only resolution). Remote success alone says `delivered: true`. Reporting degradation returns success for the local operation, not proof of human receipt. Questions and cited answers still remain in the local ledger, and answered questions are not sent again. With Herald off, use the initiating conversation and run records for human-facing questions; no remote stale-agent alert is promised. The reporter neither issues credentials nor retries failed remote delivery automatically. Invalid input/configuration and a local record-write failure remain errors.

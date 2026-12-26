@@ -362,7 +362,8 @@ def _tree_object_id(entries: Sequence[Mapping[str, Any]], algorithm: str) -> str
         encoded: list[tuple[bytes, bytes]] = []
         for name, value in node.items():
             name_bytes = name.encode("utf-8")
-            if isinstance(value, Mapping) and "path" not in value:
+            # A directory may itself contain a child named "path".
+            if isinstance(value, Mapping) and not isinstance(value.get("path"), str):
                 child = address(value)
                 sort_key = name_bytes + b"/"
                 body = b"40000 " + name_bytes + b"\0" + bytes.fromhex(child)
