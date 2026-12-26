@@ -36,10 +36,10 @@ class NativeCandidateCapacityIndependent(unittest.TestCase):
 
     def test_all_disjoint_candidate_bytes_conserved(self):
         # Selected span length 65, prefix 15, feasible replacement 25.
-        # Prefix15 cannot fit another indivisible 43-byte span. Every other
-        # candidate must fit wholly in the suffix or another file.
+        # Prefix15 cannot fit a separate 9-byte function header and 43-byte
+        # branch. Every other candidate needs 52 bytes in the suffix or another file.
         for q in (0, 1, 2, 9):
-            floor = 80 + 43 * q
+            floor = 80 + 52 * q
             for delta in (-1, 0, 1):
                 for before_count, after_count in ((True, True), (True, False), (False, True)):
                     with self.subTest(q=q, delta=delta, b=before_count, a=after_count):
@@ -63,13 +63,13 @@ class NativeCandidateCapacityIndependent(unittest.TestCase):
             for b, a in ((True, True), (True, False), (False, True)):
                 for delta in (-1, 0):
                     with self.subTest(q=q, b=b, a=a, delta=delta, total="original"):
-                        p = packet(q, 80 + 43*q + delta, None, before_count=b, after_count=a)
+                        p = packet(q, 80 + 52*q + delta, None, before_count=b, after_count=a)
                         if delta < 0:
                             self.denied(p)
                         else:
                             self.assertEqual(self.invoke(p)["stage"], "accepted-source")
                     with self.subTest(q=q, b=b, a=a, delta=delta, total="measured"):
-                        p = packet(q, None, 31 + 43*q + delta, before_count=b, after_count=a)
+                        p = packet(q, None, 31 + 52*q + delta, before_count=b, after_count=a)
                         if delta < 0:
                             self.denied(p)
                         else:

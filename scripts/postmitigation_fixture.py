@@ -168,21 +168,43 @@ def native_policy(row):
     return row
 
 
-def native_advisory_scope(scope, selected_path, required_bytes=None):
+# Native advisory_scan._LIMITS; only explicit receipt fields are compared.
+NATIVE_ADVISORY_LIMITS = dict(paths=32, files=200, file_bytes=128 * 1024,
+                              total_bytes=4 * 1024 * 1024, tree_bytes=4 * 1024 * 1024,
+                              results=50)
+
+
+def native_advisory_scope(scope, selected_path, required_bytes=None, single_file=False):
     """The selected native rule needs complete bounded advisory source coverage."""
     explicit_matches(scope, {"status": "bounded-static-only", "excluded_files": 0,
                              "unmatched_paths": [], "unknowns": []})
-    for key in ("files_scanned", "python_files", "source_bytes", "comparison_bodies"):
-        if key in scope:
-            count = intv(scope[key])
-            if required_bytes is not None and (
-                (key in ("files_scanned", "python_files") and count == 0)
-                or (key == "source_bytes" and count < required_bytes)
-            ):
-                raise ValueError("missing selected Python source coverage")
-    if ("python_files" in scope and "files_scanned" in scope
-            and scope["python_files"] > scope["files_scanned"]):
+    counts = {key: intv(scope[key]) for key in (
+        "files_scanned", "python_files", "source_bytes", "comparison_bodies",
+    ) if key in scope}
+    files = counts.get("files_scanned")
+    python = counts.get("python_files")
+    size = counts.get("source_bytes")
+    bodies = counts.get("comparison_bodies")
+    if any(count is not None and count > NATIVE_ADVISORY_LIMITS["files"]
+           for count in (files, python)):
+        raise ValueError("native advisory file limit")
+    if python is not None and files is not None and python > files:
         raise ValueError("contradictory advisory source count")
+    if size is not None and (
+        size > NATIVE_ADVISORY_LIMITS["total_bytes"]
+        or (files is not None and size > files * NATIVE_ADVISORY_LIMITS["file_bytes"])
+    ):
+        raise ValueError("native advisory byte limit")
+    if (files == 0 or size == 0) and bodies not in (None, 0):
+        raise ValueError("comparison body without source")
+    if required_bytes is not None:
+        if files == 0 or python == 0 or (size is not None and size < required_bytes):
+            raise ValueError("missing selected Python source coverage")
+        # A sole exact selector resolves to the selected regular Python file
+        # on both edited heads, not a directory with other scanned children.
+        if single_file and (files not in (None, 1) or python not in (None, 1)
+                            or (size is not None and size > NATIVE_ADVISORY_LIMITS["file_bytes"])):
+            raise ValueError("contradictory single-file advisory scope")
     for key in ("proven_absent", "non_source"):
         if key in scope:
             if not isinstance(scope[key], list):
@@ -260,15 +282,19 @@ def native_receipts(plan, original, recheck=None):
         if remaining is not None and remaining != 0:
             raise ValueError("remaining native branches contradict identical base tree")
         remaining = 0
-    # Each native candidate is a distinct, indivisible final four-line If
-    # in a different top-level non-test function. Its span cannot cross the
-    # selected span. At most floor(start/43) other spans fit in the prefix;
-    # the rest must fit in the suffix or other scanned files.
+    # Each distinct top-level function needs at least "def a():\n" (9
+    # bytes, one line) plus its indivisible 43-byte/four-line branch.
+    # The selected function also needs its header in the prefix.
     span = plan["patch"]["span"]
     start = intv(span["start_byte"])
     original_minimum = intv(span["end_byte"])
+    line = intv(span["line"])
+    if (line < 2 or start < 9 + line - 2
+            or original_minimum > NATIVE_ADVISORY_LIMITS["file_bytes"]):
+        raise ValueError("impossible native selected function bounds")
     removed = original_minimum - start
-    other_bytes = 43 * max(0, remaining - start // 43) if remaining is not None else 0
+    prefix_capacity = min((start - 9) // 52, (line - 2) // 5)
+    other_bytes = 52 * max(0, remaining - prefix_capacity) if remaining is not None else 0
     # For the native grammar the smallest span is 43 bytes. At every
     # feasible odd/even span the minimum replacement is 16/17 bytes:
     # expression width may increase by one, or nested indentation by one
@@ -305,7 +331,9 @@ def native_receipts(plan, original, recheck=None):
             receipt = need(evidence[kind], "")
             scanner = kind in ("advisory", "architecture")
             if scanner:
-                optional_object(receipt, "scanner")
+                metadata = optional_object(receipt, "scanner")
+                if kind == "advisory":
+                    explicit_matches(optional_object(metadata, "limits"), NATIVE_ADVISORY_LIMITS)
                 summary = optional_object(receipt, "summary")
                 for count in summary.values():
                     intv(count)
@@ -351,7 +379,11 @@ def native_receipts(plan, original, recheck=None):
                         elif delta["after_tree"] == base_tree:
                             # Same exact tree: selected measured source is also present at base.
                             required_bytes = after_minimum
-                        native_advisory_scope(scope, plan["patch"]["path"], required_bytes)
+                        selected_path = plan["patch"]["path"]
+                        native_advisory_scope(
+                            scope, selected_path, required_bytes,
+                            single_file=plan["paths"] == [selected_path],
+                        )
                         same_as_measured = (
                             (measured and side == "head")
                             or (side == "base" and delta["after_tree"] == base_tree)

@@ -87,7 +87,7 @@ class NativeVectorIndependent(unittest.TestCase):
         p = complete_packet()
         for phase in ("before", "after"):
             mutate(p, phase, (*BASE, "proven_absent"), [{"path": old.SOURCE}])
-            for field in ("source_bytes", "files_scanned", "python_files"):
+            for field in ("source_bytes", "files_scanned", "python_files", "comparison_bodies"):
                 mutate(p, phase, (*BASE, field), 0)
         self.assertEqual(self.invoke(p)["stage"], "accepted-source")
 

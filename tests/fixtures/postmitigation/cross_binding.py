@@ -28,12 +28,17 @@ def get_after(p):
 
 def full_packet():
     p = old.fixture()
+    # Multi-file native evidence must select a directory, not just the selected file.
+    p["context"]["scope_paths"] = ["src"]
+    p["witnesses"]["plan_evidence"]["scope_paths"] = ["src"]
     merge_base = old.oid("independent-merge-base-not-requested-base")
     p["context"]["merge_base"] = merge_base
 
     def before(raw):
         plan = raw["plan"]
         evidence = raw["evidence"]
+        plan["paths"] = ["src"]
+        evidence["subject"]["paths"] = ["src"]
         plan["merge_base"] = merge_base
         evidence["subject"]["merge_base"] = merge_base
         plan["patch"].update({k: plan[k] for k in ("base", "merge_base", "head", "tree")})

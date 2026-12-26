@@ -145,7 +145,7 @@ class NewIndependent(unittest.TestCase):
 
     def test_positive_exact_integer_span_same_pr_merge_oid_and_complete_owner_recheck(self):
         p = old.fixture()
-        repin_span(p)
+        repin_span(p, 15, 15, 15)
         old.coherent_review_change(p, lambda r: r.update(merged_commit=r["head_sha"]))
         old.coherent_verify_change(
             p,
