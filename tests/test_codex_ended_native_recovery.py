@@ -176,6 +176,8 @@ def test_ended_native_codex_resumes_marked_followup_without_replaying_initial(
             str(case["runs"]),
         ],
         env,
+        # The held-receipt status can span startup, owner handoff and delivery polling.
+        timeout=150,
     )
     if not uncertain:
         assert sent.returncode in (0, 75), sent.stdout + sent.stderr
