@@ -242,7 +242,11 @@ def native_receipts(plan, original, recheck=None):
     after_count = (
         intv(measured_advisory["patch_count"]) if "patch_count" in measured_advisory else None
     )
-    if before_count == 0 or (
+    # Native advisory results are capped at 50 and the complete native
+    # refactor receipt refuses truncation. The selected original consumes one.
+    if (before_count is not None and not 1 <= before_count <= 50) or (
+        after_count is not None and after_count > 49
+    ) or (
         before_count is not None and after_count is not None and before_count != after_count + 1
     ):
         raise ValueError("contradictory native patch count")
@@ -256,14 +260,15 @@ def native_receipts(plan, original, recheck=None):
         if remaining is not None and remaining != 0:
             raise ValueError("remaining native branches contradict identical base tree")
         remaining = 0
-    # Each native candidate is a distinct final four-line If in a different
-    # top-level non-test function. Their selected byte spans cannot overlap.
-    # Absent counts add no claim about other candidates.
-    other_bytes = 43 * remaining if remaining is not None else 0
+    # Each native candidate is a distinct, indivisible final four-line If
+    # in a different top-level non-test function. Its span cannot cross the
+    # selected span. At most floor(start/43) other spans fit in the prefix;
+    # the rest must fit in the suffix or other scanned files.
     span = plan["patch"]["span"]
     start = intv(span["start_byte"])
     original_minimum = intv(span["end_byte"])
     removed = original_minimum - start
+    other_bytes = 43 * max(0, remaining - start // 43) if remaining is not None else 0
     # For the native grammar the smallest span is 43 bytes. At every
     # feasible odd/even span the minimum replacement is 16/17 bytes:
     # expression width may increase by one, or nested indentation by one
@@ -271,10 +276,10 @@ def native_receipts(plan, original, recheck=None):
     if removed < 43:
         raise ValueError("impossible native branch source span")
     replacement_minimum = 16 if removed % 2 else 17
-    # Prefix and other spans may overlap each other, but never the selected
-    # span: use both necessary floors, not a sum that double-counts the prefix.
-    original_minimum = max(original_minimum, removed + other_bytes)
-    after_minimum = max(start + replacement_minimum, replacement_minimum + other_bytes)
+    # Prefix capacity is already accounted for; the remaining indivisible
+    # spans need complete bytes outside both prefix and selected interval.
+    original_minimum += other_bytes
+    after_minimum = start + replacement_minimum + other_bytes
     original_head = optional_object(optional_object(original_advisory, "snapshots"), "head")
     original_scope = optional_object(original_head, "scope")
     original_bytes = (
@@ -282,9 +287,10 @@ def native_receipts(plan, original, recheck=None):
     )
     same_tree_counts = {}
     if delta["after_tree"] == base_tree:
-        # This single-path edit preserves file counts, so they also constrain
+        # This single-path edit preserves file and eligible comparison-body
+        # counts, so they also constrain
         # identical base-tree scans even if the measured head omitted a count.
-        for key in ("files_scanned", "python_files"):
+        for key in ("files_scanned", "python_files", "comparison_bodies"):
             if key in original_scope:
                 same_tree_counts[key] = intv(original_scope[key])
     inventories = {plan["tree"]: delta["before_inventory"],
@@ -357,8 +363,8 @@ def native_receipts(plan, original, recheck=None):
                             )
                             if not native_replacement_possible(removed, replacement_bytes):
                                 raise ValueError("impossible native replacement byte total")
-                            if intv(scope["source_bytes"]) < max(
-                                start + replacement_bytes, replacement_bytes + other_bytes,
+                            if intv(scope["source_bytes"]) < (
+                                start + replacement_bytes + other_bytes
                             ):
                                 raise ValueError("missing remaining native candidate source bytes")
                         if side == "base" or (measured and delta["after_tree"] == base_tree):
@@ -398,7 +404,7 @@ def native_receipts(plan, original, recheck=None):
         else:
             before_scope = optional_object(before_head, "scope")
             after_scope = optional_object(after_head, "scope")
-            for key in ("files_scanned", "python_files"):
+            for key in ("files_scanned", "python_files", "comparison_bodies"):
                 if key in before_scope and key in after_scope:
                     explicit_matches(after_scope, {key: before_scope[key]})
     before_reach = optional_object(original, "reachability")

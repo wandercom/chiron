@@ -141,8 +141,8 @@ class ByteOutputIdentityIndependent(unittest.TestCase):
         # Preserve the explicit one-remaining-candidate positive with enough source bytes.
         mutate(p, "before", ("advisory", "patch_count"), 2)
         mutate(p, "after", ("advisory", "patch_count"), 1)
-        mutate(p, "before", (*HEAD, "source_bytes"), 108)
-        mutate(p, "after", (*HEAD, "source_bytes"), 68)
+        mutate(p, "before", (*HEAD, "source_bytes"), 160)
+        mutate(p, "after", (*HEAD, "source_bytes"), 120)
         for stage in ("baseline", "patched"):
             check(
                 p, stage, "behavior", "stdout_sha256", old.h("arbitrary distinct encoding " + stage)
