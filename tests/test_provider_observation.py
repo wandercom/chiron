@@ -7,7 +7,6 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
 
 OBSERVED = "2026-12-25T00:00:00Z"
 NOW = "2026-12-25T00:15:00Z"
@@ -117,8 +116,40 @@ runpy.run_module('factory_runtime.cli',run_name='__main__')
 """
 
 
+# A fresh subprocess loads the real component and standard-library date parser
+# before installing a read/effect audit. Audit covers pathlib/io/builtins opens,
+# not Python's environment reads; two isolated synthetic environments verify
+# result independence without replacing any runtime dependency (T16/T28).
+PURE_GUARD = """import json, sys, pathlib
+from datetime import datetime
+from factory_runtime.provider_observation import normalize_fixture
+datetime.strptime("2026-12-25T00:00:00Z", "%Y-%m-%dT%H:%M:%SZ")
+packet, observed, now = json.load(sys.stdin)
+before = json.dumps(packet, sort_keys=True)
+violations = []
+def audit(event,args):
+    if (event == 'open' or event.startswith(('socket.','subprocess.'))
+            or event in {'os.system','os.exec','os.spawn','os.remove','os.rename',
+                         'os.mkdir','os.rmdir','os.chmod','os.chown'}):
+        violations.append(event)
+        raise RuntimeError('synthetic guard: forbidden read/effect')
+sys.addaudithook(audit)
+result = normalize_fixture(packet, observed, now)
+try:
+    normalize_fixture({'invalid': True}, observed, now)
+except ValueError:
+    invalid_rejected = True
+else:
+    invalid_rejected = False
+if violations:
+    raise RuntimeError('synthetic guard: forbidden read/effect')
+print(json.dumps({'receipt': result, 'invalid_rejected': invalid_rejected,
+                  'unchanged': json.dumps(packet, sort_keys=True) == before}))
+"""
+
+
 class ProviderObservationIndependent(unittest.TestCase):
-    def invoke(self, value, *, observed=OBSERVED, now=NOW, invalid=False):
+    def invoke(self, value, *, observed=OBSERVED, now=NOW, invalid=False, fixture=True):
         raw = value if isinstance(value, bytes) else document_bytes(value)
         with tempfile.TemporaryDirectory(prefix="provider-observation-fixture-") as d:
             root = Path(d)
@@ -136,7 +167,7 @@ class ProviderObservationIndependent(unittest.TestCase):
                     "-c",
                     GUARD,
                     "provider-observation",
-                    "--fixture",
+                    *(["--fixture"] if fixture else []),
                     "--json",
                     "--observed-at",
                     observed,
@@ -151,6 +182,11 @@ class ProviderObservationIndependent(unittest.TestCase):
                 timeout=10,
             )
             self.assertEqual(list(root.iterdir()), [])
+        if not fixture:
+            self.assertEqual(result.returncode, 2, (result.returncode, result.stderr))
+            self.assertEqual(result.stdout, b"")
+            self.assertIn(b"--fixture", result.stderr)
+            return None
         if invalid:
             self.assertEqual(result.returncode, 2, (result.returncode, result.stderr))
             self.assertEqual(result.stdout, b"")
@@ -402,6 +438,16 @@ class ProviderObservationIndependent(unittest.TestCase):
         )
         self.assertNotIn("fixture-account-foreign", json.dumps(r))
         self.unknown(r, *FIELDS)
+        # Falsifier: matching account and provider do not bind the source kind.
+        # These two equal scopes both name agy_usage, not agy_login_status.
+        p = packet("agy_login_status", {"signed_in": True})
+        self.assertEqual(self.invoke(p)["status"], "observed")
+        p["expected_scope"]["source_kind"] = "agy_usage"
+        p["observed_scope"]["source_kind"] = "agy_usage"
+        r = self.invoke(p)
+        self.assertEqual(r["status"], "scope-mismatch")
+        self.assertEqual(r["scope"], p["expected_scope"])
+        self.unknown(r, *FIELDS)
         p = packet(
             "codex_host_quota", {"rateLimits": codex_bucket(reset=ELAPSED_RESET)}
         )
@@ -484,22 +530,48 @@ class ProviderObservationIndependent(unittest.TestCase):
         ):
             self.invoke(bad, invalid=True)
 
-    def test_pure_entrypoint_no_environment_or_side_effects(self):
-        from factory_runtime.provider_observation import normalize_fixture
+    def test_valid_packet_still_requires_fixture_and_bounded_unique_json(self):
+        # Each negative would successfully normalize if its own ingress
+        # protection were removed; do not use otherwise invalid seed packets.
+        p = packet("agy_login_status", {"signed_in": True})
+        raw = document_bytes(p)
+        expected = self.invoke(raw)
+        self.invoke(raw, fixture=False)
+        duplicate = raw[:-1] + b', "status": "observed"}'
+        self.assertEqual(json.loads(duplicate), p)
+        self.invoke(duplicate, invalid=True)
+        at_limit = raw + b" " * (16384 - len(raw))
+        self.assertEqual(self.invoke(at_limit), expected)
+        self.invoke(at_limit + b" ", invalid=True)
 
+    def test_pure_entrypoint_no_environment_or_side_effects(self):
+        # Falsifier: an actual pathlib.read_text (or another audited open),
+        # provider connection or child process from the pure entry point.
         p = packet("agy_login_status", {"signed_in": True})
         expected = self.invoke(p)
-        with (
-            patch("os.getenv", side_effect=AssertionError("environment read")),
-            patch("builtins.open", side_effect=AssertionError("file open")),
-            patch("socket.create_connection", side_effect=AssertionError("network")),
-            patch("subprocess.Popen", side_effect=AssertionError("process")),
-        ):
-            actual = normalize_fixture(p, OBSERVED, NOW)
-        self.assertEqual(actual, expected)
-        self.assertEqual(p, packet("agy_login_status", {"signed_in": True}))
-        with self.assertRaises(ValueError):
-            normalize_fixture({"invalid": True}, OBSERVED, NOW)
+        for marker in ("fixture-environment-A", "fixture-environment-B"):
+            with self.subTest(marker=marker), tempfile.TemporaryDirectory() as d:
+                root = Path(d)
+                result = subprocess.run(
+                    [sys.executable, "-B", "-c", PURE_GUARD],
+                    check=False,
+                    input=document_bytes([p, OBSERVED, NOW]),
+                    capture_output=True,
+                    env={
+                        "HOME": d, "TMPDIR": d, "PATH": "/usr/bin:/bin",
+                        "PYTHONPATH": str(ROOT), "PYTHONDONTWRITEBYTECODE": "1",
+                        "AGY_FIXTURE_CANARY": marker,
+                    },
+                    cwd=root,
+                    timeout=10,
+                )
+                self.assertEqual(list(root.iterdir()), [])
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertEqual(result.stderr, b"")
+                self.assertEqual(
+                    json.loads(result.stdout),
+                    {"receipt": expected, "invalid_rejected": True, "unchanged": True},
+                )
 
 
 if __name__ == "__main__":
