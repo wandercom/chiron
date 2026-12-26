@@ -45,7 +45,7 @@ class NativeVectorIndependent(unittest.TestCase):
             else:
                 # Original total equals span end, so the measured total must shrink too.
                 mutate(p, "after", (*HEAD, "source_bytes"), 40)
-            positive = floor if phase == "before" else span["start_byte"] + 12
+            positive = floor if phase == "before" else span["start_byte"] + 16
             mutate(p, phase, (*HEAD, "source_bytes"), positive)
             self.assertEqual(self.invoke(p)["stage"], "accepted-source")
             omit(p, phase, (*HEAD, "source_bytes"))

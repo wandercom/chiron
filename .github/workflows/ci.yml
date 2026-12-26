@@ -70,6 +70,7 @@ jobs:
           python tests/fixtures/postmitigation/check_vector.py
           python tests/fixtures/postmitigation/byte_output_identity.py
           python tests/fixtures/postmitigation/native_byte_bounds.py
+          python tests/fixtures/postmitigation/native_exact_accounting.py
 
       - name: Build and inspect published artifacts
         run: |

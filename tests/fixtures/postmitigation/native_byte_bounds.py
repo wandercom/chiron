@@ -20,7 +20,7 @@ class NativeByteBoundsIndependent(unittest.TestCase):
     def test_known_original_total_native_bounds(self):
         span = get_plan(complete_packet())["patch"]["span"]
         self.assertEqual((span["start_byte"], span["end_byte"]), (15, 80))
-        # Native grammar: at least 1 indent + "return " + (expr) + LF = 12 bytes.
+        # Native grammar has a 16-byte minimum replacement for this odd span.
         # Original four lines minus replacement shrinks by >=23 bytes even for
         # two added "not " operators and shortest indentation/step.
         for measured in (36, 46, 78, 99, 1000):
@@ -28,7 +28,7 @@ class NativeByteBoundsIndependent(unittest.TestCase):
                 p = complete_packet()
                 mutate(p, "after", (*HEAD, "source_bytes"), measured)
                 self.refused(p)
-        for measured in (47, 60, 77):
+        for measured in (51, 60, 77):
             with self.subTest(valid=measured):
                 p = complete_packet()
                 mutate(p, "after", (*HEAD, "source_bytes"), measured)
@@ -46,7 +46,7 @@ class NativeByteBoundsIndependent(unittest.TestCase):
                 self.refused(p)
         p = complete_packet()
         omit(p, "before", (*HEAD, "source_bytes"))
-        mutate(p, "after", (*HEAD, "source_bytes"), 27)
+        mutate(p, "after", (*HEAD, "source_bytes"), 31)
         self.assertEqual(self.invoke(p)["stage"], "accepted-source")
 
     def test_distinct_measured_tree_base_total_still_identical(self):
@@ -76,7 +76,7 @@ class NativeByteBoundsIndependent(unittest.TestCase):
                     omit(p, "before" if phase == "after" else "after", (*BASE, "source_bytes"))
                     mutate(p, phase, (*BASE, "source_bytes"), measured)
                     self.refused(p)
-        for measured in (47, 77):
+        for measured in (51, 77):
             p = same_base_tree_packet("after")
             omit(p, "after", (*HEAD, "source_bytes"))
             for phase in ("before", "after"):

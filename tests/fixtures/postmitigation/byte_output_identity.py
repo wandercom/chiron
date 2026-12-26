@@ -13,8 +13,9 @@ def preserved_floor(p):
     span = get_plan(p)["patch"]["span"]
     original = get_before(p)["advisory"]["snapshots"]["head"]["scope"]["source_bytes"]
     # The selected native replacement contains exactly one LF-terminated line.
-    # Raw replacement byte length is not proven by its digest, but native grammar needs 12 bytes.
-    return original - (span["end_byte"] - span["start_byte"]) + 12
+    # Raw replacement length is not proven by its digest.
+    # Native grammar needs at least 16 bytes for this odd span.
+    return original - (span["end_byte"] - span["start_byte"]) + 16
 
 
 class ByteOutputIdentityIndependent(unittest.TestCase):
@@ -28,7 +29,7 @@ class ByteOutputIdentityIndependent(unittest.TestCase):
 
     def test_measured_total_cannot_lose_preserved_scanned_bytes(self):
         p = complete_packet()
-        self.assertEqual(preserved_floor(p), 47)
+        self.assertEqual(preserved_floor(p), 51)
         # These values all satisfy the prior local start+1 lower bound (16).
         for measured in (16, 17, 30, 34, 35):
             with self.subTest(measured=measured):
@@ -36,16 +37,16 @@ class ByteOutputIdentityIndependent(unittest.TestCase):
                 mutate(p, "after", (*HEAD, "source_bytes"), measured)
                 self.refused(p)
         p = complete_packet()
-        mutate(p, "after", (*HEAD, "source_bytes"), 47)
+        mutate(p, "after", (*HEAD, "source_bytes"), 51)
         self.assertEqual(self.invoke(p)["stage"], "accepted-source")
         p = complete_packet()
         mutate(p, "before", (*HEAD, "source_bytes"), 80)
-        mutate(p, "after", (*HEAD, "source_bytes"), 27)
+        mutate(p, "after", (*HEAD, "source_bytes"), 31)
         self.assertEqual(self.invoke(p)["stage"], "accepted-source")
         # With original total unknown, only retained per-span bound can be known.
         p = complete_packet()
         omit(p, "before", (*HEAD, "source_bytes"))
-        mutate(p, "after", (*HEAD, "source_bytes"), 27)
+        mutate(p, "after", (*HEAD, "source_bytes"), 31)
         self.assertEqual(self.invoke(p)["stage"], "accepted-source")
         p = complete_packet()
         omit(p, "after", (*HEAD, "source_bytes"))
@@ -96,8 +97,8 @@ class ByteOutputIdentityIndependent(unittest.TestCase):
                     self.refused(p)
         p = same_base_tree_packet("after")
         for phase in ("before", "after"):
-            mutate(p, phase, (*BASE, "source_bytes"), 47)
-        mutate(p, "after", (*HEAD, "source_bytes"), 47)
+            mutate(p, phase, (*BASE, "source_bytes"), 51)
+        mutate(p, "after", (*HEAD, "source_bytes"), 51)
         self.assertEqual(self.invoke(p)["stage"], "accepted-source")
         omit(p, "after", (*HEAD, "source_bytes"))
         self.assertEqual(self.invoke(p)["stage"], "accepted-source")
@@ -106,12 +107,12 @@ class ByteOutputIdentityIndependent(unittest.TestCase):
             omit(p, "after", (*HEAD, "source_bytes"))
             other = "after" if phase == "before" else "before"
             omit(p, other, (*BASE, "source_bytes"))
-            mutate(p, phase, (*BASE, "source_bytes"), 47)
+            mutate(p, phase, (*BASE, "source_bytes"), 51)
             self.assertEqual(self.invoke(p)["stage"], "accepted-source")
             omit(p, phase, (*BASE, "source_bytes"))
             self.assertEqual(self.invoke(p)["stage"], "accepted-source")
             omit(p, "before", (*HEAD, "source_bytes"))
-            mutate(p, phase, (*BASE, "source_bytes"), 27)
+            mutate(p, phase, (*BASE, "source_bytes"), 31)
             self.assertEqual(self.invoke(p)["stage"], "accepted-source")
         # Distinct trees may have distinct totals, subject to preserved-byte bounds.
         p = complete_packet()

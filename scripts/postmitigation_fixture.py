@@ -208,6 +208,24 @@ def native_arch_scope(scope):
         explicit_matches(scope, {"status": "partial" if partial else "conclusive"})
 
 
+def native_replacement_possible(span_bytes, replacement_bytes):
+    """Exact bounded arithmetic for the native four-line branch replacement."""
+    # i is original indentation, j is nested indentation, e is expression
+    # width, and n selects zero, one or two native "not " prefixes.
+    # S = 36 + 4*i + 2*j + e; R = 10 + i + e + 4*n.
+    # For fixed n and D=S-R, k=D-26+4*n=3*i+2*j.
+    # The smallest positive i with k's parity maximizes available e and j;
+    # if it fails either bound, every larger same-parity i fails too.
+    shrink = span_bytes - replacement_bytes
+    for n in (0, 1, 2):
+        k = shrink - 26 + 4 * n
+        i = 1 if k % 2 else 2
+        expression_minimum = 5 if n == 0 else 1
+        if k >= 3 * i + 2 and k + i <= span_bytes - 36 - expression_minimum:
+            return True
+    return False
+
+
 def native_receipts(plan, original, recheck=None):
     """Check explicit scanner/graph pins without synthesizing missing evidence."""
     delta = plan["delta"]
@@ -225,26 +243,24 @@ def native_receipts(plan, original, recheck=None):
                 or measured_advisory.get("patch_count", 0) > 0):
             raise ValueError("remaining native branches contradict identical base tree")
     span = plan["patch"]["span"]
-    # The aggregate scanned byte count must account for the selected source.
-    # The native replacement preserves the prefix. Its shortest line is
-    # at least 12 bytes (indent, return, parenthesized expression, newline),
-    # and removing the four-line branch shrinks it by at least 23 bytes.
-    replacement_minimum = 12
-    shrink_minimum = 23
-    after_minimum = intv(span["start_byte"]) + replacement_minimum
-    after_maximum = None
+    start = intv(span["start_byte"])
     original_minimum = intv(span["end_byte"])
+    removed = original_minimum - start
+    # For the native grammar the smallest span is 43 bytes. At every
+    # feasible odd/even span the minimum replacement is 16/17 bytes:
+    # expression width may increase by one, or nested indentation by one
+    # adds two removed bytes without increasing replacement width.
+    if removed < 43:
+        raise ValueError("impossible native branch source span")
+    replacement_minimum = 16 if removed % 2 else 17
+    after_minimum = start + replacement_minimum
     original_advisory = optional_object(original, "advisory")
     original_head = optional_object(optional_object(original_advisory, "snapshots"), "head")
     original_scope = optional_object(original_head, "scope")
-    if "source_bytes" in original_scope:
-        # The verified edit changes one selected source span; all other scanned
-        # bytes are conserved. The raw replacement length is not in the receipt.
-        original_bytes = intv(original_scope["source_bytes"])
-        removed = original_minimum - intv(span["start_byte"])
-        after_minimum = max(after_minimum, original_bytes - removed + replacement_minimum)
-        after_maximum = original_bytes - shrink_minimum
-    same_tree_bytes = set()
+    original_bytes = (
+        intv(original_scope["source_bytes"]) if "source_bytes" in original_scope else None
+    )
+    same_tree_counts = {}
     inventories = {plan["tree"]: delta["before_inventory"],
                    delta["after_tree"]: delta["after_inventory"]}
     policies = []
@@ -308,19 +324,20 @@ def native_receipts(plan, original, recheck=None):
                             (measured and side == "head")
                             or (side == "base" and delta["after_tree"] == base_tree)
                         )
-                        if (
-                            same_as_measured and after_maximum is not None
-                            and "source_bytes" in scope
-                            and intv(scope["source_bytes"]) > after_maximum
-                        ):
-                            raise ValueError(
-                                "native replacement cannot preserve that many source bytes"
-                            )
-                        if ((side == "base" or (measured and delta["after_tree"] == base_tree))
+                        if (same_as_measured and original_bytes is not None
                                 and "source_bytes" in scope):
-                            same_tree_bytes.add(intv(scope["source_bytes"]))
-                            if len(same_tree_bytes) > 1:
-                                raise ValueError("contradictory same-tree advisory source bytes")
+                            replacement_bytes = (
+                                intv(scope["source_bytes"]) - original_bytes + removed
+                            )
+                            if not native_replacement_possible(removed, replacement_bytes):
+                                raise ValueError("impossible native replacement byte total")
+                        if side == "base" or (measured and delta["after_tree"] == base_tree):
+                            for key in ("files_scanned", "python_files", "source_bytes",
+                                        "comparison_bodies"):
+                                if key in scope:
+                                    count = intv(scope[key])
+                                    if same_tree_counts.setdefault(key, count) != count:
+                                        raise ValueError("contradictory same-tree advisory count")
                     else:
                         native_arch_scope(scope)
                     if "policy" in snapshot:
