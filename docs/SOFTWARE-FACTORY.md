@@ -118,6 +118,47 @@ Retain the recoverable subjects as well as their hashes. Record each role's assi
 
 This document specifies the intended simplified workflow. It does not assert that every implementation path or native provider is qualified. Current cleanup evidence and unfinished work are in `docs/DIRECT-CLEANUP-DECISIONS.md`.
 
+## Keep the work and evidence current
+
+Use the existing brief, review and run record for the following. Scale the
+detail to the task. These are ways to exercise the roles' existing judgment,
+not new approval steps, report formats or run-wide gates.
+
+- **Deliver one coherent contract.** For a material amendment, the Validator
+  cites the governing intent and names what it supersedes
+  ([AUTHORITY H2/H3/H7](standards/AUTHORITY.md)). Check that the accepted
+  behavior agrees with the owner, public interfaces, schemas and fixtures that
+  express it. When a value is carried, stored or returned, check its type,
+  nullability, and each affected boundary. When a behavior is removed, retire
+  its active expectations without erasing the record. Use the existing initial
+  or material-change check-in for the Orchestrator to challenge the amendment.
+  Give each affected lane the consistent, role-appropriate brief; do not
+  pass the Coder's design or the Tester's oracle across the boundary.
+- **Count verified progress.** For repeated or long-running work, first verify
+  a representative unit at the path the user exercises. Describe what is
+  durably complete, what remains, and what the next increment will establish.
+  Attempts, busy workers and duplicate receipts do not increase progress.
+  Where work can restart, check that already-verified work is not counted
+  twice and that unfinished work can still be found without a later event.
+  If the same work repeats without advancing the outcome, diagnose before
+  repeating or widening that work; continue unaffected work.
+- **Keep budget facts distinct.** Report elapsed time against any operator
+  deadline; report metered reservations, provider-observed charges and
+  estimates separately. Subscription quota is not measured spend. Label
+  unverified estimates and unavailable readings rather than substituting
+  zero or assuming modeled token cost is the bill. Honor the user's actual
+  limits without silently changing agents, creating a new cap or waiting for
+  a bill before an explicit deadline can take effect.
+- **Name the artifact the user can exercise.** Distinguish tested, accepted,
+  published and verified through the intended consumer path. When release
+  or rollout is in scope, use the repository's existing workflow and check
+  the actual published artifact or deployed revision from that path. A
+  local fix or a green build is not a release receipt. When publication is
+  outside scope, report the exact verified revision and stop there.
+
+[The paired quality trial](QUALITY-TRIAL.md) is an optional way to test whether
+this guidance improves work without relying on an operator's private context.
+
 ## Defaults, forward progress and optional output
 
 The user sets models; configuration supplies defaults; shipped configuration supplies the defaults beneath those. A confirmed retired default requires an actionable user question with a suggested current replacement verified against the provider's available models or retirement guidance. Do not infer retirement from quota, authentication, an unknown family or a generic failure; never silently change an assigned model. Continue independent work while that decision is pending.
