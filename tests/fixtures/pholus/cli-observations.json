@@ -1,0 +1,104 @@
+{
+  "cases": {
+    "invalid": {
+      "disposition": "invalid-input",
+      "observed": {
+        "unknown-property": "irrelevant"
+      }
+    },
+    "mixed": {
+      "disposition": "violated",
+      "observed": {
+        "equal_reference": 1
+      },
+      "unknown": [
+        "after_previous",
+        "semantic_key_date",
+        "semantic_key_kind"
+      ],
+      "violations": [
+        "equal_reference"
+      ]
+    },
+    "satisfied": {
+      "disposition": "satisfied",
+      "observed": {
+        "after_previous": true,
+        "equal_reference": true,
+        "semantic_key_date": "2026-03-10",
+        "semantic_key_kind": "civil-date"
+      },
+      "unknown": [],
+      "violations": []
+    },
+    "unknown": {
+      "disposition": "unknown",
+      "observed": {
+        "semantic_key_date": "2026-03-10"
+      },
+      "unknown": [
+        "after_previous",
+        "equal_reference",
+        "semantic_key_kind"
+      ],
+      "violations": []
+    },
+    "violated": {
+      "disposition": "violated",
+      "observed": {
+        "after_previous": false,
+        "equal_reference": false,
+        "semantic_key_date": "2026-03-09",
+        "semantic_key_kind": "utc-instant"
+      },
+      "unknown": [],
+      "violations": [
+        "after_previous",
+        "equal_reference",
+        "semantic_key_date",
+        "semantic_key_kind"
+      ]
+    }
+  },
+  "intent": {
+    "expected": {
+      "after_previous": true,
+      "equal_reference": true,
+      "semantic_key_date": "2026-03-10",
+      "semantic_key_kind": "civil-date"
+    },
+    "falsifier": {
+      "coerced_key_kind": "utc-instant",
+      "projected_civil_date": "2026-03-09"
+    },
+    "independence": "literal-calendar-order",
+    "inputs": {
+      "fixed_offset": "-07:00",
+      "reference_equal": "2026-03-10",
+      "reference_previous": "2026-03-09",
+      "stay_date": "2026-03-10"
+    },
+    "intent_id": "sha256:3b457120eb63398817656e0d38c26877f4fe662e1e2fe7df6d8e0ccc87255ef1",
+    "kind": "stay-civil-date-comparison/1",
+    "normative_citations": [
+      {
+        "authority_ref": "A2",
+        "evidence_ref": "D@1#2"
+      },
+      {
+        "authority_ref": "A1",
+        "evidence_ref": "S@3#1"
+      }
+    ],
+    "scope": {
+      "domain": "calendar",
+      "entity": "stay",
+      "field": "stay-date",
+      "jurisdiction": "stay-local",
+      "operation": "compare",
+      "qualifiers": {
+        "context": "reservation"
+      }
+    }
+  }
+}
