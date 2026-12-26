@@ -12,6 +12,13 @@ public API is still pre-1.0.
 - `FACTORY_AGENT_BIN` lets an operator select provider entrypoints retained across
   coordinator starts and author-lane launches and resumes.
 
+## [0.8.35] - 2026-12-26
+
+### Fixed
+
+- Include the native harness launch resources in the installed Factory wheel and
+  validate their presence in the isolated distribution smoke.
+
 ## [0.8.34] - 2026-12-26
 
 ### Fixed
