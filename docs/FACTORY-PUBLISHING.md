@@ -58,3 +58,69 @@ project's actual checks. You judge the behavior, coverage and remaining risk and
 the verdict; passing checks are evidence, not acceptance. Merge requires the human's explicit approval, which may authorize the agent to merge. Recheck the PR head,
 Factory label, CI and unresolved findings immediately before merging, and merge only
 that approved SHA. The verdict covers only its SHA: a later push needs a fresh judgment.
+
+
+### Publish an immutable Factory release
+
+GitHub does not allow assets to be added after an immutable release is
+published. Use the exact reviewed, merged commit and a unique stable vX.Y.Z tag.
+Do not replace a published tag or change repository immutability. In a clean,
+disposable checkout at the intended commit, verify the package version, then
+create and push the new tag normally. Build all artifacts from that commit.
+For the Python distributions, export the tag with git archive into a fresh
+staging directory and write the full tag commit followed by a newline to
+factory_runtime/BUILD_REVISION there; use python -m build --sdist --wheel.
+
+Build the four existing installer targets from that same exact checkout into
+the artifact directory containing the wheel and sdist:
+
+```sh
+set -eu
+# TAG is the unique vX.Y.Z tag, DIST an absolute fresh artifact directory.
+test "$(git rev-parse HEAD)" = "$(git rev-parse "$TAG^{commit}")"
+for target in darwin/arm64 darwin/amd64 linux/arm64 linux/amd64; do
+  os="${target%/*}"; arch="${target#*/}"
+  CGO_ENABLED=0 GOOS="$os" GOARCH="$arch" go build -trimpath \
+    -ldflags="-s -w -X main.version=$TAG" \
+    -o "$DIST/factory-setup-$os-$arch" ./cmd/factory-setup
+done
+(cd "$DIST" && shasum -a 256 factory-setup-* > checksums.txt)
+```
+
+Use the existing normal GitHub CLI release workflow, but make the release a
+draft and supply the complete prebuilt asset set. Set REPO and TAG to the
+verified repository and tag; the notes file must already be prepared.
+
+```sh
+set -eu
+gh release create "$TAG" --repo "$REPO" --verify-tag --draft \
+  --title "$TAG" --notes-file "$NOTES" \
+  "$DIST"/factory_core-*.whl "$DIST"/factory_core-*.tar.gz \
+  "$DIST"/factory-setup-* "$DIST/checksums.txt"
+```
+
+A full source checkout archive may also be attached during draft creation; if
+attached, include its exact local bytes in DIST. Before publication, check the
+actual remote tag still resolves to the reviewed commit, then use a separate
+fresh download directory and verify the remote draft state and all asset bytes
+against DIST:
+
+```sh
+set -eu
+VERIFY=$(mktemp -d)
+mkdir "$VERIFY/assets"
+gh release view "$TAG" --repo "$REPO" --json tagName,isDraft,assets > "$VERIFY/release.json"
+gh release download "$TAG" --repo "$REPO" --dir "$VERIFY/assets"
+python3 scripts/check_release_assets.py --tag "$TAG" --state draft \
+  --metadata "$VERIFY/release.json" --directory "$VERIFY/assets" \
+  --expected-directory "$DIST"
+```
+
+If any command fails, leave the release in draft; fix the missing or incorrect
+asset through the normal draft workflow and repeat verification. The checker
+does not publish. Once verification succeeds and the exact tag and draft are
+still current, explicitly publish the draft with
+gh release edit "$TAG" --repo "$REPO" --draft=false.
+The existing release-triggered Factory setup job checks the immutable published
+asset set read-only. A failure is a release defect, not permission to bypass
+immutability or recreate a tag.

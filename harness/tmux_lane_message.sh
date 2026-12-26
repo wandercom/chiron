@@ -754,8 +754,9 @@ fi
 # A Codex lane launched with --effort recorded it (agents.py turn-record); its ended hosted
 # session is restarted at the same, with the launch's own guard configuration.
 if [ -f "$TURN_RECORD" ] && [ ! -L "$TURN_RECORD" ] && [ "$AGENT" = codex-interactive ]; then
-  TURN_EFFORT=$("$FACTORY_PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("effort",""))' "$TURN_RECORD")
-  case "$TURN_EFFORT" in ""|minimal|low|medium|high|xhigh|max) ;; *) echo "lane-message: the turn record's effort is malformed" >&2; exit 70 ;; esac
+  TURN_EFFORT=$("$FACTORY_PYTHON" -I -B -c 'import sys; from pathlib import Path; sys.path.insert(0,sys.argv[1]); from model_settings import read_retained_codex_effort; print(read_retained_codex_effort(Path(sys.argv[2]),sys.argv[3]))' "$D" "$TURN_RECORD" "$MODEL" 2>/dev/null) || {
+    echo "lane-message: the turn record's effort is malformed" >&2; exit 70;
+  }
   [ -z "$TURN_EFFORT" ] || LOCAL_ARGS="${LOCAL_ARGS:+$LOCAL_ARGS }-c model_reasoning_effort=$TURN_EFFORT"
   # Retain only the launch's explicit guard configuration. Do not re-read operator hooks or
   # accept arbitrary extra arguments as a way around resume's fixed permission profile.

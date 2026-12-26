@@ -168,6 +168,10 @@ if [ "$PERSISTENT" = 1 ]; then
   esac
 fi
 case "$EFFORT" in ""|minimal|low|medium|high|xhigh|max) ;;
+  persistent)
+    [ "$AGENT" = codex-interactive ] && [ "$MODEL_ARG" = gpt-6.3-astra ] || {
+      echo "tmux-lane: persistent effort requires hosted Codex and explicit gpt-6.3-astra" >&2; exit 64;
+    } ;;
   *) echo "tmux-lane: --effort must be minimal|low|medium|high|xhigh|max" >&2; exit 64 ;;
 esac
 # cursor-agent names the effort in the model (grok-4.7-xhigh); codex-ollama's is the model's own.
