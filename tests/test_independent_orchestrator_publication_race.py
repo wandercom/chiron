@@ -97,7 +97,7 @@ def test_publication_lock_rechecks_current_validator_and_native_report(
             patch.setattr(seat_supervisor, "kickoff_validator", lambda *_: False)
             patch.setattr(run_lifecycle, "_tmux", tmux)
             patch.setattr(run_lifecycle, "_owned", lambda *_: [])
-            patch.setattr(run_lifecycle, "_validator_terminal", lambda *_: None)
+            patch.setattr(run_lifecycle, "_terminal_trigger", lambda *_: None)
             patch.setattr(run_lifecycle, "run_storage_lock", lock)
             # Stop only the watcher's polling loop. Patching the shared time
             # module can interrupt subprocess.wait before the real ps receipt

@@ -137,6 +137,10 @@ record states the model it actually ran. Ollama models must already be on the ma
 metered: a metered lane launches only with a per-round spend cap, inside the run's `--budget`,
 with no prior model qualification required.
 
+For a [shared time limit](docs/HARNESS.md#run-time-limit), add `--max-minutes 60`
+to `factory run`. The clock starts at run creation and includes waits and retries.
+It works with subscriptions and metered agents.
+
 **For an AI agent asked to install this:** clone it, run `make install`, then run `make doctor`
 until it prints `READY`. Apply each listed fix as you go. Editing the user's shell profile (for
 PATH), removing another `factory` install, or installing Python or Rust is the user's call, so

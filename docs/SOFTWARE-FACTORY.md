@@ -78,6 +78,41 @@ The Validator checks the value of every proposed next correction: what improved,
 
 For an issue still driving useful corrections or disputed insistence, reassess together after three meaningful feedback/correction/review rounds and escalate to the user no later than the fourth unresolved round. A round is a substantive attempted correction and its review, not each test invocation, message, or newly numbered sub-iteration. Escalation does not require agreement that the issue matters: the Validator may be wrong about its importance. Give the user what was identified and corrected, the remaining evidence and both positions, the cost of another iteration, and a recommendation with bounded options. Use the initiating conversation or an authorized user-facing channel; a local queued question is not user delivery. Continue unaffected work, but do not keep cycling the disputed issue, declare missing evidence passed, or weaken a valid invariant to avoid escalation. <!-- gate-exempt: The user explicitly requested bounded correction-loop escalation on 2026-11-06, including disputed importance; this is not a new approval prerequisite or run-wide stop. -->
 
+### Before widening a change
+
+Use the regular check-ins to decide whether to carry a design into more places.
+Keep the decision in the existing brief or review. There is no extra approval step.
+
+1. **Prove one real use.** For repeated work, choose the smallest end-to-end case
+   that could disprove the riskiest assumption. Find the existing working path.
+   Exercise it with realistic inputs before rolling the change out. For example,
+   a long edit can expose clipping and scrolling defects that a short sample hides.
+2. **Trace reuse.** For a demonstration, the coordinators trace both entry points
+   to the production implementation, defaults and bindings. A second configuration
+   of the same library control can behave differently. Explain any necessary
+   divergence and test both paths independently.
+3. **Count recurrences across the task.** When a second instance shows the same
+   defect, pause copying the affected design. Check for a shared cause and verify
+   the remedy on both instances. Renaming an issue, opening another PR or changing
+   screens does not reset the correction count. Keep unrelated work within scope.
+4. **Account for the whole effort.** Compare the usable result with elapsed time,
+   metered spend or reservations, and the cumulative diff from the original base.
+   Include all roles and follow-up slices. Separate generated changes from authored
+   changes. Report unknown costs as unknown. Apply the user's limits to the scope
+   they named, even across runs. If growth exceeds the estimate or
+   useful progress stalls, give the user a bounded next step and the option to
+   narrow or stop before expanding further.
+5. **Report what the user can run.** Name the tested revision and the delivered
+   revision. Identify private fixes and unverified differences. Acceptance of a
+   screenshot covers the appearance shown. Interaction and other environments
+   need their own evidence. Reopen the affected finding when a user's reproduction
+   contradicts an earlier check.
+
+When the user says to stop, relay that instruction to all roles immediately.
+Stop the work they named, preserve partial results and verify shutdown of the
+affected processes using the existing run controls.
+For an operator-selected elapsed limit, see [Run time limit](HARNESS.md#run-time-limit).
+
 ## Evidence and consequences
 
 Keep one authoritative owner per fact, least privilege, durable evidence, visible failure and honest reports. Fail closed on real hazards: unknown permission, secret handling, unsafe filesystem/Git behavior and wrong process identity. Do not turn an inconclusive formatting or progress heuristic into authority to stop the entire run.
