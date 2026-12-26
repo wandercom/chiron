@@ -39,7 +39,7 @@ def handoff(runs: Path, run: str, role: str, agent: str, transport: str) -> dict
     inputs = root / "inputs"
     if inputs.is_symlink():
         raise ValueError("invalid-role-input")
-    receipt = run_record.read_json(inputs / f"{role}.json")
+    receipt = run_record.read_bounded_json(inputs / f"{role}.json")
     source = record.get("resolved_commit")
     if (not isinstance(source, str) or not _HEX.fullmatch(source)
             or receipt.get("role") != role or receipt.get("source_commit") != source
@@ -50,13 +50,24 @@ def handoff(runs: Path, run: str, role: str, agent: str, transport: str) -> dict
     repo = Path(receipt["repository"])
     if not repo.is_absolute() or not repo.is_dir() or repo.resolve() != repo:
         raise ValueError("invalid-role-input")
-    top = run_host_git(repo, ["rev-parse", "--show-toplevel"], timeout=10).decode().strip()
-    if Path(top) != repo:
+    metadata = repo / ".git"
+    if metadata.is_symlink() or not metadata.is_dir():
         raise ValueError("invalid-role-input")
-    head = run_host_git(repo, ["rev-parse", "--verify", "HEAD^{commit}"], timeout=10).decode(
+    for selector, expected in (
+        ("--show-toplevel", repo),
+        ("--absolute-git-dir", metadata),
+        ("--git-common-dir", metadata),
+    ):
+        observed = run_host_git(
+            repo, ["rev-parse", "--path-format=absolute", selector], timeout=10
+        ).decode().strip()
+        if Path(observed) != expected:
+            raise ValueError("invalid-role-input")
+    head = run_host_git(repo, ["rev-parse", "--verify", "HEAD"], timeout=10).decode("ascii").strip()
+    commit = run_host_git(repo, ["rev-parse", "--verify", "HEAD^{commit}"], timeout=10).decode(
         "ascii"
     ).strip()
-    if head != receipt["initial_commit"]:
+    if head != receipt["initial_commit"] or commit != head:
         raise ValueError("role-input-head-changed")
     # Current Cursor and Codex adapters auto-trust at launch. Decline every
     # known auto-trusting adapter and never substitute a different one.
@@ -69,13 +80,9 @@ def handoff(runs: Path, run: str, role: str, agent: str, transport: str) -> dict
         blockers.append("role-transport-denied")
     elif transport == "unknown":
         blockers.append("role-transport-unverified")
-    status = "blocked" if blockers else "owner-mediated-launch-required"
     next_step = (
         "Resolve the reported boundary through a supported Factory owner-mediated workflow; "
         "do not retry a denied socket or change trust settings."
-        if blockers else
-        "Use the supported owner-mediated Factory launch. If a native trust control appears, "
-        "report its current exact location and let the authenticated owner decide there."
     )
     facts = {
         "schema": "factory-native-trust-handoff/1",
@@ -88,7 +95,7 @@ def handoff(runs: Path, run: str, role: str, agent: str, transport: str) -> dict
         ).hexdigest(),
         "inputVerification": "retained-receipt-and-head-only",
         "transport": {"reported": transport, "verified": False},
-        "status": status, "blockers": blockers, "nativeControl": None,
+        "status": "blocked", "blockers": blockers, "nativeControl": None,
         "nextStep": next_step, "launchAuthorized": False, "nativeDecisionAuthorized": False,
     }
     facts["receiptDigest"] = hashlib.sha256(
@@ -113,7 +120,7 @@ def main() -> int:
         report = handoff(
             args.runs[0], args.run, args.role[0], args.agent[0], args.transport_observation[0]
         )
-    except (OSError, ValueError, KeyError, TypeError, HostGitError):
+    except (OSError, ValueError, KeyError, TypeError, HostGitError, RecursionError):
         print('{"error":"native-trust-handoff-unavailable"}', file=sys.stderr)
         return 2
     print(json.dumps(report, sort_keys=True))

@@ -974,7 +974,14 @@ def main(argv: list[str] | None = None) -> int:
                        f"--runs={arguments.runs}", f"--role={arguments.role}",
                        f"--agent={arguments.agent}",
                        f"--transport-observation={arguments.transport_observation}"]
-            env = {**os.environ, "PYTHONSAFEPATH": "1", "PYTHONDONTWRITEBYTECODE": "1"}
+            env = {
+                **os.environ,
+                "PYTHONSAFEPATH": "1",
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "PYTHONPATH": os.pathsep.join(
+                    str(item) for item in (root / "harness/trusted_startup", root / "harness", root)
+                ),
+            }
             return subprocess.run(command, check=False, env=env).returncode
         if arguments.command == "route-status":
             import subprocess

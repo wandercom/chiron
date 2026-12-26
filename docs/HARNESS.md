@@ -1433,6 +1433,7 @@ answer or creates permission. Exit 77 is deliberate: it is a structural handoff 
 a launch authority or proof of an actual owner's decision. Current Cursor and Codex auto-trust adapters
 are incompatible with report-only observation; unknown adapters remain unsupported, not
 substituted. Even a reported available transport is not a verified report-only launch path.
-An observed denial remains blocked.
+An observed denial remains blocked. The report-only command admits at most 4 MiB each for
+retained run, task and role receipt files; larger retained runs are not changed or invalidated.
 The receipt does not verify full role input bytes or a native control; ordinary run controls
 must perform their own checks.
