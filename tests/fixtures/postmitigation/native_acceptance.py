@@ -44,6 +44,9 @@ def complete_packet():
 
     repin_plan(p, before)
     old.coherent_verify_change(p, after)
+    # 100 original bytes fit the selected 65-byte branch, not a second 43-byte candidate.
+    mutate(p, "before", ("advisory", "patch_count"), 1)
+    mutate(p, "after", ("advisory", "patch_count"), 0)
     return p
 
 

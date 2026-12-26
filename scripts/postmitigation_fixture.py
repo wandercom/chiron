@@ -234,14 +234,32 @@ def native_receipts(plan, original, recheck=None):
     # suggestion cannot originate in the identical tree, even if counts were omitted.
     if plan["tree"] == base_tree:
         raise ValueError("selected native branch not novel")
+    original_advisory = optional_object(original, "advisory")
+    measured_advisory = optional_object(recheck, "advisory") if recheck is not None else {}
+    before_count = (
+        intv(original_advisory["patch_count"]) if "patch_count" in original_advisory else None
+    )
+    after_count = (
+        intv(measured_advisory["patch_count"]) if "patch_count" in measured_advisory else None
+    )
+    if before_count == 0 or (
+        before_count is not None and after_count is not None and before_count != after_count + 1
+    ):
+        raise ValueError("contradictory native patch count")
+    # Only supplied counts constrain the number of other candidates; the
+    # selected branch itself is explicit even when both counts are omitted.
+    remaining = after_count if after_count is not None else (
+        before_count - 1 if before_count is not None else None
+    )
     if delta["after_tree"] == base_tree:
-        before_count = original["advisory"].get("patch_count")
-        measured_advisory = optional_object(recheck, "advisory") if recheck is not None else {}
-        # An identical measured tree has no remaining novel branches. Native
-        # recheck removes exactly one; omitted counts do not add a proof obligation.
-        if ((before_count is not None and before_count > 1)
-                or measured_advisory.get("patch_count", 0) > 0):
+        # An identical measured tree has no remaining novel branches.
+        if remaining is not None and remaining != 0:
             raise ValueError("remaining native branches contradict identical base tree")
+        remaining = 0
+    # Each native candidate is a distinct final four-line If in a different
+    # top-level non-test function. Their selected byte spans cannot overlap.
+    # Absent counts add no claim about other candidates.
+    other_bytes = 43 * remaining if remaining is not None else 0
     span = plan["patch"]["span"]
     start = intv(span["start_byte"])
     original_minimum = intv(span["end_byte"])
@@ -253,14 +271,22 @@ def native_receipts(plan, original, recheck=None):
     if removed < 43:
         raise ValueError("impossible native branch source span")
     replacement_minimum = 16 if removed % 2 else 17
-    after_minimum = start + replacement_minimum
-    original_advisory = optional_object(original, "advisory")
+    # Prefix and other spans may overlap each other, but never the selected
+    # span: use both necessary floors, not a sum that double-counts the prefix.
+    original_minimum = max(original_minimum, removed + other_bytes)
+    after_minimum = max(start + replacement_minimum, replacement_minimum + other_bytes)
     original_head = optional_object(optional_object(original_advisory, "snapshots"), "head")
     original_scope = optional_object(original_head, "scope")
     original_bytes = (
         intv(original_scope["source_bytes"]) if "source_bytes" in original_scope else None
     )
     same_tree_counts = {}
+    if delta["after_tree"] == base_tree:
+        # This single-path edit preserves file counts, so they also constrain
+        # identical base-tree scans even if the measured head omitted a count.
+        for key in ("files_scanned", "python_files"):
+            if key in original_scope:
+                same_tree_counts[key] = intv(original_scope[key])
     inventories = {plan["tree"]: delta["before_inventory"],
                    delta["after_tree"]: delta["after_inventory"]}
     policies = []
@@ -331,6 +357,10 @@ def native_receipts(plan, original, recheck=None):
                             )
                             if not native_replacement_possible(removed, replacement_bytes):
                                 raise ValueError("impossible native replacement byte total")
+                            if intv(scope["source_bytes"]) < max(
+                                start + replacement_bytes, replacement_bytes + other_bytes,
+                            ):
+                                raise ValueError("missing remaining native candidate source bytes")
                         if side == "base" or (measured and delta["after_tree"] == base_tree):
                             for key in ("files_scanned", "python_files", "source_bytes",
                                         "comparison_bodies"):

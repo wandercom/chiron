@@ -71,6 +71,7 @@ jobs:
           python tests/fixtures/postmitigation/byte_output_identity.py
           python tests/fixtures/postmitigation/native_byte_bounds.py
           python tests/fixtures/postmitigation/native_exact_accounting.py
+          python tests/fixtures/postmitigation/native_candidate_capacity.py
 
       - name: Build and inspect published artifacts
         run: |
