@@ -174,6 +174,22 @@ NATIVE_ADVISORY_LIMITS = dict(paths=32, files=200, file_bytes=128 * 1024,
                               results=50)
 
 
+def native_absence_covers(row, selected_path):
+    """A missing path component entails absence of its selected descendants."""
+    path = row.get("path")
+    if not isinstance(path, str):
+        raise ValueError("native advisory scope path")
+    component = row.get("component", path)
+    if (not isinstance(component, str) or not component
+            or not (path == component or path.startswith(component + "/"))):
+        raise ValueError("native absence component")
+    # probe_paths emits existing entry details only with status unknown.
+    if (("status" in row and row["status"] != "absent")
+            or "mode" in row or "object" in row):
+        raise ValueError("native absence contradicts existing entry")
+    return selected_path == component or selected_path.startswith(component + "/")
+
+
 def native_advisory_scope(scope, selected_path, required_bytes=None, single_file=False):
     """The selected native rule needs complete bounded advisory source coverage."""
     explicit_matches(scope, {"status": "bounded-static-only", "excluded_files": 0,
@@ -204,6 +220,7 @@ def native_advisory_scope(scope, selected_path, required_bytes=None, single_file
     # absence; a historical directory at that leaf is unknown, not complete.
     if single_file and (files not in (None, 0, 1) or python not in (None, 0, 1)
                         or (files is not None and python is not None and files != python)
+                        or (python == 0 and size not in (None, 0))
                         or (size is not None and size > NATIVE_ADVISORY_LIMITS["file_bytes"])):
         raise ValueError("contradictory single-file advisory scope")
     for key in ("proven_absent", "non_source"):
@@ -213,12 +230,12 @@ def native_advisory_scope(scope, selected_path, required_bytes=None, single_file
             for row in scope[key]:
                 if not isinstance(row, dict) or not isinstance(row.get("path"), str):
                     raise ValueError("native advisory scope path")
-                if row["path"] == selected_path:
-                    if required_bytes is not None or key == "non_source":
+                if key == "non_source":
+                    if row["path"] == selected_path:
                         raise ValueError("selected Python source absent from head coverage")
-                    if (("status" in row and row["status"] != "absent")
-                            or row.get("mode") == "040000"):
-                        raise ValueError("selected leaf absence not proved")
+                elif native_absence_covers(row, selected_path):
+                    if required_bytes is not None:
+                        raise ValueError("selected Python source absent from head coverage")
                     if single_file and any(value != 0 for value in counts.values()):
                         raise ValueError("source counts contradict selected leaf absence")
 
@@ -280,7 +297,7 @@ def native_joint_scopes(plan, original, measured, original_minimum, after_minimu
                         if shared.setdefault(key, count) != count:
                             raise ValueError("contradictory invariant advisory count")
             if isinstance(scope.get("proven_absent"), list) and any(
-                isinstance(row, dict) and row.get("path") == selected
+                isinstance(row, dict) and native_absence_covers(row, selected)
                 for row in scope["proven_absent"]
             ):
                 absent.add(tree)
