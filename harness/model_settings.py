@@ -7,6 +7,7 @@ An empty model delegates to the selected CLI's configuration and built-in defaul
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 import tomllib
@@ -78,7 +79,57 @@ def resolve(
     chosen.update(overrides)
     if not chosen["agent"] or any("\0" in value for value in chosen.values()):
         raise ValueError("role choices must name an agent and contain no NUL bytes")
+    if chosen["effort"] == "persistent":
+        author_effort(chosen["agent"], chosen["effort"], chosen["model"])
     return chosen
+
+
+def author_effort(agent: str, effort: str, model: str = "") -> None:
+    """The author-launch syntax, independent of provider availability."""
+    # This is the native Codex reasoning option, not the resident-lane flag.
+    if effort == "persistent":
+        if agent not in {"codex", "codex-interactive"} or model != "gpt-6.3-astra":
+            raise ValueError("persistent effort requires hosted Codex and explicit gpt-6.3-astra")
+        return
+    if effort not in {"", "minimal", "low", "medium", "high", "xhigh", "max"}:
+        raise ValueError("--effort must be minimal|low|medium|high|xhigh|max")
+    if agent in {"cursor-agent", "codex-ollama"} and effort:
+        raise ValueError(f"{agent} takes its effort from the model name or config, not --effort")
+
+
+def retained_codex_effort(record: object, original_model: str) -> str:
+    """Validate metadata only; never authorize or perform session recovery."""
+    if not isinstance(record, dict):
+        raise ValueError("turn record metadata is malformed")
+    effort = record.get("effort", "")
+    model = record.get("model", "")
+    if not isinstance(effort, str) or not isinstance(model, str):
+        raise ValueError("turn record metadata is malformed")
+    if effort == "persistent" and (
+        record.get("agent") not in ("codex", "codex-interactive")
+        or model != original_model
+    ):
+        raise ValueError("turn record adapter/model differs from original launch")
+    author_effort("codex-interactive", effort, model)
+    return effort
+
+
+def read_retained_codex_effort(path: Path, original_model: str) -> str:
+    """Read only literal turn metadata; duplicate or non-JSON values are malformed."""
+    def unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("turn record metadata is malformed")
+            result[key] = value
+        return result
+
+    def invalid_constant(value: str) -> None:
+        raise ValueError("turn record metadata is malformed")
+
+    with path.open(encoding="utf-8") as stream:
+        record = json.load(stream, object_pairs_hook=unique, parse_constant=invalid_constant)
+    return retained_codex_effort(record, original_model)
 
 
 def main() -> int:

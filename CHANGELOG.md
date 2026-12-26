@@ -12,6 +12,15 @@ public API is still pre-1.0.
 - `FACTORY_AGENT_BIN` lets an operator select provider entrypoints retained across
   coordinator starts and author-lane launches and resumes.
 
+## [0.8.33] - 2026-12-26
+
+### Fixed
+
+- Accept the exact hosted Codex `gpt-6.3-astra` model's `persistent` reasoning effort
+  in author-lane option validation and retain the same validated metadata in existing
+  turn records. Other agent/model combinations and the existing native permission,
+  refusal and recovery controls remain unchanged.
+
 ## [0.8.32] - 2026-12-26
 
 ### Fixed
