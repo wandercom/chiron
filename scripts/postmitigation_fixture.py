@@ -229,6 +229,15 @@ def native_receipts(plan, original, recheck=None):
     # The native replacement preserves the original prefix and ends in a newline.
     after_minimum = intv(span["start_byte"]) + 1
     original_minimum = intv(span["end_byte"])
+    original_advisory = optional_object(original, "advisory")
+    original_head = optional_object(optional_object(original_advisory, "snapshots"), "head")
+    original_scope = optional_object(original_head, "scope")
+    if "source_bytes" in original_scope:
+        # The verified edit changes one selected source span; all other scanned
+        # bytes are conserved. The raw replacement length is not in the receipt.
+        removed = original_minimum - intv(span["start_byte"])
+        after_minimum = max(after_minimum, intv(original_scope["source_bytes"]) - removed + 1)
+    same_tree_bytes = set()
     inventories = {plan["tree"]: delta["before_inventory"],
                    delta["after_tree"]: delta["after_inventory"]}
     policies = []
@@ -288,6 +297,11 @@ def native_receipts(plan, original, recheck=None):
                             # Same exact tree: selected measured source is also present at base.
                             required_bytes = after_minimum
                         native_advisory_scope(scope, plan["patch"]["path"], required_bytes)
+                        if (delta["after_tree"] == base_tree and (measured or side == "base")
+                                and "source_bytes" in scope):
+                            same_tree_bytes.add(intv(scope["source_bytes"]))
+                            if len(same_tree_bytes) > 1:
+                                raise ValueError("contradictory same-tree advisory source bytes")
                     else:
                         native_arch_scope(scope)
                     if "policy" in snapshot:
@@ -798,7 +812,9 @@ def verification_check(p, v, w):
                     if ch is None:
                         return False
                     challenges.append(ch)
-        if len(set(challenges)) != 2:
+        if (len(set(challenges)) != 2
+                or checks["baseline"]["behavior"]["stdout_sha256"]
+                == checks["patched"]["behavior"]["stdout_sha256"]):
             return False
         return w["verification_evidence"]["independent_fixture"] is True and w[
             "verification_evidence"
