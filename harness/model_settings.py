@@ -128,6 +128,8 @@ def validate_selection(chosen: Mapping[str, str]) -> None:
             "invalid-selection", "role choices must name an agent and contain no NUL bytes",
         )
     require_native_model(chosen["agent"], chosen["model"])
+    if chosen["effort"] == "persistent":
+        author_effort(chosen["agent"], chosen["effort"], chosen["model"])
 
 
 def resolve(
@@ -149,8 +151,16 @@ def executable_on_path(name: str, path: str) -> str | None:
     return found if os.path.isabs(found) else os.path.join(os.getcwd(), found)
 
 
-def author_effort(agent: str, effort: str) -> None:
+def author_effort(agent: str, effort: str, model: str = "") -> None:
     """The author-launch syntax, independent of provider availability."""
+    # This is the native Codex reasoning option, not the resident-lane flag.
+    if effort == "persistent":
+        if agent not in {"codex", "codex-interactive"} or model != "gpt-6.3-astra":
+            raise RouteSelectionError(
+                "invalid-selection",
+                "persistent effort requires hosted Codex and explicit gpt-6.3-astra",
+            )
+        return
     if effort not in {"", "minimal", "low", "medium", "high", "xhigh", "max"}:
         raise RouteSelectionError(
             "invalid-selection", "--effort must be minimal|low|medium|high|xhigh|max",
