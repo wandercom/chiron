@@ -2243,7 +2243,7 @@ def test_startup_preflight_failure_preserves_task_and_allows_retry(tmp_path, mon
         return subprocess.CompletedProcess(argv, 1 if "has-session" in argv else 0)
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(shutil, "which", lambda _: "/fixture/agent")
+    monkeypatch.setattr(shutil, "which", lambda _, path=None: "/fixture/agent")
     with pytest.raises(FileExistsError):
         run_record.start(runs, "r1")
     assert not any("new-session" in call for call in calls)

@@ -144,6 +144,15 @@ def _parser(
     refactor.add_argument("--behavior-tests", type=Path, help="independent, recipe-pinned file")
     version = commands.add_parser("version", help="identify the installed Factory build")
     version.add_argument("--json", action="store_true")
+    route_status = commands.add_parser(
+        "route-status", allow_abbrev=False, help="inspect fresh native roles without launching",
+    )
+    route_status.add_argument("--json", action="store_true")
+    route_status.add_argument("--role", choices=("validator", "orchestrator", "coder", "tester"))
+    for field in ("agent", "model", "effort"):
+        route_status.add_argument(f"--{field}")
+    route_status.add_argument("--runtime-dir", action="append", default=[])
+    route_status.add_argument("--check-catalog", action="store_true")
     cleanup = commands.add_parser("cleanup", help="inspect, compact or archive completed runs")
     cleanup.add_argument("--runs", type=Path, default=Path(".factory/runs"))
     cleanup.add_argument("--run")
@@ -835,6 +844,32 @@ def main(argv: list[str] | None = None) -> int:
             from factory_runtime.version import format_version
             print(format_version(as_json=arguments.json))
             return 0
+        if arguments.command == "route-status":
+            import subprocess
+
+            root = Path(__file__).resolve().parents[1]
+            script = root / "harness/route_status.py"
+            if not script.is_file():
+                raise ValueError("route-status requires the installed Factory harness checkout")
+            env = {
+                **os.environ,
+                "PYTHONSAFEPATH": "1",
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "PYTHONPATH": os.pathsep.join(
+                    str(item) for item in (root / "harness/trusted_startup", root / "harness", root)
+                ),
+            }
+            command = [sys.executable, str(script)]
+            for field in ("role", "agent", "model", "effort"):
+                value = getattr(arguments, field)
+                if value is not None:
+                    # Values beginning with '-' remain data, not inner parser options.
+                    command.append(f"--{field}={value}")
+            for directory in arguments.runtime_dir:
+                command.append(f"--runtime-dir={directory}")
+            if arguments.check_catalog:
+                command.append("--check-catalog")
+            return subprocess.run(command, check=False, env=env).returncode
         if arguments.command == "cleanup":
             from factory_runtime.storage import archive_run, inventory, restore_archive
             if arguments.restore is not None:
