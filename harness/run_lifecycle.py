@@ -5,8 +5,10 @@ import datetime as dt
 import hashlib
 import importlib
 import json
+import math
 import os
 import re
+import shutil
 import signal
 import subprocess
 import sys
@@ -50,6 +52,19 @@ def refuse_terminal(root: Path) -> None:
         raise ValueError("this run is retiring or stopped; create a new run")
 
 
+def restartable_terminal(root: Path) -> dict | None:
+    """Check eligibility without reopening anything or spending a dispatch authorization."""
+    path = root / TERMINAL
+    if not os.path.lexists(path):
+        return None
+    terminal = run_record.read_json(path)
+    supervisor = importlib.import_module("harness.seat_supervisor")
+    if (terminal.get("outcome") != "incomplete" or terminal.get("reason") != "validator-exited"
+            or terminal.get("teardown") != "stopped" or supervisor.kickoff_validator(root)):
+        refuse_terminal(root)
+    return terminal
+
+
 def reopen_incomplete(root: Path) -> bool:
     """Let a resume restart a run stopped only because its own Validator seat exited early.
 
@@ -60,13 +75,9 @@ def reopen_incomplete(root: Path) -> bool:
     Call under the lifecycle lock.
     """
     path = root / TERMINAL
-    if not os.path.lexists(path):
+    terminal = restartable_terminal(root)
+    if terminal is None:
         return False
-    terminal = run_record.read_json(path)
-    supervisor = importlib.import_module("harness.seat_supervisor")
-    if (terminal.get("outcome") != "incomplete" or terminal.get("reason") != "validator-exited"
-            or terminal.get("teardown") != "stopped" or supervisor.kickoff_validator(root)):
-        refuse_terminal(root)
     stamp = re.sub(r"[^0-9A-Za-z]", "", str(terminal.get("observed_at", ""))) or "unknown"
     for attempt in range(1000):
         kept = root / f"lifecycle-terminal.reopened-{stamp}{f'-{attempt}' if attempt else ''}.json"
@@ -79,15 +90,22 @@ def reopen_incomplete(root: Path) -> bool:
     raise ValueError("too many reopened lifecycle records for this run")
 
 
+def check_validator_mode(root: Path, agent: str, *, required: bool = False) -> bool:
+    """Read the existing run-wide adapter pin; absence permits its original creation."""
+    path = root / VALIDATOR_MODE
+    if not os.path.lexists(path):
+        if required:
+            raise ValueError("missing retained Validator mode; reconcile the original run")
+        return False
+    if run_record.read_json(path) != {"agent": agent}:
+        raise ValueError("Validator selection differs from the retained run; create a new run")
+    return True
+
+
 def record_validator_mode(root: Path, agent: str) -> None:
     """Pin startup selection under the lifecycle lock without changing task provenance."""
-    path = root / VALIDATOR_MODE
-    recorded = {"agent": agent}
-    if os.path.lexists(path):
-        if run_record.read_json(path) != recorded:
-            raise ValueError("Validator selection differs from the retained run; create a new run")
-    else:
-        store(path, recorded)
+    if not check_validator_mode(root, agent):
+        store(root / VALIDATOR_MODE, {"agent": agent})
 
 
 def validate_check_names(checks: tuple[str, ...]) -> None:
@@ -200,6 +218,18 @@ def _validator(root: Path) -> dict[str, Any] | None:
     return None
 
 
+def _same_validator_generation(root: Path, kickoff: bool, native: dict[str, Any] | None) -> bool:
+    """Check the startup identity again under lifecycle custody, never adopt a replacement."""
+    if kickoff:
+        return True  # external Validator handoff has its own custody protocol
+    if native is None:
+        return False  # an unbound watcher cannot acquire retirement authority later
+    current = _validator(root)
+    if current is None:
+        raise ValueError("native Validator generation cannot be established")
+    return current == native
+
+
 def _tmux(doc: dict[str, Any], *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [*run_record.tmux_command(doc), *args], text=True, capture_output=True, timeout=8,
@@ -304,16 +334,116 @@ def _terminal_trigger(
     return "validator-exited", {"validator": external}
 
 
-def _orchestrator_watch(root: Path, doc: dict[str, Any], state: dict[str, Any]) -> None:
-    """Tell the Validator when the Orchestrator seat ends or waits at its agent's own dialog.
+def _native_dialog_state(value: dict[str, Any]) -> tuple[str, tuple[Any, ...] | None]:
+    """Classify the retained native report, without inferring from screen or elapsed time."""
+    lane = importlib.import_module("harness.persistent_lane")
+    session_id = value.get("session_id")
+    if (value.get("transport") != lane.TERMINAL
+            or not isinstance(session_id, str) or not session_id.strip()
+            or "observed_session_id" in value or value.get("session_started") is not True):
+        return "unknown", None
+    worker, wrapper = value["worker"], value["wrapper"]
+    last = value.get("last_native_event")
+    if not isinstance(last, dict):
+        return "unknown", None
+    at = last.get("at")
+    if not isinstance(at, (int, float)) or isinstance(at, bool):
+        return "unknown", None
+    if not 0 <= at <= 2**63 - 1 or not math.isfinite(at):
+        return "unknown", None
+    if value.get("phase") != "asking-operator":
+        if (last.get("event") in ("SessionStart", "UserPromptSubmit", "Stop", "SessionEnd")
+                or (last.get("event") == "Notification"
+                    and value.get("phase") == "waiting-for-input")):
+            return "clear", None
+        return "unknown", None
+    kind = value.get("asking")
+    asking = importlib.import_module("harness.native_session").ASKING
+    if last.get("event") != "Notification" or kind not in asking:
+        return "unknown", None
+    identity = (worker["pid"], worker["started"], wrapper["pid"], wrapper["started"],
+                value["session_id"], at, kind)
+    return "reported", identity
 
-    Lanes have their own watcher; nothing else reads the Orchestrator's window or its exits
-    journal, so a kickoff Validator (outside the run) never heard of either. Only while the
-    run's session is live and the Validator has not stopped its inbox: an Antigravity
-    Orchestrator leaves by design once it has. Each exit row and each dialog is told once; a
-    dialog only once the whole window has stayed the same on two checks in a row."""
+
+def _coordinator_session_matches(root: Path, value: dict[str, Any]) -> bool:
+    """A retained coordinator marker, when present, must bind this report exactly."""
+    retained = run_record._coordinator_session(root, "orchestrator")
+    return retained is None or retained == value.get("session_id")
+
+
+def _native_asking(root: Path) -> tuple[str, tuple[Any, ...] | None]:
+    """Observe only a currently owned native report; unknown is not a clear or a blocker."""
+    try:
+        lane = importlib.import_module("harness.persistent_lane")
+        value = lane.inspect(root, "orchestrator")
+        if not _coordinator_session_matches(root, value):
+            return "unknown", None
+        return _native_dialog_state(value)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, ImportError,
+            subprocess.SubprocessError):
+        return "unknown", None
+
+
+def _native_report_current(root: Path, report: tuple[Any, ...]) -> bool:
+    """Recheck immutable retained generation/report under publication custody.
+
+    The preceding inspect proved process liveness and ownership. This last read
+    checks the exact records were not replaced; it does not run ps under the lock.
+    """
+    try:
+        lane = importlib.import_module("harness.persistent_lane")
+        path = lane.state_path(root, "orchestrator")
+        value = lane.read(path)
+        receipt = lane.read(path.parent / "orchestrator-process.json")
+        return (value.get("root") == str(root.resolve())
+                and value.get("schema") in lane.SCHEMAS
+                and value.get("slot") == "orchestrator"
+                and receipt.get("schema") == "factory-worker-process/1"
+                and receipt.get("slot") == "orchestrator"
+                and receipt.get("status") == "running"
+                and all(value[key] == receipt[key] for key in ("worker", "wrapper"))
+                and _coordinator_session_matches(root, value)
+                and _native_dialog_state(value) == ("reported", report))
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, ImportError):
+        return False
+
+
+def _screen_generation(
+    doc: dict[str, Any], target: str,
+) -> tuple[str, str, str, str, int, int] | None:
+    shown = _tmux(doc, "display-message", "-p", "-t", target,
+                  "#{session_id}\t#{window_id}\t#{pane_id}\t#{pane_pid}\t#{pane_width}"
+                  "\t#{session_name}\t#{window_name}")
+    fields = shown.stdout.rstrip("\r\n").split("\t")
+    # tmux may resolve a missing named window to the active window instead of
+    # rejecting the request. Verify the actual resolved session and window.
+    if (shown.returncode or len(fields) != 7 or not re.fullmatch(r"\$[0-9]+", fields[0])
+            or not re.fullmatch(r"@[0-9]+", fields[1]) or not re.fullmatch(r"%[0-9]+", fields[2])
+            or not all(item.isdigit() for item in fields[3:5]) or int(fields[3]) <= 1
+            or fields[6] != "orchestrator" or target != f"={fields[5]}:={fields[6]}"):
+        return None
+    return (str(doc["tmux_socket"]), fields[0], fields[1], fields[2],
+            int(fields[3]), int(fields[4]))
+
+
+def _orchestrator_watch(root: Path, doc: dict[str, Any], state: dict[str, Any]) -> None:
+    """Report exits, current native questions and unverified screen indications separately.
+
+    Two equal screen observations establish only an appearance, not that the agent is
+    waiting or a human must approve anything. The existing native receipt owns that fact.
+    """
     if importlib.import_module("harness.inbox_wake").stopped(root):
         return
+    def publish(text: str, report: tuple[Any, ...] | None = None) -> bool:
+        publisher = state.get("publish")
+        if publisher is not None:
+            return publisher(text, report)
+        if report is not None and not _native_report_current(root, report):
+            return False
+        _tell(root, doc, text)
+        return True
+
     run = root.name
     restart = f"`factory resume {run} --runs {root.parent} --seat orchestrator`"
     exits = root / "orchestrator-exits.jsonl"
@@ -332,45 +462,144 @@ def _orchestrator_watch(root: Path, doc: dict[str, Any], state: dict[str, Any]) 
             except (ValueError, AttributeError):
                 pass
         rc = f" (exit {codes[-1]})" if codes else ""
-        _tell(root, doc, (
+        if publish(
             f"FACTORY_SEAT_EXITED (from host): run {run}'s Orchestrator ended{rc} before the "
             "run finished, so nothing oversees the lanes, which keep working. Start it again "
-            f"in the run's session with {restart}; it rereads its inbox and the run's records."))
-        state["exits"] = size  # only once told: a failed write is retried at the next check
+            f"in the run's session with {restart}; it rereads its inbox and the run's records."
+        ):
+            state["exits"] = size  # only once told; a failed write is retried
+    coverage, report = _native_asking(root)
+    reported_kind = None
+    if coverage == "reported" and report is not None:
+        if state.get("native_told") != report and publish(
+                f"FACTORY_SEAT_DIALOG (from host): run {run}'s Orchestrator's provider "
+                f"reported an operator question ({report[-1]}). Inspect its window "
+                f"(`factory attach {run} --runs {root.parent}`, window orchestrator) "
+                "for its current state; nothing here answers it.", report):
+            state["native_told"] = report
+        if state.get("native_told") == report:
+            reported_kind = report[-1]
+        # A retained native report is only the last reported question. A
+        # later screen can show a distinct possible condition without a new
+        # native event. Never suppress that observation.
+    elif coverage == "clear":
+        state["native_told"] = None
+
     target = f"={run}:=orchestrator"
-    shown = _tmux(doc, "capture-pane", "-pJ", "-t", target, "-S", "-60")
-    if shown.returncode != 0:
-        return  # an unreadable pane decides nothing
-    width = _tmux(doc, "display-message", "-p", "-t", target, "#{pane_width}").stdout.strip()
-    dialog = lane_watchdog.LaneWatch._dialog(
-        shown.stdout, int(width) if width.isdigit() else None) or {}
-    kinds = [kind for kind in dialog.get("kinds", [])
-             if kind in (*lane_watchdog.HELD_DIALOGS, "usage_limit")]
-    # A held dialog freezes the whole window; a seat at work changes it (a spinner, a timer),
-    # so lane text its dispatcher printed is never read as its own dialog.
+    try:
+        generation = _screen_generation(doc, target)
+        if generation is None:
+            state["dialog_seen"] = None
+            return  # unknown, not a clear
+        # Capture the observed pane, then check it is still the target. Do not
+        # join observations from successive panes even if their text is identical.
+        shown = _tmux(doc, "capture-pane", "-pJ", "-t", generation[3], "-S", "-60")
+        after = _screen_generation(doc, target)
+        if shown.returncode != 0 or after != generation:
+            state["dialog_seen"] = None
+            return
+    except (OSError, ValueError, subprocess.SubprocessError):
+        state["dialog_seen"] = None  # failed observation breaks consecutiveness
+        return
+    # Width is presentation, not identity. A resize alone does not start an episode.
+    identity = generation[:-1]
+    if state.get("screen_generation") != identity:
+        state.update(screen_generation=identity, dialog_seen=None, dialog_told=None,
+                     screen_covered=None)
+    dialog = lane_watchdog.LaneWatch._dialog(shown.stdout, generation[-1]) or {}
+    raw_kinds = [kind for kind in dialog.get("kinds", [])
+                 if kind in (*lane_watchdog.HELD_DIALOGS, "usage_limit")]
+    digest = dialog.get("digest")
     screen = hashlib.sha256(shown.stdout.encode()).hexdigest()
-    key = f"{dialog.get('digest')}:{screen}" if kinds else None
+    key = (digest, screen) if raw_kinds else None
     seen, state["dialog_seen"] = state.get("dialog_seen"), key
     if key is None:
         state["dialog_told"] = None
-    elif seen == key and state.get("dialog_told") != dialog.get("digest"):
-        what = ("has reached its provider's usage limit and does nothing until it resets"
-                if kinds == ["usage_limit"] else
-                f"is stopped at its agent's own dialog ({', '.join(kinds)}) and does nothing "
-                "until it is answered; nothing in the harness answers it")
-        _tell(root, doc, (
-            f"FACTORY_SEAT_DIALOG (from host): run {run}'s Orchestrator {what}. Tell the human "
-            "in their conversation that the Orchestrator waits in its window (`factory attach "
-            f"{run} --runs {root.parent}`, window orchestrator), and what it asks if you know. "
-            "If they would rather not answer it, its window can be closed and the seat started "
-            f"again with {restart}."))
-        state["dialog_told"] = dialog.get("digest")
+        state["screen_covered"] = None
+        return
+    # A native notice covers its own observed screen kind for this episode.
+    # Native read failures do not erase a prior confirmation or a screen notice.
+    # Other dialog kinds remain independently eligible for uncertain reporting.
+    covered_digest, covered = state.get("screen_covered") or (None, ())
+    if covered_digest != digest:
+        # A different raw dialog ends the previous episode, even if the
+        # new one is covered by a native report and has nothing to publish.
+        state["dialog_told"] = None
+        covered = set()
+    else:
+        covered = set(covered)
+    if reported_kind in raw_kinds:
+        covered.add(reported_kind)
+    state["screen_covered"] = (digest, tuple(sorted(covered)))
+    kinds = [kind for kind in raw_kinds if kind not in covered]
+    if kinds and seen == key and state.get("dialog_told") != digest and publish(
+            f"FACTORY_SEAT_DIALOG_POSSIBLE (from host): run {run}'s Orchestrator screen "
+            f"resembles a possible dialog or usage limit ({', '.join(kinds)}); whether the "
+            "agent is blocked or asking the human is unverified. If needed, inspect its "
+            f"window (`factory attach {run} --runs {root.parent}`, window orchestrator). "
+            "Nothing here answers a prompt."):
+        state["dialog_told"] = digest
 
 
 def _tell(root: Path, doc: dict[str, Any], text: str) -> None:
     # Bounded like the lane watchdog's notices: a held inbox lock never stalls this watcher.
     run_record.message(root, "validator", "host", text, log=doc.get("log") or os.devnull,
                        wait_s=run_record.SUPERVISOR_WAIT_S)
+
+
+#: How long Validator inbox events may sit with no wait running before the human is told, and
+#: how often again while that lasts. Longer than a Validator's usual action between waits.
+UNATTENDED_S = 15 * 60
+UNATTENDED_AGAIN_S = 60 * 60
+
+
+def _kickoff_unattended(root: Path, state: dict[str, Any], *, final: bool = False) -> None:
+    """Tell the human when a kickoff Validator leaves inbox records unhanded for long.
+
+    Nothing can wake a conversation outside the run: it hears of a lane's turn end, question
+    or stall only through its own dispatcher wait, which records what it handed back
+    (inbox_wake.hand_off). When its turn ends with no wait running, notices sit unread
+    (PLAT-5399, 2026-12-17: a Tester idle two hours). Pending work is what no wait has handed
+    back, durable across this watcher's restarts and a wait that ends before delivering. The
+    person who owns the conversation is the only one who can continue it: a desktop notice."""
+    inbox = importlib.import_module("harness.inbox_wake")
+    if inbox.stopped(root):
+        return
+    pending = inbox.unhanded(root, "validator")
+    if not pending:
+        state.update(since=None, told=None)
+        return
+    now = time.monotonic()
+    since = state["since"] = state.get("since") or now
+    # The watcher's last check, its run gone, cannot wait out the delay.
+    if not final and (now - since < UNATTENDED_S or (
+            state.get("told") is not None and now - state["told"] < UNATTENDED_AGAIN_S)):
+        return
+    state["told"] = now
+    minutes = int((now - since) // 60)
+    text = (f"Run {root.name}: {pending} Validator inbox event(s) waiting "
+            f"{minutes} min, and your Validator conversation has not received them. "
+            "Ask it to continue the run.")
+    print(f"lifecycle: FACTORY_VALIDATOR_UNATTENDED {text}", flush=True)
+    _notify(text)
+
+
+def _notify(text: str) -> None:
+    """A desktop notice, best effort: the lifecycle log line above is the record."""
+    if sys.platform == "darwin":
+        # argv, never interpolation, so the text cannot become AppleScript.
+        command = ["/usr/bin/osascript", "-e", "on run argv", "-e",
+                   "display notification (item 1 of argv) with title \"Factory\"",
+                   "-e", "end run", text]
+    elif shutil.which("notify-send"):
+        command = ["notify-send", "Factory", text]
+    else:
+        return
+    try:  # never waited for: a hung desktop service must not hold up teardown checks
+        subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+    except OSError:
+        pass
 
 
 def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> None:
@@ -381,10 +610,25 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
     kickoff = supervisor.kickoff_validator(root)
     observed: list[dict[str, Any]] = []
     seen = told = False
+    unattended: dict[str, Any] = {}
+    orchestrator: dict[str, Any]
     try:
         orchestrator = {"exits": (root / "orchestrator-exits.jsonl").stat().st_size}
     except OSError:
         orchestrator = {"exits": 0}
+
+    def publish(text: str, report: tuple[Any, ...] | None) -> bool:
+        # The read-only observation can take time. Hold custody only at
+        # publication, where replacement startup cannot race a confirmed notice.
+        with run_storage_lock(root, lifecycle=True):
+            if not _same_validator_generation(root, kickoff, validator):
+                return False
+            if report is not None and not _native_report_current(root, report):
+                return False
+            _tell(root, doc, text)
+            return True
+
+    orchestrator["publish"] = publish
     next_ci = 0.0
     while True:
         try:
@@ -392,6 +636,11 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
                 with run_storage_lock(root, lifecycle=True):
                     terminal = run_record.read_json(root / TERMINAL)
                     if terminal["teardown"] != "stopped":
+                        if not _same_validator_generation(root, kickoff, validator):
+                            return
+                        if (not kickoff and terminal.get("reason") == "validator-exited"
+                                and terminal.get("evidence", {}).get("validator") != validator):
+                            raise ValueError("terminal belongs to another Validator generation")
                         _retire(root, doc, terminal)
                     return
             # The run's tmux session going away while the run is unfinished stops every seat
@@ -418,11 +667,25 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
             if table is not None:
                 current = _owned(root, doc, table)
                 if not current and not observed and validator is None:
+                    if kickoff:
+                        try:
+                            _kickoff_unattended(root, unattended, final=True)
+                        except (OSError, ValueError) as error:
+                            print(f"lifecycle: unattended check: {error}", file=sys.stderr,
+                                  flush=True)
                     return
                 observed = lane_watchdog.process_tree(
                     table, [p for p in observed if _alive(p, table)] + current,
                 )
+                if kickoff:
+                    try:
+                        _kickoff_unattended(root, unattended)
+                    except (OSError, ValueError) as error:
+                        print(f"lifecycle: unattended check: {error}", file=sys.stderr,
+                              flush=True)
                 with run_storage_lock(root, lifecycle=True):
+                    if not _same_validator_generation(root, kickoff, validator):
+                        return
                     finishing = _terminal_trigger(root, doc, kickoff, validator, table)
                 ci_evidence = None
                 if finishing is None and time.monotonic() >= next_ci and (root / TRACK).is_file():
@@ -430,6 +693,10 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
                     next_ci = time.monotonic() + ci_interval
                 if finishing is not None or ci_evidence is not None:
                     with run_storage_lock(root, lifecycle=True):
+                        # Startup holds this same lock through replacement
+                        # registration. An old watcher may not retire its successors.
+                        if not _same_validator_generation(root, kickoff, validator):
+                            return
                         if os.path.lexists(root / TERMINAL):
                             continue
                         table = lane_watchdog.process_snapshot()

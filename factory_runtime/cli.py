@@ -17,6 +17,7 @@ from factory_runtime.state_admission import (
 )
 
 _MAX_BOUNDARY_FILE_BYTES = 5_242_880
+_MAX_FEEDBACK_FIXTURE_BYTES = 1_048_576
 
 
 class _VersionAction(argparse.Action):
@@ -27,15 +28,139 @@ class _VersionAction(argparse.Action):
         parser.exit()
 
 
-def _parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+class _SinglePin(argparse.Action):
+    """Do not let a second value silently replace a trusted input."""
+
+    def __call__(self, parser: argparse.ArgumentParser, namespace: argparse.Namespace,
+                 values: object, option_string: str | None = None) -> None:
+        if getattr(namespace, self.dest, None) is not None:
+            parser.error("repeated refactor argument")
+        setattr(namespace, self.dest, values)
+
+
+class _ReceiptOption(argparse.Action):
+    """Defer optional input checks until the scanner has a deliverable report."""
+
+    def __call__(self, parser: argparse.ArgumentParser, namespace: argparse.Namespace,
+                 values: object, option_string: str | None = None) -> None:
+        if namespace.kindex is None:
+            namespace.kindex = {}
+        items = namespace.kindex.setdefault(option_string, [])
+        if len(items) <= 12:  # Retain one excess value so overflow can never look complete.
+            items.append(values)
+
+
+def _parser(
+    parser_type: type[argparse.ArgumentParser] = argparse.ArgumentParser,
+) -> argparse.ArgumentParser:
+    parser = parser_type(
         prog="factory",
         description="Run Factory tasks and inspect task evidence.",
     )
     parser.add_argument("--version", action=_VersionAction, nargs=0)
     commands = parser.add_subparsers(dest="command", required=True)
+    arch = commands.add_parser("arch-scan", help="report forbidden TypeScript dependencies")
+    feedback = commands.add_parser(
+        "arch-feedback", allow_abbrev=False, help="report synthetic architecture feedback fixtures",
+    )
+    feedback.add_argument("--fixture", required=True, type=Path, action="append",
+                          help="one regular synthetic JSON file")
+    prepared = commands.add_parser(
+        "prepare-request", allow_abbrev=False, help="render a synthetic source-bound task handoff",
+    )
+    prepared.add_argument("--fixture", required=True, type=Path, action="append",
+                          help="one regular synthetic prepared request JSON file")
+    routing = commands.add_parser(
+        "product-routing", allow_abbrev=False, help="report synthetic product routing advice",
+    )
+    routing.add_argument("--fixture", required=True, type=Path, action="append",
+                         help="one regular synthetic product routing JSON file")
+    layer = commands.add_parser(
+        "arch-layer-scan", allow_abbrev=False, help="report declared TypeScript layer direction",
+    )
+    layer.register("action", None, _SinglePin)
+    advisory = commands.add_parser("advisory-scan", help="review changed code and test patterns")
+    review = commands.add_parser(
+        "review-scan", allow_abbrev=False, help="report pinned PR or portfolio evidence",
+    )
+    review.register("action", None, _SinglePin)
+    refactor = commands.add_parser(
+        "refactor-candidate", allow_abbrev=False,
+        help="plan one pinned advisory edit or verify it in private scratch",
+    )
+    refactor.register("action", None, _SinglePin)
+    for scanner in (arch, layer, advisory, refactor, review):
+        scanner.add_argument("--repo", type=Path, required=True)
+        scanner.add_argument("--base", required=True)
+        scanner.add_argument("--head", required=True)
+    arch.add_argument("--policy", type=Path, required=True)
+    arch.add_argument("--policy-sha256", required=True)
+    arch.add_argument("--base-policy", type=Path)
+    arch.add_argument("--base-policy-sha256")
+    layer.add_argument("--declaration", type=Path, required=True)
+    layer.add_argument("--declaration-sha256", required=True)
+    layer.add_argument("--base-declaration", type=Path)
+    layer.add_argument("--base-declaration-sha256")
+    advisory.add_argument("--path", action="append", required=True, help="literal file or dir")
+    advisory.add_argument("--expect-patch", help="refuse unless this suggestion digest recurs")
+    review.add_argument("--repo-id", required=True, help="opaque public repository identifier")
+    review.add_argument("--mode", choices=("pr", "portfolio"), required=True)
+    review.add_argument("--expect-merge-base", required=True)
+    review.add_argument("--path", action="append", required=True, help="literal file or dir")
+    review.add_argument("--policy", type=Path, required=True, help="external baseline policy")
+    review.add_argument("--policy-sha256", required=True)
+    review.add_argument("--anchor-path", required=True, help="merge-base architecture policy file")
+    review.add_argument("--anchor-blob", required=True, help="exact policy blob object ID")
+    review.add_argument("--anchor-sha256", required=True, help="independent rule file byte pin")
+    mutation = review.add_argument_group("optional mutation evidence (supply all five pins)")
+    mutation.add_argument("--mutation-policy", type=Path, help="external callsite policy")
+    mutation.add_argument("--mutation-policy-sha256")
+    mutation.add_argument("--mutation-anchor-path", help="merge-base callsite policy file")
+    mutation.add_argument("--mutation-anchor-blob")
+    mutation.add_argument("--mutation-anchor-sha256")
+    # Document the separate v3 gate in REVIEW-SCAN.md. Preserve the legacy usage bytes.
+    mutation.add_argument("--mutation-parser", type=Path, help=argparse.SUPPRESS)
+    mutation.add_argument("--mutation-parser-sha256", help=argparse.SUPPRESS)
+    receipt = review.add_argument_group("optional Kindex observation (report only)")
+    for option, metavar, help_text in (
+        ("--kindex-manifest", "FILE", "external selected-evidence manifest"),
+        ("--kindex-evidence-id", "LOWERCASE_UUID", "repeat for the exact selection of 1-12 IDs"),
+        ("--kindex-as-of", "UTC", "explicit comparison time, paired with maximum age"),
+        ("--kindex-max-age-seconds", "INT", "0-86400, paired with comparison time"),
+    ):
+        receipt.add_argument(option, action=_ReceiptOption, dest="kindex", nargs="?", const="",
+                             metavar=metavar, help=help_text)
+    refactor.add_argument("--repo-id", required=True, help="owner policy repository identity")
+    refactor.add_argument("--ref", required=True, help="full canonical local ref")
+    refactor.add_argument("--expect-merge-base", required=True)
+    refactor.add_argument("--path", action="append", required=True, help="literal file or dir")
+    refactor.add_argument("--expect-patch", required=True, help="one advisory-scan digest")
+    refactor.add_argument("--owner-policy", "--policy", type=Path, required=True)
+    refactor.add_argument("--owner-policy-sha256", "--policy-sha256", required=True)
+    refactor.add_argument("--verify-in-scratch", action="store_true")
+    refactor.add_argument("--expect-plan", help="exact plan digest for verification")
+    refactor.add_argument("--recipe", type=Path, help="external build and behavior recipe")
+    refactor.add_argument("--recipe-sha256")
+    refactor.add_argument("--behavior-tests", type=Path, help="independent, recipe-pinned file")
     version = commands.add_parser("version", help="identify the installed Factory build")
     version.add_argument("--json", action="store_true")
+    route_status = commands.add_parser(
+        "route-status", allow_abbrev=False, help="inspect fresh native roles without launching",
+    )
+    route_status.add_argument("--json", action="store_true")
+    route_status.add_argument("--role", choices=("validator", "orchestrator", "coder", "tester"))
+    for field in ("agent", "model", "effort"):
+        route_status.add_argument(f"--{field}")
+    route_status.add_argument("--runtime-dir", action="append", default=[])
+    route_status.add_argument("--check-catalog", action="store_true")
+    observation = commands.add_parser(
+        "provider-observation", allow_abbrev=False,
+        help="normalize one bounded synthetic provider observation from stdin",
+    )
+    observation.add_argument("--fixture", action="store_true", required=True)
+    observation.add_argument("--json", action="store_true", required=True)
+    observation.add_argument("--observed-at", required=True)
+    observation.add_argument("--now", required=True)
     cleanup = commands.add_parser("cleanup", help="inspect, compact or archive completed runs")
     cleanup.add_argument("--runs", type=Path, default=Path(".factory/runs"))
     cleanup.add_argument("--run")
@@ -236,6 +361,60 @@ def _object_from_bytes(raw: bytes, *, label: str) -> dict[str, Any]:
     if not isinstance(document, dict):
         raise ValueError(f"{label} must be a JSON object")
     return document
+
+
+def _feedback_fixture(path: Path) -> dict[str, Any]:
+    """Admit one bounded strict JSON fixture; never interpret it as real authority."""
+    from factory_core.arch_feedback import evaluate
+
+    def unique_object(items: list[tuple[str, Any]]) -> dict[str, Any]:
+        if len(dict(items)) != len(items):
+            raise ValueError("duplicate JSON member")
+        return dict(items)
+
+    def reject_constant(_value: str) -> Any:
+        raise ValueError("nonfinite JSON constant")
+
+    raw = read_stable_regular_bytes(
+        path, label="architecture feedback fixture", max_bytes=_MAX_FEEDBACK_FIXTURE_BYTES,
+    )
+    try:
+        case = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object,
+                          parse_constant=reject_constant)
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("architecture feedback fixture is not strict UTF-8 JSON") from exc
+    return evaluate(case)
+
+
+def _product_routing_fixture(paths: list[Path]) -> int:
+    """Admit one synthetic file and invoke the pure advisory resolver."""
+    from factory_runtime.product_routing import resolve
+
+    def unique_object(items: list[tuple[str, Any]]) -> dict[str, Any]:
+        if len(dict(items)) != len(items):
+            raise ValueError("duplicate JSON member")
+        return dict(items)
+
+    def reject_number(_value: str) -> Any:
+        raise ValueError("unsupported JSON number")
+
+    try:
+        if len(paths) != 1:
+            raise ValueError("one fixture required")
+        raw = read_stable_regular_bytes(
+            paths[0], label="product routing fixture", max_bytes=65_536,
+        )
+        case = json.loads(raw.decode("utf-8"), object_pairs_hook=unique_object,
+                          parse_constant=reject_number, parse_float=reject_number)
+        # JSON escape sequences can decode to lone Unicode surrogates. Refuse
+        # them even in otherwise ignored foreign fixture evidence.
+        json.dumps(case, ensure_ascii=False, allow_nan=False).encode("utf-8", errors="strict")
+        report = json.dumps(resolve(case), sort_keys=True, allow_nan=False)
+    except (OSError, ValueError, RecursionError):
+        print('{"error":"invalid-product-routing-fixture"}', file=sys.stderr)
+        return 2
+    print(report)
+    return 0
 
 
 def _read_object(path: str) -> dict[str, Any]:
@@ -631,13 +810,90 @@ def _fidelity_channel(arguments: Any) -> tuple[Any, tuple[Any, ...], Any]:
 def main(argv: list[str] | None = None) -> int:
     """Run one command; all refused controls exit non-zero with no traceback laundering."""
 
+    raw = sys.argv[1:] if argv is None else argv
+    if raw[:1] == ["review-scan"]:
+        from factory_runtime.review_scan import ReviewParser, review_command
+
+        return review_command(_parser(ReviewParser), raw)
+    if raw[:1] == ["refactor-candidate"]:
+        from factory_runtime.refactor_candidate import RefactorParser, refactor_command
+
+        return refactor_command(_parser(RefactorParser), raw)
     arguments: argparse.Namespace | None = None
     try:
         arguments = _parser().parse_args(argv)
+        if arguments.command == "advisory-scan":
+            from factory_runtime.advisory_scan import advisory_report
+            print(json.dumps(advisory_report(arguments), sort_keys=True))
+            return 0
+        if arguments.command == "product-routing":
+            return _product_routing_fixture(arguments.fixture)
+        if arguments.command == "prepare-request":
+            if len(arguments.fixture) != 1:
+                raise ValueError("prepare-request requires exactly one --fixture")
+            from factory_runtime.prepared_request import prepare_request, read_fixture
+            print(json.dumps(prepare_request(read_fixture(arguments.fixture[0])),
+                             sort_keys=True, allow_nan=False))
+            return 0
+        if arguments.command == "arch-feedback":
+            if len(arguments.fixture) != 1:
+                raise ValueError("arch-feedback requires exactly one --fixture")
+            print(json.dumps(
+                _feedback_fixture(arguments.fixture[0]), sort_keys=True, allow_nan=False,
+            ))
+            return 0
+        if arguments.command == "arch-scan":
+            from factory_runtime.arch_scan import report
+            print(json.dumps(report(arguments), sort_keys=True))
+            return 0
+        if arguments.command == "arch-layer-scan":
+            from factory_runtime.arch_layers import report as layer_report
+            print(json.dumps(layer_report(arguments), sort_keys=True))
+            return 0
         if arguments.command == "version":
             from factory_runtime.version import format_version
             print(format_version(as_json=arguments.json))
             return 0
+        if arguments.command == "provider-observation":
+            from factory_runtime.provider_observation import (
+                MAX_BYTES,
+                normalize_fixture,
+            )
+            from factory_runtime.provider_observation import read_fixture as read_provider_fixture
+            try:
+                document = read_provider_fixture(sys.stdin.buffer.read(MAX_BYTES + 1))
+                receipt = normalize_fixture(document, arguments.observed_at, arguments.now)
+            except (OSError, ValueError, OverflowError, RecursionError):
+                print('{"error":"invalid-provider-observation-fixture"}', file=sys.stderr)
+                return 2
+            print(json.dumps(receipt, sort_keys=True, allow_nan=False))
+            return 0
+        if arguments.command == "route-status":
+            import subprocess
+
+            root = Path(__file__).resolve().parents[1]
+            script = root / "harness/route_status.py"
+            if not script.is_file():
+                raise ValueError("route-status requires the installed Factory harness checkout")
+            env = {
+                **os.environ,
+                "PYTHONSAFEPATH": "1",
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "PYTHONPATH": os.pathsep.join(
+                    str(item) for item in (root / "harness/trusted_startup", root / "harness", root)
+                ),
+            }
+            command = [sys.executable, str(script)]
+            for field in ("role", "agent", "model", "effort"):
+                value = getattr(arguments, field)
+                if value is not None:
+                    # Values beginning with '-' remain data, not inner parser options.
+                    command.append(f"--{field}={value}")
+            for directory in arguments.runtime_dir:
+                command.append(f"--runtime-dir={directory}")
+            if arguments.check_catalog:
+                command.append("--check-catalog")
+            return subprocess.run(command, check=False, env=env).returncode
         if arguments.command == "cleanup":
             from factory_runtime.storage import archive_run, inventory, restore_archive
             if arguments.restore is not None:
@@ -695,8 +951,21 @@ def main(argv: list[str] | None = None) -> int:
                     command.extend([f"--{key}", str(value)])
             # Selects the public CLI in run_record's printed hint only.
             env = {**os.environ, "FACTORY_PYTHON": sys.executable, "FACTORY_ATTACH_VIA_CLI": "1"}
-            if not env.get("FACTORY_OTEL_ENDPOINT") or env.get("FACTORY_OTEL") == "off":
+            # Capacity previews are local. Admission itself stays at the shared start seam.
+            if (env.get("FACTORY_HOST_CAPACITY", "off") != "off"
+                    or not env.get("FACTORY_OTEL_ENDPOINT") or env.get("FACTORY_OTEL") == "off"):
                 return subprocess.run(command, check=False, env=env).returncode
+            import time
+
+            # Only run_record selects and verifies the contract. Even a partial
+            # selector defers this optional exporter until the launcher succeeds.
+            completed = None
+            if env.get("FACTORY_REQUIRE_DASH") != "0" and any(key in env for key in (
+                    "FACTORY_REQUIRE_DASH", "FACTORY_DASH_CONTRACT", "FACTORY_DASH_DIGEST")):
+                start_ns = time.time_ns()
+                completed = subprocess.run(command, check=False, env=env)
+                if completed.returncode:
+                    return completed.returncode
             name = "harness.telemetry"
             telemetry_path = script.with_name("telemetry.py")
             telemetry = sys.modules.get(name)
@@ -714,15 +983,17 @@ def main(argv: list[str] | None = None) -> int:
                     else:
                         sys.modules[name] = telemetry = module
             if telemetry is None or not telemetry.enabled():
+                if completed is not None:
+                    return completed.returncode
                 return subprocess.run(command, check=False, env=env).returncode
 
-            import time
-
-            start_ns = time.time_ns()
+            if completed is None:
+                start_ns = time.time_ns()
             exit_code = 1
             telemetry.count("factory.cli.invocations", attributes={"factory.command": "run"})
             try:
-                exit_code = subprocess.run(command, check=False, env=env).returncode
+                exit_code = (completed if completed is not None else
+                             subprocess.run(command, check=False, env=env)).returncode
                 return exit_code
             except (OSError, ValueError):
                 exit_code = 2

@@ -32,6 +32,11 @@ from factory_core.target import load_target_manifest
 from factory_runtime.resources import ResourceLedger
 from factory_runtime.state import RunStore
 from factory_runtime.target_state import TargetResolver, normalize_repository_url, normalize_subpath
+from tests.fixture_environment import (
+    establish_fixture_environment,
+    fixture_environment,
+    qualify_fixture_python,
+)
 from tests.test_lane_kindex import install_kindex
 
 HARNESS = Path(__file__).resolve().parents[1] / "harness"
@@ -42,32 +47,19 @@ def run(
     cwd: Path,
     env_extra: dict[str, str] | None = None,
 ) -> subprocess.CompletedProcess[str]:
-    env = {
-        "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
-        "HOME": os.environ.get("HOME", "/tmp"),
-        # The interpreter running these tests is the factory's; name it the way an operator
-        # would, so a fixture that pins PATH to system directories does not leave the harness
-        # without one. Resolution itself is tested by clearing this (tests/test_factory_python.py).
-        "FACTORY_PYTHON": sys.executable,
-        # The operator's own Codex config (and the model it selects) must never reach a fixture.
-        # A test of it names a CODEX_HOME of its own. Short, so an interactive lane's socket fits.
-        "CODEX_HOME": "/nonexistent/factory-codex",
-    }
     support = Path(os.environ.get("TMPDIR", "/tmp")) / (
         f"factory-harness-test-{os.getpid()}-{threading.get_ident()}-"
         f"{hashlib.sha256(str(cwd).encode()).hexdigest()[:12]}"
     )
     support.mkdir(exist_ok=True)
-    # The host's git config never reaches a fixture: with the real HOME and no GIT_CONFIG_*,
-    # a host commit.gpgsign made every fixture commit run the host's gpg (passphrase prompt).
-    # A scratch global config with a fixture identity stands in for ~/.gitconfig; a test of
-    # signing-host behaviour passes its own GIT_CONFIG_GLOBAL in env_extra.
-    git_config = support / "gitconfig"
-    git_config.write_text(
-        "[user]\n\tname = Fixture\n\temail = fixture@example.invalid\n", encoding="utf-8"
-    )
-    env["GIT_CONFIG_GLOBAL"] = str(git_config)
-    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env = fixture_environment(support, overrides={
+        # A test of Codex configuration names a CODEX_HOME of its own. Short,
+        # so an interactive lane's socket fits.
+        "CODEX_HOME": "/nonexistent/factory-codex",
+    })
+
+    # The seed's fixture-only Git configuration also disables inherited signing.
+    # An explicit signing-host test may still supply GIT_CONFIG_GLOBAL.
     if env_extra:
         env.update(env_extra)
     # Harness unit fixtures predate real Tessera envelopes and cannot call a live model. Route
@@ -78,7 +70,8 @@ def run(
     # Never let that accidentally reach native agents or the user's tmux server.
     blockers = support / "unmocked-native"
     blockers.mkdir(exist_ok=True)
-    for executable in ("tmux", "codex", "agy", "claude", "agent", "muse", "prime-agent", "ollama"):
+    for executable in ("tmux", "codex", "agy", "claude", "cl", "agent", "cursor-agent",
+                       "muse", "prime-agent", "ollama"):
         blocker = blockers / executable
         resolved = shutil.which(executable, path=env["PATH"])
         if resolved and Path(resolved).resolve().is_relative_to(
@@ -858,14 +851,18 @@ def test_relay_file_sends_one_line_pointer_with_the_exact_bytes_digest(tmp_path:
     )
     os.chmod(tmux_stub, 0o755)
     text = "I ratify.\nLine two of the signing statement.\n\nLine four.\n"
+    bad_python = stub_dir / "python3"
+    bad_python.write_text("#!/bin/sh\nexit 97\n", encoding="utf-8")
+    bad_python.chmod(0o755)
+    env = fixture_environment(tmp_path, path_prefix=(stub_dir,), overrides={
+        "HARNESS_DIR": str(tmp_path / ".harness"),
+        "INJECT_SUBMIT_DELAY": "0",
+    })
+    qualify_fixture_python(env)
     r = subprocess.run(
         ["bash", str(HARNESS / "relay_file.sh"), "testrun", "validator"],
         input=text, cwd=tmp_path, capture_output=True, text=True, check=False,
-        env={
-            "HARNESS_DIR": str(tmp_path / ".harness"),
-            "INJECT_SUBMIT_DELAY": "0",
-            "PATH": f"{stub_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
-        },
+        env=env,
     )
     assert r.returncode == 0, r.stdout + r.stderr
     digest = hashlib.sha256(text.encode()).hexdigest()
@@ -1114,14 +1111,18 @@ def test_relay_pointer_shell_quotes_the_file_path(tmp_path: Path, via: str) -> N
         "relay_file": ["bash", str(HARNESS / "relay_file.sh"), "testrun", "validator"],
         "inject": ["bash", str(HARNESS / "inject.sh"), "testrun", "validator", message],
     }[via]
+    bad_python = stub_dir / "python3"
+    bad_python.write_text("#!/bin/sh\nexit 97\n", encoding="utf-8")
+    bad_python.chmod(0o755)
+    env = fixture_environment(tmp_path, path_prefix=(stub_dir,), overrides={
+        "HARNESS_RUN_ROOT": str(tmp_path / "My Run"),
+        "INJECT_FROM": "founder",
+        "INJECT_SUBMIT_DELAY": "0",
+    })
+    qualify_fixture_python(env)
     r = subprocess.run(
         args, input=message, cwd=tmp_path, capture_output=True, text=True, check=False,
-        env={
-            "HARNESS_RUN_ROOT": str(tmp_path / "My Run"),
-            "INJECT_FROM": "founder",
-            "INJECT_SUBMIT_DELAY": "0",
-            "PATH": f"{stub_dir}:{os.environ.get('PATH', '/usr/bin:/bin')}",
-        },
+        env=env,
     )
     assert r.returncode == 0, r.stdout + r.stderr
     assert not calls.exists()
@@ -1813,8 +1814,7 @@ def factory_ignition_env(tmp_path: Path, root: Path) -> tuple[dict[str, str], Pa
     (directives / "ledger.jsonl").write_bytes(b"")
     (directives / "provisional.jsonl").write_bytes(b"")
     return (
-        {
-            "PATH": f"{stub}:{os.environ['PATH']}",
+        fixture_environment(tmp_path, path_prefix=(stub,), overrides={
             "FACTORY_CLI": f"{sys.executable} -m factory_runtime.cli",
             "FACTORY_RUNS_DIR": str(root.parent),
             "SCHED_AUDIT_INPUT": str(timers),
@@ -1823,7 +1823,7 @@ def factory_ignition_env(tmp_path: Path, root: Path) -> tuple[dict[str, str], Pa
             # One stub agent stands in for every lane here, so both lanes share a family; the
             # cross-family rule itself is exercised in test_lane_controls.py without this.
             "FACTORY_LANE_INDEPENDENCE_GAP": "test fixture: one stub agent for every lane",
-        },
+        }),
         log,
     )
 
@@ -2004,13 +2004,26 @@ def test_tmux_codex_lane_owns_local_git_and_drops_legacy_sandbox_flag(
     assert rows[-1]["boundary"] == "regular-files-only-no-git"
 
 
-def ordinary_message_fixture(tmp_path: Path):
+def ordinary_message_fixture(tmp_path: Path, *, entrypoints: Path | None = None):
     from harness import run_record
 
-    source = projection_fixture(tmp_path)
-    root = run_record.create(tmp_path / ".factory/runs", "r1", source,
-                             b"Preserve the assigned conversation and answer concrete questions")
+    root = tmp_path / ".factory/runs/r1"
     env, log = factory_ignition_env(tmp_path, root)
+    if entrypoints is not None:
+        # The fixture owns this selection; ambient entrypoint settings remain excluded.
+        chosen = entrypoints.resolve(strict=True)
+        if not chosen.is_relative_to(tmp_path.resolve()) or not chosen.is_dir():
+            raise ValueError("ordinary message entrypoints must be fixture-owned")
+        entries = run_record.agent_entrypoints(str(chosen))
+        if any(not Path(path).is_relative_to(tmp_path.resolve()) for path in entries.values()):
+            raise ValueError("ordinary message executable must be fixture-owned")
+        env["FACTORY_AGENT_BIN"] = str(chosen)
+    with pytest.MonkeyPatch.context() as isolated:
+        establish_fixture_environment(isolated, env)
+        source = projection_fixture(tmp_path)
+        root = run_record.create(
+            root.parent, "r1", source,
+            b"Preserve the assigned conversation and answer concrete questions")
     return tmp_path, root, env, log
 
 
@@ -2230,7 +2243,7 @@ def test_startup_preflight_failure_preserves_task_and_allows_retry(tmp_path, mon
         return subprocess.CompletedProcess(argv, 1 if "has-session" in argv else 0)
 
     monkeypatch.setattr(subprocess, "run", fake_run)
-    monkeypatch.setattr(shutil, "which", lambda _: "/fixture/agent")
+    monkeypatch.setattr(shutil, "which", lambda _, path=None: "/fixture/agent")
     with pytest.raises(FileExistsError):
         run_record.start(runs, "r1")
     assert not any("new-session" in call for call in calls)

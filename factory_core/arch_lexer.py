@@ -1,0 +1,434 @@
+"""Only code tokens yield edges. Uncertain literal boundaries end lexical coverage."""
+
+import re
+from bisect import bisect_right
+from collections.abc import Generator, Iterator
+from typing import NamedTuple
+
+_LINE = re.compile(rb"\r\n?|[\n]|\xe2\x80[\xa8\xa9]")
+_CONTROL = {b"if", b"while", b"for", b"with", b"switch", b"catch"}
+_CLOSE = {b"(": b")", b"[": b"]", b"{": b"}"}
+# ECMAScript Space_Separator characters, BOM and the two Unicode line
+# terminators. Share the bytes with the word boundary to preserve UTF-8 offsets.
+_NON_ASCII_SPACE = (
+    rb"\xc2\xa0|\xe1\x9a\x80|\xe2\x80[\x80-\x8a\xa8\xa9\xaf]"
+    rb"|\xe2\x81\x9f|\xe3\x80\x80|\xef\xbb\xbf"
+)
+_WORD = re.compile(rb"(?:[\w$]|(?!" + _NON_ASCII_SPACE + rb")[\x80-\xff])+")
+_SPACE = re.compile(rb"(?:\s|" + _NON_ASCII_SPACE + rb")+")
+_RESTRICTED = {b"break", b"continue"}
+_COMPLETE_STATEMENT = _RESTRICTED | {b"debugger"}
+_PREFIX = set(
+    b"( [ { , ; : = ! ? + - * / % & | ^ ~ < > return throw yield await case "
+    b"delete void typeof in of instanceof else do default".split()
+) | {b""}
+
+
+class _Token(NamedTuple):
+    raw: bytes
+    start: int
+
+
+def _literal(data: bytes, start: int) -> int:
+    quote = data[start]
+    i = start + 1
+    in_class = False
+    while i < len(data):
+        c = data[i]
+        if c == 92:
+            continuation = _LINE.match(data, i + 1)
+            if continuation and quote == 47:
+                raise ValueError(start)
+            i = continuation.end() if continuation else i + 2
+            continue
+        if c == quote and not in_class:
+            return i + 1
+        if c in (10, 13) or (quote == 47 and _LINE.match(data, i)):
+            raise ValueError(start)
+        elif quote == 47:
+            if c == 91:
+                in_class = True
+            elif c == 93:
+                in_class = False
+        i += 1
+    raise ValueError(start)
+
+
+def _expression(data: bytes, start: int, tsx: bool) -> Generator[_Token, None, int]:
+    """Expose code between balanced braces at its original byte offsets."""
+    yield _Token(b"{", start)
+    depth = 0
+    for token in _tokens(data, start + 1, tsx=tsx):
+        yield token
+        if token.raw == b"{":
+            depth += 1
+        elif token.raw == b"}":
+            if not depth:
+                return token.start + 1
+            depth -= 1
+    raise ValueError(start)
+
+
+def _template(data: bytes, start: int, tsx: bool) -> Generator[_Token, None, int]:
+    i = start + 1
+    while i < len(data):
+        if data[i] == 92:
+            i += 2
+        elif data[i] == 96:
+            return i + 1
+        elif data.startswith(b"${", i):
+            i = yield from _expression(data, i + 1, tsx)
+        else:
+            i += 1
+    raise ValueError(start)
+
+
+def _jsx(data: bytes, start: int) -> Generator[_Token, None, int]:
+    """Text and attributes are inert. Only brace expressions resume TypeScript."""
+    i = start
+    depth = 0
+    in_tag = False
+    closing = False
+    while i < len(data):
+        c = data[i : i + 1]
+        if c == b"{":
+            i = yield from _expression(data, i, tsx=True)
+            continue
+        elif not in_tag and c == b"<":
+            closing = data.startswith(b"</", i)
+            in_tag = True
+        elif in_tag and c in (b"'", b'"'):
+            end = data.find(c, i + 1)
+            if end < 0:
+                raise ValueError(i)
+            i = end
+        elif in_tag and c == b">":
+            if closing:
+                depth -= 1
+            elif data[i - 1 : i] != b"/":
+                depth += 1
+            if depth == 0:
+                return i + 1
+            in_tag = False
+        i += 1
+    raise ValueError(start)
+
+
+def _tokens(data: bytes, i: int = 0, *, tsx: bool = False) -> Iterator[_Token]:
+    previous = earlier = b""
+    parens: list[bool] = []
+    control_end = line_break = statement_label = uncertain_label = False
+    while i < len(data):
+        start = i
+        if space := _SPACE.match(data, i):
+            i = space.end()
+            line_break = line_break or _LINE.search(data, start, i) is not None
+            continue
+        if data.startswith(b"//", i) or (i == 0 and data.startswith(b"#!")):
+            end = _LINE.search(data, i)
+            i = end.end() if end else len(data)
+            line_break = line_break or end is not None
+            continue
+        if data.startswith(b"/*", i):
+            end_comment = data.find(b"*/", i + 2)
+            if end_comment < 0:
+                raise ValueError(i)
+            i = end_comment + 2
+            line_break = line_break or _LINE.search(data, start, i) is not None
+            continue
+        c = data[i : i + 1]
+        # A member's IdentifierName is an operand even when it looks like a
+        # keyword. A restricted statement's label belongs to that statement
+        # only when no line terminator separates it from the keyword.
+        member_name = earlier in (b".", b"#")
+        statement_end = line_break and (statement_label or previous in _COMPLETE_STATEMENT)
+        expression_start = control_end or not member_name and (previous in _PREFIX or statement_end)
+        label_position = not line_break and not member_name and previous in _RESTRICTED
+        if line_break and uncertain_label and (c == b"/" or (tsx and c == b"<")):
+            raise ValueError(start)
+        line_break = statement_label = uncertain_label = False
+        opens_control = c == b"(" and (
+            (previous in _CONTROL and not member_name)
+            or (previous == b"await" and earlier == b"for")
+        )
+        control_end = False
+        if tsx and c == b"<" and expression_start:
+            yield _Token(b"<", i)
+            i = yield from _jsx(data, i)
+            earlier, previous = previous, b"jsx-element"
+            yield _Token(previous, i - 1)
+            continue
+        if c == b"\x60":
+            yield _Token(c, i)
+            i = yield from _template(data, i, tsx)
+            earlier, previous = previous, c
+            yield _Token(c, i - 1)
+            continue
+        if c in (b"'", b'"'):
+            i = _literal(data, i)
+        elif c == b"/" and expression_start and not data.startswith(b"</", i - 1):
+            i = _literal(data, i)
+        elif c == b"/" and previous in (b"}", b"++", b"--"):
+            raise ValueError(i)
+        elif c == b"\\":
+            raise ValueError(i)
+        elif word := _WORD.match(data, i):
+            i = word.end()
+            if label_position:
+                identifier = word[0].decode().replace("$", "_")
+                # Python's XID is only a sufficient check here, not the
+                # ECMAScript ID grammar. An uncertified label may still end
+                # the statement, changing the next slash from division to regex.
+                statement_label = (
+                    not identifier.startswith(("\u200c", "\u200d"))
+                    and identifier.replace("\u200c", "_").replace("\u200d", "_").isidentifier()
+                )
+                uncertain_label = not statement_label
+        elif data.startswith((b"++", b"--"), i):
+            i += 2
+        else:
+            i += 1
+        earlier, previous = previous, data[start:i]
+        if previous == b"(":
+            parens.append(opens_control)
+        elif previous == b")" and parens:
+            control_end = parens.pop()
+        yield _Token(previous, start)
+
+
+def code_tokens(data: bytes, *, tsx: bool) -> Iterator[tuple[bytes, int]]:
+    """Expose the same raw tokens and byte offsets, propagating uncertain boundaries."""
+    return _tokens(data, tsx=tsx)
+
+
+def _string(raw: bytes) -> bool:
+    return raw.startswith((b"'", b'"'))
+
+
+def _specifier(token: _Token) -> str:
+    raw = token.raw[1:-1].decode()
+    escapes = dict(n="\n", t="\t", r="\r", b="\b", f="\f", v="\v")
+
+    def replace(match: re.Match[str]) -> str:
+        value = match[1]
+        if value.startswith(("x", "u")):
+            try:
+                return chr(int(value[1:].strip("{}"), 16))
+            except (ValueError, OverflowError) as exc:
+                raise ValueError(token.start) from exc
+        if value.isdigit():
+            raise ValueError(token.start)
+        if value in ("\n", "\r", "\r\n", "\u2028", "\u2029"):
+            return ""
+        return escapes.get(value, value)
+
+    decoded = re.sub(
+        r"\\(u\{[0-9a-fA-F]+\}|u[0-9a-fA-F]{4}|x[0-9a-fA-F]{2}|\r\n|.)",
+        replace, raw, flags=re.S,
+    )
+    # Escapes in ECMAScript strings may encode two UTF-16 code units. Turn only
+    # a valid pair into a scalar; an unpaired unit cannot name a UTF-8 target.
+    if re.search(r"[\ud800-\udfff]", decoded):
+        try:
+            return decoded.encode("utf-16-le", "surrogatepass").decode("utf-16-le")
+        except UnicodeError as exc:
+            raise ValueError(token.start) from exc
+    return decoded
+
+
+def _declaration(tokens: list[_Token], i: int) -> _Token | None:
+    """Stop at the end of the import/export clause, including optional type modifiers."""
+    importing = tokens[i].raw == b"import"
+    i += 1
+    if importing and _string(tokens[i].raw):
+        return tokens[i]
+    if tokens[i].raw == b"type" and tokens[i + 1].raw != b"from":
+        i += 1
+    if importing and _WORD.fullmatch(tokens[i].raw):
+        i += 1
+        if tokens[i].raw == b",":
+            i += 1
+    if tokens[i].raw == b"{":
+        i += 1
+        while tokens[i].raw not in (b"}", b"", b";", b"{"):
+            i += 1
+        i += 1
+    elif tokens[i].raw == b"*":
+        i += 1
+        if tokens[i].raw == b"as":
+            i += 2
+    if tokens[i].raw == b"from" and _string(tokens[i + 1].raw):
+        return tokens[i + 1]
+    return None
+
+
+def _balanced_groups(tokens: list[_Token]) -> dict[int, int]:
+    ends: dict[int, int] = {}
+    stack: list[tuple[int, bytes]] = []
+    for i, token in enumerate(tokens):
+        if token.raw in _CLOSE:
+            stack.append((i, _CLOSE[token.raw]))
+        elif token.raw in (b")", b"]", b"}"):
+            if stack and stack[-1][1] == token.raw:
+                start, _ = stack.pop()
+                ends[start] = i
+            else:
+                stack.clear()
+    return ends
+
+
+def _import_options(tokens: list[_Token], ends: dict[int, int], start: int) -> bool:
+    """Accept one lexically bounded second argument, with an optional trailing comma."""
+    close = ends.get(start - 3, start)  # import ( first , start… )
+    if close <= start:
+        return False
+    i = start
+    while i < close:
+        raw = tokens[i].raw
+        if raw in (b"", b";"):
+            return False
+        if raw == b",":
+            return start < i == close - 1
+        i = ends.get(i, i) + 1
+    return True
+
+
+def _non_loader_name(data: bytes, tokens: list[_Token], i: int) -> bool:
+    """Recognize only the private name or a proven restricted label reference."""
+    if i == 0:
+        return False
+    previous, current = tokens[i - 1:i + 1]
+    if previous.raw == b"#" and previous.start + 1 == current.start:
+        return True
+    if previous.raw not in _RESTRICTED or (i >= 2 and tokens[i - 2].raw in (b".", b"#")):
+        return False
+    following = tokens[i + 1]
+    return (
+        not _LINE.search(data, previous.start + len(previous.raw), current.start)
+        and (
+            following.raw in (b";", b"}", b"")
+            or _LINE.search(data, current.start + len(current.raw), following.start) is not None
+        )
+    )
+
+
+def _calls(data: bytes, tokens: list[_Token]) -> Iterator[tuple[str, _Token]]:
+    ends = None
+    for i, t in enumerate(tokens):
+        if (t.raw not in (b"require", b"import", b"export")
+                or tokens[i - 1].raw == b"." or _non_loader_name(data, tokens, i)):
+            continue
+        if tokens[i + 1].raw == b"(" and t.raw != b"export":
+            arg = tokens[i + 2]
+            end = i + 3
+            options = tokens[end].raw == b"," and t.raw == b"import"
+            if tokens[end].raw == b",":
+                end += 1
+            if options and ends is None:
+                ends = _balanced_groups(tokens)
+            if not arg.raw or (_string(arg.raw) and not tokens[end].raw):
+                yield "unparseable", t
+            elif not _string(arg.raw) or (
+                tokens[end].raw != b")"
+                and not (options and ends is not None and _import_options(tokens, ends, end))
+            ):
+                yield "dynamic-specifier", arg if arg.raw else t
+            elif t.raw == b"import":
+                yield "dynamic-import", arg
+            elif tokens[i - 1].raw == b"=" and (
+                tokens[i - 3].raw == b"import"
+                or (tokens[i - 4].raw == b"import" and tokens[i - 3].raw == b"type")
+            ):
+                yield "import", arg
+            else:
+                yield "require", arg
+        elif t.raw != b"require" and (spec := _declaration(tokens, i)):
+            yield "import" if t.raw == b"import" else "export-from", spec
+
+
+def edges(data: bytes, *, tsx: bool) -> Iterator[tuple[str, str | None, dict[str, int]]]:
+    lines = [0, *(m.end() for m in _LINE.finditer(data))]
+
+    def span(t: _Token) -> dict[str, int]:
+        line = bisect_right(lines, t.start)
+        return dict(
+            start_byte=t.start,
+            end_byte=t.start + len(t.raw),
+            line=line,
+            column=t.start - lines[line - 1] + 1,
+        )
+
+    tokens: list[_Token] = []
+    failure = None
+    try:
+        tokens.extend(_tokens(data, tsx=tsx))
+    except ValueError as exc:
+        failure = exc.args[0]
+    except RecursionError:
+        failure = tokens[-1].start if tokens else 0
+    tokens.extend([_Token(b"", len(data))] * 6)
+    for kind, t in _calls(data, tokens):
+        try:
+            if kind == "unparseable" and failure is not None:
+                continue
+            spec = None if kind in ("dynamic-specifier", "unparseable") else _specifier(t)
+            yield kind, spec, span(t)
+        except ValueError:
+            yield "unparseable", None, span(t)
+    if failure is not None:
+        yield "unparseable", None, span(_Token(data[failure : failure + 1], failure))
+
+
+def literal_edges_complete(data: bytes, *, tsx: bool, specifiers: dict[int, str]) -> bool:
+    """Narrower than edge discovery. Require a receipt for every admitted module form.
+
+    In particular a bare require alias or import.meta can yield *no* ordinary edge.
+    Uncertain lexical boundaries, directives and computed loading cannot certify absence.
+    """
+    if not data.isascii() or b"\0" in data or b"///" in data:
+        return False
+    try:
+        tokens = list(_tokens(data, tsx=tsx))
+    except (ValueError, RecursionError):
+        return False
+    tokens.extend([_Token(b"", len(data))] * 6)
+    seen: dict[int, str] = {}
+    for i, token in enumerate(tokens):
+        raw = token.raw
+        if raw in (
+            b"eval", b"Function", b"module", b"createRequire", b"importScripts",
+            b"Reflect", b"constructor", b"getBuiltinModule", b"Worker", b"URL",
+            b"jsx-element", b"\x60",
+        ) or raw.startswith(b"/"):
+            return False
+        # A computed member can hide the loader name entirely.
+        if raw == b"[" and tokens[i - 1].raw not in _PREFIX:
+            return False
+        if raw == b"from" and _string(tokens[i + 1].raw):
+            if tokens[i + 1].start not in specifiers:
+                return False
+        if raw not in (b"require", b"import", b"export"):
+            continue
+        if _non_loader_name(data, tokens, i):
+            continue
+        if tokens[i - 1].raw == b".":
+            return False
+        if raw == b"require":
+            if tokens[i + 1].raw != b"(" or not _string(tokens[i + 2].raw):
+                return False
+            spec = tokens[i + 2]
+        else:
+            declared = _declaration(tokens, i)
+            if declared is None:
+                if raw == b"export":
+                    if tokens[i + 1].raw == b"*":
+                        return False
+                    continue
+                # import [type] X = require("...") is anchored at the require call.
+                j = i + 1 + (tokens[i + 1].raw == b"type")
+                if tokens[j + 1].raw != b"=" or tokens[j + 2].raw != b"require":
+                    return False
+                continue
+            spec = declared
+        seen[spec.start] = spec.raw[1:-1].decode("ascii")
+    return seen == specifiers

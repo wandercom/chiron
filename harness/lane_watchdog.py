@@ -576,7 +576,9 @@ def _tmux(*arguments: str) -> subprocess.CompletedProcess[str]:
 def process_snapshot() -> dict[int, dict[str, Any]] | None:
     """Read identities without command lines; failure is unknown, not an empty process table."""
     arguments = ["-A", "-o", "pid=,ppid=,lstart=,stat=,time="]
-    env = {**os.environ, "LC_ALL": "C", "TZ": "UTC"}
+    env = {k: v for k, v in os.environ.items()
+           if k != "FACTORY_REQUIRE_DASH" and not k.startswith("FACTORY_DASH_")}
+    env.update(LC_ALL="C", TZ="UTC")
     timeout = 10.0
     deadline = time.monotonic() + timeout
     try:
@@ -631,6 +633,12 @@ def previous_owner(receipt: pathlib.Path,
         return []
     except (OSError, ValueError):
         return None
+    return recorded_owners(document, snapshot)
+
+
+def recorded_owners(document: object, snapshot: Mapping[int, Mapping[str, Any]] | None
+                    ) -> list[dict[str, Any]] | None:
+    """Match a retained wrapper/worker receipt. An empty match says nothing about descendants."""
     if not isinstance(document, dict) or document.get("schema") != "factory-worker-process/1":
         return None
     if snapshot is None:

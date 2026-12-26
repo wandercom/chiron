@@ -324,6 +324,28 @@ def test_plan_wrapper_refuses_api_route_before_child_execution(
         assert secret not in (tmp_path / "clean.env").read_text()
         assert not marker.exists()
         return
+    if agent == "agy" and source == "inherited":
+        # Ambient metered-route names are stripped under the native subscription path.
+        # A nonresident print wrapper still cannot launch, even after route scrubbing.
+        from tests.test_independent_agy_billing import Fixture
+
+        with pytest.raises(ValueError, match="resident native terminal session"):
+            lane_agent.run_lane(
+                [sys.executable, "-c", f"from pathlib import Path; Path({str(marker)!r}).touch()"],
+                slot="coder", log=tmp_path / "lane.log", exits=tmp_path / "exits.jsonl",
+                session_agent=agent, plan_only=True,
+            )
+        assert not marker.exists()
+        assert not (tmp_path / "coder-process.json").exists()
+        assert not (tmp_path / "exits.jsonl").exists()
+        f = Fixture(tmp_path / "native")
+        result = f.direct("run", extra={variable: secret})
+        assert result.returncode == 0, result.stdout + result.stderr
+        spawns = [row for row in f.calls() if "argv" in row]
+        assert [row["argv"] for row in spawns] == [["acp"]]
+        assert variable not in spawns[0]["keys"] and spawns[0]["keys"] == []
+        assert secret not in result.stdout + result.stderr
+        return
     native_args = {}
     if agent == "claude":
         prompt = tmp_path / "prompt"
@@ -454,12 +476,27 @@ def test_muse_preflight_uses_native_usage_and_never_parses_private_sign_in(tmp_p
     assert auth.read_bytes() == original
 
 
-def test_agy_preflight_refuses_a_signed_out_cli() -> None:
-    assert lane_agent.preflight("agy", environ=dict(os.environ),
-                                runner=_runner("gemini-4-argon-high\tGemini")) == "agy-models"
+def test_agy_preflight_refuses_a_signed_out_cli(tmp_path: Path) -> None:
+    calls = []
+
+    def runner(argv: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        calls.append([Path(argv[0]).name, *argv[1:]])
+        return _runner("Signed in only to fixture native account")(argv)
+
+    environ = {"HOME": str(tmp_path), "PATH": str(tmp_path)}
+    assert lane_agent.preflight("agy", environ=environ, runner=runner) == (
+        "agy-native-signed-in:billing-entitlement-unknown"
+    )
+    assert calls == [["agy", "login", "--status"]]
+    calls.clear()
+
+    def signed_out(argv: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        calls.append([Path(argv[0]).name, *argv[1:]])
+        return _runner("Error: Please sign in.", rc=1)(argv)
+
     with pytest.raises(lane_agent.PreflightRefused):
-        lane_agent.preflight("agy", environ={}, runner=_runner(
-            "Error: Please sign in to view available models.", rc=1))
+        lane_agent.preflight("agy", environ=environ, model="gemini-4-argon-high", runner=signed_out)
+    assert calls == [["agy", "login", "--status"]]
 
 
 def test_done_claim_requires_a_typed_agent_response() -> None:

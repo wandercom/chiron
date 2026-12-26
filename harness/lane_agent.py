@@ -50,6 +50,8 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import tomllib
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
@@ -75,6 +77,9 @@ if __name__ == "__main__":
     sys.path[:] = [entry for entry in sys.path if os.path.isabs(entry)]
 
 import agents  # noqa: E402  (harness/agents.py, the harness registry)
+import agy_billing  # noqa: E402
+import machine_invocation  # noqa: E402
+import model_settings  # noqa: E402
 import validator_boundary  # noqa: E402
 
 EXIT_SCHEMA = "factory-lane-exit/1"
@@ -90,6 +95,8 @@ MAX_ARGV_PROMPT = 128 * 1024 - 1
 # path is longer cannot bind it and falls back to its login onboarding (the msg-r2 failure).
 MAX_SOCKET_PATH = 103
 CODEX_SOCKET = "ipc/ipc.sock"
+# Optional sidecar I/O is never an ordinary lifecycle gate.
+_MACHINE_OBSERVATION_WAIT = 0.5
 
 
 class PreflightRefused(RuntimeError):
@@ -126,7 +133,7 @@ AGENTS: Mapping[str, Agent] = {
     "codex-ollama": Agent("codex-ollama", "codex", "stdin", False, "ollama-model", metered=True),
     # Cursor's agent CLI, interactive, hosted like Claude Code on a terminal the wrapper owns:
     # `agent --workspace <lane> [--model <m>]`, with no approval flag of any kind. Never `-p`.
-    "cursor-agent": Agent("cursor-agent", "agent", "terminal", False, "cursor-status"),
+    "cursor-agent": Agent("cursor-agent", "cursor-agent", "terminal", False, "cursor-status"),
     # Claude Code: the operator's own interactive session on a terminal the lane wrapper owns
     # (harness/native_session.py), signed in to their subscription. Never print mode, never an
     # API key. ``terminal`` stays False: the wrapper, not the pane, holds the program's terminal.
@@ -176,7 +183,8 @@ MODEL_FAMILIES = (
     ("haiku", "anthropic"), ("fable", "anthropic"),
     ("gpt", "openai"), ("codex", "openai"), ("sol", "openai"),
     ("gemini", "google"), ("argon", "google"),
-    ("grok", "xai"), ("glm", "zhipu"), ("qwen", "alibaba"), ("deepseek", "deepseek"),
+    ("grok", "xai"), ("composer", "cursor"), ("glm", "zhipu"),
+    ("qwen", "alibaba"), ("deepseek", "deepseek"),
     ("kimi", "moonshot"), ("llama", "meta"), ("muse", "meta"),
 )
 AGENT_FAMILIES = {
@@ -374,6 +382,7 @@ def claim_seat(root: pathlib.Path, *, role: str, slot: str, agent_name: str, mod
     metadata describes the selection; it never approves it or overrides the operator. Separate
     repositories, prompts and sessions provide the Coder/Tester boundary.
     """
+    model_settings.require_native_model(agent_name, model)
     family = lane_family(agent_name, model, codex_home)
     other = SEATED_ROLES[role]
     with _locked_seats(root) as seats:
@@ -425,12 +434,14 @@ Runner = Callable[..., subprocess.CompletedProcess[str]]
 
 def _status(argv: Sequence[str], *, timeout: float, runner: Runner, remediation: str,
             label: str, env: Mapping[str, str] | None = None,
-            cwd: pathlib.Path | None = None,
+            cwd: pathlib.Path | None = None, prepared_env: bool = False,
             ) -> subprocess.CompletedProcess[str]:
     # ``env``: the environment the check is about. Without it the runner uses this process's
     # own, which is the lane's when a launcher runs this under the lane's environment.
     # ``cwd``: where the check runs, when it must be somewhere in particular.
-    extra: dict[str, Any] = {} if env is None else {"env": provider_environment(env)}
+    extra: dict[str, Any] = {} if env is None else {
+        "env": dict(env) if prepared_env else provider_environment(env),
+    }
     if env is None and (any(os.environ.get(name) == value
                             for name, value in TRUSTED_STARTUP.items())
                         or any(name in os.environ for name in trusted_start.OTEL_ENV)):
@@ -461,6 +472,85 @@ def _status(argv: Sequence[str], *, timeout: float, runner: Runner, remediation:
         ) from None
 
 
+
+def native_catalog_ids(name: str, result: subprocess.CompletedProcess[str]) -> set[str]:
+    if name == "agy":
+        return {line.split("\t", 1)[0].strip() for line in result.stdout.splitlines()
+                if "\t" in line}
+    if name == "cursor-agent":
+        return {line.split(" - ", 1)[0].strip() for line in result.stdout.splitlines()
+                if " - " in line}
+    raise ValueError(f"no native catalog parser for {name}")
+
+
+def native_catalog_choices(name: str, ids: set[str]) -> list[str]:
+    """Bound the safe, native IDs disclosed to the operator; never disclose raw catalog text."""
+    choices = []
+    for item in sorted(ids):
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}", item):
+            continue
+        try:
+            model_settings.require_native_model(name, item)
+        except ValueError:
+            continue
+        choices.append(item)
+        if len(choices) == 16:
+            break
+    return choices
+
+
+def require_catalog_model(name: str, model: str, result: subprocess.CompletedProcess[str]) -> None:
+    """Check an exact native model ID from the CLI's own successful listing."""
+    ids = native_catalog_ids(name, result)
+    if result.returncode or model not in ids:
+        choices = native_catalog_choices(name, ids) if result.returncode == 0 else []
+        available = ", ".join(choices) if choices else "none verified"
+        raise PreflightRefused(
+            f"{name} does not list exact model {model!r}; no model was substituted "
+            f"(listed native choices: {available})",
+            f"run {name} models and explicitly select an available native model",
+        )
+
+
+def _agy_plan_child_env(environ: Mapping[str, str], cwd: pathlib.Path | None) -> dict[str, str]:
+    # Carried provider settings can override ambient names. Expand exactly once,
+    # then filter and inspect the same final environment given to the native child.
+    env = agy_billing.plan_environment(provider_environment(environ))
+    route = agy_billing.inspect_plan_routes(env, cwd=cwd)
+    if route.state == "incompatible":
+        raise PreflightRefused(agy_billing.mismatch(route), agy_billing.REMEDIATION)
+    return env
+
+
+def probe_native_catalog(name: str, executable: str, *,
+                         environ: Mapping[str, str], cwd: pathlib.Path | None,
+                         timeout: float = 20, runner: Runner = subprocess.run,
+                         ) -> subprocess.CompletedProcess[str]:
+    """The same bounded provider listing for startup and explicit diagnostics."""
+    try:
+        return _status(
+            [executable, "models"], timeout=timeout, runner=runner,
+            remediation=f"check {name} models", label=f"{name} models",
+            env=_agy_plan_child_env(environ, cwd) if name == "agy" else environ, cwd=cwd,
+            prepared_env=name == "agy",
+        )
+    except UnicodeError:
+        raise PreflightRefused(
+            f"{name} models output was not valid UTF-8", f"check {name} models",
+        ) from None
+
+
+def verify_native_catalog(name: str, model: str, executable: str, *,
+                          environ: Mapping[str, str], cwd: pathlib.Path | None,
+                          timeout: float = 20, runner: Runner = subprocess.run) -> None:
+    """Perform the catalog probe with no prompt or model turn, using the exact seat executable."""
+    if not model or name not in {"agy", "cursor-agent"}:
+        return
+    result = probe_native_catalog(name, executable, environ=environ, cwd=cwd,
+                                  timeout=timeout, runner=runner)
+    require_catalog_model(name, model, result)
+
+
 def preflight(
     name: str,
     *,
@@ -468,6 +558,8 @@ def preflight(
     timeout: float = 20.0,
     runner: Runner = subprocess.run,
     billing: str = "plan",
+    model: str = "",
+    executable: str = "",
     boundary_record: object = None,
     boundary_role: str = "",
     cwd: pathlib.Path | None = None,
@@ -482,7 +574,16 @@ def preflight(
     to what a hosted lane needs of it (``protocol_host.confinement``, with the lane's
     ``control`` directories when given), here as everywhere."""
 
+    try:
+        model_settings.require_native_model(name, model)
+    except ValueError as error:
+        raise PreflightRefused(str(error), "select the model's own native harness") from None
     chosen = agent(name)
+    if executable:
+        if name not in {"agy", "cursor-agent"} or not pathlib.Path(executable).is_absolute():
+            raise PreflightRefused("invalid selected native executable",
+                                   "resolve the dedicated executable on the lane PATH")
+        chosen = dataclasses.replace(chosen, executable=executable)
     if name in ("muse", "agy"):
         # A hosted session has no guard and no custody (protocol_host). Where one is required
         # the lane is refused as such, before the provider's own account command is run.
@@ -529,7 +630,7 @@ def preflight(
             )
         return "codex-login-status"
     if chosen.auth == "cursor-status":
-        remediation = "agent login   (once, as this user; or put CURSOR_API_KEY in agent's config)"
+        remediation = ("cursor-agent login (once, as this user; or use its own configured key)")
         result = _status(
             [chosen.executable, "status", "--format", "json"],
             timeout=timeout, runner=runner, remediation=remediation, label="cursor-agent",
@@ -547,6 +648,8 @@ def preflight(
                 f"cursor-agent is not signed in (status: {str(document.get('status'))[:40]})",
                 remediation,
             )
+        verify_native_catalog(name, model, chosen.executable, environ=environ, cwd=cwd,
+                              timeout=timeout, runner=runner)
         return "cursor-agent-status"
     if chosen.auth == "claude-plan":
         import native_session
@@ -570,7 +673,7 @@ def preflight(
             # is refused there with its fix, and never answered for from another PATH.
             launcher = None
         program = launcher.path if launcher is not None else chosen.executable
-        if launcher is not None and launcher.via == "login-shell":
+        if launcher is not None and launcher.via in {"login-shell", "login-shell-executable"}:
             # The operator's own function decides the account and configuration the session
             # runs with. Asking a bare `claude` about its sign-in would answer for a different
             # start than the one about to happen, and could refuse a launcher that works. The
@@ -612,24 +715,38 @@ def preflight(
                                    remediation) from None
         return "ollama-server-answers"
     if chosen.auth == "agy-plan":
-        remediation = "agy   (run it once interactively, as this user, to sign in)"
-        check = [chosen.executable, "models"]
-        if boundary_record is not None:
-            import protocol_host
+        remediation = "agy login   (once, as this user, with the intended native Google account)"
+        if billing == "metered":
+            raise PreflightRefused("Agy hosted sessions are native plan-only",
+                                   "launch the lane without --metered")
+        env = _agy_plan_child_env(environ, cwd)
 
-            try:
-                check = protocol_host.confined_argv(
-                    check, boundary_record, boundary_role, cwd or pathlib.Path.cwd(),
-                    control)
-            except protocol_host.BoundaryUnusable as error:
-                raise PreflightRefused(str(error), "supply a boundary contract and digest "
-                                       "that validate for this lane") from None
-        result = _status(check, timeout=timeout, runner=runner,
-                         remediation=remediation, label="agy", cwd=cwd)
-        shown = result.stdout + result.stderr
-        if result.returncode != 0 or "sign in" in shown.lower():
+        def native_check(arguments: list[str], label: str) -> subprocess.CompletedProcess[str]:
+            check = [chosen.executable, *arguments]
+            if boundary_record is not None:
+                import protocol_host
+
+                try:
+                    check = protocol_host.confined_argv(
+                        check, boundary_record, boundary_role, cwd or pathlib.Path.cwd(),
+                        control)
+                except protocol_host.BoundaryUnusable as error:
+                    raise PreflightRefused(
+                        str(error), "supply a boundary contract and digest that validate for "
+                        "this lane") from None
+            return _status(check, timeout=timeout, runner=runner, remediation=remediation,
+                           label=label, env=env, cwd=cwd, prepared_env=True)
+
+        status = native_check(["login", "--status"], "agy login status")
+        if status.returncode != 0:
             raise PreflightRefused("agy is not signed in", remediation)
-        return "agy-models"
+        active_route = agy_billing.status_route(status.stdout + "\n" + status.stderr)
+        if active_route.state == "incompatible":
+            raise PreflightRefused(agy_billing.mismatch(active_route), agy_billing.REMEDIATION)
+        if model:
+            require_catalog_model(name, model, native_check(["models"], "agy models"))
+        # Login and the model catalog do not identify a commercial seat or its remaining quota.
+        return agy_billing.SIGNED_IN
     if chosen.auth == "muse-usage":
         # Muse's own account command says whether it is signed in ("no model turn", by its
         # help). Its sign-in file is never opened here.
@@ -728,7 +845,7 @@ def _now() -> str:
 
 
 def _read_prompt(path: pathlib.Path, ceiling: int) -> str:
-    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | os.O_NONBLOCK)
     try:
         metadata = os.fstat(descriptor)
         if not stat.S_ISREG(metadata.st_mode) or not 0 < metadata.st_size <= ceiling:
@@ -736,8 +853,10 @@ def _read_prompt(path: pathlib.Path, ceiling: int) -> str:
                 f"prompt {path} is not a non-empty regular file of at most {ceiling} bytes"
             )
         raw = b""
-        while chunk := os.read(descriptor, 1024 * 1024):
+        while chunk := os.read(descriptor, min(1024 * 1024, ceiling + 1 - len(raw))):
             raw += chunk
+            if len(raw) > ceiling:
+                raise ValueError("prompt grew beyond its permitted size")
     finally:
         os.close(descriptor)
     text = raw.decode("utf-8")
@@ -826,7 +945,15 @@ def _record_session(path: pathlib.Path, session: str) -> None:
 BRIEF_DIRECTORY = "factory-brief"
 
 
-def argv_prompt(prompt: pathlib.Path, workdir: pathlib.Path) -> str:
+def _verified_prompt(prompt: pathlib.Path, expected_sha256: str) -> str:
+    """Verify the bytes read from a retained prompt, and return those very bytes as text."""
+    text = _read_prompt(prompt, 64 * 1024 * 1024)
+    if expected_sha256 and hashlib.sha256(text.encode("utf-8")).hexdigest() != expected_sha256:
+        raise ValueError("retained coordinator prompt changed before native delivery")
+    return text
+
+
+def argv_prompt(prompt: pathlib.Path, workdir: pathlib.Path, *, expected_sha256: str = "") -> str:
     """The argument an argv harness receives: the turn itself, or a pointer to its bytes.
 
     A turn larger than one argv element can hold is never refused and never sent to another
@@ -834,7 +961,7 @@ def argv_prompt(prompt: pathlib.Path, workdir: pathlib.Path) -> str:
     Its bytes go, unchanged and content-addressed, into ``<lane>/.git/factory-brief/``, and the
     harness is told to read that file in full and check its sha256 first.
     """
-    text = _read_prompt(prompt, 64 * 1024 * 1024)
+    text = _verified_prompt(prompt, expected_sha256)
     raw = text.encode("utf-8")
     if len(raw) <= MAX_ARGV_PROMPT:
         return text
@@ -880,6 +1007,8 @@ def run_lane(
     ready: Callable[[], None] | None = None,
     native_dir: pathlib.Path | None = None,
     launch_message_id: str = "",
+    coordinator_proof: pathlib.Path | None = None,
+    coordinator_proof_sha: str = "",
 ) -> int:
     """Run one lane process to its end and record that end.
 
@@ -918,6 +1047,11 @@ def run_lane(
                        or run_root is None or session_file is None or prompt is None):
         raise ValueError("persistent mode requires Claude/Agy, run root, session file and prompt")
     native = persistent and session_agent in NATIVE_TERMINAL_AGENTS
+    if (coordinator_proof is not None or coordinator_proof_sha) and not (
+            coordinator_proof is not None and coordinator_proof_sha and native
+            and session_agent == "claude" and plan_only
+            and slot in {"validator", "orchestrator"}):
+        raise ValueError("native coordinator proof requires its own plan-only coordinator seat")
     if launch_message_id and not (native and chosen is not None
                                   and chosen.dialect in ("codex", "cursor", "muse", "agy")):
         # Never dropped quietly: only these take the message that restarts a session at
@@ -932,6 +1066,8 @@ def run_lane(
     # this wrapper has them only in the one variable they are carried in.
     provider_settings = trusted_start.carried(os.environ)
     child_env = provider_environment(os.environ)
+    if session_agent == "agy":
+        child_env = agy_billing.plan_environment(child_env)
     if session_agent == "claude":
         # The operator's launcher on their subscription ("unset ANTHROPIC_API_KEY && cl"): no
         # API-billing variable the launching shell happened to export reaches Claude Code,
@@ -962,12 +1098,16 @@ def run_lane(
                     "Code: " + ", ".join(explicit) + ". Claude Code runs only on the "
                     "operator's subscription and is never given an API key or another "
                     "endpoint")
-    if plan_only and chosen is not None:
+    if (plan_only or session_agent == "agy") and chosen is not None:
         forbidden = sorted(name for name in chosen.api_env if child_env.get(name))
         if forbidden:
             # Inspect the final environment, including env_file overrides. Never log values.
             raise ValueError("plan-only lane contains API-routing variables: "
                              + ", ".join(forbidden))
+    if session_agent == "agy":
+        route = agy_billing.inspect_plan_routes(child_env)
+        if route.state == "incompatible":
+            raise ValueError(agy_billing.mismatch(route))
     child_env = trusted_start.without_otel(child_env)
     # Credentials are judged first, so a contaminated file is named for what it is whatever
     # else is wrong with the request. Then: a Claude lane is a resident native session or
@@ -976,13 +1116,29 @@ def run_lane(
         raise ValueError(f"{session_agent} runs only as a resident native terminal session; "
                          "print mode is never used")
     native_plan = None
+    expected_delivery = None
+    expected_prompt_sha = ""
     if native:
         import native_session
 
         assert run_root is not None
         try:
             found = shutil.which(argv[0], path=child_env.get("PATH"))
-            if session_agent == "claude":
+            handoff = None
+            if coordinator_proof is not None:
+                import persistent_lane
+
+                handoff = persistent_lane.read_coordinator_handoff(
+                    run_root, slot, coordinator_proof, coordinator_proof_sha,
+                )
+                if prompt != run_root / slot / "initial-prompt.txt":
+                    raise ValueError("invalid retained coordinator prompt path")
+                expected_prompt_sha = handoff["prompt_sha256"]
+                # Refuse an already changed input before native planning or process creation.
+                assert prompt is not None
+                _verified_prompt(prompt, expected_prompt_sha)
+                launcher = native_session.retained_launcher(handoff.get("launcher"))
+            elif session_agent == "claude":
                 launcher = native_session.resolve_launcher(child_env, executable=argv[0])
             elif not found:
                 raise ValueError(f"{argv[0]} is not on PATH")
@@ -1075,6 +1231,15 @@ def run_lane(
             import persistent_lane
 
             prior = persistent_lane.retained(run_root, slot, native_plan.session_id)
+            if handoff is not None:
+                retained_session = handoff["session_id"]
+                if retained_session is not None and retained_session != native_plan.session_id:
+                    raise ValueError("retained coordinator session changed in native handoff")
+                persistent_lane.require_delivery_progress(handoff["delivery"], prior)
+                # The wrapper may spend additional time creating and registering
+                # the terminal. Preserve this last observed witness through that
+                # gap instead of reinterpreting an absent record as new input.
+                expected_delivery = persistent_lane.delivery_witness(prior)
             restarting = (native_plan.launched or {}).get("message_id")
             earlier = (prior.get("deliveries") or {}).get(restarting) if restarting else None
             if earlier is not None and earlier.get("state") != "queued":
@@ -1146,10 +1311,89 @@ def run_lane(
         # is started isolated too, and names its own import path.
         argv = [argv[0], *trusted_start.ISOLATED, *argv[1:]]
     stopped = False
+    stop_signal: int | None = None
     refused_billing = ""
     session_seen = False
     process: subprocess.Popen[bytes] | None = None
     announced = False
+    invocation: machine_invocation.Invocation | None = None
+    invocation_unavailable = False
+    invocation_attempted = False
+    invocation_failed_to_launch = False
+    invocation_return: tuple[int, int, str] | None = None
+    invocation_cancelled = False
+    running_writer: threading.Thread | None = None
+    running_failed = threading.Event()
+
+    class CancelledBeforeLaunch(Exception):
+        pass
+
+    def observation_failed() -> None:
+        nonlocal invocation, invocation_unavailable
+        invocation = None  # a partial receipt remains visibly open
+        # Even an optional diagnostic can block on filesystem I/O. Retain
+        # only an in-memory flag until ordinary exit custody is durable.
+        invocation_unavailable = True
+
+    def publish_optional(write: Callable[[], None]) -> bool:
+        """One publisher, one bounded wait; no retry or competing writer."""
+        complete = threading.Event()
+
+        def publish() -> None:
+            try:
+                write()
+            except (OSError, ValueError, TypeError, KeyError, OverflowError, RuntimeError):
+                return
+            complete.set()
+
+        deadline = time.monotonic() + _MACHINE_OBSERVATION_WAIT
+        try:
+            writer = threading.Thread(target=publish, daemon=True)
+            writer.start()
+            writer.join(timeout=max(0., deadline - time.monotonic()))
+        except RuntimeError:
+            return False
+        return not writer.is_alive() and complete.is_set()
+
+    def observe_launch() -> None:
+        nonlocal invocation, invocation_attempted
+        if run_root is not None:
+            root = run_root
+            if native_plan is not None:
+                # Native Terminal's controlling-tty preexec requires a
+                # single-threaded wrapper. We have no qualified immutable
+                # prelaunch run identity without optional filesystem I/O.
+                # Do not fabricate a prelaunch sidecar from a later identity,
+                # or put optional process creation on the critical path.
+                observation_failed()
+            else:
+                begun: list[machine_invocation.Invocation] = []
+
+                def begin() -> None:
+                    begun.append(machine_invocation.Invocation(root, slot))
+
+                if publish_optional(begin):
+                    invocation = begun[0]
+                else:
+                    # A late begin may leave its own open record, but has no
+                    # subsequent phase writer. Never attribute a child to it.
+                    observation_failed()
+        # A signal can arrive while the optional begin receipt is writing. The
+        # existing handler records it even with no child yet; never spawn then.
+        if stopped:
+            raise CancelledBeforeLaunch()
+        if invocation is not None:
+            invocation.launching()
+            invocation_attempted = True
+
+    def observe_return() -> None:
+        nonlocal invocation_return
+        if (invocation is not None and invocation_return is None
+                and process is not None and process.returncode is not None):
+            # Snapshot the same observed return code and time, before receipt publication
+            # or unrelated terminal/project cleanup. Never read a later code into this time.
+            invocation_return = (process.returncode, time.monotonic_ns(),
+                                 machine_invocation.wall_now())
 
     def announce() -> None:
         nonlocal announced
@@ -1162,10 +1406,36 @@ def run_lane(
         # receipt or not, is announced only after its exit is recorded, so the launcher reads
         # the exit instead of a start.
         assert process is not None
-        if record_worker("running") and process.poll() is None:
+        nonlocal running_writer
+        receipt = record_worker("running")
+        registered = receipt is not None and process.poll() is None
+        if registered and invocation is not None:
+            invocation.running_observed_at = machine_invocation.wall_now()
+        observe_return()
+        if registered:
             announce()
+        if registered and receipt is not None and invocation is not None:
+            target = invocation
 
-    def record_worker(status: str) -> bool:
+            def publish_running() -> None:
+                try:
+                    target.running(receipt)
+                except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+                    running_failed.set()
+                finally:
+                    if target.running_sha is None:
+                        running_failed.set()
+
+            # Spawn only after the child and mandatory registration. Optional fsync
+            # must neither delay readiness nor postpone observing the actual child.
+            try:
+                running_writer = threading.Thread(target=publish_running, daemon=True)
+                running_writer.start()
+            except RuntimeError:
+                running_writer = None
+                observation_failed()
+
+    def record_worker(status: str) -> dict | None:
         # The tmux pane owns this wrapper; pause the child doing the work, never the pane root
         # (tmux automatically SIGCONTs that root). No command line or credential is retained.
         assert process is not None
@@ -1178,7 +1448,7 @@ def run_lane(
                    "worker": {"pid": process.pid, "started": worker_start}}
         if not wrapper_start or not worker_start:
             if process.poll() is not None:
-                return False  # a completed short-lived command needs its exit receipt
+                return None  # a completed short-lived command needs its exit receipt
             raise OSError("cannot publish worker process identity: no start time for pid "
                           f"{os.getpid() if not wrapper_start else process.pid}")
         fd, temporary = tempfile.mkstemp(prefix=".worker-", dir=path.parent)
@@ -1196,7 +1466,7 @@ def run_lane(
         finally:
             if os.path.exists(temporary):
                 os.unlink(temporary)
-        return True
+        return receipt
 
     def _watch(raw: bytes) -> None:
         nonlocal session_seen, refused_billing
@@ -1262,8 +1532,9 @@ def run_lane(
         hosted.drain(startup_output)
 
     def _stop(signum: int, _frame: object) -> None:
-        nonlocal stopped
+        nonlocal stopped, stop_signal
         stopped = True
+        stop_signal = signum
         if process is not None and process.poll() is None:
             if native_plan is not None:
                 # The session leads its own terminal session: reach the launcher's shell and
@@ -1296,26 +1567,41 @@ def run_lane(
             host_env = (trusted_start.trusted_environment(child_env, provider_settings)
                         if chosen is not None and chosen.dialect in ("muse", "agy")
                         else child_env)
+            # Native planning and host setup may have taken time; check the pinned
+            # prompt again at the process boundary, and again when actually consumed.
+            if expected_prompt_sha:
+                _verified_prompt(prompt, expected_prompt_sha)
+            observe_launch()
             hosted = native_session.Terminal(argv, env=host_env)
             process = hosted.process
+            if stop_signal is not None:
+                _stop(stop_signal, None)
             register()
-            if process.poll() not in {None, 0}:
+            native_rejected = process.poll() not in {None, 0}
+            observe_return()
+            if native_rejected:
                 # The program rejected its start before a process receipt existed. Keep
                 # what it said and its own exit code; there is no session to drive.
                 native_rejection()
                 rc = process.wait()
+                observe_return()
             else:
                 rc = persistent_lane.run_terminal(
                     hosted, root=run_root, slot=slot, agent=session_agent,
-                    prompt=argv_prompt(prompt, pathlib.Path.cwd()), session_file=session_file,
-                    session_id=native_plan.session_id, journal=native_plan.journal,
+                    prompt=argv_prompt(prompt, pathlib.Path.cwd(),
+                                       expected_sha256=expected_prompt_sha),
+                    session_file=session_file, session_id=native_plan.session_id,
+                    journal=native_plan.journal,
                     journal_offset=native_plan.journal_offset,
                     launcher=native_plan.launcher.record(), note=note,
                     diagnostic=startup_output, launched=native_plan.launched,
                     withhold_followups=chosen is not None and chosen.withhold_followups,
+                    on_child_exit=observe_return,
                     # Cursor reports a typed message as soon as it takes it, even into its
                     # follow-up queue, so a long silence after the Enter means it never did.
                     reports_on_take=chosen is not None and chosen.dialect == "cursor",
+                    **(dict(expected_delivery=expected_delivery)
+                       if expected_delivery is not None else {}),
                     **(dict(bind_by_mark=True, queue_env=child_env,
                             queue_command=functools.partial(
                                 native_session.codex_queue, native_plan.launcher.path))
@@ -1326,16 +1612,24 @@ def run_lane(
                            protocol_host.queue, sys.executable, protocol_host.record_path(
                                native_dir or log.parent, slot)))
                        if chosen is not None and chosen.dialect in ("muse", "agy") else {}))
+                observe_return()
         elif terminal:
+            observe_launch()
             process = subprocess.Popen(argv, env=child_env)
+            if stop_signal is not None:
+                _stop(stop_signal, None)
             register()
             rc = process.wait()
+            observe_return()
         else:
+            observe_launch()
             process = subprocess.Popen(
                 argv, stdin=subprocess.PIPE if persistent else subprocess.DEVNULL,
                 stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                 env=child_env,
             )
+            if stop_signal is not None:
+                _stop(stop_signal, None)
             register()
             assert process.stdout is not None
             def emit(raw: bytes) -> None:
@@ -1343,24 +1637,39 @@ def run_lane(
                 sys.stdout.buffer.flush()
                 _append(log, raw)
                 _watch(raw)
-            if persistent and process.poll() not in {None, 0}:
+            early_native_exit = persistent and process.poll() not in {None, 0}
+            observe_return()
+            if early_native_exit:
                 # A native CLI can reject argv before a process receipt exists. Retain its
                 # actual diagnostic and exit, rather than attempting a stream handshake.
                 rejection_output()
                 rc = process.wait()
+                observe_return()
             elif persistent:
                 import persistent_lane
 
                 assert run_root is not None and session_file is not None and prompt is not None
                 rc = persistent_lane.run(process, root=run_root, slot=slot, agent=session_agent,
                                          prompt=argv_prompt(prompt, pathlib.Path.cwd()),
-                                         session_file=session_file, emit=emit)
+                                         session_file=session_file, emit=emit,
+                                         on_child_exit=observe_return)
+                observe_return()
             else:
                 for raw in process.stdout:
                     emit(raw)
                 rc = process.wait()
+                observe_return()
+    except CancelledBeforeLaunch:
+        invocation_cancelled = True
+        rc = 128 + (stop_signal or signal.SIGTERM)
     except (OSError, ValueError, RuntimeError) as error:
+        if (invocation_attempted and process is None and native_plan is None
+                and isinstance(error, (OSError, ValueError))):
+            # The direct Popen rejected creation. A hosted Terminal can fail after its
+            # Popen succeeded, but before returning the child handle: do not claim that.
+            invocation_failed_to_launch = True
         native_exit = process.poll() if process is not None else None
+        observe_return()
         early_rejection = (persistent and not session_seen and native_exit is not None
                            and native_exit != 0)
         if early_rejection:
@@ -1389,6 +1698,7 @@ def run_lane(
             except subprocess.TimeoutExpired:
                 process.kill()
                 process.wait(timeout=5)
+            observe_return()
         # "could not start" only when it never did: a started agent the lane stopped is another
         # failure, and naming it as a launch failure sends the reader to the wrong cause.
         if not early_rejection:
@@ -1397,6 +1707,13 @@ def run_lane(
                           f"failed: {error}\n").encode())
             rc = 127
     finally:
+        observe_return()
+        if invocation_return is None:
+            invocation_child_rc = None
+            invocation_end_ns = time.monotonic_ns()
+            invocation_end_at = machine_invocation.wall_now()
+        else:
+            invocation_child_rc, invocation_end_ns, invocation_end_at = invocation_return
         if hosted is not None:
             hosted.close()  # hand the pane's terminal back before anything is printed to it
         if native_plan is not None and native_plan.manifest is not None:
@@ -1420,7 +1737,31 @@ def run_lane(
     marker = f"__LANE_EXIT__ {slot} rc={rc}\n"
     _append(log, marker.encode())
     record_exit(exits, slot=slot, rc=rc, stopped=stopped)
+    # Announce short-lived exits as soon as ordinary custody is durable, not after
+    # a slow optional receipt. Never wait indefinitely on a receipt-writing thread.
     announce()
+    if running_writer is not None:
+        running_writer.join(timeout=_MACHINE_OBSERVATION_WAIT)
+        if running_writer.is_alive() or running_failed.is_set():
+            observation_failed()
+    if invocation is not None:
+        terminal_target = invocation
+        created = (True if process is not None else
+                   False if invocation_failed_to_launch or invocation_cancelled else None)
+
+        def finish() -> None:
+            terminal_target.finish(child_created=created, child_returncode=invocation_child_rc,
+                          wrapper_returncode=rc, stopped=stopped, end_ns=invocation_end_ns,
+                          end_at=invocation_end_at, launch_cancelled=invocation_cancelled)
+
+        # The ordinary exit is already durable. A stuck optional publisher must
+        # not hold this wrapper (and therefore the slot) after its child exited.
+        if not publish_optional(finish):
+            observation_failed()
+    if invocation_unavailable:
+        # Best effort only. The durable ordinary exit never waits for an
+        # unbounded diagnostic write, and a missing sidecar is still unknown.
+        publish_optional(lambda: _append(log, b"machine-invocation-unavailable\n"))
     if native_plan is not None:
         # The exit is already durable: in the lane log and in the exits journal, above. The
         # copy on this wrapper's own output is for whoever is watching, and that output may
@@ -1559,6 +1900,8 @@ def main(argv: list[str] | None = None) -> int:
     agy_source.add_argument("--model")
     check = commands.add_parser("preflight")
     check.add_argument("--agent", required=True)
+    check.add_argument("--model", default="")
+    check.add_argument("--executable", default="")
     check.add_argument("--timeout", type=float, default=20.0)
     check.add_argument("--billing", choices=("plan", "metered"), default="plan")
     check.add_argument("--boundary-record", type=json.loads, default=None)
@@ -1591,6 +1934,8 @@ def main(argv: list[str] | None = None) -> int:
                              "journal live (default: beside --log)")
     runner.add_argument("--boundary-record", type=json.loads, default=None)
     runner.add_argument("--boundary-role", choices=("coder", "tester"), default="")
+    runner.add_argument("--coordinator-proof", type=pathlib.Path)
+    runner.add_argument("--coordinator-proof-sha", default="")
     runner.add_argument("--ready-channel", default="",
                         help="tmux wait-for channel signalled once the lane registers or ends")
     runner.add_argument("lane_command", nargs=argparse.REMAINDER)
@@ -1641,7 +1986,8 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if arguments.command == "preflight":
             how = preflight(arguments.agent, environ=os.environ, timeout=arguments.timeout,
-                            billing=arguments.billing,
+                            billing=arguments.billing, model=arguments.model,
+                            executable=arguments.executable,
                             boundary_record=arguments.boundary_record,
                             boundary_role=arguments.boundary_role, cwd=arguments.cwd,
                             control=arguments.control)
@@ -1667,6 +2013,8 @@ def main(argv: list[str] | None = None) -> int:
                 ready=wake,
                 native_dir=arguments.native_dir,
                 launch_message_id=arguments.launch_message_id,
+                coordinator_proof=arguments.coordinator_proof,
+                coordinator_proof_sha=arguments.coordinator_proof_sha,
             )
         except (OSError, ValueError, UnicodeDecodeError, KeyError, TypeError) as error:
             if wake is not None and not wake.sent:

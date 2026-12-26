@@ -20,8 +20,11 @@ import signal
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 import uuid
 from collections import deque
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -35,8 +38,35 @@ from factory_runtime.kindex_workspace import mark_no_index  # noqa: E402
 _record = (importlib.import_module("harness.run_record") if __package__
            else importlib.import_module("run_record"))
 load, write_new = _record.load, _record.write_new
+_machine = (importlib.import_module("harness.machine_invocation") if __package__
+            else importlib.import_module("machine_invocation"))
 _native = (importlib.import_module("harness.native_session") if __package__
            else importlib.import_module("native_session"))
+
+
+_MACHINE_OBSERVATION_WAIT = 0.5
+
+
+def _read_machine_observation(
+    read: Callable[[], dict[str, Any]],
+) -> dict[str, Any] | None:
+    """Bound optional identity I/O; a late reader cannot publish evidence."""
+    value: list[dict[str, Any]] = []
+
+    def observe() -> None:
+        try:
+            value.append(read())
+        except (OSError, ValueError, TypeError, KeyError, OverflowError, RuntimeError):
+            pass
+
+    deadline = time.monotonic() + _MACHINE_OBSERVATION_WAIT
+    try:
+        reader = threading.Thread(target=observe, daemon=True)
+        reader.start()
+        reader.join(timeout=max(0.0, deadline - time.monotonic()))
+    except RuntimeError:
+        return None
+    return value[0] if not reader.is_alive() and value else None
 
 
 class BaseUnavailable(RuntimeError):
@@ -379,6 +409,28 @@ def validate(
         mark_no_index(scratch)
         candidate.symlink_to(scratch / "candidate")
         candidate = scratch / "candidate"
+    observation_identity = _read_machine_observation(lambda: _machine.retained_identity(root))
+    if (observation_identity is not None
+            and observation_identity.get("task_digest") != task["task_digest"]):
+        observation_identity = None
+    command_elapsed_ns: int | None = None
+
+    def retain_observed(result: dict[str, Any]) -> None:
+        identity = observation_identity
+        observation = None
+        if identity is not None:
+            end_ns = time.monotonic_ns()
+            snapshot = dict(result)
+            elapsed_ns = command_elapsed_ns
+            observation = _read_machine_observation(lambda: _machine.validation_observation(
+                root, result_root, snapshot, identity, observation_start_ns, end_ns, elapsed_ns))
+        if observation is None:
+            result["machine_observation_unavailable"] = True
+        else:
+            result["machine_observation"] = observation
+        retain_result(root, result_root, result)
+
+    observation_start_ns = time.monotonic_ns()
     result: dict[str, Any] = {
         "run": run,
         "requested_commit": commit,
@@ -445,7 +497,7 @@ def validate(
             error=str(error),
             finished_at=dt.datetime.now(dt.UTC).isoformat(),
         )
-        retain_result(root, result_root, result)
+        retain_observed(result)
         return 70, result_root
     try:
         result["dependencies"] = reuse_dependencies(candidate, repository.resolve())
@@ -504,6 +556,7 @@ def validate(
                 result["error"] = f"check environment setup failed: {error}"
             else:
                 try:
+                    command_started_ns = time.monotonic_ns()
                     child = subprocess.Popen(
                         command,
                         cwd=candidate,
@@ -524,12 +577,14 @@ def validate(
                 else:
                     try:
                         code = child.wait(timeout=timeout)
+                        command_elapsed_ns = time.monotonic_ns() - command_started_ns
                     except subprocess.TimeoutExpired:
                         # This group was created for this exact test command; no name-based
                         # cleanup. A group already gone has nothing left to kill.
                         with contextlib.suppress(ProcessLookupError):
                             os.killpg(child.pid, signal.SIGKILL)
                         child.wait()
+                        command_elapsed_ns = time.monotonic_ns() - command_started_ns
                         code = 124
                         timed_out = True
                         result["error"] = ("run time limit reached during check" if run_limited
@@ -562,7 +617,7 @@ def validate(
         status="validation-unavailable" if unavailable else validation_status(code, timed_out),
         finished_at=dt.datetime.now(dt.UTC).isoformat(),
     )
-    retain_result(root, result_root, result)
+    retain_observed(result)
     return code, result_root
 
 

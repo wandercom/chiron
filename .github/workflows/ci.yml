@@ -149,3 +149,75 @@ jobs:
         env:
           FACTORY_TESSERA_BIN: ${{ github.workspace }}/tessera/target/release/tessera
         run: make test-tessera
+
+  owner-http:
+    # This is the real, pinned Darwin parser; Linux's deliberate skips are not proof.
+    runs-on: macos-15
+    timeout-minutes: 25
+    steps:
+      - name: Install checksum-pinned upstream Nix with embedded distribution
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(uname -m)" = arm64
+          test ! -e /nix/var/nix/profiles/default/bin/nix
+          installer="$RUNNER_TEMP/nix-installer-aarch64-darwin"
+          curl --proto '=https' --tlsv1.2 --fail --silent --show-error --max-time 180 \
+            --output "$installer" \
+            https://releases.nixos.org/nix/nix-2.36.0/nix-installer-aarch64-darwin
+          expected=ccb2ba98a044ec0725ae197206595ab25d2821a7680557203f763e2f19e3aac2
+          printf '%s  %s\n' "$expected" "$installer" | /usr/bin/shasum -a 256 -c -
+          rootdir="$(sudo /usr/bin/mktemp -d /private/tmp/factory-nix.XXXXXXXX)"
+          sudo /usr/bin/install -o root -g wheel -m 0500 "$installer" "$rootdir/install"
+          printf '%s  %s\n' "$expected" "$rootdir/install" | sudo /usr/bin/shasum -a 256 -c -
+          sudo "$rootdir/install" install macos --no-confirm --extra-conf 'trusted-users = root
+          require-sigs = true
+          trusted-public-keys = cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=
+          substituters = https://cache.nixos.org/'
+          sudo /bin/rm -f "$rootdir/install"
+          sudo /bin/rmdir "$rootdir"
+
+      - name: Check out Factory
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          fetch-tags: true
+
+      - name: Set up Python
+        uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97
+        with:
+          python-version: "3.12"
+
+      - name: Verify and import exact signed parser closure
+        shell: bash
+        run: |
+          set -euo pipefail
+          unset NIX_CONFIG NIX_REMOTE
+          nix=/nix/var/nix/profiles/default/bin/nix
+          cache_key=cache.nixos.org-1:6NCHdD59X431o0gWypbMrAURkbJ16ZPMQFGspcDShjY=
+          parser=/nix/store/jgvhxsrshvrdzpngx3hbsllzzybqrxw5-deno-2.9.8
+          test "$("$nix" --version)" = 'nix (Nix) 2.36.0'
+          "$nix" --extra-experimental-features nix-command store info --store daemon --json |
+            python -c 'import json,sys; d=json.load(sys.stdin); assert d["trusted"] is False and d["url"]=="daemon" and d["version"]=="2.36.0"'
+          "$nix" --extra-experimental-features nix-command config show --json |
+            python -c 'import json,sys; d=json.load(sys.stdin); assert d["require-sigs"]["value"] is True and d["trusted-users"]["value"]==["root"] and d["trusted-public-keys"]["value"]==[sys.argv[1]]' "$cache_key"
+          "$nix" --extra-experimental-features nix-command copy --from https://cache.nixos.org --to daemon "$parser"
+          "$nix" --extra-experimental-features nix-command store verify --store daemon --recursive --sigs-needed 1 "$parser"
+          "$nix" --extra-experimental-features nix-command path-info --store daemon --recursive --json --json-format 1 "$parser" > "$RUNNER_TEMP/owner-http-closure.json"
+          python scripts/verify_owner_http_ci.py closure "$RUNNER_TEMP/owner-http-closure.json"
+          printf '%s  %s\n' 99614f7c622758cdadf8718857cc0e5c6d6eee64ef8a8ae1908d8397d7ae8749 "$parser/bin/deno" | /usr/bin/shasum -a 256 -c -
+
+      - name: Install Factory
+        run: python -m pip install -e ".[dev]"
+
+      - name: Prove all owner-HTTP parser regressions ran
+        env:
+          FACTORY_OWNER_HTTP_TEST_DENO: /nix/store/jgvhxsrshvrdzpngx3hbsllzzybqrxw5-deno-2.9.8/bin/deno
+        shell: bash
+        run: |
+          set -euo pipefail
+          receipt="$RUNNER_TEMP/owner-http-junit.xml"
+          test ! -e "$receipt"
+          python -m pytest tests/test_owner_http_regressions.py --junitxml="$receipt"
+          python scripts/verify_owner_http_ci.py receipt "$receipt"

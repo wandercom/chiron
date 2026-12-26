@@ -88,7 +88,7 @@ HTTP request headers.
 
 ### Choosing models
 
-User choices win: lane `--agent/--model/--effort`, then `FACTORY_<ROLE>_AGENT/MODEL/EFFORT`, then role defaults in `~/.config/factory/config.toml` (or `FACTORY_CONFIG`), then shipped defaults. Shipped adapters are Codex for Validator/Coder/Tester and Agy for Orchestrator; no model name is mandated. An empty model uses the selected CLI's configured model, then that CLI's built-in default. A malformed or explicitly missing configuration reports an error instead of silently falling back.
+User choices win: lane `--agent/--model/--effort`, then `FACTORY_<ROLE>_AGENT/MODEL/EFFORT`, then role defaults in `~/.config/factory/config.toml` (or `FACTORY_CONFIG`), then shipped defaults. Shipped adapters are Codex for Validator/Coder/Tester and Agy for Orchestrator; no model name is mandated. An empty model uses the selected CLI's configured model, then that CLI's built-in default. A malformed or explicitly missing configuration reports an error instead of silently falling back. Recognized hosted model families must use their own native harness; a model unavailable on that harness is not routed to another provider. Cursor uses the dedicated `cursor-agent` executable, never the ambiguous `agent` alias. The former setup Tester default was Grok through Cursor; native Grok is not yet a qualified Factory adapter, so setup requires an explicit supported `--tester <native-agent>:<exact-model>` choice rather than substituting one.
 
 For example, local defaults may contain:
 
@@ -150,7 +150,7 @@ ask before doing it.
 
 Set `FACTORY_AGENT_BIN` before `factory run` to an absolute, trusted directory
 whose executable entries are provider wrappers or links to them. Use the CLI's
-command name for each entry: `codex`, `claude`, `agent` (Cursor), `agy`, `muse`,
+command name for each entry: `codex`, `claude`, `cursor-agent` (Cursor), `agy`, `muse`,
 `prime-agent`, or `ollama`. Each wrapper can prepare its own environment and
 then forward its arguments directly to the provider, for example
 `exec /absolute/path/to/real/codex "$@"`. Use the real executable's absolute
@@ -163,7 +163,10 @@ Factory records the directory and the resolved wrapper paths for the run. Those
 entries take precedence over PATH for coordinator startup and the author lane's
 checks, start, message delivery and resume. A `claude` entry also takes precedence
 over `FACTORY_CLAUDE_LAUNCHER` for that run. Unlisted commands use the usual
-lookup. Use a separate directory for a different set of wrappers. Adding,
+lookup. A historical recorded bare `agent` binding can be checked for unchanged integrity
+only; new bindings reject it, and a Cursor start or restart cannot substitute an
+ambient dedicated executable for that old alias. Use a separate directory and new
+run with dedicated `cursor-agent` instead. Adding,
 removing, or retargeting an executable entry makes dependent operations fail,
 and the refusal names each changed entry. A link is recorded by the file it
 resolves to, so link to a stable path: a link into a versioned install directory
@@ -221,6 +224,85 @@ contracts, role settings and target requirements are data loaded through adapter
 Module docstrings describe their invariants; [docs/GLOSSARY.md](docs/GLOSSARY.md) anchors
 selected library terms to their code referents. Actual permissions and credentials remain
 with the platform that enforces them.
+
+### Review a change without a checkout of the target
+
+From a trusted Factory directory, use full lowercase commit IDs and repeat
+`--path` for literal repository-relative files or directories.
+
+Use [`factory review-scan`](docs/REVIEW-SCAN.md) to collect both scanners'
+evidence for a PR or rank existing leads for a portfolio review. Supply an
+external baseline policy and independently pin its architecture rules at the
+merge base. The packet distinguishes missing objects from proven absence and
+retains bounded advisory results when the dependency inventory is incomplete.
+An optional [mutation policy](docs/REVIEW-SCAN.md#optional-mutation-callsites)
+pins named TypeScript imports and direct calls to their own merge-base rules.
+Neither view grants approval or runs the target.
+
+```sh
+python -B -m factory_runtime.cli advisory-scan --repo /path/to/repo \
+  --base "$BASE" --head "$HEAD" --path src --path tests
+```
+
+`advisory-scan` compares the unique merge base with the pinned head. It reads
+Git objects only. It never runs the target or applies a patch. The separate
+[`arch-scan`](docs/ARCH-SCAN.md) command still checks pinned forbidden TypeScript
+dependencies, with optional declared functional-core/effect coverage.
+
+* `clone_leads` matches undecorated top-level Python functions with the same
+  signature and body AST apart from name and positions. Ordinary functions
+  need three statements excluding the docstring. For JS/TS the existing
+  lexer locates named functions and block-bodied `const` arrows with
+  nonempty bodies. Their form, async flag and bytes from parameters through
+  the body must match. An empty ordinary function is not a clone lead;
+  an empty supported literal test is still test evidence. There is no JS
+  parser, type resolution, JSX analysis or runtime test discovery.
+* `duplicate_test_leads` compares Python `test_*` functions and literal-label
+  `test` or `it` block arrows, including inside supported `describe` calls.
+  `test_evidence` separately identifies empty bodies, a sole `assert True`
+  or a sole comparison of identical literals. A helper call alone says
+  nothing about test quality. Bindings, owners and test setup may differ.
+* `patch_candidates` covers a terminal four-line Python branch with opposite
+  boolean returns. A direct boolean or negation avoids calling a shadowable
+  `bool`. Other positive cases use double negation for one truth conversion.
+  The result must reparse with just the intended AST replacement. Comments
+  in the branch, short-circuiting, chained comparisons, assignment expressions,
+  suspension and unsupported layouts preclude suggestions. This says nothing
+  about tracing, introspection, bytecode or source line numbers.
+
+Refresh the actual head independently. Repeat the command with the refreshed
+pins and `--expect-patch "$DIGEST"` using the candidate's `digest`. This
+recomputes the record, including base, head, path, blob, source and result
+hashes and diff. A stale or absent digest refuses with no JSON. Review the
+regenerated bytes independently. Each suggestion starts from the original
+blob, so rescan between edits. Replaying old pins cannot detect a moving ref.
+
+The host Python compiler checks the exact bytes of each parsed Python file
+and proposed rewrite as a module. The scanner discards the code object
+without running it or importing target modules. A file that parses but fails
+compilation is unknown (`python-compile`) on either side. A rejected rewrite
+withholds only that suggestion.
+
+Suggestions require a valid prior file or proof of absence at the merge base.
+For a newly added path, the base scope records the first missing component
+and its parent tree in `proven_absent`. A symlink, gitlink or file blocking an
+ancestor makes that baseline unknown, even when `--path` selects only a child.
+An unreadable Git tree refuses the scan. Coverage is specific to each path.
+
+The report retains head groups with at least one unmatched or unknown member
+at that path and name. Moves can look new. Spans use zero-based half-open
+byte offsets and one-based lines. Check both snapshots' unknowns, unmatched
+paths and truncation before interpreting an empty list. Each snapshot admits
+up to 32 roots, 200 source paths and 4 MiB of source. Each Git listing is
+capped at 4 MiB, including up to two metadata lookups for missing paths.
+Files over 128 KiB are unknown. Each list and group shows up to 50 results.
+Syntax cannot establish design drift, redundancy, test adequacy or safe
+deletion. Dynamic, public and external entry points remain unresolved.
+
+For one terminal Python boolean return, [`factory refactor-candidate`](docs/REFACTOR-CANDIDATE.md)
+can regenerate a review plan under a pinned owner policy. Its default mode reads objects only.
+The explicit scratch verifier requires separate host execution authority, an independent
+behavioral check and working confinement. Neither mode publishes a change or grants approval.
 
 ## Developing the factory
 
@@ -286,6 +368,20 @@ is the short form. A Git checkout reports its own revision and dirty state. Outs
 checkout, a package can carry a full lowercase Git object name in
 `factory_runtime/BUILD_REVISION`. The package reports that revision as clean without
 running Git. Without a checkout or a stamp the revision is unknown.
+
+An installed Factory harness checkout can also report its fresh native route selection with
+`factory route-status --json`. Add `--role coder` and optional `--agent`, `--model`, or
+`--effort` to inspect one invocation. Each field identifies its startup layer (including a
+native-family reset); the receipt reports the selected executable spelling and refusal without
+launching it. As in an author lane, empty explicit Coder/Tester flags are omitted; use an
+empty role environment/config field to clear an inherited model or effort. A selected empty
+model/effort remains delegated to the native CLI, not a guessed value. Hosted Claude may
+use its configured launcher; the local Claude/Ollama author route instead uses direct Claude.
+By default no catalog is queried. Explicit `--check-catalog` may run only the selected native
+Agy/Cursor catalog listing for a named model, with a bounded read-only probe; it does not prove
+sign-in, entitlement, billing, or actual launch, and the provider may maintain its own caches.
+A missing executable or refused route produces a nonzero receipt. This fresh diagnostic does
+not inspect, change or certify running/retained lanes, installation or authority.
 
 New ordinary runs retain this identity as `factory_version` in `harness.json`,
 separately from the target repository revision. Older records are
