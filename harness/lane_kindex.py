@@ -52,6 +52,8 @@ SERVER_PATH = ("/usr/bin", "/bin")
 KNOWLEDGE_EXPORTS = ("knowledge.jsonl", "knowledge.json")
 REQUIRED_TOOLS = ("kinbase_sync", "kinbase_explain", "search", "add", "scope_info")
 FORBIDDEN_TOOLS = ("kinbase_submit", "kinbase_status")
+VERSION_TIMEOUT_S = 10  # local version metadata; no store loading
+LOAD_TIMEOUT_S = 60  # each local load, matching discovery and briefing budgets
 DISCOVERY_TIMEOUT_S = 60
 SEED_TAG = "lane-seed"  # how a lane finds the vital context first, above thousands of others
 
@@ -105,7 +107,12 @@ def _tagged_seed(seed: pathlib.Path, destination: pathlib.Path) -> pathlib.Path:
 
 
 def _version(kin: pathlib.Path) -> str:
-    done = subprocess.run([str(kin), "--version"], capture_output=True, text=True, check=False)
+    try:
+        done = subprocess.run([str(kin), "--version"], stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, check=False,
+                              timeout=VERSION_TIMEOUT_S)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise _refuse(f"cannot read the Kindex version from {kin}: {exc}") from exc
     match = re.search(r"(\d+)\.(\d+)\.(\d+)", done.stdout)
     if done.returncode != 0 or not match:
         raise _refuse(f"cannot read the Kindex version from {kin}")
@@ -270,8 +277,12 @@ def prepare(
     environment = {"HOME": str(home), "KIN_PROJECT_PATH": str(repo), "PATH": server_path}
 
     def load(argv: list[str], what: pathlib.Path) -> str:
-        done = subprocess.run([str(kin), *argv], env=environment, cwd=repo,
-                              capture_output=True, text=True, check=False)
+        try:
+            done = subprocess.run([str(kin), *argv], env=environment, cwd=repo,
+                                  stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                  check=False, timeout=LOAD_TIMEOUT_S)
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            raise _refuse(f"loading {what} failed: {exc}") from exc
         if done.returncode != 0:
             raise _refuse(f"loading {what} failed: {done.stderr.strip()}")
         return done.stdout
@@ -369,7 +380,8 @@ def _brief(kin: pathlib.Path, environment: dict[str, str], repo: pathlib.Path,
     target.unlink(missing_ok=True)  # never leave an older briefing readable
     try:
         done = subprocess.run([str(kin), "prime"], env=environment, cwd=repo,
-                              capture_output=True, check=False, timeout=60)
+                              stdin=subprocess.DEVNULL, capture_output=True,
+                              check=False, timeout=60)
     except (OSError, subprocess.TimeoutExpired) as error:
         return {"path": None, "error": f"kin prime failed: {error}"[:500]}
     body = done.stdout
