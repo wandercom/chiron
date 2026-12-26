@@ -891,7 +891,8 @@ def _candidate_partition(packet, target, at, interval, clauses, groups):
     """Retain the contiguous support cell; re-evaluate only semantic boundaries.
 
     A compatible additional citation need not invalidate existing support.
-    Observation-only and unrelated evidence cannot shorten this interval.
+    Nonnormative evidence can change supersession relatedness; evaluate its
+    boundaries too, coalescing cells with unchanged selected support.
     """
     before, after = interval["from"], interval["to"]
     boundaries = {before, after}
@@ -899,8 +900,6 @@ def _candidate_partition(packet, target, at, interval, clauses, groups):
         for variants in record_groups.values():
             for record, _errors, scope, _raw in variants.values():
                 if record is not None and scope == target:
-                    if "kind" in record and record["kind"] not in _NORMATIVE_KINDS:
-                        continue
                     for boundary in record["interval"].values():
                         if before < boundary < after:
                             boundaries.add(boundary)
