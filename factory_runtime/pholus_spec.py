@@ -209,11 +209,18 @@ def _identity(kind, value):
 
 
 def _fingerprint(raw):
-    """Stable fingerprint for a record that could not be normalized."""
-    try:
-        return _identity("unidentified-record", raw)
-    except Exception:
-        return "sha256:" + hashlib.sha256(b"non-json-record").hexdigest()
+    """Address malformed JSON without normalizing away distinct invalid variants."""
+    # Malformed records are not canonical evidence. In particular, an NFC
+    # scope and its invalid NFD spelling must not share a deduplication key.
+    # ASCII escapes preserve the exact JSON code points, even lone surrogates.
+    payload = json.dumps(
+        {"kind": "unidentified-record", "version": 1, "value": raw},
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+        allow_nan=False,
+    )
+    return "sha256:" + hashlib.sha256(payload.encode("ascii")).hexdigest()
 
 
 def _clone(value):
@@ -1533,6 +1540,10 @@ def _intent_errors(intent):
             ):
                 errors.append("intent-citations-invalid")
                 break
+    if not errors:
+        body = {key: value for key, value in intent.items() if key != "intent_id"}
+        if intent["intent_id"] != _identity("test-intent", body):
+            errors.append("intent-id-mismatch")
     return errors
 
 
