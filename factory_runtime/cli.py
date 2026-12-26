@@ -153,6 +153,14 @@ def _parser(
         route_status.add_argument(f"--{field}")
     route_status.add_argument("--runtime-dir", action="append", default=[])
     route_status.add_argument("--check-catalog", action="store_true")
+    observation = commands.add_parser(
+        "provider-observation", allow_abbrev=False,
+        help="normalize one bounded synthetic provider observation from stdin",
+    )
+    observation.add_argument("--fixture", action="store_true", required=True)
+    observation.add_argument("--json", action="store_true", required=True)
+    observation.add_argument("--observed-at", required=True)
+    observation.add_argument("--now", required=True)
     cleanup = commands.add_parser("cleanup", help="inspect, compact or archive completed runs")
     cleanup.add_argument("--runs", type=Path, default=Path(".factory/runs"))
     cleanup.add_argument("--run")
@@ -843,6 +851,20 @@ def main(argv: list[str] | None = None) -> int:
         if arguments.command == "version":
             from factory_runtime.version import format_version
             print(format_version(as_json=arguments.json))
+            return 0
+        if arguments.command == "provider-observation":
+            from factory_runtime.provider_observation import (
+                MAX_BYTES,
+                normalize_fixture,
+            )
+            from factory_runtime.provider_observation import read_fixture as read_provider_fixture
+            try:
+                document = read_provider_fixture(sys.stdin.buffer.read(MAX_BYTES + 1))
+                receipt = normalize_fixture(document, arguments.observed_at, arguments.now)
+            except (OSError, ValueError, OverflowError, RecursionError):
+                print('{"error":"invalid-provider-observation-fixture"}', file=sys.stderr)
+                return 2
+            print(json.dumps(receipt, sort_keys=True, allow_nan=False))
             return 0
         if arguments.command == "route-status":
             import subprocess
