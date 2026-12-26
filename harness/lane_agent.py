@@ -473,29 +473,37 @@ def _status(argv: Sequence[str], *, timeout: float, runner: Runner, remediation:
 
 
 
+def native_catalog_ids(name: str, result: subprocess.CompletedProcess[str]) -> set[str]:
+    if name == "agy":
+        return {line.split("\t", 1)[0].strip() for line in result.stdout.splitlines()
+                if "\t" in line}
+    if name == "cursor-agent":
+        return {line.split(" - ", 1)[0].strip() for line in result.stdout.splitlines()
+                if " - " in line}
+    raise ValueError(f"no native catalog parser for {name}")
+
+
+def native_catalog_choices(name: str, ids: set[str]) -> list[str]:
+    """Bound the safe, native IDs disclosed to the operator; never disclose raw catalog text."""
+    choices = []
+    for item in sorted(ids):
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}", item):
+            continue
+        try:
+            model_settings.require_native_model(name, item)
+        except ValueError:
+            continue
+        choices.append(item)
+        if len(choices) == 16:
+            break
+    return choices
+
+
 def require_catalog_model(name: str, model: str, result: subprocess.CompletedProcess[str]) -> None:
     """Check an exact native model ID from the CLI's own successful listing."""
-    if name == "agy":
-        ids = {line.split("\t", 1)[0].strip() for line in result.stdout.splitlines()
-               if "\t" in line}
-    elif name == "cursor-agent":
-        ids = {line.split(" - ", 1)[0].strip() for line in result.stdout.splitlines()
-               if " - " in line}
-    else:
-        raise ValueError(f"no native catalog parser for {name}")
+    ids = native_catalog_ids(name, result)
     if result.returncode or model not in ids:
-        choices = []
-        if result.returncode == 0:
-            for item in sorted(ids):
-                if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}", item):
-                    continue
-                try:
-                    model_settings.require_native_model(name, item)
-                except ValueError:
-                    continue
-                choices.append(item)
-                if len(choices) == 16:
-                    break
+        choices = native_catalog_choices(name, ids) if result.returncode == 0 else []
         available = ", ".join(choices) if choices else "none verified"
         raise PreflightRefused(
             f"{name} does not list exact model {model!r}; no model was substituted "
@@ -514,19 +522,34 @@ def _agy_plan_child_env(environ: Mapping[str, str], cwd: pathlib.Path | None) ->
     return env
 
 
+def probe_native_catalog(name: str, executable: str, *,
+                         environ: Mapping[str, str], cwd: pathlib.Path | None,
+                         timeout: float = 20, runner: Runner = subprocess.run,
+                         ) -> subprocess.CompletedProcess[str]:
+    """The same bounded provider listing for startup and explicit diagnostics."""
+    try:
+        return _status(
+            [executable, "models"], timeout=timeout, runner=runner,
+            remediation=f"check {name} models", label=f"{name} models",
+            env=_agy_plan_child_env(environ, cwd) if name == "agy" else environ, cwd=cwd,
+            prepared_env=name == "agy",
+        )
+    except UnicodeError:
+        raise PreflightRefused(
+            f"{name} models output was not valid UTF-8", f"check {name} models",
+        ) from None
+
+
 def verify_native_catalog(name: str, model: str, executable: str, *,
                           environ: Mapping[str, str], cwd: pathlib.Path | None,
                           timeout: float = 20, runner: Runner = subprocess.run) -> None:
     """Perform the catalog probe with no prompt or model turn, using the exact seat executable."""
     if not model or name not in {"agy", "cursor-agent"}:
         return
-    result = _status(
-        [executable, "models"], timeout=timeout, runner=runner,
-        remediation=f"check {name} models", label=f"{name} models",
-        env=_agy_plan_child_env(environ, cwd) if name == "agy" else environ, cwd=cwd,
-        prepared_env=name == "agy",
-    )
+    result = probe_native_catalog(name, executable, environ=environ, cwd=cwd,
+                                  timeout=timeout, runner=runner)
     require_catalog_model(name, model, result)
+
 
 def preflight(
     name: str,

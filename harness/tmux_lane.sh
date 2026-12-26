@@ -173,13 +173,16 @@ if [ "$ACTION" = launch ] || [ "$ACTION" = qualify ]; then
       *) echo "tmux-lane: --persistent requires --agent claude, claude-ollama, cursor-agent, muse, agy or codex-interactive" >&2; exit 64 ;;
     esac
   fi
-  case "$EFFORT" in ""|minimal|low|medium|high|xhigh|max) ;;
-    *) echo "tmux-lane: --effort must be minimal|low|medium|high|xhigh|max" >&2; exit 64 ;;
-  esac
-  # cursor-agent names the effort in the model (grok-4.7-xhigh); codex-ollama's is the model's own.
-  case "$AGENT" in cursor-agent|codex-ollama)
-    [ -z "$EFFORT" ] || { echo "tmux-lane: $AGENT takes its effort from the model name or config, not --effort" >&2; exit 64; } ;;
-  esac
+  # The startup syntax and read-only route receipt share this validation.
+  "$FACTORY_PYTHON" - "$AGENT" "$EFFORT" <<'PY_EFFORT' || exit $?
+import sys
+from model_settings import author_effort
+try:
+    author_effort(*sys.argv[1:])
+except ValueError as error:
+    print(f"tmux-lane: {error}", file=sys.stderr)
+    raise SystemExit(64)
+PY_EFFORT
 fi
 [ -z "$INSTANCE" ] || [[ "$INSTANCE" =~ ^[a-z0-9][a-z0-9-]{0,15}$ ]] || {
   echo "tmux-lane: --instance must be 1-16 lowercase letters, digits or '-'" >&2; exit 64;
@@ -249,12 +252,16 @@ MODEL_SOURCE=""
 MODEL_CONFIG=()
 [ -z "$MODEL" ] || MODEL_SOURCE=operator
 if [ "$ACTION" != "freeze" ] && [ "$AGENT" = "codex-ollama" ]; then
-  [ -z "$MODEL" ] || [ -z "${FACTORY_LANE_OLLAMA_MODEL:-}" ] || \
-    [ "$MODEL" = "$FACTORY_LANE_OLLAMA_MODEL" ] || {
-    echo "tmux-lane: --model $MODEL contradicts FACTORY_LANE_OLLAMA_MODEL=$FACTORY_LANE_OLLAMA_MODEL" >&2
-    exit 64
-  }
-  MODEL="${MODEL:-${FACTORY_LANE_OLLAMA_MODEL:-}}"
+  MODEL=$("$FACTORY_PYTHON" - "$AGENT" "$MODEL" "${FACTORY_LANE_OLLAMA_MODEL:-}" <<'PY_LOCAL_MODEL'
+import sys
+from model_settings import author_local_model
+try:
+    print(author_local_model(*sys.argv[1:]))
+except ValueError as error:
+    print(f"tmux-lane: {error}", file=sys.stderr)
+    raise SystemExit(64)
+PY_LOCAL_MODEL
+  ) || exit $?
   factory_without_otel factory_require_ollama_model tmux-lane FACTORY_LANE_OLLAMA_MODEL "$MODEL" || exit $?
   MODEL_SOURCE=operator
 fi
@@ -293,8 +300,16 @@ if [ "$ACTION" != "freeze" ]; then
     IFS= read -r -d '' START_REQUIRES <&4 && IFS= read -r -d '' PROTOCOL_NOTE <&4; } || exit 70
   exec 4<&-
   MEMORY_ISOLATION=${MEMORY_ISOLATION#memory:}
-  if [ "$AGENT" = claude-ollama ] && [ -z "$MODEL" ]; then
-    echo "tmux-lane: claude-ollama needs --model (an Ollama model, e.g. glm-5.3:cloud)" >&2; exit 64
+  if [ "$AGENT" = claude-ollama ]; then
+    "$FACTORY_PYTHON" - "$AGENT" "$MODEL" <<'PY_CLAUDE_MODEL' || exit $?
+import sys
+from model_settings import author_local_model
+try:
+    author_local_model(*sys.argv[1:])
+except ValueError as error:
+    print(f"tmux-lane: {error}", file=sys.stderr)
+    raise SystemExit(64)
+PY_CLAUDE_MODEL
   fi
 fi
 mkdir -p "$TMUX_ROOT"
@@ -780,13 +795,14 @@ PY
   NATIVE_EXEC_ARGS=()
   case "$AGENT" in cursor-agent|agy)
     AGENT_EXECUTABLE=$("$FACTORY_PYTHON" - "$AGENT_EXECUTABLE" "$LANE_PATH" <<'PY_NATIVE'
-import os, shutil, sys
-path = shutil.which(sys.argv[1], path=sys.argv[2])
+import sys
+from model_settings import executable_on_path
+path = executable_on_path(sys.argv[1], sys.argv[2])
 if not path:
     raise SystemExit(69)
 # Making the spelling absolute must not collapse symlink/.. traversal.
 # The OS chooses the executable by traversing that spelling, not normpath.
-print(path if os.path.isabs(path) else os.path.join(os.getcwd(), path))
+print(path)
 PY_NATIVE
     ) || refuse 69 "$AGENT executable is unavailable on the effective lane PATH"
     NATIVE_EXEC_ARGS=(--executable "$AGENT_EXECUTABLE") ;;
