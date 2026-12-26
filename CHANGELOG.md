@@ -106,6 +106,12 @@ public API is still pre-1.0.
   without guessing the cause, and a failure of Factory's own setup before the check command
   starts is `validation-unavailable` (exit 70).
 
+### Fixed
+
+- Claude Code and Codex seats start with their animations off (`prefersReducedMotion`,
+  `tui.animations=false`), so spinner and shimmer frames no longer fill the lane logs the
+  Orchestrator and the operator read back. Antigravity and Cursor have no such setting.
+
 ## [0.8.31] - 2026-11-18
 
 ### Changed
