@@ -140,6 +140,7 @@ def test_ended_claude_author_followup_resumes_native_identity(native_case, tmp_p
             str(case["runs"]),
         ],
         env,
+        timeout=330 if hold is None else 30,
     )
     if hold:
         assert message.returncode == 70, message.stdout + message.stderr
