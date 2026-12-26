@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -176,6 +177,17 @@ def _parser(
         route_status.add_argument(f"--{field}")
     route_status.add_argument("--runtime-dir", action="append", default=[])
     route_status.add_argument("--check-catalog", action="store_true")
+    trust = commands.add_parser(
+        "native-trust-handoff", allow_abbrev=False,
+        help="read-only prepared author trust handoff; never grants launch or native trust",
+    )
+    trust.add_argument("run")
+    trust.add_argument("--runs", required=True, action=_PholusSingleInput)
+    trust.add_argument("--role", required=True, choices=("coder", "tester"),
+                       action=_PholusSingleInput)
+    trust.add_argument("--agent", required=True, action=_PholusSingleInput)
+    trust.add_argument("--transport-observation", required=True,
+                       choices=("unknown", "denied", "available"), action=_PholusSingleInput)
     observation = commands.add_parser(
         "provider-observation", allow_abbrev=False,
         help="normalize one bounded synthetic provider observation from stdin",
@@ -948,6 +960,29 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
             print(json.dumps(receipt, sort_keys=True, allow_nan=False))
             return 0
+        if arguments.command == "native-trust-handoff":
+            import subprocess
+
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", arguments.run):
+                raise ValueError("invalid run name")
+
+            root = Path(__file__).resolve().parents[1]
+            script = root / "harness/native_trust_handoff.py"
+            if not script.is_file():
+                raise ValueError("native-trust-handoff requires the installed Factory harness")
+            command = [sys.executable, str(script), arguments.run,
+                       f"--runs={arguments.runs}", f"--role={arguments.role}",
+                       f"--agent={arguments.agent}",
+                       f"--transport-observation={arguments.transport_observation}"]
+            env = {
+                **os.environ,
+                "PYTHONSAFEPATH": "1",
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "PYTHONPATH": os.pathsep.join(
+                    str(item) for item in (root / "harness/trusted_startup", root / "harness", root)
+                ),
+            }
+            return subprocess.run(command, check=False, env=env).returncode
         if arguments.command == "route-status":
             import subprocess
 

@@ -1420,3 +1420,20 @@ the compact path; use the ordinary native resume and original evidence.
 For a token benchmark, keep identical provider/model/settings and cache conditions
 and count any compaction, follow-up evidence reads and final judgement. The index
 alone does not shrink the provider's stored conversation or establish token savings.
+
+
+### Report-only native trust handoff
+
+Before a first author launch for a trust-observation task, inspect the retained role input and
+request the read-only handoff with `factory native-trust-handoff RUN --runs RUNS --role tester
+--agent cursor-agent --transport-observation denied`. The command records exact retained run,
+role, checkout and current prepared HEAD, plus the caller's explicitly *reported* transport
+observation. It never probes or expands socket access, starts an agent, supplies a trust
+answer or creates permission. Exit 77 is deliberate: it is a structural handoff receipt, not
+a launch authority or proof of an actual owner's decision. Current Cursor and Codex auto-trust adapters
+are incompatible with report-only observation; unknown adapters remain unsupported, not
+substituted. Even a reported available transport is not a verified report-only launch path.
+An observed denial remains blocked. The report-only command admits at most 4 MiB each for
+retained run, task and role receipt files; larger retained runs are not changed or invalidated.
+The receipt does not verify full role input bytes or a native control; ordinary run controls
+must perform their own checks.

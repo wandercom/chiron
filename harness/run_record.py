@@ -135,6 +135,27 @@ def read_json(path: Path) -> dict:
     return value
 
 
+def read_bounded_json(path: Path) -> dict:
+    """Strict nonblocking input for the report-only handoff; never restore state."""
+    from factory_runtime.state_admission import read_stable_regular_bytes
+
+    def unique(items: list[tuple[str, object]]) -> dict[str, object]:
+        value = dict(items)
+        if len(value) != len(items):
+            raise ValueError("duplicate retained record member")
+        return value
+
+    def reject_constant(_value: str) -> object:
+        raise ValueError("invalid retained record constant")
+
+    doc = json.loads(read_stable_regular_bytes(
+        path, label="retained record", max_bytes=4 * 1024 * 1024
+    ).decode("utf-8"), object_pairs_hook=unique, parse_constant=reject_constant)
+    if not isinstance(doc, dict):
+        raise ValueError("invalid retained record")
+    return doc
+
+
 def write_new(path: Path, value: bytes) -> None:
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "wb") as stream:
@@ -248,9 +269,14 @@ def create(
     return root
 
 
-def load(runs: Path, run: str) -> tuple[Path, dict]:
+def load(runs: Path, run: str, *, bounded: bool = False) -> tuple[Path, dict]:
     root = run_root(runs, run)
-    doc = read_json(root / "harness.json")
+    if bounded:
+        from factory_runtime.state_admission import read_stable_regular_bytes
+
+        doc = read_bounded_json(root / "harness.json")
+    else:
+        doc = read_json(root / "harness.json")
     if doc.get("schema_version") != SCHEMA or doc.get("run_id") != run:
         raise ValueError(
             "this command requires a local task record; "
@@ -268,7 +294,10 @@ def load(runs: Path, run: str) -> tuple[Path, dict]:
     task = root / "TASK.md"
     if (
         task.is_symlink()
-        or "sha256:" + hashlib.sha256(task.read_bytes()).hexdigest() != doc["task_digest"]
+        or "sha256:" + hashlib.sha256(
+            read_stable_regular_bytes(task, label="retained task", max_bytes=4 * 1024 * 1024)
+            if bounded else task.read_bytes()
+        ).hexdigest() != doc["task_digest"]
     ):
         raise ValueError("retained task changed")
     if not Path(doc["repository"]).is_absolute() or not Path(doc["repository"]).is_dir():
