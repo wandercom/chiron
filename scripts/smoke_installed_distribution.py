@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import importlib.metadata
+import importlib.util
 import subprocess
 import sys
 from pathlib import Path
@@ -26,16 +27,32 @@ def main() -> int:
     if load_schema("runner-receipt")["$id"] != "factory://schemas/runner-receipt/3":
         raise RuntimeError("current runner-receipt/3 schema is not addressable")
 
-    factory_cli = Path(sys.executable).with_name("factory")
-    completed = subprocess.run(
-        [str(factory_cli), "--help"],
-        check=False,
-        capture_output=True,
-        text=True,
-        timeout=30,
+    # Resolve the same installed resource root used by the run entry point.
+    # This checks the actual wheel layout without starting a native job.
+    spec = importlib.util.find_spec("factory_runtime.cli")
+    if spec is None or spec.origin is None:
+        raise RuntimeError("installed factory CLI module is not addressable")
+    root = Path(spec.origin).resolve().parents[1]
+    required = (
+        "harness/factory.sh", "harness/factory_python.sh", "harness/run_record.py",
+        "prompts/validate.md", "prompts/orchestrate.md", "prompts/engineer.md",
+        "prompts/test.md", "docs/SOFTWARE-FACTORY.md", "docs/standards/TESTING.md",
     )
-    if completed.returncode != 0 or "usage:" not in completed.stdout.lower():
-        raise RuntimeError(f"installed factory --help failed: {completed.stderr.strip()}")
+    for relative in required:
+        if not (root / relative).is_file():
+            raise RuntimeError(f"installed native resource missing: {relative}")
+
+    factory_cli = Path(sys.executable).with_name("factory")
+    for help_args in (["--help"], ["run", "--help"]):
+        completed = subprocess.run(
+            [str(factory_cli), *help_args],
+            check=False,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if completed.returncode != 0 or "usage:" not in completed.stdout.lower():
+            raise RuntimeError(f"installed factory help failed: {completed.stderr.strip()}")
 
     print(
         f"installed distribution verified: factory-core {installed_version}; "

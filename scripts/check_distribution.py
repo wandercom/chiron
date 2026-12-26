@@ -28,6 +28,15 @@ REQUIRED_PACKAGE_FILES = (
     "factory_runtime/schemas/runner-receipt.schema.json",
     "factory_runtime/schemas/validator-adversarial-review.schema.json",
     "factory_runtime/schemas/validator-review-subject.schema.json",
+    "harness/factory.sh",
+    "harness/factory_python.sh",
+    "harness/run_record.py",
+    "prompts/validate.md",
+    "prompts/orchestrate.md",
+    "prompts/engineer.md",
+    "prompts/test.md",
+    "docs/SOFTWARE-FACTORY.md",
+    "docs/standards/TESTING.md",
 )
 
 
