@@ -105,16 +105,21 @@ def fixture(stage="accepted", detector="factory-advisory-scan/1", coverage="comp
         return p
 
     def checks(source, stage):
-        common = dict(status="passed", source_sha256=source, vector_digest=h(stage+"vec"),
-                      termination="completed", returncode=0,
-                      stdout_sha256=h(stage+"out"), stderr_sha256=h(stage+"err"))
+        common = dict(status="passed", source_sha256=source,
+                      termination="completed", returncode=0, stderr_sha256=h(""))
+        build_vector = obj(["python", "-I", "-B", "-S", "-X", "pycache_prefix={cache}",
+                            "-m", "py_compile", "{source}"])
+        behavior_vector = obj(["python", "-I", "-B", "-S", "{tests}", "{source}",
+                               "{challenge}"])
         observation = dict(schema="factory-refactor-behavior/1", status="passed",
             challenge=hashlib.sha256(stage.encode()).hexdigest(), source_sha256=source,
             truthy=dict(calls=1, truth_conversions=1, result=True),
             falsy=dict(calls=1, truth_conversions=1, result=False),
             exception=dict(calls=1, propagated=True))
-        return dict(build={**common, "bytecode_sha256": h(stage+"byte")},
-                    behavior={**common, "observations": observation})
+        return dict(build={**common, "vector_digest": build_vector, "stdout_sha256": h(""),
+                           "bytecode_sha256": h(stage+"byte")},
+                    behavior={**common, "vector_digest": behavior_vector,
+                              "stdout_sha256": h(stage+"out"), "observations": observation})
     original = dict(repo=REPO, ref=REF, binding=store, head=head)
     verification = dict(schema="factory-refactor-evidence/1", candidate=plan_digest,
         recipe_sha256=h("recipe"), tests_sha256=h("independent-tests"), test_owner=test_owner,

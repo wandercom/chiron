@@ -67,6 +67,7 @@ jobs:
           python tests/fixtures/postmitigation/cross_binding.py
           python tests/fixtures/postmitigation/native_acceptance.py
           python tests/fixtures/postmitigation/novel_branch.py
+          python tests/fixtures/postmitigation/check_vector.py
 
       - name: Build and inspect published artifacts
         run: |

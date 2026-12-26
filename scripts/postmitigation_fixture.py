@@ -22,6 +22,13 @@ SCHEMAS = {
     "arch-feedback-fixture-v2",
 }
 COVERAGE = {"complete", "partial", "unknown", "static-only", "not-core"}
+# Native refactor_checks.authorize admits only these two literal recipe
+# vectors (refactor_isolation.FLAGS). This fixture never executes either.
+CHECK_VECTORS = {
+    "build": ["python", "-I", "-B", "-S", "-X", "pycache_prefix={cache}",
+              "-m", "py_compile", "{source}"],
+    "behavior": ["python", "-I", "-B", "-S", "{tests}", "{source}", "{challenge}"],
+}
 
 
 def canonical(x):
@@ -161,15 +168,17 @@ def native_policy(row):
     return row
 
 
-def native_advisory_scope(scope, side, selected_path):
+def native_advisory_scope(scope, selected_path, required_bytes=None):
     """The selected native rule needs complete bounded advisory source coverage."""
     explicit_matches(scope, {"status": "bounded-static-only", "excluded_files": 0,
                              "unmatched_paths": [], "unknowns": []})
     for key in ("files_scanned", "python_files", "source_bytes", "comparison_bodies"):
         if key in scope:
             count = intv(scope[key])
-            if (side == "head" and key in ("files_scanned", "python_files", "source_bytes")
-                    and count == 0):
+            if required_bytes is not None and (
+                (key in ("files_scanned", "python_files") and count == 0)
+                or (key == "source_bytes" and count < required_bytes)
+            ):
                 raise ValueError("missing selected Python source coverage")
     if ("python_files" in scope and "files_scanned" in scope
             and scope["python_files"] > scope["files_scanned"]):
@@ -181,7 +190,7 @@ def native_advisory_scope(scope, side, selected_path):
             for row in scope[key]:
                 if not isinstance(row, dict) or not isinstance(row.get("path"), str):
                     raise ValueError("native advisory scope path")
-                if side == "head" and row["path"] == selected_path:
+                if required_bytes is not None and row["path"] == selected_path:
                     raise ValueError("selected Python source absent from head coverage")
 
 
@@ -215,6 +224,11 @@ def native_receipts(plan, original, recheck=None):
         if ((before_count is not None and before_count > 1)
                 or measured_advisory.get("patch_count", 0) > 0):
             raise ValueError("remaining native branches contradict identical base tree")
+    span = plan["patch"]["span"]
+    # The aggregate scanned byte count must account for the selected source.
+    # The native replacement preserves the original prefix and ends in a newline.
+    after_minimum = intv(span["start_byte"]) + 1
+    original_minimum = intv(span["end_byte"])
     inventories = {plan["tree"]: delta["before_inventory"],
                    delta["after_tree"]: delta["after_inventory"]}
     policies = []
@@ -267,7 +281,13 @@ def native_receipts(plan, original, recheck=None):
                 if scanner:
                     scope = optional_object(snapshot, "scope")
                     if kind == "advisory":
-                        native_advisory_scope(scope, side, plan["patch"]["path"])
+                        required_bytes = None
+                        if side == "head":
+                            required_bytes = after_minimum if measured else original_minimum
+                        elif delta["after_tree"] == base_tree:
+                            # Same exact tree: selected measured source is also present at base.
+                            required_bytes = after_minimum
+                        native_advisory_scope(scope, plan["patch"]["path"], required_bytes)
                     else:
                         native_arch_scope(scope)
                     if "policy" in snapshot:
@@ -765,6 +785,12 @@ def verification_check(p, v, w):
                     return False
                 for k in ("vector_digest", "stdout_sha256", "stderr_sha256"):
                     pin(row[k])
+                if (
+                    row["vector_digest"] != digest(CHECK_VECTORS[name])
+                    or row["stderr_sha256"] != sha(b"")
+                    or (row["stdout_sha256"] == sha(b"")) != (name == "build")
+                ):
+                    return False
                 if name == "build":
                     pin(row["bytecode_sha256"])
                 else:
