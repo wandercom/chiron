@@ -447,9 +447,13 @@ def _pholus_fixture(arguments: argparse.Namespace) -> int:
                 path, label="Pholus fixture", max_bytes=_MAX_PHOLUS_FIXTURE_BYTES,
             )
         else:
-            if sys.stdin.isatty():
+            stream = sys.stdin
+            if stream is None or stream.isatty():
                 raise ValueError("noninteractive stream required")
-            raw = sys.stdin.buffer.read(_MAX_PHOLUS_FIXTURE_BYTES + 1)
+            reader = getattr(stream, "buffer", None)
+            if reader is None:
+                raise ValueError("binary input stream required")
+            raw = reader.read(_MAX_PHOLUS_FIXTURE_BYTES + 1)
         if len(raw) > _MAX_PHOLUS_FIXTURE_BYTES:
             raise ValueError("fixture too large")
         packet = json.loads(raw.decode("utf-8", errors="strict"), object_pairs_hook=unique_object,

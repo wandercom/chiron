@@ -1191,7 +1191,13 @@ def _compile(packet):
     for sid in sorted(viable):
         sup = viable[sid]
         authority = authorities[sup["authority_ref"]]
-        effective = _intersect([sup["interval"], authority["interval"]])
+        # Every named evidence endpoint must remain relevant for this
+        # supersession to stay viable. Bound the whole relationship by the
+        # intervals of all endpoints, not only its own authority.
+        effective = _intersect(
+            [sup["interval"], authority["interval"], relevant[sup["replacement_ref"]]["interval"]]
+            + [relevant[ref]["interval"] for ref in sup["displaced_refs"]]
+        )
         if sup["displaced_refs"]:
             supersession_bounds.append(effective)
         for displaced_ref in sup["displaced_refs"]:
