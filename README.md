@@ -365,6 +365,20 @@ checkout, a package can carry a full lowercase Git object name in
 `factory_runtime/BUILD_REVISION`. The package reports that revision as clean without
 running Git. Without a checkout or a stamp the revision is unknown.
 
+An installed Factory harness checkout can also report its fresh native route selection with
+`factory route-status --json`. Add `--role coder` and optional `--agent`, `--model`, or
+`--effort` to inspect one invocation. Each field identifies its startup layer (including a
+native-family reset); the receipt reports the selected executable spelling and refusal without
+launching it. As in an author lane, empty explicit Coder/Tester flags are omitted; use an
+empty role environment/config field to clear an inherited model or effort. A selected empty
+model/effort remains delegated to the native CLI, not a guessed value. Hosted Claude may
+use its configured launcher; the local Claude/Ollama author route instead uses direct Claude.
+By default no catalog is queried. Explicit `--check-catalog` may run only the selected native
+Agy/Cursor catalog listing for a named model, with a bounded read-only probe; it does not prove
+sign-in, entitlement, billing, or actual launch, and the provider may maintain its own caches.
+A missing executable or refused route produces a nonzero receipt. This fresh diagnostic does
+not inspect, change or certify running/retained lanes, installation or authority.
+
 New ordinary runs retain this identity as `factory_version` in `harness.json`,
 separately from the target repository revision. Older records are
 unknown, not evidence that a user ran the latest Factory. Use
