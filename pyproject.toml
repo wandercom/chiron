@@ -22,7 +22,7 @@ factory = "factory_runtime.cli:main"
 dev = ["build>=1.2,<2", "pytest>=7", "pytest-xdist>=3.5,<4", "ruff>=0.4", "mypy>=1.8"]
 
 [tool.setuptools.packages.find]
-include = ["factory_core*", "factory_runtime*", "harness", "prompts", "docs", "docs.standards", "skills"]
+include = ["factory_core*", "factory_runtime*", "harness", "harness.trusted_startup", "prompts", "docs", "docs.standards", "skills"]
 
 [tool.setuptools.package-data]
 factory_core = ["schemas/*.json"]

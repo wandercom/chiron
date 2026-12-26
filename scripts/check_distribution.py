@@ -31,6 +31,7 @@ REQUIRED_PACKAGE_FILES = (
     "harness/factory.sh",
     "harness/factory_python.sh",
     "harness/run_record.py",
+    "harness/trusted_startup/sitecustomize.py",
     "prompts/validate.md",
     "prompts/orchestrate.md",
     "prompts/engineer.md",

@@ -35,6 +35,7 @@ def main() -> int:
     root = Path(spec.origin).resolve().parents[1]
     required = (
         "harness/factory.sh", "harness/factory_python.sh", "harness/run_record.py",
+        "harness/trusted_startup/sitecustomize.py",
         "prompts/validate.md", "prompts/orchestrate.md", "prompts/engineer.md",
         "prompts/test.md", "docs/SOFTWARE-FACTORY.md", "docs/standards/TESTING.md",
     )
