@@ -195,16 +195,17 @@ def native_advisory_scope(scope, selected_path, required_bytes=None, single_file
         or (files is not None and size > files * NATIVE_ADVISORY_LIMITS["file_bytes"])
     ):
         raise ValueError("native advisory byte limit")
-    if (files == 0 or size == 0) and bodies not in (None, 0):
+    if (files == 0 or size == 0 or (single_file and python == 0)) and bodies not in (None, 0):
         raise ValueError("comparison body without source")
     if required_bytes is not None:
         if files == 0 or python == 0 or (size is not None and size < required_bytes):
             raise ValueError("missing selected Python source coverage")
-        # A sole exact selector resolves to the selected regular Python file
-        # on both edited heads, not a directory with other scanned children.
-        if single_file and (files not in (None, 1) or python not in (None, 1)
-                            or (size is not None and size > NATIVE_ADVISORY_LIMITS["file_bytes"])):
-            raise ValueError("contradictory single-file advisory scope")
+    # Native path probing must find the selected regular leaf or prove its
+    # absence; a historical directory at that leaf is unknown, not complete.
+    if single_file and (files not in (None, 0, 1) or python not in (None, 0, 1)
+                        or (files is not None and python is not None and files != python)
+                        or (size is not None and size > NATIVE_ADVISORY_LIMITS["file_bytes"])):
+        raise ValueError("contradictory single-file advisory scope")
     for key in ("proven_absent", "non_source"):
         if key in scope:
             if not isinstance(scope[key], list):
@@ -212,8 +213,14 @@ def native_advisory_scope(scope, selected_path, required_bytes=None, single_file
             for row in scope[key]:
                 if not isinstance(row, dict) or not isinstance(row.get("path"), str):
                     raise ValueError("native advisory scope path")
-                if required_bytes is not None and row["path"] == selected_path:
-                    raise ValueError("selected Python source absent from head coverage")
+                if row["path"] == selected_path:
+                    if required_bytes is not None or key == "non_source":
+                        raise ValueError("selected Python source absent from head coverage")
+                    if (("status" in row and row["status"] != "absent")
+                            or row.get("mode") == "040000"):
+                        raise ValueError("selected leaf absence not proved")
+                    if single_file and any(value != 0 for value in counts.values()):
+                        raise ValueError("source counts contradict selected leaf absence")
 
 
 def native_arch_scope(scope):
@@ -246,6 +253,77 @@ def native_replacement_possible(span_bytes, replacement_bytes):
         if k >= 3 * i + 2 and k + i <= span_bytes - 36 - expression_minimum:
             return True
     return False
+
+
+def native_joint_scopes(plan, original, measured, original_minimum, after_minimum, removed):
+    """Merge explicit constraints, never manufacture receipt fields or evidence."""
+    base_tree = plan["merge_base_tree"]
+    before_tree = plan["tree"]
+    after_tree = plan["delta"]["after_tree"]
+    selected = plan["patch"]["path"]
+    single = plan["paths"] == [selected]
+    keys = ("files_scanned", "python_files", "source_bytes", "comparison_bodies")
+    invariant = ("files_scanned", "python_files", "comparison_bodies")
+    views = {tree: {} for tree in (base_tree, before_tree, after_tree)}
+    absent = set()
+    shared = {}
+    for receipt, head_tree in ((original, before_tree), (measured, after_tree)):
+        snapshots = optional_object(receipt, "snapshots")
+        for side, tree in (("base", base_tree), ("head", head_tree)):
+            scope = optional_object(optional_object(snapshots, side), "scope")
+            for key in keys:
+                if key in scope:
+                    count = intv(scope[key])
+                    if views[tree].setdefault(key, count) != count:
+                        raise ValueError("contradictory same-tree advisory count")
+                    if tree in (before_tree, after_tree) and key in invariant:
+                        if shared.setdefault(key, count) != count:
+                            raise ValueError("contradictory invariant advisory count")
+            if isinstance(scope.get("proven_absent"), list) and any(
+                isinstance(row, dict) and row.get("path") == selected
+                for row in scope["proven_absent"]
+            ):
+                absent.add(tree)
+    for tree in (before_tree, after_tree):
+        views[tree].update(shared)
+    for tree, scope in views.items():
+        required = original_minimum if tree == before_tree else (
+            after_minimum if tree == after_tree else None
+        )
+        native_advisory_scope(scope, selected, required, single_file=single)
+        if tree in absent and (required is not None or (
+            single and any(value != 0 for value in scope.values())
+        )):
+            raise ValueError("source counts contradict selected leaf absence")
+
+    def interval(tree, minimum):
+        scope = views[tree]
+        maximum = NATIVE_ADVISORY_LIMITS["total_bytes"]
+        if single:
+            maximum = min(maximum, NATIVE_ADVISORY_LIMITS["file_bytes"])
+        if "files_scanned" in scope:
+            maximum = min(maximum, scope["files_scanned"] * NATIVE_ADVISORY_LIMITS["file_bytes"])
+        if "source_bytes" in scope:
+            return max(minimum, scope["source_bytes"]), min(maximum, scope["source_bytes"])
+        return minimum, maximum
+
+    before_low, before_high = interval(before_tree, original_minimum)
+    after_low, after_high = interval(after_tree, after_minimum)
+    if before_low > before_high or after_low > after_high:
+        raise ValueError("no viable native source byte interval")
+    # D=before-after. Intersect the relaxed bounded native grammar ranges
+    # with the total intervals; feasibility is necessary, never source proof.
+    d_low, d_high = before_low - after_high, before_high - after_low
+    for n in (0, 1, 2):
+        expression_minimum = 5 if n == 0 else 1
+        for i in (1, 2):
+            offset = 26 - 4 * n
+            lo = max(3 * i + 2, d_low - offset)
+            hi = min(removed - 36 - expression_minimum - i, d_high - offset)
+            lo += (i - lo) % 2
+            if lo <= hi:
+                return
+    raise ValueError("no viable native replacement byte interval")
 
 
 def native_receipts(plan, original, recheck=None):
@@ -293,7 +371,9 @@ def native_receipts(plan, original, recheck=None):
             or original_minimum > NATIVE_ADVISORY_LIMITS["file_bytes"]):
         raise ValueError("impossible native selected function bounds")
     removed = original_minimum - start
-    prefix_capacity = min((start - 9) // 52, (line - 2) // 5)
+    # Additional prefix lines still occupy bytes. Each preceding function
+    # uses five of those lines, so it adds 52-5 bytes to their minimum.
+    prefix_capacity = min((start - line - 7) // 47, (line - 2) // 5)
     other_bytes = 52 * max(0, remaining - prefix_capacity) if remaining is not None else 0
     # For the native grammar the smallest span is 43 bytes. At every
     # feasible odd/even span the minimum replacement is 16/17 bytes:
@@ -306,6 +386,9 @@ def native_receipts(plan, original, recheck=None):
     # spans need complete bytes outside both prefix and selected interval.
     original_minimum += other_bytes
     after_minimum = start + replacement_minimum + other_bytes
+    native_joint_scopes(
+        plan, original_advisory, measured_advisory, original_minimum, after_minimum, removed,
+    )
     original_head = optional_object(optional_object(original_advisory, "snapshots"), "head")
     original_scope = optional_object(original_head, "scope")
     original_bytes = (

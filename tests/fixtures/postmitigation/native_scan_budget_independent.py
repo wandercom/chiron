@@ -53,6 +53,8 @@ def choose(p, start, end, line=2):
 def single(q=0, original=100, measured=60):
     p = packet(q, original, measured)
     scope(p, [old.SOURCE])
+    # The exact historical selected leaf is scanned or genuinely absent, not a directory.
+    counts(p, BASE, 1, 1)
     counts(p, HEAD, 1, 1)
     return p
 
@@ -152,9 +154,14 @@ class NativeScanBudget(unittest.TestCase):
                 else:
                     self.accepted(p)
 
-    def test_distinct_historical_base_not_assumed_regular_from_head_selector(self):
-        # A distinct historical base may have omitted or directory-shaped evidence.
+    def test_distinct_historical_base_directory_cannot_prove_selected_leaf(self):
+        # A directory at the selected Python path is unknown, not proven absence.
         p = single()
+        counts(p, BASE, 3, 2)
+        totals(p, BASE, FILE_MAX + 1, FILE_MAX + 1)
+        self.denied(p)
+        # Multi-file coverage remains valid when the actual selector is a directory.
+        p = directory()
         counts(p, BASE, 3, 2)
         totals(p, BASE, FILE_MAX + 1, FILE_MAX + 1)
         self.accepted(p)

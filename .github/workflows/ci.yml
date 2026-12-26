@@ -75,6 +75,7 @@ jobs:
           python tests/fixtures/postmitigation/native_spatial_ceiling_independent.py
           python tests/fixtures/postmitigation/native_scan_budget_independent.py
           python tests/fixtures/postmitigation/native_scan_budget_supplement_independent.py
+          python tests/fixtures/postmitigation/joint_constraints_independent.py
 
       - name: Build and inspect published artifacts
         run: |
