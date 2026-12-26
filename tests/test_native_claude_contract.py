@@ -17,9 +17,9 @@ import pytest
 FACTORY = Path(os.environ.get('FACTORY_ACCEPTANCE_ROOT', Path(__file__).parents[1]))
 
 
-def execute(argv, env, *, cwd=None):
+def execute(argv, env, *, cwd=None, timeout=30):
     return subprocess.run(argv, cwd=cwd or FACTORY, env=env, text=True,
-                          capture_output=True, timeout=30)
+                          capture_output=True, timeout=timeout)
 
 
 def manifest(root):
