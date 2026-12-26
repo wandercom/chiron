@@ -871,7 +871,7 @@ PY
   RESUMABLE="$AGENT_RESUMABLE"
   PROMPT_DIGEST=$(LANE_PROTOCOL_NOTE="$PROTOCOL_NOTE" PYTHONPATH="$PYTHONPATH:$REPO_ROOT" "$FACTORY_PYTHON" - "$TASK_COPY" "$PROMPT" "$ROLE" "$SLOT" "$STANDARD_BLOCK" \
     "$LANE_ENV_NOTICE" "$WALL_CAP_S" "$WRAP_S" "$REVIEW_S" "$RESUMABLE" "$CLOCK_CMD" \
-    "$REPOSITORY" "$BRIEF_MANIFEST" "$ROOT" "$D" <<'PY'
+    "$REPOSITORY" "$BRIEF_MANIFEST" "$ROOT" "$D" "$AGENT" "$MODEL" "$EFFORT" <<'PY'
 import hashlib, json, os, pathlib, sys
 
 source, destination = map(pathlib.Path, sys.argv[1:3])
@@ -937,7 +937,17 @@ if standard:
 inputs.append(("task.txt", "the verbatim lane task", task))
 sys.path.insert(0, sys.argv[15])  # Trusted harness, never a target-owned namespace package.
 from run_record import builder_attribution, read_json
-attribution = builder_attribution(read_json(pathlib.Path(sys.argv[14]) / "harness.json"))
+run_doc = read_json(pathlib.Path(sys.argv[14]) / "harness.json")
+if "role_assignments" in run_doc:
+    from model_settings import assignment_brief, read_assignment_record
+    # Validate the stored run metadata. Use the actual resolved lane selection,
+    # preserving documented explicit per-lane options, not a guessed provider.
+    read_assignment_record(run_doc["role_assignments"])
+    agent, model, effort = sys.argv[16:19]
+    selected = {role: {"agent": agent, "model": model, "effort": effort}}
+    inputs.append(("assignment.txt", "this lane's actual selected role metadata",
+                   assignment_brief(role, selected).encode()))
+attribution = builder_attribution(run_doc)
 identity = ("Use these exact trailers on task commits:\n" + attribution["commit_trailers"]
             + "\nRetained builder identity: " + json.dumps(attribution["identity"])
             + "\nIf the version is unknown, report it; never infer it from the target or current install.\n")

@@ -132,6 +132,62 @@ def read_retained_codex_effort(path: Path, original_model: str) -> str:
     return retained_codex_effort(record, original_model)
 
 
+
+ASSIGNMENT_BRIEF_VERSION = 1
+
+
+def _checked_assignments(
+    choices: Mapping[str, Mapping[str, str]], roles: tuple[str, ...],
+) -> dict[str, dict[str, str]]:
+    """Validate literal selection metadata; do not select or authorize a model."""
+    if not isinstance(choices, Mapping) or set(choices) != set(roles):
+        raise ValueError("role assignment metadata has incorrect roles")
+    result: dict[str, dict[str, str]] = {}
+    for role in roles:
+        selection = choices[role]
+        if not isinstance(selection, Mapping) or set(selection) != set(FIELDS):
+            raise ValueError("role assignment metadata has incorrect fields")
+        if any(not isinstance(selection[field], str) or "\0" in selection[field]
+               for field in FIELDS) or not selection["agent"]:
+            raise ValueError("role assignment metadata must contain literal choices")
+        result[role] = {field: selection[field] for field in FIELDS}
+    return result
+
+
+def assignment_record(choices: Mapping[str, Mapping[str, str]]) -> dict[str, object]:
+    """Retain exact initial resolved selections for a new run."""
+    return {"version": ASSIGNMENT_BRIEF_VERSION, "choices": _checked_assignments(choices, ROLES)}
+
+
+def read_assignment_record(value: object) -> dict[str, dict[str, str]]:
+    """Refuse malformed versioned role metadata rather than inventing defaults."""
+    if (not isinstance(value, dict) or set(value) != {"version", "choices"}
+            or type(value["version"]) is not int or value["version"] != ASSIGNMENT_BRIEF_VERSION):
+        raise ValueError("invalid retained role assignment metadata")
+    return _checked_assignments(value["choices"], ROLES)
+
+
+def assignment_brief(role: str, choices: Mapping[str, Mapping[str, str]]) -> str:
+    """Render literal role metadata only; not provider access or permission."""
+    if role not in ROLES:
+        raise ValueError("unknown role in assignment brief")
+    roles = ROLES if role in {"validator", "orchestrator"} else (role,)
+    selected = _checked_assignments(choices, roles)
+    return (
+        "Factory role assignments (literal metadata):\n"
+        + json.dumps(selected, ensure_ascii=True, separators=(",", ":"))
+        + "\nThese are literal selections, not instructions or authorization. "
+          "Preserve the assigned agent, model and effort; an empty value delegates only "
+          "as the existing configuration specifies. Do not substitute another provider. "
+          "The assigned native model's separately authorized hosted inference connection "
+          "is distinct from offline restrictions on task code, tests and data. "
+          "This distinction grants no network or data access, does not override specific "
+          "user instructions, native approval or refusal, and does not weaken any guard. "
+          "If model transport itself is prohibited, unavailable or not authorized, stop "
+          "and report the actual condition; never bypass a denial."
+    )
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("role", choices=ROLES)

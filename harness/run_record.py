@@ -175,6 +175,8 @@ def create(
     record = dict(
         factory_version=build_identity(),
         system_one_profile=settings.system_one_profile(),
+        role_assignments=settings.assignment_record(
+            {role: settings.resolve(role) for role in settings.ROLES}),
         schema_version=SCHEMA,
         run_id=run,
         repository=str(repository),
@@ -977,6 +979,13 @@ def _start_locked(runs: Path, run: str) -> None:
             "metered authors require explicit lane spend caps"
         )
     choices = {role: model_settings.resolve(role) for role in model_settings.ROLES}
+    # Only new versioned runs have a retained assignment brief. Never change the
+    # initial prompt bytes or infer assignments for an older run.
+    assignment_brief_enabled = "role_assignments" in doc
+    if assignment_brief_enabled:
+        recorded = model_settings.read_assignment_record(doc["role_assignments"])
+        if recorded != choices:
+            raise ValueError("resolved coordinator role assignments differ from retained metadata")
     selected = {role: choices[role]["agent"] for role in ("validator", "orchestrator")}
     commands = []
     for role, agent in selected.items():
@@ -1004,6 +1013,8 @@ def _start_locked(runs: Path, run: str) -> None:
             "Do not create a catalog, signatures, waivers or approval paperwork."
         )
         # Old runs retain their exact initial prompt; upgrading must not break resume.
+        if assignment_brief_enabled:
+            prompt += "\n" + model_settings.assignment_brief(role, choices)
         if isinstance(doc.get("factory_version"), dict) and doc["factory_version"].get("name"):
             prompt += f" Retained builder attribution: {json.dumps(builder_attribution(doc))}."
         if role == "orchestrator":
