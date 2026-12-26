@@ -174,7 +174,7 @@ if [ "$ACTION" = launch ] || [ "$ACTION" = qualify ]; then
     esac
   fi
   # The startup syntax and read-only route receipt share this validation.
-  "$FACTORY_PYTHON" - "$AGENT" "$EFFORT" <<'PY_EFFORT' || exit $?
+  "$FACTORY_PYTHON" - "$AGENT" "$EFFORT" "$MODEL_ARG" <<'PY_EFFORT' || exit $?
 import sys
 from model_settings import author_effort
 try:

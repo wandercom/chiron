@@ -101,7 +101,7 @@ def _route(
         except lane_agent.PreflightRefused:
             return refuse("native-adapter-unsupported")
         try:
-            model_settings.author_effort(agent_name, chosen["effort"])
+            model_settings.author_effort(agent_name, chosen["effort"], chosen["model"])
             local_model = model_settings.author_local_model(
                 agent_name, chosen["model"], env.get("FACTORY_LANE_OLLAMA_MODEL", ""),
             )
