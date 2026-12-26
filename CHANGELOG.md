@@ -12,6 +12,15 @@ public API is still pre-1.0.
 - `FACTORY_AGENT_BIN` lets an operator select provider entrypoints retained across
   coordinator starts and author-lane launches and resumes.
 
+## [0.8.34] - 2026-12-26
+
+### Fixed
+
+- New runs retain exact resolved role assignments and present them literally in
+  coordinator and author briefs, distinguishing separately authorized hosted
+  model inference from offline task code and data constraints. Malformed or
+  inconsistent role metadata is refused; old retained briefs remain unchanged.
+
 ## [0.8.33] - 2026-12-26
 
 ### Fixed

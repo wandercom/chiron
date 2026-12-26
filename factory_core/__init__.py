@@ -336,7 +336,7 @@ from factory_core.triage import (
     decide_triage,
 )
 
-__version__ = "0.8.33"
+__version__ = "0.8.34"
 
 __all__ = [
     "ADAPTER_PROTOCOLS",

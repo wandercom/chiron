@@ -14,6 +14,7 @@ import pytest
 
 from harness import run_record
 from tests.test_coordinator_startup import launch as launch
+from tests.test_coordinator_startup import launch_with_choices as launch_with_choices
 from tests.test_harness_scripts import HARNESS, ordinary_message_fixture, run
 
 CONTEXT = Path(__file__).resolve().parents[1] / "harness/run_context.sh"
@@ -197,10 +198,10 @@ def test_coordinators_start_the_recorded_entry_and_other_providers_use_path(
 
 
 def test_a_claude_entry_outranks_the_operators_launcher_for_a_coordinator(
-    entrypoints, launch, monkeypatch,
+    entrypoints, launch_with_choices, monkeypatch,
 ):
-    _, _, _, capture, invocation, _ = launch
-    monkeypatch.setenv("FACTORY_VALIDATOR_AGENT", "claude")
+    _, _, _, capture, invocation, _ = launch_with_choices({
+        "FACTORY_VALIDATOR_AGENT": "claude"})
     monkeypatch.setenv("FACTORY_CLAUDE_LAUNCHER", "cl")
     _, environment, _ = invocation(capture(), "validator")
     assert environment["FACTORY_CLAUDE_LAUNCHER"] == "claude"
@@ -215,11 +216,10 @@ def test_the_ollama_guard_asks_the_recorded_entry(tmp_path, monkeypatch, request
         f"with open({str(log)!r}, 'a') as out: out.write(json.dumps(sys.argv[1:]) + '\\n')\n"
     ))
     monkeypatch.setenv("FACTORY_AGENT_BIN", str(directory))
-    _, _, binary, capture, invocation, _ = request.getfixturevalue("launch")
+    _, _, binary, capture, invocation, _ = request.getfixturevalue("launch_with_choices")({
+        "FACTORY_VALIDATOR_AGENT": "ollama", "FACTORY_VALIDATOR_MODEL": "chosen-local:latest"})
     # Ollama exists only as the run's entry: PATH alone would report it as not installed.
     assert not (binary / "ollama").exists()
-    monkeypatch.setenv("FACTORY_VALIDATOR_AGENT", "ollama")
-    monkeypatch.setenv("FACTORY_VALIDATOR_MODEL", "chosen-local:latest")
     _, _, command = invocation(capture(model_probe=True), "validator")
     assert command[0] == str(directory.resolve() / "ollama")
     assert json.loads(log.read_text().splitlines()[0]) == ["show", "chosen-local:latest"]

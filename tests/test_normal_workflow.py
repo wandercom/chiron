@@ -115,11 +115,11 @@ def test_model_selection_is_literal_and_has_no_approval(model, tmp_path):
 
 def test_start_has_only_assigned_residents_and_private_socket(tmp_path, repository, monkeypatch):
     runs = tmp_path / "runs"
-    root = run_record.create(runs, "task", repository, b"Do a task")
     monkeypatch.setenv("FACTORY_VALIDATOR_AGENT", "claude")
     monkeypatch.setenv("FACTORY_VALIDATOR_MODEL", "private/model")
     monkeypatch.setenv("FACTORY_ORCHESTRATOR_AGENT", "codex")
     monkeypatch.setenv("FACTORY_TESTER_MODEL", "assigned/tester")
+    root = run_record.create(runs, "task", repository, b"Do a task")
     monkeypatch.setenv("OPENAI_API_KEY", "test-value-must-not-be-inherited")
     calls = []
 

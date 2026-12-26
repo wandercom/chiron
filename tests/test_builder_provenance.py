@@ -17,7 +17,7 @@ from pathlib import Path
 import pytest
 
 from harness import role_inputs, run_record, validate_candidate
-from tests.test_coordinator_startup import launch as launch
+from tests.test_coordinator_startup import launch_with_choices as launch_with_choices
 
 ROOT = Path(__file__).resolve().parents[1]
 BUILDER = "4.5.6"
@@ -59,7 +59,7 @@ def builder_run(tmp_path):
 
 
 def test_attribution_uses_retained_identity_and_never_invents_missing_version(
-    builder_run, launch, monkeypatch,
+    builder_run, launch_with_choices, monkeypatch,
 ):
     _, root, repo, doc = builder_run
     assert doc["factory_version"]["name"] == "Factory"
@@ -79,19 +79,18 @@ def test_attribution_uses_retained_identity_and_never_invents_missing_version(
 
     # Older saved startup prompts predate named builder identity. Restoring an unnamed
     # retained version must not replace those prompts or prevent retry after a launch failure.
-    legacy_root, _, binary, capture, _, _ = launch
+    legacy_root, _, binary, capture, _, _ = launch_with_choices({
+        "FACTORY_ORCHESTRATOR_AGENT": "claude", "FACTORY_VALIDATOR_AGENT": "kickoff"})
     # Prompt-retention is transport-independent; use a supported native
     # persistent coordinator rather than AGY's manual-only seat.
     native = binary / "claude"
     native.write_bytes((binary / "agy").read_bytes())
     native.chmod(0o755)
-    monkeypatch.setenv("FACTORY_ORCHESTRATOR_AGENT", "claude")
     record_path = legacy_root / "harness.json"
     legacy_doc = json.loads(record_path.read_text())
     retained = legacy_doc.pop("factory_version")
     retained.pop("name")
     record_path.write_text(json.dumps(legacy_doc))
-    monkeypatch.setenv("FACTORY_VALIDATOR_AGENT", "kickoff")
     with pytest.raises(ValueError, match="startup failed"):
         capture(fail_start=True)
     prompts = {name: (legacy_root / name).read_bytes() for name in

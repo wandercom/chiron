@@ -75,13 +75,23 @@ def retained_agent_bin(doc: dict) -> tuple[str, bool]:
     return directory, "claude" in entries
 
 
-def read_json(path: Path) -> dict:
+def read_json(path: Path, *, assignment_strict: bool = False) -> dict:
     fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     with os.fdopen(fd) as stream:
         info = os.fstat(stream.fileno())
         if not stat.S_ISREG(info.st_mode) or info.st_size > 4 * 1024 * 1024:
             raise ValueError(f"not a bounded regular record: {path}")
-        value = json.load(stream)
+        if assignment_strict:
+            raw = stream.read()
+            value = json.loads(raw)
+            if isinstance(value, dict) and "role_assignments" in value:
+                import importlib
+
+                settings = (importlib.import_module("harness.model_settings") if __package__
+                            else importlib.import_module("model_settings"))
+                value = settings.strict_assignment_json(raw)
+        else:
+            value = json.load(stream)
     if not isinstance(value, dict):
         raise ValueError(f"not an object: {path}")
     return value
@@ -175,6 +185,8 @@ def create(
     record = dict(
         factory_version=build_identity(),
         system_one_profile=settings.system_one_profile(),
+        role_assignments=settings.assignment_record(
+            {role: settings.resolve(role) for role in settings.ROLES}),
         schema_version=SCHEMA,
         run_id=run,
         repository=str(repository),
@@ -977,6 +989,16 @@ def _start_locked(runs: Path, run: str) -> None:
             "metered authors require explicit lane spend caps"
         )
     choices = {role: model_settings.resolve(role) for role in model_settings.ROLES}
+    # Only new versioned runs have a retained assignment brief. Never change the
+    # initial prompt bytes or infer assignments for an older run.
+    assignment_brief_enabled = "role_assignments" in doc
+    if assignment_brief_enabled:
+        strict_doc = read_json(root / "harness.json", assignment_strict=True)
+        if strict_doc.get("role_assignments") != doc["role_assignments"]:
+            raise ValueError("retained role metadata changed during coordinator preparation")
+        recorded = model_settings.read_assignment_record(strict_doc["role_assignments"])
+        if recorded != choices:
+            raise ValueError("resolved coordinator role assignments differ from retained metadata")
     selected = {role: choices[role]["agent"] for role in ("validator", "orchestrator")}
     commands = []
     for role, agent in selected.items():
@@ -1004,6 +1026,9 @@ def _start_locked(runs: Path, run: str) -> None:
             "Do not create a catalog, signatures, waivers or approval paperwork."
         )
         # Old runs retain their exact initial prompt; upgrading must not break resume.
+        if assignment_brief_enabled:
+            # Keep the coordinator argv brief on one line, as before.
+            prompt += " " + model_settings.assignment_brief(role, choices).replace("\n", " ")
         if isinstance(doc.get("factory_version"), dict) and doc["factory_version"].get("name"):
             prompt += f" Retained builder attribution: {json.dumps(builder_attribution(doc))}."
         if role == "orchestrator":

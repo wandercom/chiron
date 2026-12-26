@@ -78,7 +78,8 @@ class Lanes:
     """One ignited run and a launcher for its lanes."""
 
     def __init__(self, tmp_path: Path, *, budget: str | None = None,
-                 inputs: dict[str, bytes] | None = None) -> None:
+                 inputs: dict[str, bytes] | None = None,
+                 role_choices: dict[str, str] | None = None) -> None:
         task = "Exercise the lane launch controls."
         tmp_path.mkdir(parents=True, exist_ok=True)
         self.tmp = tmp_path
@@ -96,6 +97,7 @@ class Lanes:
                         "--allow-empty", "-qm", "base"], check=True)
         self.root = tmp_path / "runs" / "r1"
         env, self.tmux_log = factory_ignition_env(tmp_path, self.root)
+        env.update(role_choices or {})
         self.env = env
         self.stub = Path(env["PATH"].split(os.pathsep)[0])
         tmux = self.stub / "tmux"
@@ -504,7 +506,8 @@ def test_interactive_codex_runs_the_tui_without_its_daemon(tmp_path: Path) -> No
 
 @pytest.mark.parametrize("explicit", [False, True])
 def test_interactive_codex_preserves_assigned_effort(tmp_path: Path, explicit: bool) -> None:
-    lanes = Lanes(tmp_path)
+    lanes = Lanes(tmp_path, role_choices={
+        "FACTORY_CODER_AGENT": "codex-interactive", "FACTORY_CODER_EFFORT": "high"})
     _codex_stub(lanes.stub, signed_in=True)
     args = ["--agent", "codex-interactive", "--model", "assigned-astra"]
     if explicit:

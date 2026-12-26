@@ -10,6 +10,7 @@ import shlex
 import subprocess
 import sys
 from pathlib import Path
+from unittest.mock import patch
 
 import pytest
 
@@ -25,8 +26,7 @@ def test_restart_resumes_each_retained_coordinator_without_changing_inputs(tmp_p
     subprocess.run(["git", "-C", str(repository), "-c", "user.name=Fixture", "-c",
                     "user.email=fixture@example.invalid", "commit", "--allow-empty",
                     "-qm", "base"], check=True)
-    root = run_record.create(tmp_path / "runs", "restart", repository, b"Retain my context.")
-    original = {name: (root / name).read_bytes() for name in ("TASK.md", "harness.json")}
+    root = tmp_path / "runs" / "restart"
     binary = tmp_path / "bin"
     binary.mkdir()
     calls = tmp_path / "tmux-calls.jsonl"
@@ -51,6 +51,9 @@ def test_restart_resumes_each_retained_coordinator_without_changing_inputs(tmp_p
     for role in ("VALIDATOR", "ORCHESTRATOR", "CODER", "TESTER"):
         env.update({f"FACTORY_{role}_AGENT": agent, f"FACTORY_{role}_MODEL": "",
                     f"FACTORY_{role}_EFFORT": ""})
+    with patch.dict(os.environ, env, clear=True):
+        root = run_record.create(tmp_path / "runs", "restart", repository, b"Retain my context.")
+    original = {name: (root / name).read_bytes() for name in ("TASK.md", "harness.json")}
     command = [sys.executable, str(Path(run_record.__file__).resolve()), "start",
                "--runs", str(root.parent), "--run", "restart"]
 
