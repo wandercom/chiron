@@ -248,9 +248,18 @@ def create(
     return root
 
 
-def load(runs: Path, run: str) -> tuple[Path, dict]:
+def load(runs: Path, run: str, *, bounded: bool = False) -> tuple[Path, dict]:
     root = run_root(runs, run)
-    doc = read_json(root / "harness.json")
+    if bounded:
+        from factory_runtime.state_admission import read_stable_regular_bytes
+
+        doc = json.loads(read_stable_regular_bytes(
+            root / "harness.json", label="retained run", max_bytes=4 * 1024 * 1024
+        ))
+        if not isinstance(doc, dict):
+            raise ValueError("invalid retained record")
+    else:
+        doc = read_json(root / "harness.json")
     if doc.get("schema_version") != SCHEMA or doc.get("run_id") != run:
         raise ValueError(
             "this command requires a local task record; "
@@ -268,7 +277,10 @@ def load(runs: Path, run: str) -> tuple[Path, dict]:
     task = root / "TASK.md"
     if (
         task.is_symlink()
-        or "sha256:" + hashlib.sha256(task.read_bytes()).hexdigest() != doc["task_digest"]
+        or "sha256:" + hashlib.sha256(
+            read_stable_regular_bytes(task, label="retained task", max_bytes=4 * 1024 * 1024)
+            if bounded else task.read_bytes()
+        ).hexdigest() != doc["task_digest"]
     ):
         raise ValueError("retained task changed")
     if not Path(doc["repository"]).is_absolute() or not Path(doc["repository"]).is_dir():

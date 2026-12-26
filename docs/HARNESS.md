@@ -1430,9 +1430,9 @@ request the read-only handoff with `factory native-trust-handoff RUN --runs RUNS
 role, checkout and current prepared HEAD, plus the caller's explicitly *reported* transport
 observation. It never probes or expands socket access, starts an agent, supplies a trust
 answer or creates permission. Exit 77 is deliberate: it is a structural handoff receipt, not
-a launch authority or proof of an actual owner's decision. Cursor's current auto-trust adapter
-is incompatible with report-only observation; unknown adapters remain unsupported, not
-substituted. A reported available native Codex transport still requires the ordinary supported
-owner-mediated launch and any genuine native control. An observed denial remains blocked.
+a launch authority or proof of an actual owner's decision. Current Cursor and Codex auto-trust adapters
+are incompatible with report-only observation; unknown adapters remain unsupported, not
+substituted. Even a reported available transport is not a verified report-only launch path.
+An observed denial remains blocked.
 The receipt does not verify full role input bytes or a native control; ordinary run controls
 must perform their own checks.

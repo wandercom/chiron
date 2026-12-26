@@ -1,5 +1,6 @@
 """Synthetic retained run and actual prepared author HEAD: no native provider or socket."""
 import json
+import os
 import subprocess
 from pathlib import Path
 
@@ -9,7 +10,8 @@ from harness import native_trust_handoff, role_inputs, run_record
 
 
 @pytest.fixture
-def prepared(tmp_path):
+def prepared(tmp_path, monkeypatch):
+    monkeypatch.delenv("FACTORY_AGENT_BIN", raising=False)
     repo = tmp_path / "source"
     subprocess.run(["git", "init", "-q", str(repo)], check=True)
     (repo / "spec.txt").write_text("public behavior")
@@ -25,7 +27,7 @@ def prepared(tmp_path):
 
 def test_denied_socket_and_auto_trust_report_separately_without_action(prepared):
     runs, root, author, receipt = prepared
-    before = {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+    before = {p: p.read_bytes() for tree in (root, author) for p in tree.rglob("*") if p.is_file()}
     result = native_trust_handoff.handoff(runs, "task", "tester", "cursor-agent", "denied")
     assert result["status"] == "blocked"
     assert result["blockers"] == ["adapter-auto-trust-incompatible", "role-transport-denied"]
@@ -34,14 +36,19 @@ def test_denied_socket_and_auto_trust_report_separately_without_action(prepared)
     assert result["transport"] == {"reported": "denied", "verified": False}
     assert result["nativeControl"] is None
     assert not result["launchAuthorized"] and not result["nativeDecisionAuthorized"]
-    assert {p: p.read_bytes() for p in root.rglob("*") if p.is_file()} == before
+    after = {p: p.read_bytes() for tree in (root, author) for p in tree.rglob("*") if p.is_file()}
+    assert after == before
 
 
-def test_native_adapter_still_needs_original_owner_control(prepared):
+def test_native_adapters_do_not_auto_trust(prepared):
     runs, _, _, _ = prepared
     expected = native_trust_handoff.handoff(runs, "task", "tester", "codex", "available")
-    assert expected["status"] == "owner-mediated-launch-required"
-    assert expected["blockers"] == []
+    assert expected["status"] == "blocked"
+    assert expected["blockers"] == ["adapter-auto-trust-incompatible"]
+    interactive = native_trust_handoff.handoff(
+        runs, "task", "tester", "codex-interactive", "available"
+    )
+    assert interactive["blockers"] == expected["blockers"]
     assert not expected["launchAuthorized"] and not expected["nativeDecisionAuthorized"]
     assert expected["receiptDigest"] == native_trust_handoff.handoff(
         runs, "task", "tester", "codex", "available"
@@ -75,3 +82,52 @@ def test_real_public_cli_report_only_exit(prepared):
     assert result.returncode == 77
     output = json.loads(result.stdout)
     assert output["status"] == "blocked" and output["launchAuthorized"] is False
+
+def test_invalid_retained_source_and_checkout_refused(prepared):
+    runs, root, author, receipt = prepared
+    record_path = root / "harness.json"
+    role_path = root / "inputs/tester.json"
+    original = record_path.read_text()
+    record = json.loads(original)
+    record["resolved_commit"] = None
+    record_path.write_text(json.dumps(record))
+    role_path.write_text(json.dumps({**receipt, "source_commit": None}))
+    with pytest.raises(ValueError, match="invalid-role-input"):
+        native_trust_handoff.handoff(runs, "task", "tester", "codex", "available")
+    record_path.write_text(original)
+    subdir = author / "subdir"
+    subdir.mkdir()
+    role_path.write_text(json.dumps({**receipt, "repository": str(subdir)}))
+    with pytest.raises(ValueError, match="invalid-role-input"):
+        native_trust_handoff.handoff(runs, "task", "tester", "codex", "available")
+
+
+def test_missing_commit_object_refused(prepared):
+    runs, root, author, receipt = prepared
+    dangling = "a" * 40
+    (author / ".git/HEAD").write_text(dangling + "\n")
+    (root / "inputs/tester.json").write_text(json.dumps({**receipt, "initial_commit": dangling}))
+    with pytest.raises(native_trust_handoff.HostGitError):
+        native_trust_handoff.handoff(runs, "task", "tester", "codex", "available")
+
+
+def test_nonregular_task_and_duplicate_cli_selectors_refused(prepared):
+    import sys
+    runs, root, _, _ = prepared
+    app = Path(__file__).resolve().parents[1]
+    prefix = [sys.executable, "-m", "factory_runtime.cli", "native-trust-handoff"]
+    selectors = ["--runs", str(runs), "--role", "tester", "--agent", "codex",
+                 "--transport-observation", "denied"]
+    for extra in (["--transport-observation", "available"], ["--agent", "agy"],
+                  ["--role", "coder"], ["--runs", str(runs)]):
+        result = subprocess.run(prefix + ["task"] + selectors + extra, cwd=app,
+                                capture_output=True, check=False, timeout=5)
+        assert result.returncode == 2 and not result.stdout
+    result = subprocess.run(prefix + selectors + ["--", "--help"], cwd=app,
+                            capture_output=True, check=False, timeout=5)
+    assert result.returncode == 2 and not result.stdout
+    (root / "TASK.md").unlink()
+    os.mkfifo(root / "TASK.md")
+    result = subprocess.run(prefix + ["task"] + selectors, cwd=app,
+                            capture_output=True, check=False, timeout=5)
+    assert result.returncode == 2 and not result.stdout

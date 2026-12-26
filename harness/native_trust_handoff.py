@@ -21,7 +21,7 @@ run_record = importlib.import_module("harness.run_record")
 _HEX = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 _ROLES = ("coder", "tester")
 _TRANSPORT = ("unknown", "denied", "available")
-_NATIVE_REPORT_ONLY = ("codex", "codex-interactive")
+_AUTO_TRUST = ("cursor-agent", "codex", "codex-interactive")
 
 
 def handoff(runs: Path, run: str, role: str, agent: str, transport: str) -> dict[str, Any]:
@@ -35,12 +35,14 @@ def handoff(runs: Path, run: str, role: str, agent: str, transport: str) -> dict
         raise ValueError("invalid-handoff-request")
     if not re.fullmatch(r"[a-z0-9][a-z0-9-]{0,63}", agent):
         raise ValueError("invalid-handoff-request")
-    root, record = run_record.load(runs, run)
+    root, record = run_record.load(runs, run, bounded=True)
     inputs = root / "inputs"
     if inputs.is_symlink():
         raise ValueError("invalid-role-input")
     receipt = run_record.read_json(inputs / f"{role}.json")
-    if (receipt.get("role") != role or receipt.get("source_commit") != record.get("resolved_commit")
+    source = record.get("resolved_commit")
+    if (not isinstance(source, str) or not _HEX.fullmatch(source)
+            or receipt.get("role") != role or receipt.get("source_commit") != source
             or not isinstance(receipt.get("repository"), str)
             or not isinstance(receipt.get("initial_commit"), str)
             or not _HEX.fullmatch(receipt["initial_commit"])):
@@ -48,15 +50,20 @@ def handoff(runs: Path, run: str, role: str, agent: str, transport: str) -> dict
     repo = Path(receipt["repository"])
     if not repo.is_absolute() or not repo.is_dir() or repo.resolve() != repo:
         raise ValueError("invalid-role-input")
-    head = run_host_git(repo, ["rev-parse", "HEAD"]).decode("ascii").strip()
+    top = run_host_git(repo, ["rev-parse", "--show-toplevel"], timeout=10).decode().strip()
+    if Path(top) != repo:
+        raise ValueError("invalid-role-input")
+    head = run_host_git(repo, ["rev-parse", "--verify", "HEAD^{commit}"], timeout=10).decode(
+        "ascii"
+    ).strip()
     if head != receipt["initial_commit"]:
         raise ValueError("role-input-head-changed")
-    # Cursor's current adapter grants workspace trust at launch. For an observation-only
-    # task we must decline it, not change its arguments or silently select another adapter.
+    # Current Cursor and Codex adapters auto-trust at launch. Decline every
+    # known auto-trusting adapter and never substitute a different one.
     blockers = []
-    if agent == "cursor-agent":
+    if agent in _AUTO_TRUST:
         blockers.append("adapter-auto-trust-incompatible")
-    elif agent not in _NATIVE_REPORT_ONLY:
+    else:
         blockers.append("adapter-report-only-support-unknown")
     if transport == "denied":
         blockers.append("role-transport-denied")
@@ -93,13 +100,19 @@ def handoff(runs: Path, run: str, role: str, agent: str, transport: str) -> dict
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("run")
-    parser.add_argument("--runs", type=Path, required=True)
-    parser.add_argument("--role", choices=_ROLES, required=True)
-    parser.add_argument("--agent", required=True)
-    parser.add_argument("--transport-observation", choices=_TRANSPORT, required=True)
+    parser.add_argument("--runs", type=Path, required=True, action="append")
+    parser.add_argument("--role", choices=_ROLES, required=True, action="append")
+    parser.add_argument("--agent", required=True, action="append")
+    parser.add_argument("--transport-observation", choices=_TRANSPORT, required=True,
+                        action="append")
     args = parser.parse_args()
     try:
-        report = handoff(args.runs, args.run, args.role, args.agent, args.transport_observation)
+        selectors = (args.runs, args.role, args.agent, args.transport_observation)
+        if any(len(values) != 1 for values in selectors):
+            raise ValueError("repeated-handoff-selector")
+        report = handoff(
+            args.runs[0], args.run, args.role[0], args.agent[0], args.transport_observation[0]
+        )
     except (OSError, ValueError, KeyError, TypeError, HostGitError):
         print('{"error":"native-trust-handoff-unavailable"}', file=sys.stderr)
         return 2
