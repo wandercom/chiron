@@ -39,6 +39,9 @@ class NativeVectorIndependent(unittest.TestCase):
                     mutate(p, phase, (*HEAD, "source_bytes"), value)
                     self.refused(p)
             p = complete_packet()
+            if phase == "after":
+                # The local span floor is only a positive when original aggregate bytes are absent.
+                omit(p, "before", (*HEAD, "source_bytes"))
             mutate(p, phase, (*HEAD, "source_bytes"), floor)
             self.assertEqual(self.invoke(p)["stage"], "accepted-source")
             omit(p, phase, (*HEAD, "source_bytes"))
@@ -69,7 +72,7 @@ class NativeVectorIndependent(unittest.TestCase):
         for phase in ("before", "after"):
             mutate(p, phase, (*BASE, "proven_absent"), [{"path": old.SOURCE + ".bak"}])
             mutate(p, phase, (*BASE, "non_source"), [{"path": "README.md"}])
-            mutate(p, phase, (*BASE, "source_bytes"), 16)
+            mutate(p, phase, (*BASE, "source_bytes"), 100)
         self.assertEqual(self.invoke(p)["stage"], "accepted-source")
         for phase in ("before", "after"):
             for field in (

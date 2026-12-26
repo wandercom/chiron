@@ -68,6 +68,7 @@ jobs:
           python tests/fixtures/postmitigation/native_acceptance.py
           python tests/fixtures/postmitigation/novel_branch.py
           python tests/fixtures/postmitigation/check_vector.py
+          python tests/fixtures/postmitigation/byte_output_identity.py
 
       - name: Build and inspect published artifacts
         run: |
