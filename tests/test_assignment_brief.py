@@ -76,5 +76,86 @@ class Brief(unittest.TestCase):
             self.assertIn(term, text)
 
 
+class Repair(unittest.TestCase):
+    def test_strict_json(self):
+        self.assertEqual(
+            m.strict_assignment_json('{"version":1,"choices":{}}'),
+            {"version": 1, "choices": {}},
+        )
+        for x in (
+            '{"version":1,"version":2}',
+            '{"choices":{"coder":{},"coder":{}}}',
+            '{"model":NaN}',
+            "[1]",
+            "{",
+        ):
+            with self.assertRaises(ValueError):
+                m.strict_assignment_json(x)
+
+    def test_exact_retained_and_alias_explicit(self):
+        expected = {
+            "agent": "codex-interactive",
+            "model": "gpt-6.3-astra",
+            "effort": "persistent",
+        }
+        self.assertIsNone(m.validate_author_assignment("coder", choices, expected, {}))
+        for key, value in [
+            ("agent", "fixture-other"),
+            ("model", "other"),
+            ("effort", "high"),
+        ]:
+            with self.assertRaises(ValueError):
+                m.validate_author_assignment(
+                    "coder", choices, {**expected, key: value}, {}
+                )
+        self.assertIsNone(
+            m.validate_author_assignment(
+                "coder", choices, {**expected, "effort": "high"}, {"effort": "high"}
+            )
+        )
+        self.assertIsNone(
+            m.validate_author_assignment(
+                "coder",
+                choices,
+                {"agent": "fixture-other", "model": "", "effort": ""},
+                {"agent": "fixture-other"},
+            )
+        )
+        with self.assertRaises(ValueError):
+            m.validate_author_assignment(
+                "coder",
+                choices,
+                {
+                    "agent": "fixture-other",
+                    "model": "gpt-6.3-astra",
+                    "effort": "persistent",
+                },
+                {"agent": "fixture-other"},
+            )
+        for explicit in ({"unknown": "foo"}, {"model": ""}, {"effort": "high\x00"}):
+            with self.assertRaises(ValueError):
+                m.validate_author_assignment("coder", choices, expected, explicit)
+
+    def test_persistent_invalid_combo_refused(self):
+        for bad in (
+            {
+                "agent": "fixture-other",
+                "model": "gpt-6.3-astra",
+                "effort": "persistent",
+            },
+            {"agent": "codex", "model": "other", "effort": "persistent"},
+        ):
+            selections = {**choices, "coder": bad}
+            with self.assertRaises(ValueError):
+                m.assignment_record(selections)
+            with self.assertRaises(ValueError):
+                m.read_assignment_record({"version": 1, "choices": selections})
+            with self.assertRaises(ValueError):
+                m.assignment_brief("coder", {"coder": bad})
+        for version in (True, "1", 2, None):
+            with self.assertRaises(ValueError):
+                m.read_assignment_record({"version": version, "choices": choices})
+
+
 if __name__ == "__main__":
     unittest.main()

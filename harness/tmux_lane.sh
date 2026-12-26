@@ -226,6 +226,35 @@ refuse() {
   exit "$code"
 }
 
+# Versioned assignment metadata is input validation, not a native authorization.
+# Keep the existing role selection and explicit lane overrides; refuse ambient drift.
+ASSIGNMENT_BRIEF_MODE=legacy
+if [ "$ACTION" = launch ] || [ "$ACTION" = qualify ]; then
+  ASSIGNMENT_BRIEF_MODE=$("$FACTORY_PYTHON" -I -B - "$D" "$ROOT/harness.json" "$ROLE" \
+    "$AGENT" "$MODEL_ARG" "$EFFORT" ${CHOICE_ARGS[@]+"${CHOICE_ARGS[@]}"} <<'PY_ASSIGNMENT'
+import pathlib, sys
+sys.path.insert(0, sys.argv[1])
+from run_record import read_json
+from model_settings import read_assignment_record, validate_author_assignment
+try:
+    doc = read_json(pathlib.Path(sys.argv[2]), assignment_strict=True)
+    if "role_assignments" not in doc:
+        print("legacy")
+    else:
+        retained = read_assignment_record(doc["role_assignments"])
+        role, agent, model, effort = sys.argv[3:7]
+        options = sys.argv[7:]
+        explicit = {options[i][2:]: options[i + 1] for i in range(0, len(options), 2)}
+        validate_author_assignment(role, retained, {"agent": agent, "model": model,
+                                                   "effort": effort}, explicit)
+        print("versioned")
+except (OSError, ValueError, KeyError, IndexError):
+    raise SystemExit(70) from None
+PY_ASSIGNMENT
+  ) || refuse 70 "ROLE ASSIGNMENT: invalid or inconsistent retained role metadata" \
+    "restore the retained assignment or use an explicitly assigned documented lane option"
+fi
+
 # The operator names the lane's agent (--agent, default codex) and, optionally, its model
 # (--model). The factory names no model. MODEL_SOURCE records where the model came from:
 # "operator" when named, "codex-config" when a codex lane carries over the model the operator's
@@ -871,7 +900,7 @@ PY
   RESUMABLE="$AGENT_RESUMABLE"
   PROMPT_DIGEST=$(LANE_PROTOCOL_NOTE="$PROTOCOL_NOTE" PYTHONPATH="$PYTHONPATH:$REPO_ROOT" "$FACTORY_PYTHON" - "$TASK_COPY" "$PROMPT" "$ROLE" "$SLOT" "$STANDARD_BLOCK" \
     "$LANE_ENV_NOTICE" "$WALL_CAP_S" "$WRAP_S" "$REVIEW_S" "$RESUMABLE" "$CLOCK_CMD" \
-    "$REPOSITORY" "$BRIEF_MANIFEST" "$ROOT" "$D" "$AGENT" "$MODEL" "$EFFORT" <<'PY'
+    "$REPOSITORY" "$BRIEF_MANIFEST" "$ROOT" "$D" "$AGENT" "$MODEL" "$EFFORT" "$ASSIGNMENT_BRIEF_MODE" <<'PY'
 import hashlib, json, os, pathlib, sys
 
 source, destination = map(pathlib.Path, sys.argv[1:3])
@@ -938,11 +967,9 @@ inputs.append(("task.txt", "the verbatim lane task", task))
 sys.path.insert(0, sys.argv[15])  # Trusted harness, never a target-owned namespace package.
 from run_record import builder_attribution, read_json
 run_doc = read_json(pathlib.Path(sys.argv[14]) / "harness.json")
-if "role_assignments" in run_doc:
-    from model_settings import assignment_brief, read_assignment_record
-    # Validate the stored run metadata. Use the actual resolved lane selection,
-    # preserving documented explicit per-lane options, not a guessed provider.
-    read_assignment_record(run_doc["role_assignments"])
+if sys.argv[19] == "versioned":
+    from model_settings import assignment_brief
+    # Selection passed the existing typed input refusal boundary above.
     agent, model, effort = sys.argv[16:19]
     selected = {role: {"agent": agent, "model": model, "effort": effort}}
     inputs.append(("assignment.txt", "this lane's actual selected role metadata",

@@ -16,8 +16,7 @@ import pytest
 from harness import run_record
 
 
-@pytest.fixture
-def launch(tmp_path, monkeypatch):
+def _launch(tmp_path, monkeypatch, role_choices):
     repository = tmp_path / "source with spaces"
     repository.mkdir()
     subprocess.run(["git", "init", "-q", str(repository)], check=True)
@@ -27,7 +26,6 @@ def launch(tmp_path, monkeypatch):
         check=True,
     )
     runs = tmp_path / "runs"
-    root = run_record.create(runs, "task", repository, b"Keep this exact task.\n")
     binary = tmp_path / "bin"
     binary.mkdir()
     stub = (
@@ -43,11 +41,19 @@ def launch(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(tmp_path / "home"))
     monkeypatch.setenv("PATH", str(binary) + ":/usr/bin:/bin")
     monkeypatch.delenv("FACTORY_CONFIG", raising=False)
+    # An ambient workstation entrypoint must never supersede the fixture CLI.
+    # Explicit entrypoint fixtures under this test's own directory remain valid.
+    entrypoint = os.environ.get("FACTORY_AGENT_BIN", "")
+    if entrypoint and not Path(entrypoint).resolve().is_relative_to(tmp_path.resolve()):
+        monkeypatch.delenv("FACTORY_AGENT_BIN")
     for role in ("VALIDATOR", "ORCHESTRATOR", "CODER", "TESTER"):
         monkeypatch.setenv(f"FACTORY_{role}_AGENT", "agy" if role == "ORCHESTRATOR" else "codex")
         monkeypatch.setenv(f"FACTORY_{role}_MODEL", "")
         monkeypatch.setenv(f"FACTORY_{role}_EFFORT", "")
     monkeypatch.setenv("FACTORY_SEAT_BILLING", "plan")
+    for key, value in role_choices.items():
+        monkeypatch.setenv(key, value)
+    root = run_record.create(runs, "task", repository, b"Keep this exact task.\n")
     real_run = subprocess.run
 
     def capture(*, model_probe=False, fail_start=False):
@@ -101,11 +107,23 @@ def launch(tmp_path, monkeypatch):
         # Run only the temporary CLI, preserving the exact environment and argv produced
         # for the native wrapper. Wrapper exit/process behavior has separate real-process tests.
         call, environment, command = invocation(calls, role)
+        assert Path(command[0]).resolve().is_relative_to(tmp_path.resolve()), (
+            "fixture must never execute a native CLI outside its disposable directory")
         result = real_run(command, env=environment, cwd=call[call.index("-c") + 1],
                           capture_output=True, text=True, check=True)
         return json.loads(result.stdout)
 
     return root, repository, binary, capture, invocation, execute
+
+
+@pytest.fixture
+def launch(tmp_path, monkeypatch):
+    return _launch(tmp_path, monkeypatch, {})
+
+
+@pytest.fixture
+def launch_with_choices(tmp_path, monkeypatch):
+    return lambda choices: _launch(tmp_path, monkeypatch, choices)
 
 
 def test_startup_pins_exact_inputs_and_uses_only_two_coordinators(launch):
@@ -188,20 +206,19 @@ def test_native_coordinator_gets_a_usable_terminal(launch, monkeypatch, terminal
     ("MODEL", "private/model $(touch SHOULD_NOT_EXIST); spaces"),
     ("EFFORT", "high"),
 ])
-def test_user_model_and_effort_reach_agy_unchanged(launch, monkeypatch, field, value):
-    _, repository, _, capture, _, execute = launch
-    monkeypatch.setenv(f"FACTORY_ORCHESTRATOR_{field}", value)
+def test_user_model_and_effort_reach_agy_unchanged(launch_with_choices, monkeypatch, field, value):
+    _, repository, _, capture, _, execute = launch_with_choices(
+        {f"FACTORY_ORCHESTRATOR_{field}": value})
     result = execute(capture(), "orchestrator")
     assert result["argv"][result["argv"].index("--" + field.lower()) + 1] == value
     assert result["env"][f"FACTORY_ORCHESTRATOR_{field}"] == value
     assert not (repository / "SHOULD_NOT_EXIST").exists()
 
 
-def test_configured_author_assignments_reach_validator(launch, monkeypatch):
-    _, _, _, capture, _, execute = launch
-    for key, value in {"CODER_AGENT": "claude", "CODER_MODEL": "chosen-coder",
-                       "TESTER_AGENT": "agy", "TESTER_MODEL": "chosen-tester"}.items():
-        monkeypatch.setenv("FACTORY_" + key, value)
+def test_configured_author_assignments_reach_validator(launch_with_choices, monkeypatch):
+    _, _, _, capture, _, execute = launch_with_choices({
+        "FACTORY_CODER_AGENT": "claude", "FACTORY_CODER_MODEL": "chosen-coder",
+        "FACTORY_TESTER_AGENT": "agy", "FACTORY_TESTER_MODEL": "chosen-tester"})
     env = execute(capture(), "validator")["env"]
     for key in ("CODER_AGENT", "CODER_MODEL", "TESTER_AGENT", "TESTER_MODEL"):
         assert env["FACTORY_" + key] == os.environ["FACTORY_" + key]
@@ -219,9 +236,11 @@ def test_coordinator_command_pins_python_despite_broken_path_python(launch):
         assert execute(calls, role)["argv"]
 
 
-def test_unsupported_native_flag_records_failure_without_model_substitution(launch, monkeypatch):
-    root, repository, binary, capture, invocation, _ = launch
-    monkeypatch.setenv("FACTORY_ORCHESTRATOR_MODEL", "operator-selected")
+def test_unsupported_native_flag_records_failure_without_model_substitution(
+    launch_with_choices, monkeypatch,
+):
+    root, repository, binary, capture, invocation, _ = launch_with_choices(
+        {"FACTORY_ORCHESTRATOR_MODEL": "operator-selected"})
     agy = binary / "agy"
     receipt = binary / "invocations.jsonl"
     agy.write_text(
@@ -249,10 +268,11 @@ def test_unsupported_native_flag_records_failure_without_model_substitution(laun
 
 
 @pytest.mark.parametrize("available", [False, True])
-def test_ollama_coordinator_checks_availability_without_downloading(launch, monkeypatch, available):
-    _, _, binary, capture, invocation, _ = launch
-    monkeypatch.setenv("FACTORY_VALIDATOR_AGENT", "ollama")
-    monkeypatch.setenv("FACTORY_VALIDATOR_MODEL", "chosen-local:latest")
+def test_ollama_coordinator_checks_availability_without_downloading(
+    launch_with_choices, monkeypatch, available,
+):
+    _, _, binary, capture, invocation, _ = launch_with_choices({
+        "FACTORY_VALIDATOR_AGENT": "ollama", "FACTORY_VALIDATOR_MODEL": "chosen-local:latest"})
     log = binary / "ollama.calls"
     stub = binary / "ollama"
     stub.write_text(
@@ -273,16 +293,16 @@ def test_ollama_coordinator_checks_availability_without_downloading(launch, monk
     ]
 
 
-def test_ollama_coordinator_requires_named_model_before_launch(launch, monkeypatch):
-    _, _, _, capture, _, _ = launch
-    monkeypatch.setenv("FACTORY_VALIDATOR_AGENT", "ollama")
+def test_ollama_coordinator_requires_named_model_before_launch(launch_with_choices, monkeypatch):
+    _, _, _, capture, _, _ = launch_with_choices({"FACTORY_VALIDATOR_AGENT": "ollama"})
     with pytest.raises(ValueError, match="explicit installed model"):
         capture()
 
 
-def test_kickoff_validator_gets_private_brief_without_duplicate_process(launch, monkeypatch):
-    root, _, _, capture, _, _ = launch
-    monkeypatch.setenv("FACTORY_VALIDATOR_AGENT", "kickoff")
+def test_kickoff_validator_gets_private_brief_without_duplicate_process(
+    launch_with_choices, monkeypatch,
+):
+    root, _, _, capture, _, _ = launch_with_choices({"FACTORY_VALIDATOR_AGENT": "kickoff"})
     calls = capture()
     windows = [c[c.index("-n") + 1] for c in calls if "-n" in c]
     assert windows == ["orchestrator"]
@@ -319,13 +339,12 @@ def test_codex_startup_preserves_user_selected_native_permission_mode(launch, mo
     ("cursor-agent", "agent", "--yolo"),
 ])
 def test_native_permission_choice_reaches_other_coordinators(
-    launch, monkeypatch, agent, executable, flag,
+    launch_with_choices, monkeypatch, agent, executable, flag,
 ):
-    _, _, binary, capture, _, execute = launch
+    _, _, binary, capture, _, execute = launch_with_choices({"FACTORY_VALIDATOR_AGENT": agent})
     path = binary / executable
     path.write_text((binary / "codex").read_text())
     path.chmod(0o755)
-    monkeypatch.setenv("FACTORY_VALIDATOR_AGENT", agent)
     monkeypatch.setenv("FACTORY_LANE_SANDBOX", "off")
     result = execute(capture(), "validator")
     assert flag in result["argv"]
@@ -334,9 +353,8 @@ def test_native_permission_choice_reaches_other_coordinators(
         assert result["argv"][result["argv"].index("--sandbox") + 1] == "disabled"
 
 
-def test_kickoff_retry_preserves_brief_and_queued_failure(launch, monkeypatch):
-    root, _, _, capture, _, _ = launch
-    monkeypatch.setenv("FACTORY_VALIDATOR_AGENT", "kickoff")
+def test_kickoff_retry_preserves_brief_and_queued_failure(launch_with_choices, monkeypatch):
+    root, _, _, capture, _, _ = launch_with_choices({"FACTORY_VALIDATOR_AGENT": "kickoff"})
     with pytest.raises(ValueError, match="startup failed"):
         capture(fail_start=True)
     brief = (root / "validator/BRIEF.md").read_bytes()
@@ -347,9 +365,10 @@ def test_kickoff_retry_preserves_brief_and_queued_failure(launch, monkeypatch):
 
 
 @pytest.mark.parametrize("replacement", ["changed", "symlink"])
-def test_kickoff_retry_does_not_overwrite_replaced_brief(launch, monkeypatch, replacement):
-    root, _, _, capture, _, _ = launch
-    monkeypatch.setenv("FACTORY_VALIDATOR_AGENT", "kickoff")
+def test_kickoff_retry_does_not_overwrite_replaced_brief(
+    launch_with_choices, monkeypatch, replacement,
+):
+    root, _, _, capture, _, _ = launch_with_choices({"FACTORY_VALIDATOR_AGENT": "kickoff"})
     with pytest.raises(ValueError, match="startup failed"):
         capture(fail_start=True)
     brief = root / "validator/BRIEF.md"
@@ -579,18 +598,18 @@ def test_a_first_seat_that_closes_the_session_is_reported_by_name(launch, monkey
         run_record.start(root.parent, "task")
 
 
-def _claude_validator(launch, monkeypatch):
-    root, repository, binary, capture, _, execute = launch
+def _claude_validator(launch_with_choices):
+    root, repository, binary, capture, _, execute = launch_with_choices(
+        {"FACTORY_VALIDATOR_AGENT": "claude"})
     (binary / "claude").write_text((binary / "codex").read_text())
     (binary / "claude").chmod(0o755)
-    monkeypatch.setenv("FACTORY_VALIDATOR_AGENT", "claude")
     home = Path(os.environ["HOME"])
     home.mkdir(exist_ok=True)
     return root, repository, home, capture, execute
 
 
-def test_claude_startup_preserves_operator_trust_file(launch, monkeypatch):
-    _, repository, home, capture, execute = _claude_validator(launch, monkeypatch)
+def test_claude_startup_preserves_operator_trust_file(launch_with_choices, monkeypatch):
+    _, repository, home, capture, execute = _claude_validator(launch_with_choices)
     config = home / ".claude.json"
     original = json.dumps({"numStartups": 7, "projects": {
         str(repository): {"allowedTools": ["Bash(ls)"], "hasTrustDialogAccepted": False}}})
@@ -604,8 +623,10 @@ def test_claude_startup_preserves_operator_trust_file(launch, monkeypatch):
     assert set(home.iterdir()) == {config}
 
 
-def test_a_claude_seat_preserves_operator_home_and_profile(launch, monkeypatch, tmp_path):
-    _, _, home, capture, execute = _claude_validator(launch, monkeypatch)
+def test_a_claude_seat_preserves_operator_home_and_profile(
+    launch_with_choices, monkeypatch, tmp_path,
+):
+    _, _, home, capture, execute = _claude_validator(launch_with_choices)
     profile = tmp_path / "claude-work"
     profile.mkdir()
     settings = profile / "settings.json"
@@ -625,14 +646,16 @@ def test_non_claude_seats_do_not_touch_claude_config(launch):
     assert not (Path(os.environ["HOME"]) / ".claude.json").exists()
 
 
-def test_absent_claude_config_is_not_created(launch, monkeypatch):
-    _, _, home, capture, _ = _claude_validator(launch, monkeypatch)
+def test_absent_claude_config_is_not_created(launch_with_choices, monkeypatch):
+    _, _, home, capture, _ = _claude_validator(launch_with_choices)
     capture()
     assert list(home.iterdir()) == []
 
 
-def test_unreadable_claude_config_is_not_a_factory_startup_dependency(launch, monkeypatch):
-    _, _, home, capture, _ = _claude_validator(launch, monkeypatch)
+def test_unreadable_claude_config_is_not_a_factory_startup_dependency(
+    launch_with_choices, monkeypatch,
+):
+    _, _, home, capture, _ = _claude_validator(launch_with_choices)
     config = home / ".claude.json"
     original = '{"projects": {"/a": '
     config.write_text(original)
@@ -643,8 +666,8 @@ def test_unreadable_claude_config_is_not_a_factory_startup_dependency(launch, mo
 
 
 @pytest.mark.parametrize("age", [0, 86400])
-def test_native_config_locks_are_never_claimed_or_removed(launch, monkeypatch, age):
-    _, _, home, capture, _ = _claude_validator(launch, monkeypatch)
+def test_native_config_locks_are_never_claimed_or_removed(launch_with_choices, monkeypatch, age):
+    _, _, home, capture, _ = _claude_validator(launch_with_choices)
     lock = home / ".claude.json.lock"
     lock.mkdir()
     modified = lock.stat().st_mtime - age
