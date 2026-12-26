@@ -42,7 +42,11 @@ class NativeVectorIndependent(unittest.TestCase):
             if phase == "after":
                 # The local span floor is only a positive when original aggregate bytes are absent.
                 omit(p, "before", (*HEAD, "source_bytes"))
-            mutate(p, phase, (*HEAD, "source_bytes"), floor)
+            else:
+                # Original total equals span end, so the measured total must shrink too.
+                mutate(p, "after", (*HEAD, "source_bytes"), 40)
+            positive = floor if phase == "before" else span["start_byte"] + 12
+            mutate(p, phase, (*HEAD, "source_bytes"), positive)
             self.assertEqual(self.invoke(p)["stage"], "accepted-source")
             omit(p, phase, (*HEAD, "source_bytes"))
             self.assertEqual(self.invoke(p)["stage"], "accepted-source")
@@ -72,7 +76,7 @@ class NativeVectorIndependent(unittest.TestCase):
         for phase in ("before", "after"):
             mutate(p, phase, (*BASE, "proven_absent"), [{"path": old.SOURCE + ".bak"}])
             mutate(p, phase, (*BASE, "non_source"), [{"path": "README.md"}])
-            mutate(p, phase, (*BASE, "source_bytes"), 100)
+            mutate(p, phase, (*BASE, "source_bytes"), 60)
         self.assertEqual(self.invoke(p)["stage"], "accepted-source")
         for phase in ("before", "after"):
             for field in (

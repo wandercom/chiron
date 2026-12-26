@@ -226,8 +226,13 @@ def native_receipts(plan, original, recheck=None):
             raise ValueError("remaining native branches contradict identical base tree")
     span = plan["patch"]["span"]
     # The aggregate scanned byte count must account for the selected source.
-    # The native replacement preserves the original prefix and ends in a newline.
-    after_minimum = intv(span["start_byte"]) + 1
+    # The native replacement preserves the prefix. Its shortest line is
+    # at least 12 bytes (indent, return, parenthesized expression, newline),
+    # and removing the four-line branch shrinks it by at least 23 bytes.
+    replacement_minimum = 12
+    shrink_minimum = 23
+    after_minimum = intv(span["start_byte"]) + replacement_minimum
+    after_maximum = None
     original_minimum = intv(span["end_byte"])
     original_advisory = optional_object(original, "advisory")
     original_head = optional_object(optional_object(original_advisory, "snapshots"), "head")
@@ -235,8 +240,10 @@ def native_receipts(plan, original, recheck=None):
     if "source_bytes" in original_scope:
         # The verified edit changes one selected source span; all other scanned
         # bytes are conserved. The raw replacement length is not in the receipt.
+        original_bytes = intv(original_scope["source_bytes"])
         removed = original_minimum - intv(span["start_byte"])
-        after_minimum = max(after_minimum, intv(original_scope["source_bytes"]) - removed + 1)
+        after_minimum = max(after_minimum, original_bytes - removed + replacement_minimum)
+        after_maximum = original_bytes - shrink_minimum
     same_tree_bytes = set()
     inventories = {plan["tree"]: delta["before_inventory"],
                    delta["after_tree"]: delta["after_inventory"]}
@@ -297,7 +304,19 @@ def native_receipts(plan, original, recheck=None):
                             # Same exact tree: selected measured source is also present at base.
                             required_bytes = after_minimum
                         native_advisory_scope(scope, plan["patch"]["path"], required_bytes)
-                        if (delta["after_tree"] == base_tree and (measured or side == "base")
+                        same_as_measured = (
+                            (measured and side == "head")
+                            or (side == "base" and delta["after_tree"] == base_tree)
+                        )
+                        if (
+                            same_as_measured and after_maximum is not None
+                            and "source_bytes" in scope
+                            and intv(scope["source_bytes"]) > after_maximum
+                        ):
+                            raise ValueError(
+                                "native replacement cannot preserve that many source bytes"
+                            )
+                        if ((side == "base" or (measured and delta["after_tree"] == base_tree))
                                 and "source_bytes" in scope):
                             same_tree_bytes.add(intv(scope["source_bytes"]))
                             if len(same_tree_bytes) > 1:

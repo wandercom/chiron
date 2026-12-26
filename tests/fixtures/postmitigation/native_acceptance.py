@@ -22,13 +22,13 @@ CLEAN_ONLY = (
 def complete_packet():
     p = full_packet()
 
-    def scope(side):
+    def scope(side, source_bytes=100):
         side["scope"].update(
             status="bounded-static-only",
             excluded_files=0,
             unmatched_paths=[],
             unknowns=[],
-            source_bytes=100,
+            source_bytes=source_bytes,
             comparison_bodies=2,
             proven_absent=[],
             non_source=[],
@@ -40,7 +40,7 @@ def complete_packet():
 
     def after(proof):
         for side in ("base", "head"):
-            scope(proof["recheck"]["advisory"]["snapshots"][side])
+            scope(proof["recheck"]["advisory"]["snapshots"][side], 60 if side == "head" else 100)
 
     repin_plan(p, before)
     old.coherent_verify_change(p, after)
@@ -78,6 +78,8 @@ def same_base_tree_packet(which):
     old.coherent_verify_change(p, after)
     if which == "after":
         # Exact measured tree equal to merge-base has zero remaining novel branches.
+        for phase in ("before", "after"):
+            mutate(p, phase, ("advisory", "snapshots", "base", "scope", "source_bytes"), 60)
         mutate(p, "before", ("advisory", "patch_count"), 1)
         mutate(p, "after", ("advisory", "patch_count"), 0)
     return p
