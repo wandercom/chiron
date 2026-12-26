@@ -887,7 +887,60 @@ def compile_spec(packet):
         return _invalid_packet(None, None, None, ["unprocessable-input"])
 
 
-def _compile(packet):
+def _candidate_partition(packet, target, at, interval, clauses, groups):
+    """Retain the contiguous support cell; re-evaluate only semantic boundaries.
+
+    A compatible additional citation need not invalidate existing support.
+    Observation-only and unrelated evidence cannot shorten this interval.
+    """
+    before, after = interval["from"], interval["to"]
+    boundaries = {before, after}
+    for record_groups in groups:
+        for variants in record_groups.values():
+            for record, _errors, scope, _raw in variants.values():
+                if record is not None and scope == target:
+                    if "kind" in record and record["kind"] not in _NORMATIVE_KINDS:
+                        continue
+                    for boundary in record["interval"].values():
+                        if before < boundary < after:
+                            boundaries.add(boundary)
+    ordered = sorted(boundaries)
+    current = next(i for i in range(len(ordered) - 1)
+                   if ordered[i] <= at < ordered[i + 1])
+
+    def semantics(items):
+        return {
+            (clause["term"], clause["value"]): {
+                (pair["evidence_ref"], pair["authority_ref"])
+                for pair in clause["citations"]
+            }
+            for clause in items
+        }
+
+    expected = semantics(clauses)
+
+    def supported(boundary):
+        # The compiler's interval-relevant inputs are constant inside each
+        # half-open cell; evaluating its first instant is sufficient.
+        probe = {**packet, "manifest": {**packet["manifest"], "evaluation_at": boundary}}
+        report = _compile(probe, partition=False)["scoped_report"]
+        if report["disposition"] != "supported-candidate":
+            return False
+        observed = semantics(report["clauses"])
+        return expected.keys() == observed.keys() and all(
+            expected[key] <= observed[key] for key in expected
+        )
+
+    left = current
+    while left > 0 and supported(ordered[left - 1]):
+        left -= 1
+    right = current + 1
+    while right < len(ordered) - 1 and supported(ordered[right]):
+        right += 1
+    return {"from": ordered[left], "to": ordered[right]}
+
+
+def _compile(packet, *, partition=True):
     if not isinstance(packet, dict):
         return _invalid_packet(None, None, None, ["packet-not-object"])
 
@@ -1196,6 +1249,7 @@ def _compile(packet):
         # intervals of all endpoints, not only its own authority.
         effective = _intersect(
             [sup["interval"], authority["interval"], relevant[sup["replacement_ref"]]["interval"]]
+            + [item["interval"] for item in eligible[sup["replacement_ref"]]]
             + [relevant[ref]["interval"] for ref in sup["displaced_refs"]]
         )
         if sup["displaced_refs"]:
@@ -1425,6 +1479,11 @@ def _compile(packet):
         candidate_interval = _intersect(
             [clause["interval"] for clause in clauses] + supersession_bounds
         )
+        if partition:
+            candidate_interval = _candidate_partition(
+                packet, target, at, candidate_interval, clauses,
+                (evidence_groups, authority_groups, supersession_groups),
+            )
         candidate_body = {
             "clause_ids": [clause["clause_id"] for clause in clauses],
             "interval": candidate_interval,
