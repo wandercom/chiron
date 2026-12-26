@@ -539,18 +539,15 @@ The Go installer and the Nix setup both use the publishing procedure in
 [docs/FACTORY-PUBLISHING.md](docs/FACTORY-PUBLISHING.md). The Nix setup selects its
 retained launcher when executing the same harness steps.
 
-For a new installer binary release, first merge the tested source, then create
-and push the intended `v*` tag and publish its GitHub release with the Factory
-wheel/sdist assets through the existing release process. To embed the revision in those
-assets, resolve the release tag to a full commit ID and export that exact commit with
-`git archive` into a fresh staging directory. Write the ID followed by a newline to
-`factory_runtime/BUILD_REVISION` in that directory, then run
-`python -m build --sdist --wheel` there. Both artifacts carry the stamp.
-
-The Factory setup workflow runs on the published release and attaches its four installer binaries
-and `checksums.txt` to that existing release. It never creates a competing release.
-Check that workflow succeeds before announcing the installer. Runtime-only
-releases without installer assets are ignored by installer update notices.
+For a new stable installer release, merge the tested source and follow the
+[immutable release procedure](docs/FACTORY-PUBLISHING.md#publish-an-immutable-factory-release).
+Build both runtime distributions and all four installer binaries with their
+checksums from the exact intended tag before publishing. Create a draft,
+attach every asset and verify a fresh download against the local inputs.
+Publish only after that verification succeeds. The published-release workflow
+then independently reads and verifies the immutable asset set; it cannot
+upload, replace or repair assets. Runtime-only releases without installer
+assets are ignored by installer update notices.
 `FACTORY_SETUP_FORCE_SOURCE=1` forces the startup script to build the selected
 `FACTORY_SETUP_REF` from source; online PR CI uses this so an older released
 binary cannot mask a broken source fallback.
