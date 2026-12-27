@@ -12,6 +12,14 @@ public API is still pre-1.0.
 - `FACTORY_AGENT_BIN` lets an operator select provider entrypoints retained across
   coordinator starts and author-lane launches and resumes.
 
+## [0.8.36] - 2026-12-27
+
+### Added
+
+- Report-only projection of explicitly exported nonsecret Factory attendance receipts.
+  Recorded process, observed state and validation remain distinct; unknown liveness
+  remains unknown. No native execution or inference claim.
+
 ## [0.8.35] - 2026-12-26
 
 ### Fixed
