@@ -225,86 +225,8 @@
         "$value": "1.5rem"
       }
     },
-    "ingest": {
-      "v1": {
-        "$type": "dimension",
-        "$value": "12px"
-      },
-      "v2": {
-        "$type": "dimension",
-        "$value": "14px"
-      },
-      "v3": {
-        "$type": "dimension",
-        "$value": "16px"
-      },
-      "v4": {
-        "$type": "dimension",
-        "$value": "24px"
-      },
-      "v5": {
-        "$type": "dimension",
-        "$value": "30px"
-      },
-      "v6": {
-        "$type": "dimension",
-        "$value": "32px"
-      },
-      "v7": {
-        "$type": "dimension",
-        "$value": "36px"
-      },
-      "v8": {
-        "$type": "dimension",
-        "$value": "52px"
-      },
-      "v9": {
-        "$type": "fontWeight",
-        "$value": 400
-      },
-      "v10": {
-        "$type": "number",
-        "$value": 1.5
-      },
-      "surface-title": {
-        "$type": "color",
-        "$value": "#ffffff"
-      },
-      "surface-subtitle": {
-        "$type": "color",
-        "$value": "#ffffff"
-      },
-      "surface-body": {
-        "$type": "color",
-        "$value": "#ffffff"
-      },
-      "surface-subtext": {
-        "$type": "color",
-        "$value": "#ffffff"
-      },
-      "surface-label": {
-        "$type": "color",
-        "$value": "#ffffff"
-      },
-      "surface-caption": {
-        "$type": "color",
-        "$value": "#ffffff"
-      },
-      "surface-media": {
-        "$type": "color",
-        "$value": "#ffffff"
-      },
-      "surface-action": {
-        "$type": "color",
-        "$value": "#ffffff"
-      },
-      "surface-control": {
-        "$type": "color",
-        "$value": "#ffffff"
-      }
-    },
     "space": {
-      "v11": {
+      "sectionPadding": {
         "$type": "dimension",
         "$value": "8px"
       }
@@ -629,7 +551,7 @@
     },
     "content-section": {
       "properties": {
-        "padding": "{space.v11}"
+        "padding": "{space.sectionPadding}"
       }
     }
   },

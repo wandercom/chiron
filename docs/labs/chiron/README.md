@@ -25,16 +25,19 @@ python -m kinbase_design --library "$LIBRARY" export wander-labs-editorial \
 ```
 
 The sources are [Wander Labs at b7ab9e7b](https://github.com/wandercom/labs/tree/b7ab9e7bb4b2063933e1637ff36e2218cb31b82a)
-and the color and type assets in its vendored Wander Design System 0.6.30.
+(Wander repository access required) and the color and type assets in its
+vendored Wander Design System 0.6.30.
 The working language was imported and derived in Hylonome, then adjusted to use
 the monochrome Labs palette, the editorial width and gutter from its article shell,
 and the site's display, heading and prose scale. Font weights are kept at 450/550;
 the import's generic number type is expressed as Hylonome's font-weight type.
 Labs' relative letter spacing remains in page CSS because Hylonome doesn't accept
 `em` dimensions. Decorative colors and template assumptions unused by Labs are
-not used on this page. Hylonome validation and Apply run against the portable
-page inventory; the page uses the resulting token CSS, not the workbench sample
-layouts. Raw imports and capture attempts are not in this directory.
+not used on this page. The library validates the design language; the inventory
+only names the preview page and has no construct or asset bindings. It does not
+validate the page markup or assets. The standalone preview uses the generated
+token CSS, not the workbench sample layouts. Raw imports and capture attempts
+are not in this directory.
 
 The standalone preview uses the same Instrument Sans font and Wander Labs mark
 from the Labs source. The font license is in `assets/FONT-LICENSE.txt`.

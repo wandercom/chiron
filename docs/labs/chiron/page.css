@@ -2,7 +2,7 @@
   font-family: "Instrument Sans";
   src: url("./assets/instrument-sans.woff2") format("woff2");
   font-style: normal;
-  font-weight: 100 900;
+  font-weight: 400 700;
   font-display: swap;
 }
 
@@ -64,6 +64,7 @@ a:hover { text-decoration-thickness: 0.12em; }
   width: 12.22rem;
   height: 1.75rem;
   background: currentColor;
+  -webkit-mask: url("./assets/wanderlabs.svg") center / contain no-repeat;
   mask: url("./assets/wanderlabs.svg") center / contain no-repeat;
 }
 
@@ -74,7 +75,7 @@ main {
   padding-block: 4rem 2rem;
 }
 
-.back, footer { color: var(--quiet); font-size: var(--kd-fontSize-body_hsm); }
+.back { color: var(--quiet); font-size: var(--kd-fontSize-body_hsm); }
 header { margin-top: var(--kd-labs-heroGap); }
 
 h1, h2, dt, .lede { font-weight: var(--kd-fontWeight-medium); }
@@ -134,7 +135,12 @@ pre {
   overflow-wrap: anywhere;
 }
 
-footer { padding: 4rem var(--kd-labs-gutter) var(--kd-labs-gutter); text-align: end; }
+footer {
+  color: var(--quiet);
+  font-size: var(--kd-fontSize-body_hsm);
+  padding: 4rem var(--kd-labs-gutter) var(--kd-labs-gutter);
+  text-align: end;
+}
 
 @media (max-width: 74rem) {
   .brand { display: none; }
