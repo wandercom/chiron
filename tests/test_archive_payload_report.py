@@ -5,7 +5,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from harness.archive_payload_report import report
+from harness.archive_payload_report import MAX_INPUT, report
 
 
 def entry(identity, category, size, retention="unknown"):
@@ -59,7 +59,8 @@ def test_cli_closed_shape_and_refusal_without_echo():
     input_row = entry(1, "other", 7)
     path = Path(__file__).parents[1] / "harness" / "archive_payload_report.py"
     good = subprocess.run([sys.executable, str(path)], input=json.dumps({"entries": [input_row]}),
-                          text=True, capture_output=True, check=True)
+                          encoding="utf-8", env={"PYTHONIOENCODING": "utf-8"},
+                          capture_output=True, check=True)
     assert json.loads(good.stdout) == report({"entries": [input_row]})
     cases = [
         {"entries": [input_row, input_row]},
@@ -75,13 +76,27 @@ def test_cli_closed_shape_and_refusal_without_echo():
     ]
     for raw in cases:
         proc = subprocess.run([sys.executable, str(path)], input=json.dumps(raw),
-                              text=True, capture_output=True)
+                              encoding="utf-8", env={"PYTHONIOENCODING": "utf-8"},
+                              capture_output=True)
         assert proc.returncode == 65
         assert not proc.stdout
         assert proc.stderr == "factory archive payload: metadata unavailable\n"
-    oversized = subprocess.run([sys.executable, str(path)], input="x" * (256 * 1024 + 1),
-                               text=True, capture_output=True)
+    assert MAX_INPUT == 256 * 1024
+    sample = json.dumps({"entries": [input_row]})
+    assert len(sample.encode("utf-8")) < MAX_INPUT
+    padded = sample.ljust(MAX_INPUT)
+    at_limit = subprocess.run(
+        [sys.executable, str(path)], input=padded, encoding="utf-8",
+        env={"PYTHONIOENCODING": "utf-8"}, capture_output=True, check=True,
+    )
+    assert json.loads(at_limit.stdout) == report({"entries": [input_row]})
+    oversized = subprocess.run(
+        [sys.executable, str(path)], input=padded + " ", encoding="utf-8",
+        env={"PYTHONIOENCODING": "utf-8"}, capture_output=True,
+    )
     assert oversized.returncode == 65
+    assert not oversized.stdout
+    assert oversized.stderr == "factory archive payload: metadata unavailable\n"
 
 
 
@@ -98,7 +113,8 @@ def test_cli_refuses_duplicate_json_object_keys_at_all_levels():
     ]
     for raw in cases:
         proc = subprocess.run([sys.executable, str(path)], input=raw,
-                              text=True, capture_output=True)
+                              encoding="utf-8", env={"PYTHONIOENCODING": "utf-8"},
+                              capture_output=True)
         assert proc.returncode == 65
         assert not proc.stdout
         assert proc.stderr == "factory archive payload: metadata unavailable\n"

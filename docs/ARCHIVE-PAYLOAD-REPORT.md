@@ -29,8 +29,10 @@ not zero.
 
 Input is a closed explicit metadata shape. Each row represents one disjoint
 payload item declared by the receipt producer, with a unique nonnegative
-numeric ID, one category, size in bytes (or null when unknown), and one
-declared retention label. Categories: `repository-metadata`, `versioned-source`,
+integer ID, one category, size in integer bytes (or null when unknown), and
+one declared retention label. IDs and sizes must be integers from 0 through
+2^63−1 inclusive; boolean and fractional values are refused. At most 10,000
+entries and 256 KiB (262,144 bytes) of stdin are accepted. Categories: `repository-metadata`, `versioned-source`,
 `generated-artifact`, `test-log`, `other-evidence`, `other`. Retention labels:
 `retain`, `review-needed`, `unknown`. Only these labels are accepted, not an
 instruction to exclude or remove anything. Supply no filenames, pathnames,
