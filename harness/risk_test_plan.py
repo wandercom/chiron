@@ -40,7 +40,7 @@ def _ratio(value: Any) -> Fraction | None:
 
 
 CaseKey = tuple[str, str]
-CaseEvidence = tuple[bool, str, str, str | None, Fraction | None]
+CaseEvidence = tuple[bool | None, str, str, str | None, Fraction | None]
 
 
 def _header(report: dict[str, Any]) -> tuple[bool, dict[str, Any], list[dict[str, Any]]]:
@@ -121,7 +121,7 @@ def _pathway_cases(
     gaps: list[dict[str, Any]] = []
     path_id = _identifier(row["id"])
     critical = row["critical"]
-    if type(critical) is not bool:
+    if critical is not None and type(critical) is not bool:
         raise ValueError("invalid pathway")
     cases = row["cases"]
     if not isinstance(cases, list) or not 1 <= len(cases) <= 32:
@@ -177,6 +177,53 @@ def _pathway_cases(
                 "unknown_case_count": counter["unknown"],
             })
     return expected, gaps, Fraction(observed_count, len(cases)), Fraction(passed_count, len(cases))
+
+
+_UNCLASSIFIED_FIELDS = {
+    "criticality_status", "unclassified_pathways", "unclassified_pathway_count",
+    "unclassified_cases", "unclassified_case_count", "unclassified_unmet",
+    "unclassified_unmet_count",
+}
+
+
+def _unclassified_context(
+    report: dict[str, Any], paths: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """Reconcile the explicit nullable classification with the supplied cases."""
+    unclassified = [path for path in paths if path["critical"] is None]
+    if not unclassified:
+        if _UNCLASSIFIED_FIELDS & report.keys():
+            raise ValueError("unexpected unclassified criticality projection")
+        return {}
+    if not _UNCLASSIFIED_FIELDS <= report.keys():
+        raise ValueError("missing unclassified criticality projection")
+    path_ids = sorted(path["id"] for path in unclassified)
+    cases = sorted(
+        [
+            {
+                "pathway_id": path["id"], "id": case["id"],
+                "category": case["category"], "critical": None,
+                "outcome": case["outcome"], "evidence_ref": case["evidence_ref"],
+            }
+            for path in unclassified for case in path["cases"]
+        ],
+        key=lambda row: (row["pathway_id"], row["id"]),
+    )
+    unmet = [case for case in cases if case["outcome"] != "pass"]
+    expected = {
+        "criticality_status": "unclassified-present",
+        "unclassified_pathways": path_ids,
+        "unclassified_pathway_count": len(path_ids),
+        "unclassified_cases": cases,
+        "unclassified_case_count": len(cases),
+        "unclassified_unmet": unmet,
+        "unclassified_unmet_count": len(unmet),
+    }
+    for key, value in expected.items():
+        actual = report[key]
+        if (type(value) is int and type(actual) is not int) or actual != value:
+            raise ValueError("inconsistent unclassified criticality projection")
+    return expected
 
 
 def _rank_unmet(unmet: Any, expected: dict[CaseKey, CaseEvidence]) -> list[dict[str, Any]]:
@@ -283,9 +330,14 @@ def plan(raw: Any) -> dict[str, Any]:
         or passed_total != _ratio(coverage["weighted_passed_coverage"])
     ):
         raise ValueError("inconsistent aggregate coverage")
-    ranked = _rank_unmet(report["prioritized_unmet"], expected)
+    unclassified_context = _unclassified_context(report, paths)
+    ranked = _rank_unmet(
+        report["prioritized_unmet"],
+        {key: value for key, value in expected.items() if value[0] is not None},
+    )
     _rank_unmet(
-        report["critical_unmet"], {key: value for key, value in expected.items() if value[0]},
+        report["critical_unmet"],
+        {key: value for key, value in expected.items() if value[0] is True},
     )
     result = {
         "schema": "factory-risk-test-plan/1",
@@ -302,6 +354,7 @@ def plan(raw: Any) -> dict[str, Any]:
     }
     if "suite_context" in report:
         result["suite_context"] = _suite_context(report["suite_context"])
+    result.update(unclassified_context)
     return result
 
 

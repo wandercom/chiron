@@ -29,3 +29,13 @@ credit, even for a matching passed suite. Malformed or inconsistent context
 is refused. Without suite context the original plan shape is unchanged. No
 coverage, priority, category gap, required check or execution authority is
 changed by this additional advisory context.
+
+Explicitly unclassified pathways (`critical: null`) are not noncritical. The
+plan reconciles the supplied classified/unclassified projection against the
+exact pathway cases and preserves explicit unclassified pathway, case and
+unmet lists with counts. Known-priority cases exclude unclassified paths;
+category gaps retain their declared classification, including null. Known
+relative priorities and caller-supplied coverage/weights are unchanged.
+Malformed or inconsistent classification metadata is refused. All-known
+reports retain the original shape. No policy, weight, case credit, test
+execution or authority is inferred.
