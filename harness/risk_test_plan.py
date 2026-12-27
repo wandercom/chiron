@@ -66,18 +66,33 @@ def _header(report: dict[str, Any]) -> tuple[bool, dict[str, Any], list[dict[str
         raise ValueError("inconsistent coverage")
     _identifier(report["inventory_id"])
     _identifier(report["revision"])
-    window = _object(report["window"])
-    if set(window) != {"start", "end"} or not all(
-        isinstance(v, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", v)
-        for v in window.values()
-    ):
-        raise ValueError("invalid window")
-    if datetime.fromisoformat(window["start"]) >= datetime.fromisoformat(window["end"]):
-        raise ValueError("invalid window order")
     paths = report["pathways"]
     if not isinstance(paths, list) or not 1 <= len(paths) <= 64:
         raise ValueError("invalid pathways")
-    return known, coverage, [_object(path) for path in paths]
+    rows = [_object(path) for path in paths]
+    if report["window"] is None:
+        if (
+            known
+            or report["worst_weighted_residual"] is not None
+            or any(
+                row[field] is not None
+                for row in rows
+                for field in (
+                    "traffic_count", "traffic_share", "effective_weight", "normalized_weight",
+                )
+            )
+        ):
+            raise ValueError("unknown measurement window with numeric traffic evidence")
+    else:
+        window = _object(report["window"])
+        if set(window) != {"start", "end"} or not all(
+            isinstance(v, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", v)
+            for v in window.values()
+        ):
+            raise ValueError("invalid window")
+        if datetime.fromisoformat(window["start"]) >= datetime.fromisoformat(window["end"]):
+            raise ValueError("invalid window order")
+    return known, coverage, rows
 
 
 def _bounded_optional(value: Any, maximum: int) -> int | None:

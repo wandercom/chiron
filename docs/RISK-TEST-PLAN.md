@@ -39,3 +39,13 @@ relative priorities and caller-supplied coverage/weights are unchanged.
 Malformed or inconsistent classification metadata is refused. All-known
 reports retain the original shape. No policy, weight, case credit, test
 execution or authority is inferred.
+
+An explicit `window: null` marks an unknown traffic measurement interval. It
+is accepted only when every pathway's traffic count and all traffic-derived
+weights/residual evidence are null, with aggregate coverage unknown. Even a
+measured count of zero requires a concrete interval; missing or malformed
+windows are refused. The plan preserves the null interval without inventing
+coverage or changing individual case evidence, classification, priorities, or
+suite context. Suite receipts have their own independent intervals and
+confer neither a measurement window nor individual case credit. Concrete
+measurement windows retain the existing report behavior.
