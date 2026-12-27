@@ -59,3 +59,25 @@ def test_cli_rejects_nonmetadata_and_no_terminal_claim():
     assert "fixture-marker" not in proc.stdout + proc.stderr
     result = report({"validation": [{"status": "tests-passed", "candidate": {"commit": "a" * 40}}]})
     assert result["last_terminal_validation"] is None
+
+
+def test_equal_time_conflicting_terminal_receipts_are_not_a_pass():
+    passed = {
+        "status": "tests-passed",
+        "finished_at": "2026-12-26T20:10:00Z",
+        "candidate": {"commit": "a" * 40},
+    }
+    failed = {**passed, "status": "tests-failed", "finished_at": "2026-12-26T21:10:00+01:00"}
+    same_time_failed = {**passed, "status": "tests-failed"}
+    for results in (
+        [passed, same_time_failed],
+        [same_time_failed, passed],
+        [passed, failed],
+        [failed, passed],
+    ):
+        actual = report({"validation": results})["last_terminal_validation"]
+        assert actual["status"] == "conflict"
+        assert actual["commit"] is None
+    duplicate = report({"validation": [passed, passed]})["last_terminal_validation"]
+    assert duplicate["status"] == "tests-passed"
+    assert duplicate["commit"] == "a" * 40

@@ -17,3 +17,6 @@ prompt observation, stop report or started event does not establish current
 inference, meaningful work or idleness. Those remain unknown without a trusted
 source capable of establishing them. The report makes no acceptance claim.
 No native session, provider call, timer, credential access or write is made.
+
+Equal latest finish instants with conflicting status or commit produce explicit
+conflict and no selected commit; identical receipt retries are not conflicts.

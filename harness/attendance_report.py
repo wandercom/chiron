@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sys
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 
 ROLES = ("validator", "orchestrator", "coder", "tester")
@@ -86,14 +86,29 @@ def report(raw: Any) -> dict[str, Any]:
             and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit)
         ):
             artifacts.append((finished, row["finished_at"], status, commit))
-    latest = max(artifacts, default=None)
+    latest = None
+    if artifacts:
+        latest_time = max(row[0] for row in artifacts)
+        tied = [row for row in artifacts if row[0] == latest_time]
+        identities = {(row[2], row[3]) for row in tied}
+        if len(identities) > 1:
+            latest = {
+                "finished_at": latest_time.astimezone(UTC).isoformat(),
+                "status": "conflict",
+                "commit": None,
+            }
+        else:
+            status, commit = next(iter(identities))
+            latest = {
+                "finished_at": min(row[1] for row in tied),
+                "status": status,
+                "commit": commit,
+            }
     return {
         "schema": "factory-attendance/1",
         "coverage": "exported-receipt-metadata-only",
         "workers": results,
-        "last_terminal_validation": (
-            {"finished_at": latest[1], "status": latest[2], "commit": latest[3]} if latest else None
-        ),
+        "last_terminal_validation": latest,
         "live_worker_activity": "unknown",
     }
 
