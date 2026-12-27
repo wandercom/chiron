@@ -82,3 +82,23 @@ def test_cli_closed_shape_and_refusal_without_echo():
     oversized = subprocess.run([sys.executable, str(path)], input="x" * (256 * 1024 + 1),
                                text=True, capture_output=True)
     assert oversized.returncode == 65
+
+
+
+def test_cli_refuses_duplicate_json_object_keys_at_all_levels():
+    path = Path(__file__).parents[1] / "harness" / "archive_payload_report.py"
+    cases = [
+        '{"entries":[],"entries":[]}',
+        '{"entries":[{"id":1,"id":1,"category":"other","logical_bytes":7,'
+        '"retention":"unknown"}]}',
+        '{"entries":[{"id":1,"category":"other","logical_bytes":700,'
+        '"logical_bytes":7,"retention":"retain"}]}',
+        '{"entries":[{"id":1,"category":"other","logical_bytes":7,'
+        '"retention":"retain","retention":"review-needed"}]}',
+    ]
+    for raw in cases:
+        proc = subprocess.run([sys.executable, str(path)], input=raw,
+                              text=True, capture_output=True)
+        assert proc.returncode == 65
+        assert not proc.stdout
+        assert proc.stderr == "factory archive payload: metadata unavailable\n"

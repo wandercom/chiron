@@ -54,6 +54,6 @@ bytes and reclaimable bytes are always unknown. Any exclusion feature needs a
 separate accepted design and verification of retained evidence and restore
 behavior. This report is not that feature.
 
-Malformed metadata, duplicate IDs or an oversized input return a generic
+Malformed metadata, duplicate IDs, duplicate JSON object keys or an oversized input return a generic
 metadata error without echoing input. No native run, provider or filesystem
 inspection is involved.

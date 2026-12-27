@@ -80,6 +80,15 @@ def report(raw: Any) -> dict[str, Any]:
     }
 
 
+def _unique_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    decoded: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in decoded:
+            raise ValueError("duplicate metadata field")
+        decoded[key] = value
+    return decoded
+
+
 def main() -> int:
     if sys.argv[1:]:
         return 64
@@ -87,7 +96,7 @@ def main() -> int:
         raw = sys.stdin.buffer.read(MAX_INPUT + 1)
         if len(raw) > MAX_INPUT:
             raise ValueError("payload metadata too large")
-        print(json.dumps(report(json.loads(raw)), sort_keys=True))
+        print(json.dumps(report(json.loads(raw, object_pairs_hook=_unique_keys)), sort_keys=True))
     except (ValueError, TypeError, UnicodeError, RecursionError):
         print("factory archive payload: metadata unavailable", file=sys.stderr)
         return 65
