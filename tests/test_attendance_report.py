@@ -81,3 +81,28 @@ def test_equal_time_conflicting_terminal_receipts_are_not_a_pass():
     duplicate = report({"validation": [passed, passed]})["last_terminal_validation"]
     assert duplicate["status"] == "tests-passed"
     assert duplicate["commit"] == "a" * 40
+
+
+def test_later_validation_failure_or_unavailability_cannot_leave_stale_pass():
+    path = Path(__file__).parents[1] / "harness" / "attendance_report.py"
+    earlier = {
+        "status": "tests-passed",
+        "finished_at": "2026-12-26T20:10:00Z",
+        "candidate": {"commit": "a" * 40},
+    }
+    for status in ("validation-failed", "validation-unavailable"):
+        for identity in ({}, {"requested_commit": "b" * 40}):
+            later = {"status": status, "finished_at": "2026-12-26T20:11:00Z", **identity}
+            proc = subprocess.run(
+                [sys.executable, str(path)],
+                input=json.dumps({"validation": [earlier, later]}),
+                text=True,
+                capture_output=True,
+                check=True,
+            )
+            actual = json.loads(proc.stdout)["last_terminal_validation"]
+            assert actual == {
+                "finished_at": later["finished_at"],
+                "status": status,
+                "commit": identity.get("requested_commit"),
+            }

@@ -20,3 +20,7 @@ No native session, provider call, timer, credential access or write is made.
 
 Equal latest finish instants with conflicting status or commit produce explicit
 conflict and no selected commit; identical receipt retries are not conflicts.
+
+A later validation-failed or validation-unavailable receipt supersedes an older
+pass even when no candidate commit was resolved. Its commit remains null when
+unidentified; the report does not claim a validated artifact.

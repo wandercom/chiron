@@ -18,6 +18,8 @@ TERMINAL = {
     "command-not-found",
     "command-not-executable",
     "tests-timed-out",
+    "validation-failed",
+    "validation-unavailable",
 }
 
 
@@ -78,14 +80,17 @@ def report(raw: Any) -> dict[str, Any]:
         commit = candidate.get("commit") or row.get("requested_commit")
         status = row.get("status")
         finished = _time(row.get("finished_at"))
-        if (
-            finished is not None
-            and isinstance(status, str)
-            and status in TERMINAL
-            and isinstance(commit, str)
-            and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", commit)
-        ):
-            artifacts.append((finished, row["finished_at"], status, commit))
+        valid_commit = isinstance(commit, str) and re.fullmatch(
+            r"[0-9a-f]{40}|[0-9a-f]{64}", commit
+        )
+        if finished is not None and isinstance(status, str) and status in TERMINAL:
+            # The producer can fail before resolving any candidate commit.
+            # That later terminal receipt still supersedes an older pass;
+            # never manufacture or echo an unidentified commit.
+            if valid_commit or status in {"validation-failed", "validation-unavailable"}:
+                artifacts.append(
+                    (finished, row["finished_at"], status, commit if valid_commit else None)
+                )
     latest = None
     if artifacts:
         latest_time = max(row[0] for row in artifacts)
