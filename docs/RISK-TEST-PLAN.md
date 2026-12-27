@@ -20,3 +20,12 @@ bounded to 4 MiB; malformed or inconsistent mandatory case projections exit 65
 without a plan. Duration remains null because the pathway report has no measured
 duration field. This is a planning aid: it neither establishes acceptance nor
 changes mandatory checks, runs tests, schedules workers or grants authority.
+
+If a supplied Pholus report contains the optional nested `suite_context`, the
+plan preserves its exact declared subject tree and suite receipts, including
+matching and nonmatching tree labels, windows, results and opaque evidence
+references. This context is explicitly unverified and contributes zero case
+credit, even for a matching passed suite. Malformed or inconsistent context
+is refused. Without suite context the original plan shape is unchanged. No
+coverage, priority, category gap, required check or execution authority is
+changed by this additional advisory context.

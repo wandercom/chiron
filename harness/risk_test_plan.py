@@ -207,6 +207,57 @@ def _rank_unmet(unmet: Any, expected: dict[CaseKey, CaseEvidence]) -> list[dict[
     return [entry[-1] for entry in ranked]
 
 
+def _suite_context(value: Any) -> dict[str, Any]:
+    """Validate opaque supplied context without adding any case credit."""
+    context = _object(value)
+    if (
+        set(context) != {"basis", "subject_tree", "receipts", "verified", "case_credit"}
+        or context["basis"] != "caller-supplied-suite-context"
+        or context["verified"] is not False
+        or type(context["case_credit"]) is not int
+        or context["case_credit"] != 0
+    ):
+        raise ValueError("invalid suite context")
+
+    def tree(value: Any) -> str:
+        if not isinstance(value, str) or not re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", value):
+            raise ValueError("invalid supplied tree")
+        return value
+
+    subject = tree(context["subject_tree"])
+    receipts = context["receipts"]
+    if not isinstance(receipts, list) or not 1 <= len(receipts) <= 32:
+        raise ValueError("invalid suite receipts")
+    seen = set()
+    for item in receipts:
+        row = _object(item)
+        if set(row) != {
+            "id", "suite_id", "tree", "tree_match", "window", "result", "source", "evidence_ref",
+        }:
+            raise ValueError("invalid suite receipt")
+        receipt_id = _identifier(row["id"])
+        _identifier(row["suite_id"])
+        _identifier(row["source"])
+        if receipt_id in seen or row["tree_match"] is not (tree(row["tree"]) == subject):
+            raise ValueError("inconsistent suite identity")
+        seen.add(receipt_id)
+        if row["result"] not in ("pass", "fail", "unknown"):
+            raise ValueError("invalid suite result")
+        if row["evidence_ref"] is not None:
+            _identifier(row["evidence_ref"])
+        elif row["result"] != "unknown":
+            raise ValueError("missing suite evidence")
+        window = _object(row["window"])
+        if set(window) != {"start", "end"} or not all(
+            isinstance(v, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", v)
+            for v in window.values()
+        ):
+            raise ValueError("invalid suite window")
+        if datetime.fromisoformat(window["start"]) > datetime.fromisoformat(window["end"]):
+            raise ValueError("invalid suite window order")
+    return context
+
+
 def plan(raw: Any) -> dict[str, Any]:
     """Preserve named gaps and prioritize by supplied evidence, not estimated runtime."""
     report = _object(raw)
@@ -236,7 +287,7 @@ def plan(raw: Any) -> dict[str, Any]:
     _rank_unmet(
         report["critical_unmet"], {key: value for key, value in expected.items() if value[0]},
     )
-    return {
+    result = {
         "schema": "factory-risk-test-plan/1",
         "inventory_id": report["inventory_id"],
         "revision": report["revision"],
@@ -249,6 +300,9 @@ def plan(raw: Any) -> dict[str, Any]:
         "authority": "none",
         "effects": 0,
     }
+    if "suite_context" in report:
+        result["suite_context"] = _suite_context(report["suite_context"])
+    return result
 
 
 def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
