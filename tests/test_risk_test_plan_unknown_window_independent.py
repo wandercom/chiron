@@ -92,9 +92,10 @@ def test_malformed_window_refused(window):
 
 
 @pytest.mark.parametrize("count", [0, 1, 100])
-def test_any_known_count_with_null_window_refused(count):
+@pytest.mark.parametrize("path_index", [0, 1, 2])
+def test_any_known_count_with_null_window_refused(count, path_index):
     packet = load("null")
-    packet["pathways"][0]["traffic_count"] = count
+    packet["pathways"][path_index]["traffic_count"] = count
     refused(packet)
 
 
@@ -108,6 +109,13 @@ def test_all_known_counts_with_null_window_refused():
 def test_invented_weighted_coverage_refused(key):
     packet = load("null")
     packet[key] = RATIO
+    refused(packet)
+
+
+def test_invented_weighted_residual_refused():
+    packet = load("null")
+    packet["worst_weighted_residual"] = load("known")["worst_weighted_residual"]
+    assert packet["worst_weighted_residual"] is not None
     refused(packet)
 
 
