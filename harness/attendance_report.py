@@ -10,8 +10,11 @@ from typing import Any
 
 ROLES = ("validator", "orchestrator", "coder", "tester")
 STATES = {"started", "progress", "blocked", "completed", "ended"}
-PHASES = {"starting", "started", "prompt-observed", "stop-reported"}
-PROCESSES = {"alive", "running", "unavailable", "exited", "dead"}
+PHASES = {
+    "starting", "started", "prompt-observed", "stop-reported",
+    "waiting-for-input", "asking-operator",
+}
+PROCESSES = {"alive", "running", "unavailable", "exited", "dead", "stopped"}
 TERMINAL = {
     "tests-passed",
     "tests-failed",
@@ -30,15 +33,29 @@ def _time(value: Any) -> datetime | None:
         parsed = datetime.fromisoformat(value)
         if parsed.tzinfo is None or parsed.utcoffset() is None:
             return None
-        return parsed
     except ValueError:
         return None
+    try:
+        return parsed.astimezone(UTC)
+    except (OverflowError, ValueError) as error:
+        raise ValueError("invalid metadata instant") from error
 
 
 def _object(value: Any, allowed: set[str]) -> dict[str, Any]:
     if not isinstance(value, dict) or set(value) - allowed:
         raise ValueError("invalid metadata shape")
     return value
+
+
+def _strings(row: dict[str, Any], keys: tuple[str, ...]) -> None:
+    for key in keys:
+        value = row.get(key)
+        if value is not None and not isinstance(value, str):
+            raise ValueError("invalid metadata scalar")
+
+
+def _optional_object(value: Any, allowed: set[str]) -> dict[str, Any]:
+    return _object({} if value is None else value, allowed)
 
 
 def report(raw: Any) -> dict[str, Any]:
@@ -49,7 +66,12 @@ def report(raw: Any) -> dict[str, Any]:
     for role in ROLES:
         seat = _object(seats.get(role, {}), {"phase", "process_state", "session_started"})
         row = _object(dash.get(role, {}), {"last_observed"})
-        observed = _object(row.get("last_observed") or {}, {"state", "ts"})
+        observed = _optional_object(row.get("last_observed"), {"state", "ts"})
+        _strings(seat, ("phase", "process_state"))
+        started = seat.get("session_started")
+        if started is not None and not isinstance(started, bool):
+            raise ValueError("invalid metadata scalar")
+        _strings(observed, ("state", "ts"))
         process = seat.get("process_state")
         phase = seat.get("phase")
         state = observed.get("state")
@@ -76,7 +98,9 @@ def report(raw: Any) -> dict[str, Any]:
     artifacts = []
     for raw_row in validation:
         row = _object(raw_row, {"status", "finished_at", "candidate", "requested_commit"})
-        candidate = _object(row.get("candidate") or {}, {"commit"})
+        candidate = _optional_object(row.get("candidate"), {"commit"})
+        _strings(row, ("status", "finished_at", "requested_commit"))
+        _strings(candidate, ("commit",))
         commit = candidate.get("commit") or row.get("requested_commit")
         status = row.get("status")
         finished = _time(row.get("finished_at"))
@@ -87,10 +111,11 @@ def report(raw: Any) -> dict[str, Any]:
             # The producer can fail before resolving any candidate commit.
             # That later terminal receipt still supersedes an older pass;
             # never manufacture or echo an unidentified commit.
-            if valid_commit or status in {"validation-failed", "validation-unavailable"}:
-                artifacts.append(
-                    (finished, row["finished_at"], status, commit if valid_commit else None)
-                )
+            if status == "tests-passed" and not valid_commit:
+                raise ValueError("invalid passed receipt identity")
+            artifacts.append(
+                (finished, row["finished_at"], status, commit if valid_commit else None)
+            )
     latest = None
     if artifacts:
         latest_time = max(row[0] for row in artifacts)

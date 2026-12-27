@@ -8,7 +8,9 @@ Input is a closed subset of the existing run-record status fields: optional
 `seats` keyed by role (phase, process_state, session_started), `dash` keyed by
 role (last_observed with state and ts), and `validation` entries (status,
 finished_at, candidate.commit or requested_commit). Export only these fields
-from an already authorized receipt source. Do not pipe a full run record,
+from an already authorized receipt source. The v0.8.35 status producer does
+not export `dash`; observations require a separate compatible receipt source.
+Without that source, observations remain unknown. Do not pipe a full run record,
 pane, prompt, dialogue, or report summary. Those fields are refused.
 
 The result separates recorded process/phase, last explicit observed state/time,
@@ -21,6 +23,9 @@ No native session, provider call, timer, credential access or write is made.
 Equal latest finish instants with conflicting status or commit produce explicit
 conflict and no selected commit; identical receipt retries are not conflicts.
 
-A later validation-failed or validation-unavailable receipt supersedes an older
-pass even when no candidate commit was resolved. Its commit remains null when
-unidentified; the report does not claim a validated artifact.
+A later terminal failure or unavailable receipt supersedes an older pass even
+when no candidate commit was resolved. Its commit remains null when
+unidentified; the report does not claim a validated artifact. A passed receipt
+with a valid finish time but no valid commit is rejected. Scalar fields accept
+only strings or null (session_started accepts only booleans or null); structured
+values and unrepresentable UTC instants are rejected.
