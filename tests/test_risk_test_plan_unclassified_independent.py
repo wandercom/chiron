@@ -34,7 +34,7 @@ def cli(packet):
 
 def refused(packet):
     run = cli(packet)
-    assert run.returncode != 0
+    assert run.returncode == 65
     assert not run.stdout and run.stderr and b"Traceback" not in run.stderr
 
 
@@ -63,6 +63,23 @@ def test_unclassified_projections_retain_literal_cases_and_coverage(name):
     }
     assert actual == wanted
     assert all(row["critical"] is not None for row in result["prioritized_cases"])
+    null_ids = set(report["unclassified_pathways"])
+    expected_gaps = []
+    for path in report["pathways"]:
+        if path["id"] not in null_ids:
+            continue
+        for category in sorted({case["category"] for case in path["cases"]}):
+            cases = [case for case in path["cases"] if case["category"] == category]
+            failed = sum(case["outcome"] == "fail" for case in cases)
+            unknown = sum(case["outcome"] == "unknown" for case in cases)
+            if failed or unknown:
+                expected_gaps.append({
+                    "pathway_id": path["id"], "category": category, "critical": None,
+                    "declared_case_count": len(cases), "failed_case_count": failed,
+                    "unknown_case_count": unknown,
+                })
+    actual_gaps = [row for row in result["category_gaps"] if row["pathway_id"] in null_ids]
+    assert actual_gaps == expected_gaps
     if name == "mixed":
         old = load("legacy-consumer")
         null_ids = report["unclassified_pathways"]
