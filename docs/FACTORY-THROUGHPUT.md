@@ -94,25 +94,39 @@ the exact artifact and responsibility, not when a message is posted.
 
 ## 4. Measure velocity, acceleration and jerk
 
-Use 15-minute bins, UTC timestamps, unique exact merged PR identities and a
-definition of meaningful outcome that is agreed before work begins. Keep
-separate time series for meaningful merges and actual delivered outcomes.
-Never combine different units or assume a merge equals production readiness.
+Use UTC timestamps, unique exact merged PR identities and a definition of
+meaningful outcome agreed before work begins. Track raw 15-minute counts
+for stall attention, and aggregate four consecutive complete bins into each
+non-overlapping UTC hour for the portfolio rate report. Keep separate series
+for meaningful merges and actual delivered outcomes.
 
-Let `m[t]` be meaningful merges in the 15-minute bin. The raw hourly-equivalent
-rate is `V_raw[t] = 4*m[t]` (merges/hour). For the trailing three-hour window
-of 12 complete bins:
+Let `q[t]` be the meaningful merge count in one 15-minute bin. Its raw
+hourly-equivalent rate is `4*q[t]` (merges/hour); this is not a measured
+full-hour count. Let `m[h]` be merges in completed hour `h`. The raw
+hourly rate is `m[h] / 1 hour`. The operational three-hour trailing rate
+and its derivatives use **hourly** endpoints:
 
 ```text
-V[t] = sum(m[t-11:t+1]) / 3                  merges/hour
-A[t] = (V[t] - V[t-1]) / 0.25                merges/hour²
-J[t] = (A[t] - A[t-1]) / 0.25                merges/hour³
+V[h] = (m[h-2] + m[h-1] + m[h]) / 3 hours   merges/hour
+A[h] = (V[h] - V[h-1]) / 1 hour             merges/hour²
+J[h] = (A[h] - A[h-1]) / 1 hour             merges/hour³
 ```
 
-Show raw bin counts next to the smooth series; a partial window or missing
-time/evidence is explicitly unavailable, not zero. The smooth rate lags actual
-completion, and derivatives amplify noise. Report stalled occupancy and review
-wait alongside V/A/J so a falling rate is not misdiagnosed as slow authors.
+Three contiguous complete hourly bins give the first V, four give the first A,
+and five give the first J (three overlapping three-hour rates). In a continuous
+series, initial unavailable derivatives stay unavailable. A standalone
+three-hour scored pilot cannot generate a jerk measurement from its own three
+hourly bins. To report J at the first scored hourly endpoint, retain four
+complete contiguous antecedent hourly bins as measurement-only warmup. Do not
+credit any warmup merges or delivery toward the scored pilot. If this history
+is missing, mark A/J unavailable until the required evidence exists; do not
+interpolate or substitute zero. Do not compute a 15-minute derivative and label
+it the hourly one. Raw 15-minute stall signals remain separate.
+
+Show raw counts, completed-hour rates and smooth series; missing evidence or a
+partial hour is unavailable, not zero. Smooth rates lag actual completion,
+and derivatives amplify noise. Report stalled occupancy and review wait
+alongside V/A/J so a falling rate is not misdiagnosed as slow authors.
 
 Log queue time, author working time (when evidenced), validation time, named
 review wait, rework, merge and delivery wait separately. Report median and
@@ -138,17 +152,24 @@ Use separate owners for source acceptance and release verification.
 ## 6. Reproducible pilot
 
 Run three separately measured three-hour pilot windows with ordinary controls
-intact. These are proposed measurement criteria, not proof we are at target:
+intact. Record four complete antecedent hours for measurement-only warmup (or
+report unavailable initial derivatives as above). These are proposed measurement
+criteria, not proof we are at target:
 
 1. Define an initial ready backlog of meaningful outcomes, component/write
    ownership, prerequisites and acceptance with genuine review capacity.
 2. Record starting occupied slots, ready work and committed review/delivery
    roles; run only separately authorized work. Preserve exact state evidence.
-3. Each window needs at least 60 unique meaningful merged PRs per engineer
-   (20/h), without artificial splitting or unmeasured carry-in credit.
-   Report both actual merged and actual delivered outcome counts. Attribute
-   each outcome to one responsible engineer to avoid double counting.
-4. Publish raw 15-minute counts, three-hour smooth V/A/J, state occupancy,
+3. Each full three-hour participant needs at least 60 unique meaningful merged
+   PRs (20/h), without artificial splitting, warmup credit or unmeasured
+   carry-in credit. Record actual staffed participation intervals, including
+   waiting and blocked time, and sum them as engineer-hours. For partial
+   participation report attributed meaningful merges / measured engineer-hours
+   separately; it does not qualify as a full three-hour pilot or its 60-outcome
+   threshold. Report merged and delivered counts, attributing each outcome to
+   one responsible engineer to avoid double counting.
+4. Publish raw 15-minute counts, completed-hour counts, hourly three-hour
+   smooth V/A/J (with unavailable initial derivatives), state occupancy,
    queue times, p50/p90 cycle and review wait, failure/rework and unresolved
    acceptance/production outcomes. Show total and per-engineer values.
 5. Confirm no weakening of required tests/review, no increased unresolved
