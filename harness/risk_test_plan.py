@@ -39,9 +39,11 @@ def _ratio(value: Any) -> Fraction | None:
     return amount
 
 
-def plan(raw: Any) -> dict[str, Any]:
-    """Preserve named gaps and prioritize by supplied evidence, not estimated runtime."""
-    report = _object(raw)
+CaseKey = tuple[str, str]
+CaseEvidence = tuple[bool, str, str, str | None, Fraction | None]
+
+
+def _header(report: dict[str, Any]) -> tuple[bool, dict[str, Any], list[dict[str, Any]]]:
     if (
         report.get("basis") != "caller-supplied-advisory-pathway-inventory"
         or report.get("authority") != "none"
@@ -62,8 +64,8 @@ def plan(raw: Any) -> dict[str, Any]:
         raise ValueError("inconsistent coverage")
     if observed is not None and passed is not None and passed > observed:
         raise ValueError("inconsistent coverage")
-    inventory = _identifier(report["inventory_id"])
-    revision = _identifier(report["revision"])
+    _identifier(report["inventory_id"])
+    _identifier(report["revision"])
     window = _object(report["window"])
     if set(window) != {"start", "end"} or not all(
         isinstance(v, str) and re.fullmatch(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z", v)
@@ -75,71 +77,109 @@ def plan(raw: Any) -> dict[str, Any]:
     paths = report["pathways"]
     if not isinstance(paths, list) or not 1 <= len(paths) <= 64:
         raise ValueError("invalid pathways")
-    expected = {}
-    gaps = []
-    seen_paths = set()
-    for path in paths:
-        row = _object(path)
-        path_id = _identifier(row["id"])
-        critical = row["critical"]
-        if path_id in seen_paths or type(critical) is not bool:
-            raise ValueError("invalid pathway")
-        seen_paths.add(path_id)
-        cases = row["cases"]
-        if not isinstance(cases, list) or not 1 <= len(cases) <= 32:
-            raise ValueError("invalid cases")
-        weight = _ratio(row["normalized_weight"])
-        if (weight is not None) != known:
-            raise ValueError("inconsistent weight")
-        seen_cases = set()
-        counts: dict[str, dict[str, int]] = {}
-        for item in cases:
-            case = _object(item)
-            case_id = _identifier(case["id"])
-            category = _identifier(case["category"])
-            outcome = case["outcome"]
-            evidence = case["evidence_ref"]
-            if case_id in seen_cases or outcome not in ("pass", "fail", "unknown"):
-                raise ValueError("invalid case")
-            seen_cases.add(case_id)
-            if evidence is not None:
-                _identifier(evidence)
-            elif outcome != "unknown":
-                raise ValueError("missing evidence reference")
-            counter = counts.setdefault(category, {"pass": 0, "fail": 0, "unknown": 0})
-            counter[outcome] += 1
-            if outcome != "pass":
-                expected[(path_id, case_id)] = (
-                    critical, category, outcome, evidence,
-                    weight / len(cases) if weight is not None else None,
-                )
-        passed_count = sum(counter["pass"] for counter in counts.values())
-        failed_count = sum(counter["fail"] for counter in counts.values())
-        unknown_count = sum(counter["unknown"] for counter in counts.values())
-        observed_count = passed_count + failed_count
-        expected_counts = {
-            "passed_case_count": passed_count,
-            "failed_case_count": failed_count,
-            "unknown_case_count": unknown_count,
-            "observed_case_count": observed_count,
-        }
-        if any(type(row[name]) is not int or row[name] != count
-               for name, count in expected_counts.items()):
-            raise ValueError("inconsistent pathway count")
-        if (
-            _ratio(row["observed_coverage"]) != Fraction(observed_count, len(cases))
-            or _ratio(row["passed_coverage"]) != Fraction(passed_count, len(cases))
-        ):
-            raise ValueError("inconsistent pathway coverage")
-        for category, counter in sorted(counts.items()):
-            if counter["fail"] or counter["unknown"]:
-                gaps.append({
-                    "pathway_id": path_id, "category": category, "critical": critical,
-                    "declared_case_count": sum(counter.values()),
-                    "failed_case_count": counter["fail"],
-                    "unknown_case_count": counter["unknown"],
-                })
-    unmet = report["prioritized_unmet"]
+    return known, coverage, [_object(path) for path in paths]
+
+
+def _bounded_optional(value: Any, maximum: int) -> int | None:
+    if value is None:
+        return None
+    if type(value) is not int or not 0 <= value <= maximum:
+        raise ValueError("invalid weight metadata")
+    return value
+
+
+def _weights(paths: list[dict[str, Any]], known: bool) -> list[Fraction | None]:
+    traffic = [_bounded_optional(row["traffic_count"], 10**12) for row in paths]
+    floors = [_bounded_optional(row["floor_basis_points"], 10000) for row in paths]
+    total = sum(value for value in traffic if value is not None)
+    complete = (
+        all(value is not None for value in traffic + floors) and total > 0
+    )
+    if complete != known:
+        raise ValueError("inconsistent weight status")
+    declared = [_ratio(row["normalized_weight"]) for row in paths]
+    if not known:
+        if any(value is not None for value in declared):
+            raise ValueError("inconsistent unknown weight")
+        return declared
+    # Reconcile the exact supplied Pholus weighting contract, not a new policy.
+    effective = [
+        max(Fraction(count, total), Fraction(floor, 10000))
+        for count, floor in zip(traffic, floors, strict=True)
+        if count is not None and floor is not None
+    ]
+    weight_total = sum(effective, Fraction(0))
+    if len(effective) != len(paths) or declared != [w / weight_total for w in effective]:
+        raise ValueError("inconsistent normalized weights")
+    return declared
+
+
+def _pathway_cases(
+    row: dict[str, Any], weight: Fraction | None,
+) -> tuple[dict[CaseKey, CaseEvidence], list[dict[str, Any]], Fraction, Fraction]:
+    expected: dict[CaseKey, CaseEvidence] = {}
+    gaps: list[dict[str, Any]] = []
+    path_id = _identifier(row["id"])
+    critical = row["critical"]
+    if type(critical) is not bool:
+        raise ValueError("invalid pathway")
+    cases = row["cases"]
+    if not isinstance(cases, list) or not 1 <= len(cases) <= 32:
+        raise ValueError("invalid cases")
+    seen_cases = set()
+    counts: dict[str, dict[str, int]] = {}
+    for item in cases:
+        case = _object(item)
+        case_id = _identifier(case["id"])
+        category = _identifier(case["category"])
+        outcome = case["outcome"]
+        evidence = case["evidence_ref"]
+        if case_id in seen_cases or outcome not in ("pass", "fail", "unknown"):
+            raise ValueError("invalid case")
+        seen_cases.add(case_id)
+        if evidence is not None:
+            _identifier(evidence)
+        elif outcome != "unknown":
+            raise ValueError("missing evidence reference")
+        counter = counts.setdefault(category, {"pass": 0, "fail": 0, "unknown": 0})
+        counter[outcome] += 1
+        if outcome != "pass":
+            expected[(path_id, case_id)] = (
+                critical, category, outcome, evidence,
+                weight / len(cases) if weight is not None else None,
+            )
+    passed_count = sum(counter["pass"] for counter in counts.values())
+    failed_count = sum(counter["fail"] for counter in counts.values())
+    unknown_count = sum(counter["unknown"] for counter in counts.values())
+    observed_count = passed_count + failed_count
+    expected_counts = {
+        "passed_case_count": passed_count,
+        "failed_case_count": failed_count,
+        "unknown_case_count": unknown_count,
+        "observed_case_count": observed_count,
+    }
+    if any(
+        type(row[name]) is not int or row[name] != count
+        for name, count in expected_counts.items()
+    ):
+        raise ValueError("inconsistent pathway count")
+    if (
+        _ratio(row["observed_coverage"]) != Fraction(observed_count, len(cases))
+        or _ratio(row["passed_coverage"]) != Fraction(passed_count, len(cases))
+    ):
+        raise ValueError("inconsistent pathway coverage")
+    for category, counter in sorted(counts.items()):
+        if counter["fail"] or counter["unknown"]:
+            gaps.append({
+                "pathway_id": path_id, "category": category, "critical": critical,
+                "declared_case_count": sum(counter.values()),
+                "failed_case_count": counter["fail"],
+                "unknown_case_count": counter["unknown"],
+            })
+    return expected, gaps, Fraction(observed_count, len(cases)), Fraction(passed_count, len(cases))
+
+
+def _rank_unmet(unmet: Any, expected: dict[CaseKey, CaseEvidence]) -> list[dict[str, Any]]:
     if not isinstance(unmet, list) or len(unmet) != len(expected):
         raise ValueError("incomplete unmet inventory")
     ranked = []
@@ -164,14 +204,46 @@ def plan(raw: Any) -> dict[str, Any]:
             "measured_duration_seconds": None,
         }))
     ranked.sort(key=lambda item: item[:4])
+    return [entry[-1] for entry in ranked]
+
+
+def plan(raw: Any) -> dict[str, Any]:
+    """Preserve named gaps and prioritize by supplied evidence, not estimated runtime."""
+    report = _object(raw)
+    known, coverage, paths = _header(report)
+    weights = _weights(paths, known)
+    expected: dict[CaseKey, CaseEvidence] = {}
+    gaps: list[dict[str, Any]] = []
+    seen_paths = set()
+    observed_total = passed_total = Fraction(0)
+    for row, weight in zip(paths, weights, strict=True):
+        path_id = _identifier(row["id"])
+        if path_id in seen_paths:
+            raise ValueError("duplicate pathway")
+        seen_paths.add(path_id)
+        cases, case_gaps, observed, passed = _pathway_cases(row, weight)
+        expected.update(cases)
+        gaps.extend(case_gaps)
+        if weight is not None:
+            observed_total += weight * observed
+            passed_total += weight * passed
+    if known and (
+        observed_total != _ratio(coverage["weighted_observed_coverage"])
+        or passed_total != _ratio(coverage["weighted_passed_coverage"])
+    ):
+        raise ValueError("inconsistent aggregate coverage")
+    ranked = _rank_unmet(report["prioritized_unmet"], expected)
+    _rank_unmet(
+        report["critical_unmet"], {key: value for key, value in expected.items() if value[0]},
+    )
     return {
         "schema": "factory-risk-test-plan/1",
-        "inventory_id": inventory,
-        "revision": revision,
-        "window": window,
-        "weight_status": state,
+        "inventory_id": report["inventory_id"],
+        "revision": report["revision"],
+        "window": report["window"],
+        "weight_status": report["weight_status"],
         "coverage": coverage,
-        "prioritized_cases": [entry[-1] for entry in ranked],
+        "prioritized_cases": ranked,
         "category_gaps": sorted(gaps, key=lambda row: (row["pathway_id"], row["category"])),
         "basis": "supplied-advisory-pathway-evidence-only",
         "authority": "none",
@@ -188,12 +260,18 @@ def _unique(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
     return result
 
 
+def _reject_constant(value: str) -> None:
+    raise ValueError("nonfinite JSON constant")
+
+
 def main() -> int:
     try:
         content = sys.stdin.buffer.read(MAX_INPUT + 1)
         if len(content) > MAX_INPUT:
             raise ValueError("input too large")
-        result = plan(json.loads(content.decode("utf-8"), object_pairs_hook=_unique))
+        result = plan(json.loads(
+            content.decode("utf-8"), object_pairs_hook=_unique, parse_constant=_reject_constant,
+        ))
     except (ValueError, TypeError, KeyError, RecursionError):
         print("invalid advisory pathway report", file=sys.stderr)
         return 65
