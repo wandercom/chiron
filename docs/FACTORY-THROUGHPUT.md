@@ -160,15 +160,22 @@ criteria, not proof we are at target:
    ownership, prerequisites and acceptance with genuine review capacity.
 2. Record starting occupied slots, ready work and committed review/delivery
    roles; run only separately authorized work. Preserve exact state evidence.
-3. Each full three-hour participant needs at least 60 unique meaningful merged
-   PRs (20/h), without artificial splitting, warmup credit or unmeasured
-   carry-in credit. Record actual staffed participation intervals, including
-   waiting and blocked time, and sum them as engineer-hours. For partial
-   participation report attributed meaningful merges / measured engineer-hours
-   separately; it does not qualify as a full three-hour pilot or its 60-outcome
-   threshold. Report merged and delivered counts, attributing each outcome to
-   one responsible engineer to avoid double counting.
-4. Publish raw 15-minute counts, completed-hour counts, hourly three-hour
+3. Score each of the three complete, consecutive UTC hours separately. Record
+   the actual staffed interval of each participant, including waiting and
+   blocked time, and sum those intervals as engineer-hours; no dropping slow
+   or stalled intervals. A full-hour participant must achieve at least 20
+   unique meaningful merges in that hour. A full-window participant must meet
+   this threshold in **each** scored hour, not just 60 across the window. For partial-hour participation report the actual attributed merge
+   count and rate using measured engineer-hours separately; that does not
+   qualify the participant for the full three-hour acceptance criterion.
+   Attribute each outcome to one responsible engineer to avoid double counting.
+   For scoring, exclude any outcome whose attributable work began before the
+   window or whose start cannot be evidenced; report these carry-in merges
+   separately in the raw counts. Consequently no pre-window labor or warmup
+   merges inflate scored throughput. Report actual delivered outcomes
+   separately from merged counts.
+4. Publish raw 15-minute counts, raw and eligible scored completed-hour counts,
+   hourly three-hour
    smooth V/A/J (with unavailable initial derivatives), state occupancy,
    queue times, p50/p90 cycle and review wait, failure/rework and unresolved
    acceptance/production outcomes. Show total and per-engineer values.
@@ -176,9 +183,30 @@ criteria, not proof we are at target:
    defects or hidden rework, and no false acceptance. If evidence is missing,
    the pilot result is unknown rather than successful.
 6. Compare the next window to the first and identify the bottleneck actually
-   limiting throughput. The portfolio target of 100/h would require five
-   engineer-equivalents *at sustained 20/h* or another measured equivalent;
-   arithmetic does not establish capacity.
+   limiting throughput. For the separate portfolio target, require at least
+   100 unique eligible meaningful merges in **each** of the same three
+   consecutive complete UTC hours. Five full-hour engineers at sustained
+   20/h would meet this target; different staffing is possible but must be
+   evidenced. For repeatability, require both hourly targets to pass in all
+   three separately measured pilot windows. Never treat the arithmetic as
+   proof of capacity. Show the full-window average and raw 15-minute stall
+   indicators as diagnostics, not substitutes for the hourly acceptance rule.
+
+Examples (three scored hourly bins; no carry-in, missing evidence or other
+acceptance defects):
+
+| Scope | Eligible hourly merges | Window mean | Hourly target result |
+| --- | --- | ---: | --- |
+| One full-window engineer | 60, 0, 0 | 20/h | Fail, hours 2 and 3 |
+| One full-window engineer | 20, 21, 20 | 20.33/h | Pass |
+| Portfolio | 300, 0, 0 | 100/h | Fail, hours 2 and 3 |
+| Portfolio | 100, 105, 100 | 101.67/h | Pass |
+
+If an engineer records 24 raw merges in one scored hour, four of which are
+carry-in, the scored count is 20. If five are carry-in, the scored count is
+19 and the hourly target fails even though the raw rate exceeds it. The
+examples only demonstrate the count criterion for one window; acceptance
+still requires all three windows and the evidence and quality conditions above.
 
 ### Current implementation gaps
 
