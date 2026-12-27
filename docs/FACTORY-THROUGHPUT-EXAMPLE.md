@@ -42,6 +42,18 @@ falls from 26 to 25, while smoothed V rises from 24 to 25. Acceleration is
 still positive but falling (jerk −1). The distinction matters: a slowing
 increase is not the same as falling throughput.
 
+Smooth only velocity. The trailing average makes the current rate readable
+at a glance despite bursty merges. Acceleration and jerk are consecutive
+hourly differences of that same series, with no additional smoothing.
+
+Jerk can flag a slowdown before either rate falls. In a separate five-hour
+sequence, raw merges rise through 9, 15, 18, 24, and 27. The three available
+velocity readings rise through 14, 19, and 23 PR/h. Acceleration drops
+from +5 to +4 PR/h², so jerk is −1 PR/h³ even while raw output and smoothed
+velocity are both rising. Use that early signal to inspect ready work,
+review wait, CI, and actual staffing. It is not a dispatch instruction and
+does not change which raw outcomes earn pilot credit.
+
 ## Separate stall attention from the derivative report
 
 The 05:00 hour can be broken into four complete 15-minute bins:
@@ -63,8 +75,9 @@ Do not substitute these hourly-equivalent rates for the completed-hour V/A/J.
 
 For this fabricated 05:00 row assume one fully staffed engineer, 18 raw
 meaningful merges, three of those outcomes with work beginning before the
-scored window, and 12 separately evidenced deliveries. A status report could
-say:
+scored window, and 12 separately evidenced deliveries. Assume all other 15
+merges have independently evidenced work starts within the scored window.
+A status report could say:
 
 - **18 raw merges/h; V 13/h; A +4/h²; J +1/h³.**
 - **15 eligible scored merges/h:** 18 raw minus 3 carry-in. The hourly
