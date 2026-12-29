@@ -439,6 +439,20 @@ def test_silence_on_either_side_is_named_and_not_guessed(world, capsys):
     assert row["reason"] == "github-unreachable"
 
 
+def test_it_asks_github_with_nothing_but_python_and_a_copy_of_factory(tmp_path):
+    """The setup asks for no packages, and `--check` never asks GitHub, so it can't tell."""
+    gh = tmp_path / "gh"
+    gh.write_text("#!/bin/sh\nls -A | tr -d '\\n' | sed 's/.*/{\"found\": \"&\"}/'\n")
+    gh.chmod(0o755)
+    # With -S Python finds no installed package, whatever this suite runs with.
+    done = subprocess.run(
+        [sys.executable, "-S", "-c", "import json; from harness import ci_receipts; "
+         "print(json.dumps(ci_receipts.github('user')))"], cwd=ROOT, text=True,
+        capture_output=True, env={"PATH": f"{tmp_path}:/usr/bin:/bin"}, timeout=60)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == {"found": ".kindex-no-index"}
+
+
 # An http address is on this machine, so the settings say whose port it is.
 LEDGER = {"url": "http://127.0.0.1:1", "token_file": "token", "ledger_account": ME}
 

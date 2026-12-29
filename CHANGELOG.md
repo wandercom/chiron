@@ -61,6 +61,8 @@ public API is still pre-1.0.
 
 ### Fixed
 
+- `factory receipts` works with Python and a copy of Factory alone, as its setup says. It passed
+  `--check` and then ended at its first question to GitHub, for want of the `jsonschema` package.
 - `factory cleanup --compact` removes a disposable validation copy whose `.kin/` and
   `.factory/` files match the validated commit. It refused every copy of a target that
   tracks either folder. State a check added or changed there is still retained, and the

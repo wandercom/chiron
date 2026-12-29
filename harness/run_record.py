@@ -404,15 +404,15 @@ def github_command(argv: list[str], *, timeout: int = 60) -> CompletedProcess[st
     import subprocess
     import tempfile
 
-    from factory_runtime.kindex_workspace import mark_no_index
-
     env = {key: os.environ[key] for key in (
         "HOME", "USER", "PATH", "LANG", "LC_ALL", "TMPDIR", "XDG_CONFIG_HOME", "GH_CONFIG_DIR",
         "GH_TOKEN", "GITHUB_TOKEN",
     ) if key in os.environ}
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GH_HOST="github.com")
     with tempfile.TemporaryDirectory(prefix="factory-github-") as temporary:
-        mark_no_index(Path(temporary))
+        # Kindex skips a folder with this file. `factory receipts` runs without the packages that
+        # `factory_runtime` imports, so it isn't written with the function there.
+        (Path(temporary) / ".kindex-no-index").touch(mode=0o600)
         return subprocess.run(["gh", *argv], cwd=temporary, env=env, capture_output=True,
                               text=True, timeout=timeout)
 
