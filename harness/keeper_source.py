@@ -76,6 +76,9 @@ class Task:
 
 
 class WorkSource(Protocol):
+    # Which ledger this is, so that no task of another one is taken for this one's.
+    identity: str
+
     def ready(self) -> list[Task]: ...
     def holder(self, task_id: str) -> str | None: ...
     def claim(
@@ -185,6 +188,7 @@ class FileSource:
         self.path = path.resolve()
         self.clock = clock
         self.records = self.path.with_name(self.path.name + defaults.CLAIMS_SUFFIX)
+        self.identity = str(self.path)
 
     def _rows(self) -> dict[str, tuple[Task, tuple[str, ...]]]:
         """Decode every row before offering any work, including rows behind dependencies."""
@@ -212,9 +216,11 @@ class FileSource:
     @contextmanager
     def _transaction(self, *, write: bool = True) -> Iterator[tuple[dict, dict, float]]:
         try:
-            with locked(self.records.with_suffix(defaults.CLAIMS_SUFFIX + ".lock")):
+            lock = self.records.with_suffix(defaults.CLAIMS_SUFFIX + ".lock")
+            with locked(lock):
                 rows = self._rows()
-                records = read(self.records, {})
+                # Once claims were written, a missing file is a loss and not an empty ledger.
+                records = read(self.records, None if lock.stat().st_size else {})
                 if not isinstance(records, dict) or any(
                     not isinstance(record, dict) for record in records.values()
                 ):
@@ -225,6 +231,8 @@ class FileSource:
                 yield rows, records, self.clock().timestamp()
                 if write:
                     save(self.records, records)
+                    if not lock.stat().st_size:
+                        lock.write_text("claims written\n")
         except FileNotFoundError as exc:
             # The tasks directory itself may have disappeared before lock acquisition.
             cause = "claims-unreadable" if self.path.exists() else "missing-file"
@@ -328,7 +336,7 @@ class FileSource:
                 self._verified(record, keep or record["keep"])
                 record.update(waiting=False, lease=lease_seconds, until=time + lease_seconds)
                 return
-            if self._leased(record, time):
+            if self._leased(record, time) and record["worker"] != worker:
                 raise Refused("held-by", {"holder": record["worker"]})
             records[task_id] = dict(
                 worker=worker,
@@ -341,10 +349,12 @@ class FileSource:
             )
 
     @contextmanager
-    def _owned(self, key, worker):
+    def _owned(self, key, worker, *, leaving=False):
         with self._transaction() as (rows, records, time):
-            self._check(rows, records, key)
             record = records.get(key, {})
+            # Work can be handed back whatever became of the task's row since it was claimed.
+            if not leaving or record.get("evidence"):
+                self._check(rows, records, key)
             if record.get("worker") != worker:
                 if record.get("worker"):
                     raise Refused("held-by", {"holder": record["worker"]})
@@ -369,7 +379,7 @@ class FileSource:
     def release(
         self, task_id: str, worker: str, *, note: str, branch: str, stopped: str | None = None
     ) -> None:
-        with self._owned(task_id, worker) as (record, _):
+        with self._owned(task_id, worker, leaving=True) as (record, _):
             self._verified(record, stopped)
             glass = record.get("break_glass", [])
             record.clear()

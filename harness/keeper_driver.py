@@ -23,6 +23,7 @@ from harness import (
     seat_attention,
 )
 from harness import keeper_settings as defaults
+from harness.keeper_prepare import remembered
 from harness.keeper_source import read
 from harness.native_session import Journal
 
@@ -41,6 +42,8 @@ class Observation:
     question: str | None
     usage_limit: bool
     completed: str | None = None
+    # Whether the Validator can have explained the job back. None if the driver can't tell.
+    explained: bool | None = None
 
 
 def completion(root: Path) -> str | None:
@@ -232,14 +235,24 @@ class FactoryDriver:
             questions = lane_dialogue.pending_questions(root)
             if questions:
                 question = questions[0]["text"]
-        return Observation(alive, False, _progress(root, doc), question, limited)
+        coverage, report = run_lifecycle._native_asking(root, "validator")
+        asked = coverage == "reported" and bool(report) and report[-1] in defaults.EXPLAINING
+        explained = asked or _turns(root) > 0
+        return Observation(
+            alive, False, _progress(root, doc), question, limited, explained=explained
+        )
 
     def deliver(self, name: str, text: str) -> None:
         run_record.message(run_record.run_root(self.runs, name), "validator", "founder", text)
 
     def stop(self, name: str) -> None:
-        if not (run_record.run_root(self.runs, name) / defaults.RECORD).exists():
-            return  # Nothing launches before the record is written.
+        root = run_record.run_root(self.runs, name)
+        if not (root / defaults.RECORD).exists():
+            # Nothing launches before the record is written, but a record can also be deleted.
+            table = run_lifecycle._processes()
+            if any(run_lifecycle._alive(p, table) for p in remembered(root)):
+                raise ValueError("the run's record is gone, but not its processes")
+            return
         root, doc = run_record.load(self.runs, name)
         with ExitStack() as held:
             # The run's own watcher holds this at every look, and while it stops the run itself.
@@ -256,20 +269,24 @@ class FactoryDriver:
 
     def foreign(self) -> int:
         # Read the kernel socket list without connecting to another run's server.
-        if not shutil.which("netstat"):
-            return self._configured_foreign()
-        result = subprocess.run(
-            ["netstat", "-an", "-f", "unix"],
-            capture_output=True,
-            text=True,
-            timeout=defaults.SOCKET_TIMEOUT,
-        )
-        if result.returncode:
+        if defaults.LINUX_SOCKETS.is_file():
+            listing = defaults.LINUX_SOCKETS.read_text(errors="replace")
+        elif shutil.which("netstat"):
+            result = subprocess.run(
+                ["netstat", "-an", "-f", "unix"],
+                capture_output=True,
+                text=True,
+                timeout=defaults.SOCKET_TIMEOUT,
+            )
+            if result.returncode:
+                return self._configured_foreign()
+            listing = result.stdout
+        else:
             return self._configured_foreign()
         sockets = set(
             re.findall(
                 rf"/tmux-{os.getuid()}/(factory-[0-9a-f]{{{defaults.SOCKET_DIGEST_LENGTH}}})\b",
-                result.stdout,
+                listing,
             )
         )
         from harness.keeper_prepare import hold_state

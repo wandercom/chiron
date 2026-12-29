@@ -191,8 +191,8 @@ class ScriptedDriver:
         self._fault("stop", name)
         if name not in self.runs:
             return  # like the real driver: a run that never launched has nothing to stop
-        if self.runs[name].completed:
-            self.confirmed.append(name)  # a finished run is only checked for leftovers
+        if self.runs[name].completed or not self.runs[name].alive:
+            self.confirmed.append(name)  # a run that has ended is only checked for leftovers
             return
         self.stopped.append(name)
         self.runs[name].alive = False

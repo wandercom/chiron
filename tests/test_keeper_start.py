@@ -457,7 +457,8 @@ def test_a_claim_with_no_answer_becomes_one_claim_and_one_run(world, before, reb
     assert world.driver.started_names() == ["alpha"]
     assert world.source().holder("t1") == world.worker
     assert world.states(keeper) == {"alpha": "held"}
-    assert source.calls == [("claim", "t1")] * 2, "the same claim is asked for once more"
+    # Asked for, asked for once more, and confirmed once the clone is there.
+    assert source.calls == [("claim", "t1")] * 3 and len(set(source.revisions)) == 1
     assert world.events("claim-lost") == []
 
 
@@ -473,7 +474,7 @@ def test_a_keeper_killed_while_it_claims_starts_that_task_once_when_it_is_back(w
     rebuilt.tick()
     rebuilt.tick()
     assert world.driver.started_names() == ["alpha"]
-    assert source.calls == [("claim", "t1")] * 2
+    assert source.calls == [("claim", "t1")] * 3
 
 
 def test_a_claim_with_no_answer_is_left_to_the_worker_who_got_the_task(world):
@@ -518,8 +519,8 @@ def test_a_claim_with_no_answer_is_not_started_on_terms_that_changed_since(world
     keeper.tick()
 
     assert world.driver.started_names() == ["alpha"]
-    lost, retried, fresh = source.revisions
-    assert lost == retried != fresh
+    lost, retried, fresh, confirmed = source.revisions
+    assert lost == retried != fresh == confirmed
 
 
 @pytest.mark.parametrize("before", [False, True], ids=["reply-lost", "request-lost"])

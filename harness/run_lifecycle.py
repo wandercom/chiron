@@ -326,13 +326,15 @@ def _retire(root: Path, doc: dict[str, Any], terminal: dict[str, Any]) -> None:
             terminal = {**terminal, "owned": owned}
             store(root / TERMINAL, terminal)
         living = [p for p in owned if _alive(p, table)]
+        # tmux may have taken seconds to answer, long enough for a process number to be reused.
+        now = _processes() if living else table
         for identity in reversed(living):
             key = (identity["pid"], identity["started"])
             if forced or key not in asked:
                 asked.add(key)
                 lane_watchdog.signal_identity(
                     identity, signal.SIGKILL if forced else signal.SIGTERM,
-                    processes=lambda now=table: now)
+                    processes=lambda now=now: now)
         if not living and not unseen:
             if _tmux(doc, "has-session", "-t", f"={root.name}").returncode:
                 break
@@ -346,7 +348,7 @@ def _retire(root: Path, doc: dict[str, Any], terminal: dict[str, Any]) -> None:
 def _processes() -> dict[int, dict[str, Any]]:
     table = lane_watchdog.process_snapshot()
     if table is None:
-        raise RuntimeError("cannot verify run processes")
+        raise OSError("cannot verify run processes")
     return table
 
 
@@ -366,7 +368,7 @@ def stop_unfinished(root: Path, doc: dict[str, Any]) -> None:
     """Stop a run so that it can be resumed. Returns only once nothing of it is left."""
     table = _processes()
     owned, _ = _seen(root, doc, table)
-    owned = [*owned, *_live_validator(root, table)]
+    owned = [*owned, *_live_validator(root, table), *_recorded(root)]
     path = root / TERMINAL
     terminal = run_record.read_json(path) if path.exists() else {
         "reason": "validator-exited", "outcome": "incomplete",
@@ -375,6 +377,20 @@ def stop_unfinished(root: Path, doc: dict[str, Any]) -> None:
     terminal["owned"] = lane_watchdog.process_tree(table, [*terminal.get("owned", []), *owned])
     store(path, terminal)
     _retire(root, doc, terminal)
+
+
+def _recorded(root: Path) -> list[dict[str, Any]]:
+    """What the run's own records say it ran, for when neither tmux nor a watcher is left.
+
+    Each seat and lane wrote down its two processes. The watcher noted all it ever saw."""
+    found = list(importlib.import_module("harness.keeper_prepare").remembered(root))
+    for path in (*root.glob("*-process.json"), *root.glob("tmux-lanes/*-process.json")):
+        receipt = run_record.read_json(path)
+        found += [receipt[key] for key in ("worker", "wrapper") if receipt.get(key)]
+    if any(type(p["pid"]) is not int or p["pid"] <= 1 or not isinstance(p["started"], str)
+           for p in found):
+        raise ValueError("a record of the run's processes cannot be read")
+    return [{"pid": p["pid"], "started": p["started"]} for p in found]
 
 
 def claim_ending(root: Path) -> bool:
@@ -755,9 +771,11 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
                             print(f"lifecycle: unattended check: {error}", file=sys.stderr,
                                   flush=True)
                     return
-                observed = lane_watchdog.process_tree(
+                before, observed = observed, lane_watchdog.process_tree(
                     table, [p for p in observed if _alive(p, table)] + current,
                 )
+                if observed != before and claimed(root):
+                    importlib.import_module("harness.keeper_prepare").remember(root, observed)
                 if kickoff:
                     try:
                         _kickoff_unattended(root, unattended)

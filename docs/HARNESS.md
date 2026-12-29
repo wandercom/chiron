@@ -1443,7 +1443,7 @@ must perform their own checks.
 Use `factory keeper run --tasks FILE --slots 3` to process a local work source.
 The file uses schema `factory-keeper-tasks/1` and a `tasks` array. Give each task an
 id, workstream, title, absolute repo path, goal, dependency ids in `after`, approval
-(by, at, source), specification (file, sha256) and handover (absolute dir, order).
+(by, at, source, none of them blank), specification (file, sha256) and handover (absolute dir, order).
 List at least two distinct handover files, conversation first and specification
 second, with no repeated entries. Reserve `all` for stopping every live run.
 An optional `completion` string describes where the build ends. A task's string
@@ -1469,7 +1469,9 @@ read. Where it is mounted elsewhere, add `folders`, such as
 A claim names the whole offer, so a task that changed since it was read starts nothing.
 A run that is waiting tells the ledger what it waits for, so it never looks idle.
 
-Keep the tasks file beside its writable claim records. Each pass reads the current
+Keep the tasks file beside its writable claim records. Once a claim has been written, a
+claim file that is missing counts as an outage, because it no longer says who has what.
+Restore it. If no build is running anywhere, delete the `.claims.lock` file beside it too. Each pass reads the current
 owner without extending the lease. If a person gave the task to another worker, the keeper
 stops its local run and preserves the work.
 
@@ -1479,13 +1481,16 @@ seats work on, and nothing on another machine can tell. So the keeper gives ever
 of its own, and has the claim kept for that run before it opens the first seat. From then on
 the claim ends only with a stop of that very run that its own machine has verified. Neither
 time nor a general "it stopped" ends it. A claim that never led to a start still lapses with
-its lease.
+its lease. Tmux and the Validator can both be gone while a seat works on, so a stop also
+looks for each process that the run's watcher and its receipts recorded.
 
 Until then the other keepers start nothing for that task. They record `not-confirmed-stopped`
 once, and `factory keeper list --json` names the machine and the run it waits for, and since
 when. When that machine is back, its keeper carries the run on or hands the task back.
 `factory keeper stop NAME` on that machine also works while no keeper is running there. It
 ends the seats, looks until nothing of the run is left, and only then releases the task.
+If the source cannot be reached at that moment, it says that the task stays claimed and
+exits 75. Repeat it later, or let the next pass release the task.
 
 A machine can be gone for good. Then somebody can break the glass from another one:
 
@@ -1521,7 +1526,8 @@ A machine that sleeps past the end of a claim stops the run within seconds of wa
 The keeper notes each claim before it asks for it. If the answer is lost, the next pass
 asks for the same claim again, then starts the task or hands it back.
 A run is started or restarted only under a claim renewed just before, after any slow
-clone, and startup looks at the claim again as it opens each seat. A launch that outlasts
+clone, and on the offer that was read, so an approval withdrawn meanwhile starts nothing.
+Startup looks at the claim again as it opens each seat. A launch that outlasts
 its claim is stopped. A lapsed claim is taken back on the same terms first.
 A task is handed back only once its run has verifiably stopped, also after a failed start.
 The run's watcher is there before its first seat opens, and no seat opens without it. If the
@@ -1529,7 +1535,10 @@ keeper dies during a start, the watcher stops what was opened. If the keeper han
 watcher stops it two minutes before the claim ends. When the keeper comes back, it starts the
 run again, and that restart is not counted.
 A task is done only when its required checks are green. A run closed without that
-gives its task back, and nothing that depends on it starts. Use a separate durable home per keeper and work source.
+gives its task back, and nothing that depends on it starts. A run that cannot be started
+again after ten passes gives its task back too. One that only waits for a sign-in does not.
+Use a separate durable home per keeper and work source. While a home has open runs, its
+keeper refuses any other source with `another-source`.
 The default is `~/.local/state/factory/keeper`. Set `FACTORY_KEEPER_HOME` or pass
 `--home DIR` on each command to change it. Use `--once` for one pass.
 
@@ -1548,7 +1557,8 @@ A held run waits for you only once its explanation is open as a question. A sile
 one is asked, then restarted, like any other quiet run.
 
 Review the Validator's explanation before `factory keeper accept NAME --by WHO --source TEXT`.
-That releases the author hold. Use `factory keeper say -- NAME TEXT` for a single
+That releases the author hold. It is refused with `not-explained` until the Validator has
+finished a turn or asked something. Use `factory keeper say -- NAME TEXT` for a single
 quoted message and `factory keeper list --json` for current capacity and questions.
 The home retains `events.jsonl` and all work after a stop. A retry reuses a clone
 only if the keeper's record outside the checkout matches the task and source,

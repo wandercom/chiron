@@ -159,6 +159,13 @@ def main(argv: list[str]) -> int:
         for name in exc.detail.get("live", []):
             print(name, file=sys.stderr)
         return 77
+    except keeper.ReleasePending:
+        print(
+            "factory keeper: stopped, but the work source did not answer, so the task stays "
+            "claimed. The keeper hands it back on its next pass, or run this again.",
+            file=sys.stderr,
+        )
+        return 75
     except BlockingIOError:
         print("factory keeper: a keeper is already running there", file=sys.stderr)
         return 75

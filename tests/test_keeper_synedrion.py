@@ -264,8 +264,8 @@ def test_a_claim_whose_answer_is_lost_still_becomes_one_run(world, service, sour
     keeper.tick()
     keeper.tick()
     assert world.driver.started_names() == ["one"]
-    first, second = service.bodies("claim")
-    assert first == second
+    first, second, confirmed = service.bodies("claim")
+    assert first == second == {k: v for k, v in confirmed.items() if k != "keep"}
 
 
 def test_each_piece_of_progress_reads_as_new_to_the_ledger(world, service, source):
