@@ -30,10 +30,11 @@ public API is still pre-1.0.
 
 ### Removed
 
-- Setup no longer requires, registers or calls Constrain, Pact and Transmogrifier. Running
-  `factory-setup` again removes the MCP entries it wrote for them; a server of your own under
-  one of those names stays. `/build` now does their steps itself: it restates the task, writes
-  the constraints and contracts, and checks the structure of the code the change touches.
+- Setup no longer requires or registers Constrain, Pact and Transmogrifier. Running
+  `factory-setup` again removes the MCP entries it wrote for them; an entry you changed or
+  wrote yourself stays. A devshell that still ships the three commands keeps working.
+  `/build` no longer calls them: it restates the task, writes the constraints and contracts,
+  and measures the structure of the code the change touches itself.
 
 ### Fixed
 

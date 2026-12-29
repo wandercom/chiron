@@ -140,7 +140,7 @@ Using research findings, write structured constraints.
 ### prompt.md
 ```markdown
 # Problem Statement
-[Precise description informed by research]
+[Precise description informed by research, from `task_normalized.txt`]
 
 # Context
 [What you learned in Phase 1 — architecture, patterns, dependencies]
@@ -240,7 +240,7 @@ Break the problem into implementable components:
 
 ### 4b. Architecture Assessment
 
-If the target codebase exists and has substantial code, check the modules the change touches for structural friction before building. Read their imports and callers (search for who imports each one), and look for:
+If the target codebase exists and has substantial code, check the modules the change touches for structural friction before building. Search for what each one imports and who imports it, and write the commands and their counts to `$BUILD_DIR/structure.md`, so a reviewer can run them again. Look for:
 - **Hub dependencies** (high fan-in) -- changes to these modules have wide blast radius; plan carefully
 - **Tight coupling** (mutual imports, SCCs) -- these modules will be hard to test independently
 - **Shallow modules** (low depth ratio) -- candidates for deepening or consolidation
