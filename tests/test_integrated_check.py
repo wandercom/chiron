@@ -95,5 +95,20 @@ unittest.main()
     def test_skipped(self):
         self.check("print('Ran 2 tests in 0.01s\\nOK (skipped=2)')", 3, "zero_tests", 0, 0)
 
+    def test_class_skip_preserves_pass(self):
+        for verbosity in (1, 2):
+            with self.subTest(verbosity=verbosity):
+                self.check(f"""
+import unittest
+class Passing(unittest.TestCase):
+    def test_ok(self):
+        pass
+class Unavailable(Passing):
+    @classmethod
+    def setUpClass(cls):
+        raise unittest.SkipTest('fixture unavailable')
+unittest.main(verbosity={verbosity})
+""", 0, "passed", 1, 0)
+
     def test_unknown(self):
         self.check("print('done')", 4, "unknown_count", None, 0)

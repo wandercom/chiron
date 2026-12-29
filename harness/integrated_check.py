@@ -10,12 +10,30 @@ import tempfile
 from pathlib import Path
 
 
+def _fixture_skips(lines: list[str], ran: int) -> int:
+    """Fixture skips add progress markers without increasing testsRun."""
+    fixtures = 0
+    for line in reversed(lines):
+        if line.startswith("Ran "):
+            break
+        if re.fullmatch(r"[.sEFxu]+", line):
+            return min(line.count("s"), max(0, len(line) - ran))
+        if re.match(r"setUp(?:Class|Module) \(.+\) \.\.\. skipped ", line):
+            fixtures += 1
+    return fixtures
+
+
 def test_count(output: str) -> int | None:
     """Count executed cases from the last recognized summary."""
     skipped = 0
-    for line in reversed(output.splitlines()):
+    lines = output.splitlines()
+    for index in reversed(range(len(lines))):
+        line = lines[index]
         if match := re.fullmatch(r"Ran (\d+) tests? in .+", line):
-            return max(0, int(match[1]) - skipped)
+            ran = int(match[1])
+            if skipped:
+                skipped = max(0, skipped - _fixture_skips(lines[:index], ran))
+            return max(0, ran - skipped)
         if line.startswith(("OK (", "FAILED (")) and (match := re.search(r"skipped=(\d+)", line)):
             skipped = int(match[1])
         summary = line.strip("= ")
