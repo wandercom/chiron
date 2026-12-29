@@ -178,11 +178,13 @@ def test_the_command_prints_a_line_per_pass_and_writes_nowhere(tmp_path):
         # A command that says nothing is stopped, and the read below then fails.
         late = threading.Timer(60, going.kill)
         late.start()
-        passes = [json.loads(going.stdout.readline())["said_at"] for _ in range(2)]
-        going.stdout.close()
-        # The listener left. That ends the command without an error.
-        assert going.wait() == 0
-        late.cancel()
+        try:
+            passes = [json.loads(going.stdout.readline())["said_at"] for _ in range(2)]
+            going.stdout.close()
+            # The listener left. That ends the command without an error.
+            assert going.wait() == 0
+        finally:
+            late.cancel()
     assert passes[0] < passes[1]
     assert contents(run.dir, clone) == before
 
@@ -365,10 +367,14 @@ def test_a_journal_still_being_written_or_damaged_is_told_apart(tmp_path):
     whole = heard("2031-04-03T08:00:00Z")
     run.write(journal, whole + heard("2031-04-03T08:09:00Z")[:-9])
     [seat] = run.told()["seats"]
-    assert (seat["why"], seat["sessions"][0]["heard_at"]) == (None, "2031-04-03T08:00:00Z")
-    run.write(journal, whole + "{broken\n")
-    [seat] = run.told()["seats"]
-    assert (seat["why"], len(seat["sessions"])) == ("invalid", 1)
+    assert (seat["why"], seat["sessions"][0]["heard_at"]) == ("unfinished", "2031-04-03T08:00:00Z")
+    run.write(journal, whole * 2)
+    assert run.told()["seats"][0]["why"] is None
+    # A broken row stays broken, whatever is being written after it.
+    for rest in ("", whole[:-9]):
+        run.write(journal, whole + "{broken\n" + rest)
+        [seat] = run.told()["seats"]
+        assert (seat["why"], len(seat["sessions"])) == ("invalid", 1)
     run.link(journal)
     assert run.told()["seats"] == [{"seat": "orchestrator", "why": "unreadable", "sessions": []}]
 

@@ -1777,7 +1777,8 @@ A line is a whole message, and a reader that missed one loses nothing by reading
   validation, and nothing should be marked finished on it alone.
 - `seats` says when each seat's own session last reported, and which questions it raised. An ask
   keeps its ID in every later message. What the session asked isn't in the message. A seat's `why`
-  is `invalid` when a row of its journal couldn't be read, and `unreadable` when none could.
+  is `invalid` when a row of its journal couldn't be read, and `unreadable` when none could. It is
+  `unfinished` when the last row is still being written, so a newer question may be missing.
 
 A run whose files don't say enough has a `why` in place of all but its name, `repo` and `seats`. It
 names the first file at fault, as in `missing: TASK.md` or `git: coder`. When `repo` or `seats` is

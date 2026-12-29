@@ -364,19 +364,20 @@ def inspect(root: Path) -> Row:
         "paths": sorted(paths), "stopped": stopped, "check": check}
 
 
-def _sessions(run: str, seat: str, content: str) -> tuple[dict[str, Row], bool]:
-    """Each session's newest report and its questions, and whether every row could be read."""
+def _sessions(run: str, seat: str, content: str) -> tuple[dict[str, Row], str | None]:
+    """Each session's newest report and its questions, and why that may not be everything."""
 
     sessions: dict[str, Row] = {}
-    whole = True
-    # A last line without its newline is still being written.
-    for number, line in enumerate(content.split("\n")[:-1], 1):
+    *lines, rest = content.split("\n")
+    # A last line without its newline is still being written. It may be a question.
+    why = "unfinished" if rest else None
+    for number, line in enumerate(lines, 1):
         try:
             row = _object(line)
             session, at = text(row["session_id"]), stamp(moment(row["ts"]))
             event, kind = text(row["event"]), row.get("notification_type")
         except BAD:
-            whole = False
+            why = "invalid"
             continue
         found = sessions.setdefault(session, {"session": session, "heard_at": at, "asks": []})
         found["heard_at"] = max(found["heard_at"], at, key=datetime.fromisoformat)
@@ -385,7 +386,7 @@ def _sessions(run: str, seat: str, content: str) -> tuple[dict[str, Row], bool]:
             what = json.dumps([run, seat, session, number, at, kind])
             found["asks"].append({"id": hashlib.sha256(what.encode()).hexdigest(),
                                   "at": at, "type": kind})
-    return sessions, whole
+    return sessions, why
 
 
 def seats(root: Path) -> list[Row]:
@@ -406,8 +407,7 @@ def seats(root: Path) -> list[Row]:
             content = _contents(root, name)
             if content is None:
                 continue
-            sessions, whole = _sessions(root.name, seat, content)
-            why = None if whole else "invalid"
+            sessions, why = _sessions(root.name, seat, content)
         except Unreported as error:
             why = str(error).partition(":")[0]
         found.append({"seat": seat, "why": why, "sessions": list(sessions.values())})
