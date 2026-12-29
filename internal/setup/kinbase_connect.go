@@ -212,7 +212,7 @@ func connected(ctx context.Context, env *Env) bool {
 			return false
 		}
 	}
-	return hasClock(ctx, env)
+	return proofClock(ctx, env, "check") == nil
 }
 
 func (s *kinbaseConnectStep) Check(ctx context.Context, env *Env) (Status, string, error) {
@@ -291,10 +291,7 @@ func (*kinbaseConnectStep) Apply(ctx context.Context, env *Env) error {
 			return fmt.Errorf("the store did not return a fresh signed snapshot; run it once more, and if it repeats, contact the company store administrator")
 		}
 	}
-	if !hasClock(ctx, env) {
-		return fmt.Errorf("this kinbase holds a fresh signed snapshot but has no clock; run factory-setup again to install the pinned kinbase, then run this step once more")
-	}
-	return nil
+	return proofClock(ctx, env, "record")
 }
 
 // writeCompany keeps a matching existing company section intact. The caller
@@ -338,57 +335,56 @@ func withoutTable(text, name string) string {
 }
 
 // freshSnapshot asks the store for a snapshot stamped with this moment: a
-// cached answer is not proof.
+// cached answer is not proof. status refuses to run outside a repository, so
+// it gets a scratch one.
 func freshSnapshot(ctx context.Context, env *Env, kinbase string) bool {
-	repo, err := scratchRepo(ctx, env)
+	repo, err := os.MkdirTemp("", "kinbase-check-*")
 	if err != nil {
 		return false
 	}
 	defer os.RemoveAll(repo)
+	if _, err := env.Output(ctx, "git", "-C", repo, "init", "-q"); err != nil {
+		return false
+	}
 	asOf := time.Now().UTC().Format("2006-01-02T15:04:05") + ".000Z"
 	var got struct {
 		Company struct {
 			RefreshedAt string `json:"refreshed_at"`
 		} `json:"company"`
 	}
-	return json.Unmarshal([]byte(statusJSON(ctx, env, repo, kinbase, "--as-of", asOf)), &got) == nil && got.Company.RefreshedAt == asOf
+	return json.Unmarshal([]byte(statusJSON(ctx, env, repo, kinbase, asOf)), &got) == nil && got.Company.RefreshedAt == asOf
 }
 
-// hasClock asks Kinbase whether it can date an answer without being told the
-// time, which `kinbase project` needs. It can once it holds a verified snapshot
-// or a recorded clock. Only Kinbase opens its private store.
-func hasClock(ctx context.Context, env *Env) bool {
-	repo, err := scratchRepo(ctx, env)
-	if err != nil {
-		return false
-	}
-	defer os.RemoveAll(repo)
-	var got struct {
-		AsOf string `json:"as_of"`
-	}
-	return json.Unmarshal([]byte(statusJSON(ctx, env, repo, kinbaseBin(env.Opts))), &got) == nil && got.AsOf != ""
-}
+// The proof clock kindex and `kinbase project` replay. A new profile has
+// none, and `kinbase repo init` (which records one) needs a repository
+// certificate, so it is recorded the way wan-kinbase-setup does.
+const proofClockScript = `import datetime, sqlite3, sys, tomllib
+root = tomllib.load(open(sys.argv[1], "rb"))["personal"]["data_root"]
+db = sqlite3.connect(f"{root}/kinbase-personal.sqlite3")
+if sys.argv[2] == "check":
+    row = db.execute("SELECT value FROM meta WHERE key = 'proof-clock:default'").fetchone()
+    sys.exit(0 if row else 1)
+now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+db.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('proof-clock:default', ?)", (now,))
+db.commit()
+`
 
-// scratchRepo is an empty repository: status refuses to run outside one.
-func scratchRepo(ctx context.Context, env *Env) (string, error) {
-	repo, err := os.MkdirTemp("", "kinbase-check-*")
-	if err != nil {
-		return "", err
+func proofClock(ctx context.Context, env *Env, mode string) error {
+	py, _ := findPython(ctx, env)
+	if py == "" {
+		return fmt.Errorf("python 3.12+ not found")
 	}
-	if _, err := env.Output(ctx, "git", "-C", repo, "init", "-q"); err != nil {
-		os.RemoveAll(repo)
-		return "", err
-	}
-	return repo, nil
+	_, err := env.Output(ctx, py, "-c", proofClockScript, filepath.Join(kinbaseDir(env.Opts), "config.toml"), mode)
+	return err
 }
 
 // statusJSON is what `kinbase --json status` prints, exit status aside: it
 // reports a refusal in the document as well.
-func statusJSON(ctx context.Context, env *Env, dir, kinbase string, args ...string) string {
+func statusJSON(ctx context.Context, env *Env, dir, kinbase, asOf string) string {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
 	var out bytes.Buffer
-	c := exec.CommandContext(ctx, kinbase, append([]string{"--json", "status"}, args...)...)
+	c := exec.CommandContext(ctx, kinbase, "--json", "status", "--as-of", asOf)
 	c.Dir = dir
 	c.Env = env.childEnv()
 	c.Stdout = &out

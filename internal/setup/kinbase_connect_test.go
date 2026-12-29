@@ -26,8 +26,7 @@ func flat(n NextStep) string {
 // kinbaseWorld is the machine around the connect step: Doppler as signed in
 // and as permitted as the test says, a kinbase whose `auth login` leaves a
 // Google session and whose status answers with a fresh snapshot once signed
-// in. That snapshot gives kinbase the clock it answers from when no --as-of is
-// given; before it, status refuses as kinbase does.
+// in, and a Python that records the proof clock.
 type kinbaseWorld struct {
 	t          *testing.T
 	env        *Env
@@ -36,13 +35,12 @@ type kinbaseWorld struct {
 	access     bool // the secrets read
 	loginFails bool
 	ran        [][]string
-	noClock    bool // a kinbase too old to take its clock from the snapshot
-	snapshot   bool
+	clock      bool
 }
 
 func newKinbaseWorld(t *testing.T, w kinbaseWorld) *kinbaseWorld {
 	// Linux runners can set XDG roots outside the temporary Options.Home.
-	// Each simulated machine needs its own session files.
+	// Each simulated machine needs its own session and proof-clock files.
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(t.TempDir(), "config"))
 	t.Setenv("XDG_STATE_HOME", filepath.Join(t.TempDir(), "state"))
 	w.t = t
@@ -92,17 +90,20 @@ func (w *kinbaseWorld) run(_ context.Context, c *exec.Cmd) error {
 				return errors.New("exit status 1")
 			}
 			must(w.t, os.WriteFile(filepath.Join(dir, "oidc.json"), []byte(`{"session":1}`), 0o600))
-		case slices.Contains(args, "--as-of") && nonEmpty(filepath.Join(dir, "oidc.json")):
-			w.snapshot = true
-			fmt.Fprintf(c.Stdout, `{"as_of": %[1]q, "company": {"refreshed_at": %[1]q}}`, args[len(args)-1])
-		case slices.Equal(args, []string{"--json", "status"}) && w.snapshot && !w.noClock:
-			fmt.Fprint(c.Stdout, `{"as_of": "2026-01-02T03:04:05.000Z"}`)
-		case slices.Contains(args, "status"):
-			fmt.Fprint(c.Stdout, `{"error": {"code": "CONFIG_INVARIANT"}}`)
-			return errors.New("exit status 5")
+		case slices.Contains(args, "status") && nonEmpty(filepath.Join(dir, "oidc.json")):
+			fmt.Fprintf(c.Stdout, `{"company": {"refreshed_at": %q}}`, args[len(args)-1])
 		}
 	case "python3.13":
-		if strings.Contains(strings.Join(args, " "), "version_info") {
+		if args[0] == "-c" && strings.Contains(args[1], "sqlite3") {
+			switch args[len(args)-1] {
+			case "check":
+				if !w.clock {
+					return errors.New("exit status 1")
+				}
+			case "record":
+				w.clock = true
+			}
+		} else if strings.Contains(strings.Join(args, " "), "version_info") {
 			fmt.Fprintln(c.Stdout, "3 13")
 		}
 	}
@@ -193,8 +194,8 @@ func TestConnectingWritesTheProductionProfileSignsInAndProvesIt(t *testing.T) {
 		cfg.Company["oidc_client_secret_file"] != filepath.Join(dir, "oidc-client.secret") || cfg.Company["snapshot_timeout_seconds"] != int64(120) {
 		t.Fatalf("config.toml: %+v", cfg)
 	}
-	if w.ranLogin() != 1 {
-		t.Fatalf("signed in %d times", w.ranLogin())
+	if w.ranLogin() != 1 || !w.clock {
+		t.Fatalf("signed in %d times, proof clock recorded %v", w.ranLogin(), w.clock)
 	}
 	if st, detail, _ := (&kinbaseConnectStep{}).Check(context.Background(), w.env); st != StatusDone {
 		t.Fatalf("expected connected, got %v %q", st, detail)
@@ -238,33 +239,14 @@ func TestAnEarlierSignInIsUsed(t *testing.T) {
 	}
 }
 
-// Kinbase's private store is Kinbase's: this step learns whether there is a
-// clock by asking, and never opens the store to write one. A kinbase that has
-// none stops the step rather than being given one.
-func TestAMissingClockIsReportedNotWritten(t *testing.T) {
-	w := newKinbaseWorld(t, kinbaseWorld{doppler: true, signedIn: true, access: true, noClock: true})
-	err := (&kinbaseConnectStep{}).Apply(context.Background(), w.env)
-	if err == nil || !strings.Contains(err.Error(), "has no clock") {
-		t.Fatalf("expected the missing clock to be reported, got %v", err)
-	}
-	if st, _, _ := (&kinbaseConnectStep{}).Check(context.Background(), w.env); st == StatusDone {
-		t.Fatal("a kinbase without a clock reads as connected")
-	}
-	for _, a := range w.ran {
-		if strings.Contains(strings.Join(a, " "), "kinbase-personal") || strings.HasPrefix(filepath.Base(a[0]), "python") {
-			t.Fatalf("reached past kinbase's commands: %q", a)
-		}
-	}
-}
-
 func TestASignInThatDidNotCompleteIsNotConnected(t *testing.T) {
 	w := newKinbaseWorld(t, kinbaseWorld{doppler: true, signedIn: true, access: true, loginFails: true})
 	err := (&kinbaseConnectStep{}).Apply(context.Background(), w.env)
 	if err == nil || !strings.Contains(err.Error(), "Google sign-in did not complete") {
 		t.Fatalf("expected the sign-in to fail, got %v", err)
 	}
-	// Even with an earlier snapshot, no Google session is no connection.
-	w.snapshot = true
+	// Even with the proof clock recorded, no Google session is no connection.
+	w.clock = true
 	if st, _, _ := (&kinbaseConnectStep{}).Check(context.Background(), w.env); st == StatusDone {
 		t.Fatal("a profile without a sign-in reads as connected")
 	}

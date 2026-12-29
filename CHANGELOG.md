@@ -42,9 +42,6 @@ public API is still pre-1.0.
 
 ### Fixed
 
-- Connecting Kinbase no longer writes into Kinbase's private store. `factory-setup` used to
-  open that database and insert a clock; it now asks Kinbase whether it has one, which it does
-  once it has verified a signed snapshot. A Kinbase without one stops the step with what to do.
 - `factory cleanup --compact` removes a disposable validation copy whose `.kin/` and
   `.factory/` files match the validated commit. It refused every copy of a target that
   tracks either folder. State a check added or changed there is still retained, and the
