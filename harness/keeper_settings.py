@@ -42,7 +42,10 @@ ASK_HELD = (
     "Explain the job back as a question to the operator in your Validator inbox."
 )
 STARTUP_TAIL_BYTES = 64 * 1024
+# The name goes into paths, a branch, a tmux session and scoped event keys. A longer one is
+# shortened to this, so none of them has to make room for it.
 MAX_WORKSTREAM_LENGTH = 64
+NAME_DIGEST_LENGTH = 32
 MARK = 12
 COMPLETION = (
     "The handover defines where this run ends. The keeper never merges, deploys or releases."

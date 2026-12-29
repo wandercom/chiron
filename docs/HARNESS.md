@@ -1445,7 +1445,10 @@ The file uses schema `factory-keeper-tasks/1` and a `tasks` array. Give each tas
 id, workstream, title, absolute repo path, goal, dependency ids in `after`, approval
 (by, at, source), specification (file, sha256) and handover (absolute dir, order).
 List at least two distinct handover files, conversation first and specification
-second, with no repeated entries. Reserve `all` for stopping every live run.
+second, with no repeated entries. A workstream name may be longer than 64 characters. Its
+run, branch and folders then use the first 31 characters and a digest of the whole name, which
+is the same on every machine. The full name stays in the run's task text, its `start` event and
+`factory keeper list`, and `stop`, `say` and `accept` take either one. Reserve `all` for stopping every live run.
 An optional `completion` string describes where the build ends. A task's string
 takes precedence over the file's default. Without either, the handover decides.
 The keeper never merges, deploys or releases.

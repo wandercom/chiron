@@ -7,7 +7,7 @@ import os
 import tempfile
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Protocol
@@ -42,6 +42,16 @@ class SourceUnavailable(Exception):
         self.cause = cause if cause in CAUSES else "invalid-file"
 
 
+def run_name(name: str) -> str:
+    """Shorten a long name the same way everywhere. Its digest keeps two of them apart."""
+    if len(name) <= defaults.MAX_WORKSTREAM_LENGTH:
+        return name
+    digest = hashlib.sha256(name.encode(errors="surrogatepass")).hexdigest()[
+        : defaults.NAME_DIGEST_LENGTH
+    ]
+    return f"{name[: defaults.MAX_WORKSTREAM_LENGTH - len(digest) - 1]}-{digest}"
+
+
 @dataclass(frozen=True)
 class Task:
     id: str
@@ -57,6 +67,15 @@ class Task:
     completion: str | None = None
     # A digest of the terms as offered, so a claim can be refused if they moved since.
     revision: str | None = None
+    # The name as given, where the run needs a shorter one. It is no part of the terms.
+    full_name: str | None = field(default=None, repr=False)
+
+    def named(self) -> "Task":
+        """The same task under a name that every tool behind a run can carry."""
+        name = run_name(self.workstream)
+        if name == self.workstream:
+            return self
+        return replace(self, workstream=name, full_name=self.workstream)
 
     def packed(self) -> dict:
         """The whole offer as JSON, so work claimed from it can start after a restart."""
