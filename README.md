@@ -442,9 +442,9 @@ directory, not the candidate, is where durable evidence belongs. Then preview
 remove the listed local scratch. Compact refuses live runs and does not follow
 external candidates or adopt earlier runs' untyped checkouts. A `.kin/` or `.factory/`
 file that matches the validated commit is removed with the rest. A copy is retained, and
-the path named, when a check added or changed anything under those folders, extended
-attributes included, when Git can no longer reproduce them, or when it holds `.git`,
-`.kindex` or `preserved-kindex`. Apparent bytes are not filesystem free space.
+the path named, when a check added or changed anything under those folders, file modes
+and extended attributes included, when Git can no longer reproduce them, or when it holds
+`.git`, `.kindex` or `preserved-kindex`. Apparent bytes are not filesystem free space.
 
 Without `--apply`, cleanup/restore only report their plan. Archival currently supports
 ordinary `factory-harness/3` directories, not arbitrary folders or historical signed

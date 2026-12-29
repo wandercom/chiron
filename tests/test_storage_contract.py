@@ -525,6 +525,7 @@ def test_compaction_removes_hydrated_lfs_content_under_tracked_state(run):
     ("P('.kin/empty').mkdir()", ".kin/empty"),
     ("P('.kin/config').write_text('TEAM\\n')", ".kin/config"),
     ("P('.kin/config').chmod(0o755)", ".kin/config"),
+    ("P('.kin/config').chmod(0o600)", ".kin/config"),
     ("P('.kin/config').unlink(); P('.kin/config').symlink_to('/dev/null')", ".kin/config"),
     ("P('.factory/runs').mkdir(); P('.factory/runs/log').write_text('new')", ".factory/runs"),
     ("P('nested/.kin/deep/knowledge.jsonl').write_text('[]\\n')",

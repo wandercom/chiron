@@ -75,7 +75,8 @@ def _uncommitted(path: Path, committed: Path) -> Path | None:
     """The first path that is not what the commit holds there, or None.
 
     A path the commit has and the workspace lacks is not reported: nothing would be lost, and
-    an interrupted removal leaves exactly that.
+    an interrupted removal leaves exactly that. File modes and extended attributes count, as they
+    do for the archive.
     """
     if not os.path.lexists(committed):
         return path
@@ -92,9 +93,8 @@ def _uncommitted(path: Path, committed: Path) -> Path | None:
     if stat.S_ISDIR(here.st_mode):
         found = (_uncommitted(child, committed / child.name) for child in sorted(path.iterdir()))
         return next((child for child in found if child is not None), None)
-    # Git records one permission, whether the owner may execute the file.
-    same = (here.st_mode & stat.S_IXUSR == there.st_mode & stat.S_IXUSR
-            and filecmp.cmp(path, committed, shallow=False))
+    # Both were written with an exact mode, so any difference was made afterwards.
+    same = here.st_mode == there.st_mode and filecmp.cmp(path, committed, shallow=False)
     return None if same else path
 
 
