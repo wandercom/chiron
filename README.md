@@ -217,6 +217,18 @@ readers:   engineering, support
   place, and when the copy fails there is no record. `kept-at` is that place's address without a
   query, a fragment or a sign-in, since whoever reads the record sees it.
 
+To keep it in a private bucket that speaks S3, such as Cloudflare R2, put a key that can only read
+and write that bucket in `~/.harness/secrets/` as `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY`,
+install the AWS CLI, and fill in your own bucket and endpoint:
+
+```
+keep: "$FACTORY_PYTHON" "$PROOF_HARNESS/with_secret.py" AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY -- aws s3 cp --recursive --region auto --endpoint-url https://ACCOUNT.r2.cloudflarestorage.com "$PROOF_DIR" "$PROOF_KEPT_AT"
+kept-at: s3://BUCKET/{run}/{commit}
+```
+
+The key reaches only that command and is removed from its output. Leave the bucket's public access
+off, so that only people with access to it can open the proof.
+
 `repository`, `keep`, `kept-at` and `readers` go together. Without them `proof.sh` works as before
 and writes no record. Evidence is taken to show made-up data; declare `data: real` when it doesn't.
 `FACTORY_PROOF_MAKER` names the seat making the proof. It is the maker's word, and unset it reads

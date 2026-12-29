@@ -24,7 +24,8 @@
 # the exact commit checked out here. These four lines turn it on, and picture, video and link
 # need them:
 #   repository: <OWNER/NAME>   # the repository the proof is for
-#   keep:      <command>       # copies "$PROOF_DIR" to a lasting place, before teardown
+#   keep:      <command>       # copies "$PROOF_DIR" to a lasting place, before teardown; a key
+#                              # it needs goes through "$PROOF_HARNESS/with_secret.py"
 #   kept-at:   <place>         # that place; {run} and {commit} are filled in
 #   readers:   <who>, <who>    # who can open it there
 #   data:      made-up | real  # what the evidence shows; made-up unless declared
@@ -120,7 +121,7 @@ if [ "$FAILED" -eq 0 ]; then
     elif ! KEPT=$(python3 "$D/proof_record.py" write "$PROOF" "$CONF" "$RUN" "$COMMIT" \
         < "$EVIDENCE"); then
       FAILED=1
-    elif PROOF_KEPT_AT="$KEPT" PROOF_COMMIT="$COMMIT" PROOF_RUN="$RUN" \
+    elif PROOF_KEPT_AT="$KEPT" PROOF_COMMIT="$COMMIT" PROOF_RUN="$RUN" PROOF_HARNESS="$D" \
         "$D/receipt.sh" bash -c "$(conf_one keep)"; then
       echo "   kept at $KEPT"
     else
