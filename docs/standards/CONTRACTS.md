@@ -118,6 +118,6 @@ The file is a tool for the Validator. Nobody signs it, and no launch waits for o
 - `python harness/work_contract.py brief FILE --role coder` renders the contract and the guidance.
 - `python harness/work_contract.py brief FILE --role tester` renders the same contract and leaves the guidance out.
 
-`check` reports missing or placeholder text, a fact with two owners, a component nobody defined, components that depend on each other in a circle, an operation that does not say how it fails, a constraint without a violation, a Critical component with nothing that must hold, and any question still open. `brief` renders nothing until those are resolved.
+`check` reports missing or placeholder text, a fact with two owners, a component nobody defined, components that depend on each other in a circle, an operation that does not say how it fails or gives one failure two results, a constraint without a violation, a Critical component with nothing that must hold, and any question still open. `brief` renders nothing until those are resolved.
 
 It checks that the contract is complete and consistent with itself. It cannot tell whether the contract is what the user wants, whether two names mean one fact, or whether a boundary is missing. The Validator and the Orchestrator judge that.

@@ -139,8 +139,14 @@ def _empty_text(value: Any, where: str) -> list[str]:
             for gap in _empty_text(item, f"{where}[{index}]")]
 
 
+def _same(text: str) -> str:
+    """What two texts share when they differ only in case, spacing or final punctuation."""
+    return " ".join(text.casefold().split()).rstrip(" .,;")
+
+
 def _repeated(names: list[str]) -> list[str]:
-    return [name for name, count in Counter(names).items() if count > 1]
+    first = {_same(name): name for name in reversed(names)}
+    return [first[key] for key, count in Counter(map(_same, names)).items() if count > 1]
 
 
 def _circle(uses: dict[str, list[str]]) -> list[str]:
@@ -175,6 +181,10 @@ def gaps(contract: dict[str, Any]) -> list[str]:
     found += [f"{name}: this id is used more than once" for name in _repeated(identifiers)]
     found += [f"{name}: this component is defined more than once" for name in _repeated(names)]
 
+    excluded = {_same(item) for item in contract["out_of_scope"]}
+    found += [f"{row['id']}: is needed to be done and is also out of scope"
+              for row in contract["done_when"] if _same(row["statement"]) in excluded]
+
     for row in contract["constraints"]:
         if not row["applies_to"]:
             found.append(f"{row['id']}: applies to no component")
@@ -184,7 +194,7 @@ def gaps(contract: dict[str, Any]) -> list[str]:
     owners: dict[str, list[str]] = {}
     for row in components:
         for fact in row["owns"]:
-            owners.setdefault(" ".join(fact.casefold().split()), []).append(row["name"])
+            owners.setdefault(_same(fact), []).append(row["name"])
     found += [f"{fact!r} is owned by {' and '.join(who)}; one fact has one owner (A1)"
               for fact, who in owners.items() if len(who) > 1]
 
@@ -212,6 +222,9 @@ def gaps(contract: dict[str, Any]) -> list[str]:
                              "(list the failures, or say why in cannot_fail)")
             elif operation["fails"] and "cannot_fail" in operation:
                 found.append(f"{name}.{operation['name']}: lists failures and says it cannot fail")
+            found += [f"{name}.{operation['name']}: says more than once what happens when {when}; "
+                      "one failure has one result"
+                      for when in _repeated([item["when"] for item in operation["fails"]])]
     if circle := _circle({row["name"]: row["uses"] for row in components}):
         found.append(f"components depend on each other in a circle: {' -> '.join(circle)}")
     return found

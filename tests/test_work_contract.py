@@ -105,6 +105,11 @@ def _two_owners(c: dict[str, Any]) -> None:
     c["components"][1]["owns"].append("Who holds  a copy")
 
 
+def _two_results(c: dict[str, Any]) -> None:
+    c["components"][0]["operations"][0]["fails"].append(
+        {"when": "The copy  is out.", "result": "a loan is issued"})
+
+
 def _circle(c: dict[str, Any]) -> None:
     c["components"][1]["uses"].append("loans")
 
@@ -121,6 +126,8 @@ def _unprotected(c: dict[str, Any]) -> None:
     (lambda c: c["constraints"][0]["applies_to"].append("desk"), ["C1", "desk"]),
     (lambda c: c["done_when"][0].update(id="C1"), ["C1"]),
     (_two_owners, ["who holds a copy", "loans", "catalog"]),
+    (_two_results, ["loans.borrow", "the copy is out"]),
+    (lambda c: c["out_of_scope"].append(c["done_when"][0]["statement"]), ["D1", "out of scope"]),
     (_circle, ["loans -> catalog -> loans"]),
     (_unprotected, ["loans", "Critical"]),
     (lambda c: c["components"][0]["uses"].append("mailer"), ["loans", "mailer"]),
