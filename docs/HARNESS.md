@@ -1527,7 +1527,37 @@ stays as it is, open or not, and somebody has to close it by hand. Merging it fi
 the ledger for the newer revision. Keepers from before this used one branch, `keeper/ticket-01`,
 for all revisions. A pull request there still refuses the ticket with `pull-request-exists`,
 because nothing shows which revision it is. Upgrade all keepers of a ledger together: an older one
-would not see the new branches.
+would not see the new branches, and would start from its local checkout.
+
+A run of a prepared request is built from what was approved. Its branch starts at the exact commit
+that the request names, because the plan was made and approved for that commit. The keeper fetches
+the commit from the checkout's `origin`, with the operator's own Git sign-in. It also fetches the
+commit with the task document, and checks that the file at the named path has the named digest and
+describes this very request. The run gets those bytes in its task text and as
+`approved-request.json`, last in its handover. The local checkout is not used and not changed.
+
+Work that landed on the default branch since then is not in the base, and is not lost: merging the
+pull request keeps it. The run finds it at `origin/HEAD`, is told never to undo it, and asks the
+operator if its change conflicts with it or needs it. The `start` event has the `base` and, as
+`newer_on_default_branch`, how many commits it lacks. To build on newer work, prepare a new
+revision for a newer commit.
+
+If any of this fails the keeper claims nothing, and tries again on its next pass. The
+`start-refused` event says why:
+
+| Reason | What is wrong |
+| --- | --- |
+| `no-remote` | The checkout has no `origin` |
+| `remote-unreachable` | `git` can't list or fetch from it. Try `git ls-remote origin` in the checkout |
+| `no-default-branch` | The remote's `HEAD` names no branch |
+| `commit-not-on-remote` | The remote doesn't give one of the two commits. A checkout that has it doesn't count |
+| `document-missing` | The commit has no ordinary file at that path. A link doesn't count |
+| `document-mismatched` | The path leaves the repository, the digest differs, or the file describes another request |
+
+What was fetched stays under `origins` in the keeper's home, one folder for each remote. The first
+fetch brings the whole history. The folders can be deleted while no keeper runs. A receipt without
+a task document pins the commit only. Tasks that are not prepared requests start from the checkout
+as before.
 
 `factory receipts --synedrion SETTINGS` can be the caller that vouches for a build where GitHub
 runs its tests. It is a program of its own, with its own name and token at the service:
