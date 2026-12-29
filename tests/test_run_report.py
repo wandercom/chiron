@@ -221,6 +221,8 @@ SKIPS = [
      edit("events.jsonl", line(**{"ts": "2031-04-03T08:00:00Z", "class": "attention"}))),
     ("invalid: tmux-lanes/coder-launch.jsonl",
      edit("tmux-lanes/coder-launch.jsonl", line(slot="coder", run_id="labels"))),
+    ("invalid: tmux-lanes/coder-launch.jsonl",
+     edit("tmux-lanes/coder-launch.jsonl", line(slot="coder", run_id="labels", status="actve"))),
     ("invalid: tmux-lanes/coder.r2-launch.jsonl",
      edit("tmux-lanes/coder.r2-launch.jsonl", "{broken\n")),
     ("invalid: tmux-lanes/coder-launch.jsonl",
@@ -418,6 +420,14 @@ def test_a_later_round_counts_for_its_role(tmp_path):
     assert list(told["lanes"]["coder"]["commits"]) == [built]
     assert told["lanes"]["coder"]["said"]["detail"] == "coder.r2: drew the layout"
     assert told["paths"] == ["labels.py"]
+
+
+def test_a_launch_that_never_started_has_no_lane(tmp_path):
+    run = Run(tmp_path, launched=())
+    run.write("tmux-lanes/coder-launch.jsonl", "".join(
+        line(slot="coder", run_id="labels", status=status)
+        for status in ("planned", "launch-failed")))
+    assert run.told()["lanes"] == {}
 
 
 def test_the_repo_is_the_checkout_and_not_where_the_run_is_kept(tmp_path):

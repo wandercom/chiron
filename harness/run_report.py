@@ -40,7 +40,9 @@ LARGEST = 16 * 1024 * 1024  # The most bytes one message may be. Readers may ref
 LONGEST_TITLE = 200
 # A lane's first round is named for its role, and a later one adds to that: coder.r2.
 SLOT = re.compile(r"(coder|tester)[A-Za-z0-9._-]*")
-# What a launch journal also holds, beside each launch and what became of it.
+# What the launcher writes about a launch. Only an active one started an author.
+STATUSES = ("planned", "active", "launch-failed")
+# The journal's other rows, which have no status.
 NO_STATUS = ("factory-tmux-lane-freeze/1", "factory-tmux-lane-reopen/1")
 FULL_COMMIT = re.compile(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?")
 TIME = re.compile(
@@ -219,8 +221,9 @@ def _lanes(root: Path, run: str) -> tuple[dict[str, tuple[set[str], dict[str, st
             if "status" not in row:
                 need(row["schema_version"] in NO_STATUS)
                 return False
+            need(row["status"] in STATUSES)
             # A probe tries a model out. It does none of the run's work.
-            return text(row["status"]) == "active" and row.get("mode") != "qualify"
+            return row["status"] == "active" and row.get("mode") != "qualify"
 
         name = f"tmux-lanes/{journal}"
         if any(_rows(name, _required(root, name), active)):
