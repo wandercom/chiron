@@ -538,7 +538,9 @@ class Keeper:
     def _renew(self, r, waiting=False):
         time = self.clock().timestamp()
         # Kept, because from here on the run can outlive its keeper, its watcher and its lease.
-        self.source.beat(r["task"], self.worker, note=r["note"], waiting=waiting, keep=r["run"])
+        r["newer"] = self.source.beat(
+            r["task"], self.worker, note=r["note"], waiting=waiting, keep=r["run"]
+        )
         self._held_from(r, time)
 
     def _due(self, r):
@@ -596,9 +598,11 @@ class Keeper:
                 self._restart(r, r["restart"])
             else:
                 self._settle(r, r["ended"])
+            self._make_way(r)
             return
         if obs.final:
             self._finish(r, obs)
+            self._make_way(r)
             return
         if r.get("launching"):
             # That launch never finished, so nothing may be watching what it left running.
@@ -654,6 +658,15 @@ class Keeper:
             self._stop(r)
             self._state(r, "dead")
             self._restart(r, "no-answer")
+
+    @staticmethod
+    def _make_way(r):
+        """Give up a build that waits for somebody once its ticket has a newer revision.
+
+        The source can never finish it now, and lets the newer one start only after this claim.
+        Its pull request stays as it is."""
+        if r["state"] in RESTING and r.get("newer") and r["reason"] != UNREACHABLE:
+            raise Refused("revision-superseded")
 
     def _finish(self, r, obs):
         if obs.completion_issue:
@@ -843,7 +856,7 @@ class Keeper:
         for task in [*asked, *ready]:
             if self.blocked or self.offline or self._someone_waits():
                 break
-            if any(r["task"] == task.id for r in self.runs.values()):
+            if any(self._built_here(r, task) for r in self.runs.values()):
                 continue
             park = None
             if self._occupied(foreign) >= self.slots:
@@ -868,9 +881,13 @@ class Keeper:
                 ):
                     raise Refused("name-in-use")
                 branch = defaults.BRANCH_PREFIX + task.workstream
-                url = self.driver.built(task.repo, branch)
-                if url:
-                    raise Refused("pull-request-exists", {"pull_request": url})
+                branches = [branch]
+                if task.request:
+                    # An older keeper put every revision here, so this can be a build of this one.
+                    branches.append(defaults.BRANCH_PREFIX + run_name(task.id))
+                for built in branches:
+                    if url := self.driver.built(task.repo, built):
+                        raise Refused("pull-request-exists", {"pull_request": url})
             except Undecided as exc:
                 self._once("start-refused", row, reason=exc.reason)
                 continue
@@ -895,6 +912,11 @@ class Keeper:
                 self._error(row, exc)
                 if task.workstream not in self.runs:
                     self._give_back(task.id, "start failed")
+
+    def _built_here(self, r, task):
+        """Whether this home had its one run of the task, or of this revision of a ticket."""
+        going = r["state"] not in FINAL or self._owes(r)
+        return r["task"] == task.id and (going or r.get("request") == task.request)
 
     def _claim(self, task, branch):
         """Claim one task, first noting it down in case the answer never comes."""
@@ -952,6 +974,7 @@ class Keeper:
             progress="",
             order=task.handover_order,
             revision=task.revision,
+            request=task.request,
         )
         with self._step(r, "prepare"):
             file, repo = prepare(self.home, task, contents, branch)
