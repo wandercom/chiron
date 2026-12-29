@@ -71,7 +71,8 @@ sudo -u receipts -H gh api repos/acme/shop --jq .full_name
  "builders": {"builder-1": "builds"},
  "repos": {"shop": {
    "github": "acme/shop", "branch": "main",
-   "jobs": {".github/workflows/ci.yml": ["unit", "browser"]},
+   "jobs": {".github/workflows/ci.yml": {"unit": ["Run the unit tests"],
+                                         "browser": ["Run the browser tests"]}},
    "protected": ["ci/", "gates-*.json"], "tests": ["checks/*.sh"]}}}
 ```
 
@@ -80,7 +81,7 @@ sudo -u receipts -H gh api repos/acme/shop --jq .full_name
 | `name` | This program's name in the ledger |
 | `builders` | Each name that builds in the ledger, and its account on this machine. A draft by any other name is held |
 | `ledger_account` | The account that runs the ledger, for an `http` address on this machine. Any other address needs `https` |
-| `jobs` | The jobs that run the tests, by workflow file. `null` leaves the validating to somebody else |
+| `jobs` | The jobs that run the tests, by workflow file, each with the steps that run them. `null` leaves the validating to somebody else |
 | `branch` | Where the builds go. The builder must not be able to push there itself |
 | `protected` | More files that decide how the tests run. Added to the usual ones |
 | `tests` | More files that are tests, or folders of them, which end in a slash. Added to the usual ones |
@@ -140,9 +141,17 @@ don't name one that is normally skipped. A check that some other service puts on
 workflow file. It can't be named, and is never looked at. Name the jobs that run the tests, not a
 summary that also passes when they are skipped.
 
+A job is green also when it skipped the step that runs the tests. So every job needs the names of
+those steps, spelled as the workflow file has them in `name:`. For a step without a name GitHub
+shows `Run ` and the first line of its command. Every step of that name has to be there with the
+result `success`. The receipt names the job, its steps, the run, the attempt and the job's page, so
+anyone can look at the log it rests on.
+
 | Reason | What happened |
 | --- | --- |
 | `job-not-passed`, `job-not-finished` | A named job failed, was skipped, still runs or isn't there |
+| `step-not-passed` | A named job passed, but a step that is named for it was skipped, failed or isn't there |
+| `github-unclear` | GitHub's answer lacks something that the receipt needs, such as the steps of a job |
 | `changes-its-own-checks` | The build changes, adds or removes a file that decides how it is tested |
 | `changes-existing-tests` | It changes, renames or removes a test that was there, or adds a file beside the tests that isn't named like a test |
 | `was-for-another-branch`, `another-target-branch` | The pull request goes into another branch, or its branch was once offered to one. Other workflows could have run there |
@@ -170,6 +179,11 @@ never counts. They only add to what is held, except that a new file which `tests
 
 - **That the code is honest.** The tests run in one process with the code they test, and with the
   new tests. Code that is written to forge a result can do so.
+- **That each test ran.** GitHub shows that a step ran and how it ended, and nothing about the tests
+  in it. A step is green when it skipped some of them, and when its command hides a failure, as
+  `|| true` does. Don't name a step with `continue-on-error`. To be sure of the tests, let the
+  workflow have a step after them that reads the test report and fails if a test that has to run was
+  skipped or is missing, and name that step too.
 - **That the change is the right one.** GitHub ran the named jobs and they passed. Nobody read it.
 - **That nothing else loosened the checks**, if `protected` doesn't name what matters. Look for
   scripts that the jobs run, lists of known failures, and locked versions of the test tools.

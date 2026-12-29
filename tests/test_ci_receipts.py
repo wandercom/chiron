@@ -29,15 +29,20 @@ HEAD, OTHER, MERGED, BASE = "a" * 40, "b" * 40, "c" * 40, "d" * 40
 LINK = "https://github.com/acme/shop/pull/7"
 CI = ".github/workflows/ci.yml"
 WEB = ".github/workflows/web.yml"
-SHOP = Repository("acme/shop", "main", {CI: ("unit",), WEB: ("browser",)})
-SETTINGS = {"github": "acme/shop", "branch": "main", "jobs": {CI: ["unit"], WEB: ["browser"]}}
+STEP = "Run the tests"
+SHOP = Repository("acme/shop", "main", {CI: {"unit": (STEP,)}, WEB: {"browser": (STEP,)}})
+SETTINGS = {"github": "acme/shop", "branch": "main",
+            "jobs": {CI: {"unit": [STEP]}, WEB: {"browser": [STEP]}}}
 REPOS = "repos/acme/shop"
 BRANCH = "keeper/alpha"
 ME = pwd.getpwuid(os.geteuid()).pw_name
 
 
-def job(name, conclusion="success"):
-    return {"name": name, "conclusion": conclusion}
+def job(name, conclusion="success", *steps):
+    """A job as GitHub lists it. Without ``steps`` its test step ended as the job did."""
+    steps = steps or (("Set up job", "success"), (STEP, conclusion))
+    return {"name": name, "conclusion": conclusion,
+            "steps": [{"name": step, "conclusion": ended} for step, ended in steps]}
 
 
 class GitHub:
@@ -58,7 +63,10 @@ class GitHub:
         self.runs[number] = {"id": number, "path": path, "head_branch": branch,
                              "head_repository": {"full_name": fork},
                              "pull_requests": [{"number": pull} for pull in pulls]}
-        self.jobs[number] = list(jobs)
+        self.jobs[number] = [
+            {"run_id": number, "run_attempt": 1,
+             "html_url": f"https://github.com/acme/shop/actions/runs/{number}/job/{number}{at}",
+             **row} for at, row in enumerate(jobs)]
 
     def answers(self):
         """Every route this change can be asked for, without its pages."""
@@ -142,8 +150,11 @@ def test_every_named_job_passing_on_the_drafted_commit_validates_it_once(world):
     [(path, body)] = world.book.sent
     assert path == "receipt/validated"
     assert (body["task"], body["commit"], body["link"]) == ("alpha", HEAD, LINK)
-    assert json.loads(body["jobs"]) == [{"name": "ci.yml: unit", "result": "passed"},
-                                        {"name": "web.yml: browser", "result": "passed"}]
+    runs = "https://github.com/acme/shop/actions/runs"
+    assert json.loads(body["jobs"]) == [
+        {"name": f"ci.yml: unit [{STEP}] run 1 attempt 1 {runs}/1/job/10", "result": "passed"},
+        {"name": f"web.yml: browser [{STEP}] run 2 attempt 1 {runs}/2/job/20",
+         "result": "passed"}]
     world.github.asked.clear()
     assert world.look() == []
     assert len(world.book.sent) == 1 and not world.github.asked
@@ -176,6 +187,40 @@ def test_a_job_that_did_not_pass_validates_nothing(world, jobs, reason, named):
     [row] = world.look()
     assert (row["held"], row["reason"], row["jobs"]) == ("validated", reason, named)
     assert not world.book.sent
+
+
+@pytest.mark.parametrize(("steps", "named"), [
+    ([(STEP, "skipped")], ["web.yml: browser: Run the tests: skipped"]),
+    ([("Build", "success")], ["web.yml: browser: Run the tests: not there"]),
+    ([(STEP, "success"), (STEP, "skipped")], ["web.yml: browser: Run the tests: skipped"]),
+    ([(STEP, "failure")], ["web.yml: browser: Run the tests: failure"]),
+    ([(STEP, "cancelled")], ["web.yml: browser: Run the tests: cancelled"]),
+    ([(STEP, None)], ["web.yml: browser: Run the tests: None"]),
+    ([(STEP.lower(), "success")], ["web.yml: browser: Run the tests: not there"]),
+])
+def test_a_green_job_whose_test_step_did_not_pass_validates_nothing(world, steps, named):
+    """A step can be skipped by its condition, or go on after an error, and the job is green."""
+    world.github.ran(2, WEB, job("browser", "success", *steps))
+    [row] = world.look()
+    assert (row["held"], row["reason"], row["steps"]) == ("validated", "step-not-passed", named)
+    assert not world.book.sent
+
+
+@pytest.mark.parametrize("unclear", [
+    {"steps": None}, {"run_attempt": None}, {"html_url": None}, {"run_id": "2"}])
+def test_a_job_that_github_does_not_describe_validates_nothing(world, unclear):
+    world.github.ran(2, WEB, {**job("browser"), **unclear})
+    [row] = world.look()
+    assert (row["held"], row["reason"]) == ("validated", "github-unclear")
+    assert not world.book.sent
+
+
+def test_a_later_attempt_is_the_one_that_the_receipt_names(world):
+    world.github.ran(2, WEB, {**job("browser"), "run_attempt": 3})
+    [row] = world.look()
+    assert row["receipt"] == "validated"
+    [(_, body)] = world.book.sent
+    assert " run 2 attempt 3 https://" in json.loads(body["jobs"])[1]["name"]
 
 
 def test_a_job_of_that_name_somewhere_else_does_not_count(world):
@@ -446,6 +491,10 @@ LEDGER = {"url": "http://127.0.0.1:1", "token_file": "token", "ledger_account": 
 @pytest.mark.parametrize("change", [
     {"jobs": {}}, {"jobs": {CI: []}}, {"jobs": {CI: "unit"}}, {"jobs": {CI: [""]}},
     {"jobs": {CI: ["unit", "unit"]}}, {"jobs": {"CI": ["unit"]}}, {"jobs": ["unit"]},
+    {"jobs": {CI: ["unit"]}}, {"jobs": {CI: {}}}, {"jobs": {"CI": {"unit": [STEP]}}},
+    {"jobs": {CI: {"unit": []}}}, {"jobs": {CI: {"unit": None}}}, {"jobs": {CI: {"": [STEP]}}},
+    {"jobs": {CI: {"unit": [""]}}}, {"jobs": {CI: {"unit": [STEP, STEP]}}},
+    {"jobs": {CI: {"unit": STEP}}},
     {"github": None}, {"branch": ""}, {"protected": "ci/"}, {"tests": "checks/"}])
 def test_settings_that_would_check_nothing_are_refused(tmp_path, change):
     path = tmp_path / "ci.json"

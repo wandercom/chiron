@@ -51,6 +51,11 @@ public API is still pre-1.0.
 
 ### Changed
 
+- `factory receipts` also needs the names of the steps that run the tests, because a job is green
+  when it skipped them. **`jobs` maps each job to its steps now**, such as
+  `{"unit": ["Run the tests"]}`, and a list of jobs is refused. A step that was skipped, failed or
+  isn't there holds the build with `step-not-passed`. The receipt says which run, attempt and job
+  page it rests on.
 - `/build` reviews with the code passes and challenge lenses in `docs/standards/REVIEW.md`. It no
   longer calls the `advocate` command.
 - `factory receipts` validates a build only if it can show that it runs on another account than the

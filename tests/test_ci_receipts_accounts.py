@@ -40,6 +40,7 @@ pytestmark = pytest.mark.skipif(
 RECEIPTS, BUILDER = "factory-rc-check", "factory-rc-build"
 TOKENS = {name: f"fixture-{name}-0123456789" for name in ("receipts-1", "builder-1", "builder-2")}
 CI = ".github/workflows/ci.yml"
+STEP = "Run the tests"
 TEST = "def test_{name}():\n    assert {what!r} in open('app.py').read()\n"
 BEGIN = {"tests/test_app.py": TEST.format(name="app", what="print"),
          "tests/conftest.py": "", CI: "name: gate\n"}
@@ -156,12 +157,13 @@ class Host:
         shutil.chown(path, account, account)
         return path
 
-    def configure(self, account=RECEIPTS, *, jobs=(("unit",),), token="token", **changed):
+    def configure(self, account=RECEIPTS, *, jobs=(STEP,), token="token", **changed):
         self.settings = self.give(account, "ci.json", json.dumps({
             "url": self.url, "token_file": str(self.home[account] / token), "name": "receipts-1",
             "builders": {"builder-1": BUILDER}, "ledger_account": "root",
             "repos": {"shop": {"github": GITHUB_REPO, "branch": "main",
-                               "jobs": {CI: list(jobs[0])} if jobs else None}}, **changed}))
+                               "jobs": {CI: {"unit": list(jobs)}} if jobs else None}},
+            **changed}))
 
     def as_account(self, account, *command, start=call, **options):
         environment = {"HOME": str(self.home[account]), "LANG": "C.UTF-8",
@@ -254,7 +256,7 @@ class Host:
         self.builder.stdin.flush()
         return json.loads(self.builder.stdout.readline())
 
-    def shows(self, commit, **pull):
+    def shows(self, commit, tested="success", **pull):
         """GitHub, after the pull request's jobs passed. The files are what git says changed."""
         clone = self.home[BUILDER] / "world/keeper-home/repos/alpha"
 
@@ -279,7 +281,10 @@ class Host:
                 "id": 1, "path": CI, "head_branch": "keeper/alpha",
                 "head_repository": {"full_name": GITHUB_REPO},
                 "pull_requests": [{"number": 1}] if shown["state"] == "open" else []}]},
-            f"{repo}/actions/runs/1/jobs": {"jobs": [{"name": "unit", "conclusion": "success"}]}}))
+            f"{repo}/actions/runs/1/jobs": {"jobs": [{
+                "name": "unit", "conclusion": "success", "run_id": 1, "run_attempt": 1,
+                "html_url": f"https://github.com/{GITHUB_REPO}/actions/runs/1/job/2",
+                "steps": [{"name": STEP, "conclusion": tested}]}]}}))
         self.shown.chmod(0o644)
         return files
 
@@ -338,6 +343,21 @@ def test_a_build_is_validated_by_another_account_and_finishes(host):
     host.shows(commit, state="closed", merged=True, merge_commit_sha="e" * 40)
     assert [row["receipt"] for row in host.said()] == ["merged"]
     assert host.offered() == ["beta"]
+
+
+def test_a_green_job_that_skipped_its_tests_leaves_the_build_held(host):
+    commit = host.built(NEW_TEST)
+    host.shows(commit, tested="skipped")
+    [row] = host.said()
+    case("a green job that skipped its tests", said=row)
+    assert (row["held"], row["reason"]) == ("validated", "step-not-passed")
+    assert host.given() == [("draft", "builder-1")]
+    host.shows(commit)
+    assert [row["receipt"] for row in host.said()] == ["validated"]
+    [receipt] = [row for row in host.task()["receipts"] if row["kind"] == "validated"]
+    assert receipt["jobs"] == [{"result": "passed", "name": (
+        f"ci.yml: unit [{STEP}] run 1 attempt 1 "
+        f"https://github.com/{GITHUB_REPO}/actions/runs/1/job/2")}]
 
 
 @pytest.mark.parametrize("token", ["receipts-1", "builder-2"])
