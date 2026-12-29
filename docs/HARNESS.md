@@ -1497,9 +1497,9 @@ ledger give the reason, and the event lists the results that the run kept for th
 
 An independent validator needs its own caller name at the service, with a token that the keeper's
 account cannot read. That takes another account, another machine or a build system.
-[`factory commit-validator`](COMMIT-VALIDATOR.md) is one for another account on this machine. It takes the
-commit from the task's draft, runs the jobs itself and sends `receipt/validated` with each job it
-ran. The keeper finishes the task at its next look, about a minute later. The receipt then proves
+[`factory commit-validator`](COMMIT-VALIDATOR.md) is one for another account on this machine. It
+takes the commit from the task's draft, runs the jobs itself and sends `receipt/validated` with
+each job it ran. The keeper finishes the task at its next look, about a minute later. The receipt then proves
 that the holder of that token vouched for this commit. It does not prove that the jobs ran. Two
 tokens on one account would satisfy the ledger and separate nothing.
 

@@ -10,6 +10,11 @@ into a folder of its own, runs the jobs that its settings name, and sends the re
 passed. It reads nothing that the keeper, a run or a builder wrote, except the task in the ledger
 and the commit itself.
 
+`factory receipts` also validates, from the results of GitHub's own jobs. One receipt is enough for
+the ledger, so the first of the two finishes the task, and this program leaves a commit alone that
+somebody independent has validated. Name a repository in the settings of only one of them, or the
+checks of the other may never count.
+
 ## What the owner of the machine sets up
 
 1. **An account** that builds nothing and is no administrator, such as `validator`. The account
