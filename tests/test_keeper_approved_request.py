@@ -2,7 +2,8 @@
 
 A prepared request names the commit its work starts from, and a task document at an exact commit,
 path and digest. Before a run starts, both have to come from the repository's own remote and be
-exactly those. Whatever this machine's checkout holds never stands in for them.
+exactly those. Whatever this machine's checkout holds never stands in for them. Tasks that name no
+commit are in ``test_keeper_fresh_start``.
 
 Real: the keeper, its Synedrion source, its driver, the run record, git on both sides and the
 producer of the request. Doubles: ``gh``, the seats, the clock, and ``Tickets``, a ledger with the
@@ -356,17 +357,3 @@ def test_a_request_without_a_document_still_starts_from_its_commit(world):
     world.keeper().tick()
     assert git(world.home / "repos" / FIRST, "rev-parse", "HEAD") == receipt(world)["commit"]
     assert not (world.home / "handover" / FIRST / DOCUMENT).exists()
-
-
-def test_other_tasks_start_from_the_checkout_as_before(world):
-    """They name no commit, so neither their base nor their need of a remote changes."""
-    offer(world, world.ledger, "one")
-    here = commit(world.repo, "never-pushed.txt")
-    _unreachable(world)
-    world.keeper().tick()
-    assert world.launches == ["one"]
-    assert git(world.home / "repos" / "one", "rev-parse", "HEAD") == here
-    [started] = world.events("start")
-    assert set(started["detail"]) == {"branch", "run_root"}
-    assert sorted(p.name for p in (world.home / "handover" / "one").iterdir()) == sorted(
-        json.loads((world.home / "keeper.json").read_text())["runs"]["one"]["order"])

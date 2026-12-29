@@ -319,11 +319,14 @@ def test_a_temporary_home_is_refused_unless_it_is_allowed(world):
 UPSTREAM = "https://unreachable.invalid/team/project.git"
 
 
-def test_the_clone_points_at_the_repository_s_own_upstream_without_contacting_it(world):
-    """Catches a build whose pull request would go to the owner's local checkout instead
-    of the project's real upstream, and a start that fails or hangs because it tried to
-    reach that upstream. The address here cannot be reached, so a start proves no contact."""
-    git(world.repo, "remote", "add", "origin", UPSTREAM)
+def test_the_clone_points_at_the_repository_s_own_upstream(world, monkeypatch):
+    """Catches a build whose pull request would go to the owner's local checkout, or to the
+    keeper's own copy, instead of the project's real upstream. The operator's Git settings lead
+    to it, as a sign-in would, and only the plain address is carried into the clone."""
+    config = world.root / "operator-gitconfig"
+    config.write_text(f'[url "{world.remote}"]\n\tinsteadOf = {UPSTREAM}\n')
+    monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
+    git(world.repo, "remote", "set-url", "origin", UPSTREAM)
     before = _checkout_snapshot(world.repo)
     world.add_task("t1", "alpha")
 
@@ -331,9 +334,9 @@ def test_the_clone_points_at_the_repository_s_own_upstream_without_contacting_it
 
     assert world.driver.started_names() == ["alpha"]
     clone = world.home / "repos" / "alpha"
-    assert git(clone, "remote", "get-url", "origin") == UPSTREAM
+    assert git(clone, "config", "--local", "--get", "remote.origin.url") == UPSTREAM
     assert git(clone, "rev-parse", "HEAD") == before["head"]
-    assert git(world.repo, "remote", "get-url", "origin") == UPSTREAM
+    assert git(world.repo, "config", "--local", "--get", "remote.origin.url") == UPSTREAM
     assert _checkout_snapshot(world.repo) == before
 
 

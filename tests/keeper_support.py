@@ -544,6 +544,8 @@ class World:
         self.worker = worker
         self.tasks_path = root / "work" / "tasks.json"
         self.repo = make_repository(root / "origin")
+        # What others see. A start comes from here, and only what was pushed is in it.
+        self.remote = make_remote(self.repo, root / "remote.git")
         self.clock = Clock()
         self.driver = ScriptedDriver(self.home)
         self.free_bytes = 100 * GIB

@@ -18,7 +18,7 @@ import pytest
 
 from harness import keeper_synedrion
 from harness.keeper import SourceUnavailable
-from tests.keeper_support import ORDER, World, make_remote, prepared_request
+from tests.keeper_support import ORDER, World, prepared_request
 from tests.test_keeper_receipts import Build, Ledger
 from tests.test_keeper_synedrion import offer
 
@@ -235,7 +235,6 @@ def test_an_older_run_on_record_does_not_hide_a_revision(world):
 def test_no_revision_starts_beside_a_run_that_could_not_be_stopped(tmp_path):
     """Its claim can be gone, as after break-glass, while its processes go on here."""
     world = World(tmp_path, worker="mac-1")
-    make_remote(world.repo, tmp_path / "remote.git")
     ledger = Tickets()
     ledger.approve(world)
     source = keeper_synedrion.SynedrionSource(
@@ -257,7 +256,6 @@ def test_no_revision_starts_beside_a_run_that_could_not_be_stopped(tmp_path):
 
 def test_an_answer_without_a_revision_is_an_outage(tmp_path):
     world = World(tmp_path)
-    make_remote(world.repo, tmp_path / "remote.git")
     ledger = Tickets()
     ledger.approve(world)
     del ledger.offers[0]["prepared_receipt"]["revision"]

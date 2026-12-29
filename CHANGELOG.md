@@ -75,6 +75,14 @@ public API is still pre-1.0.
   `ledger_account` to the keeper's settings if their address starts with `http://`.** Without it
   every keeper command refuses to load them. Requests to the ledger no longer go through a proxy.
 
+- `factory keeper` builds every task from its repository's remote. A task that is no prepared
+  request starts at the newest commit of the remote's default branch, fetched for that start,
+  instead of at whatever the checkout on the machine held. A task that waited for a merge now has
+  that merge without anyone pausing the keeper and pulling. **A checkout needs an `origin` that the
+  keeper's account can fetch from**: without one its tasks are held with `no-remote`, and without
+  an answer with `remote-unreachable`. Commits that nobody pushed are no longer in a build. The
+  `start` event names the `base` of every run.
+
 ### Fixed
 
 - `factory receipts` works with Python and a copy of Factory alone, as its setup says. It passed

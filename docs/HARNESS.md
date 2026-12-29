@@ -1550,21 +1550,31 @@ for all revisions. A pull request there still refuses the ticket with `pull-requ
 because nothing shows which revision it is. Upgrade all keepers of a ledger together: an older one
 would not see the new branches, and would start from its local checkout.
 
+Every run starts from the repository's remote, and never from what the checkout here holds. Before
+a start the keeper fetches from the checkout's `origin`, with the operator's own Git sign-in. The
+checkout is not used and not changed, so nobody has to pull it. The `start` event has the commit
+that the run started from as its `base`.
+
+An ordinary task starts at the newest commit of the remote's default branch. A task that waited for
+a merge therefore has the merged work, once the merge is there. Commits that are only in the
+checkout are not in the build. A repository without an `origin` can't be built from. If a start was
+held after its run was on record, as for a sign-in, the run goes on from the commit in that record.
+`newer_on_default_branch` in the event is then the number of commits that it lacks, and 0 otherwise.
+
 A run of a prepared request is built from what was approved. Its branch starts at the exact commit
-that the request names, because the plan was made and approved for that commit. The keeper fetches
-the commit from the checkout's `origin`, with the operator's own Git sign-in. It also fetches the
-commit with the task document, and checks that the file at the named path has the named digest and
-describes this very request. The run gets those bytes in its task text and as
-`approved-request.json`, last in its handover. The local checkout is not used and not changed.
+that the request names, because the plan was made and approved for that commit. The keeper also
+fetches the commit with the task document, and checks that the file at the named path has the named
+digest and describes this very request. The run gets those bytes in its task text and as
+`approved-request.json`, last in its handover.
 
 Work that landed on the default branch since then is not in the base, and is not lost: merging the
-pull request keeps it. The run finds it at `origin/HEAD`, is told never to undo it, and asks the
-operator if its change conflicts with it or needs it. The `start` event has the `base` and, as
-`newer_on_default_branch`, how many commits it lacks. To build on newer work, prepare a new
-revision for a newer commit.
+pull request keeps it. That goes for a merge that this very request waited for too. The run finds
+the newer work at `origin/HEAD`, is told never to undo it, and asks the operator if its change
+conflicts with it or needs it. `newer_on_default_branch` says how many commits the base lacks. To
+build on newer work, prepare a new revision for a newer commit.
 
 If any of this fails the keeper claims nothing, and tries again on its next pass. The
-`start-refused` event says why:
+`start-refused` event says why. The last three reasons are for prepared requests only:
 
 | Reason | What is wrong |
 | --- | --- |
@@ -1581,11 +1591,8 @@ absolute. Whatever is needed to sign in belongs in the operator's global setting
 What was fetched stays under `origins` in the keeper's home, one folder for each remote. The first
 fetch brings the whole history, and has 15 minutes for it. For a repository that needs longer, run
 `git -C FOLDER fetch -u origin main:main` there once by hand, with the name of its default branch.
-The folders can be deleted while no keeper runs. A receipt without
-a task document pins the commit only. Tasks that are not prepared requests start from the checkout
-as before, and nothing updates it. A task that waited for a merge therefore doesn't have that work
-until somebody pulls it. Run `factory keeper pause` before the merge, then `git pull` in the
-checkout, then `factory keeper unpause`.
+The folders can be deleted while no keeper runs. A receipt without a task document pins the commit
+only.
 
 [`factory receipts --synedrion SETTINGS`](CI-RECEIPTS.md) can be the caller that vouches for a
 build where GitHub runs its tests. It is a program of its own, on an account of its own, with its
@@ -1734,7 +1741,9 @@ quoted message and `factory keeper list --json` for current capacity and questio
 The home retains `events.jsonl` and all work after a stop. A retry reuses a clone
 only if the keeper's record outside the checkout matches the task and source,
 the expected branch is checked out, and there are no staged, modified or untracked
-files. A `leftover-repo` refusal leaves the directory intact and releases the claim.
+files. A clone that no run began in is first brought up to the remote's newest commit, unless
+it has commits that the remote lacks.
+A `leftover-repo` refusal leaves the directory intact and releases the claim.
 For unexpected failures, look for `keeper-error`. Each affected workstream and
 step reports the exception class once until that step succeeds. The event omits
 the exception message and task contents.
