@@ -173,13 +173,18 @@ func (devshellBuildStep) Apply(ctx context.Context, env *Env) error {
 		if err := env.Run(ctx, o.DevshellDir(), "nix", next...); err != nil {
 			return err
 		}
-		_, err := exec.LookPath(filepath.Join(next[3], "bin", "signet-eval"))
-		if rm := os.Remove(next[3]); err == nil && rm != nil {
-			return rm
-		}
-		if err != nil {
+		defer os.Remove(next[3])
+		if _, err := exec.LookPath(filepath.Join(next[3], "bin", "signet-eval")); err != nil {
 			return fmt.Errorf("%s still runs signet-eval from %s, and this devshell no longer has it. The devshell you have was kept, because moving on would leave that agent with no tool-call guard. Register another guard and take the signet-eval hook out, or pin an older revision with --tooling-devshell-ref", user, o.DevshellLink())
 		}
+		// Link the very output that was looked at. Building the checkout
+		// again could give another one. nix makes the link rather than a
+		// rename, so that its garbage collector knows it.
+		built, err := filepath.EvalSymlinks(next[3])
+		if err != nil {
+			return err
+		}
+		args[1] = built
 	}
 	if err := env.Run(ctx, o.DevshellDir(), "nix", args...); err != nil {
 		return err

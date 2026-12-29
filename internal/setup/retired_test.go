@@ -281,6 +281,10 @@ func TestARebuildNeverTakesTheOldGuardFromUnderItsHooks(t *testing.T) {
 				return dir
 			}
 			before, after := environment(true), environment(c.built)
+			want := before
+			if c.moved {
+				want = after
+			}
 			link := env.Opts.DevshellLink()
 			must(t, os.MkdirAll(filepath.Dir(link), 0o755))
 			must(t, os.Symlink(before, link))
@@ -289,9 +293,15 @@ func TestARebuildNeverTakesTheOldGuardFromUnderItsHooks(t *testing.T) {
 				if at < 0 || !strings.HasPrefix(cmd.Args[at+1], link) {
 					return fmt.Errorf("unexpected command %v", cmd.Args)
 				}
-				out := cmd.Args[at+1]
+				out, built := cmd.Args[at+1], after
+				if cmd.Args[2] != ".#default" {
+					built = cmd.Args[2]
+				} else {
+					// The checkout may change between two builds of it.
+					after = environment(false)
+				}
 				_ = os.Remove(out)
-				return os.Symlink(after, out)
+				return os.Symlink(built, out)
 			}
 			if c.wired != "" {
 				file := filepath.Join(env.Opts.Home, c.wired)
@@ -305,10 +315,6 @@ func TestARebuildNeverTakesTheOldGuardFromUnderItsHooks(t *testing.T) {
 			}
 			if err != nil && !strings.Contains(err.Error(), c.wired) {
 				t.Errorf("the message doesn't name the file: %v", err)
-			}
-			want := before
-			if c.moved {
-				want = after
 			}
 			if got, _ := os.Readlink(link); got != want {
 				t.Errorf("the link points at %s, want %s", got, want)
