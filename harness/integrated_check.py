@@ -1,0 +1,100 @@
+"""Test two pinned local revisions together without changing the source checkout."""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+
+def test_count(output: str) -> int | None:
+    """Count executed cases from the last recognized summary."""
+    skipped = 0
+    for line in reversed(output.splitlines()):
+        if match := re.fullmatch(r"Ran (\d+) tests? in .+", line):
+            return max(0, int(match[1]) - skipped)
+        if line.startswith(("OK (", "FAILED (")) and (match := re.search(r"skipped=(\d+)", line)):
+            skipped = int(match[1])
+        summary = line.strip("= ")
+        if re.fullmatch(r"no tests ran(?: in .+)?", summary):
+            return 0
+        if re.fullmatch(r"\d+ \w+(?:, \d+ \w+)*(?: in [\d.]+s.*)?", summary):
+            counts = re.findall(r"(\d+) (?:passed|failed|xfailed|xpassed)\b", summary)
+            if counts or "skipped" in summary or "deselected" in summary:
+                return sum(map(int, counts))
+    return None
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("repo", type=Path)
+    parser.add_argument("base")
+    parser.add_argument("head")
+    parser.add_argument("command", nargs=argparse.REMAINDER)
+    args = parser.parse_args()
+    if not args.command:
+        parser.error("provide a test command")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_ALLOW_PROTOCOL="file")
+
+    def git(directory: Path, *argv: str) -> str:
+        result = subprocess.run(
+            ["git", *argv], cwd=directory, env=env, text=True, stdout=subprocess.PIPE,
+            check=True,
+        )
+        return result.stdout.strip()
+
+    report = dict(
+        base=args.base, head=args.head, merged_tree=None, command=args.command,
+        count=None, exit_code=None, status="error",
+    )
+    try:
+        repo = args.repo.resolve(strict=True)
+        for key, ref in (("base", args.base), ("head", args.head)):
+            report[key] = git(repo, "rev-parse", "--verify", "--end-of-options",
+                              ref + "^{commit}")
+        with tempfile.TemporaryDirectory(prefix="integrated-") as tmp:
+            work = Path(tmp)
+            git(work, "clone", "-q", "--no-local", "--no-checkout", str(repo), ".")
+            git(work, "fetch", "-q", "origin", report["base"], report["head"])
+            git(work, "remote", "remove", "origin")
+            git(work, "checkout", "-q", "--detach", report["base"])
+            try:
+                git(work, "-c", "user.name=Check", "-c", "user.email=check@example.invalid",
+                    "merge", "--no-commit", "--no-ff", report["head"])
+            except subprocess.CalledProcessError:
+                if git(work, "ls-files", "-u"):
+                    report["status"] = "conflict"
+                    return 2
+                raise
+            report["merged_tree"] = git(work, "write-tree")
+            result = subprocess.run(
+                args.command, cwd=work, env=env, stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT, text=True, errors="replace",
+            )
+            print(result.stdout, file=sys.stderr, end="")
+            report["exit_code"] = result.returncode
+            count = report["count"] = test_count(result.stdout)
+            if count == 0:
+                report["status"] = "zero_tests"
+                return 3
+            if result.returncode:
+                report["status"] = "failed"
+                return 1
+            if count is None:
+                report["status"] = "unknown_count"
+                return 4
+            report["status"] = "passed"
+            return 0
+    except (OSError, subprocess.CalledProcessError) as error:
+        print(error, file=sys.stderr)
+        return 5
+    finally:
+        print(json.dumps(report))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

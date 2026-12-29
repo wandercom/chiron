@@ -1,0 +1,35 @@
+# Test a change against the current base
+
+Run this from a checkout that already contains both commits. The checker uses
+local refs, so confirm that the base reflects the latest main before relying
+on the result. Repeat the check if either commit moves.
+
+```sh
+python3 harness/integrated_check.py . main topic -- python3 -m unittest discover
+```
+
+Arguments are the local repository, base, head and command with its arguments.
+The checker resolves both commits, makes a temporary clone without hard links,
+removes its remote, and merges head into the detached base without committing.
+It records the index tree before running the command in the clone. Uncommitted
+files stay behind. The checker never pushes and removes its temporary directory
+on exit. Use trusted commands and code only. A clone is no sandbox.
+
+Standard error carries diagnostics and command output. Standard output contains
+one JSON object with base and head commit IDs, merged_tree, command, count,
+exit_code and status. Missing results are null. exit_code belongs to the command.
+The checker itself uses these codes.
+
+| Code | Status | Meaning |
+| --- | --- | --- |
+| 0 | passed | Command exited zero with a positive count |
+| 1 | failed | Command failed without a zero-test summary |
+| 2 | conflict | Git left unresolved entries and the command never ran |
+| 3 | zero_tests | Summary reported no executed tests, even if the runner exited nonzero |
+| 4 | unknown_count | Command succeeded without a recognized count |
+| 5 | error | Setup, merge infrastructure or command launch failed |
+
+Use one plain-text unittest or pytest summary. The last recognized summary
+wins. Skips and deselections do not count. For another runner, wrap it to
+print a final line such as `12 passed` with the actual count and preserve
+its exit code. The checker trusts the reported numbers.
