@@ -162,7 +162,7 @@ func (o Options) Validate() error {
 		return errors.New("nothing selected")
 	}
 	if o.Has("policy") {
-		return errors.New("the policy component is gone: setup no longer installs signet-eval, and leaves one that is already here as it is. Drop \"policy\" from --components; nessus is the guard that takes its place, and its README says how to register it")
+		return errors.New("the policy component is gone: setup no longer installs signet-eval, and leaves one that is already here as it is. Drop \"policy\" from --components; nessus takes its place, and setup does not install that: register the guard you use yourself")
 	}
 	if o.Has(ComponentFactory) {
 		if err := o.Seats.Validate(); err != nil {

@@ -2,9 +2,12 @@ package setup
 
 import (
 	"context"
+	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -236,5 +239,83 @@ func TestThePolicyComponentIsRefused(t *testing.T) {
 	o.Components = append(o.Components, "policy")
 	if _, err := BuildPlan(o); err == nil || !strings.Contains(err.Error(), "signet-eval") {
 		t.Fatalf("got %v", err)
+	}
+}
+
+// The old guard's hooks run it out of the devshell link. A devshell without it
+// must not take the link's place while one of them is wired: a hook whose
+// program is gone lets every call through.
+func TestARebuildNeverTakesTheOldGuardFromUnderItsHooks(t *testing.T) {
+	for name, c := range map[string]struct {
+		wired string // the file that runs the guard, relative to home
+		built bool   // whether the new devshell has the guard
+		moved bool
+	}{
+		"Claude Code, gone":     {".claude/settings.json", false, false},
+		"Codex, gone":           {".codex/hooks.json", false, false},
+		"Antigravity, gone":     {".gemini/config/hooks.json", false, false},
+		"OpenCode, gone":        {".config/opencode/plugins/our-policy.js", false, false},
+		"pi, gone":              {".pi/agent/extensions/our-policy.ts", false, false},
+		"prime-agent, gone":     {".prime/agent/extensions/our-policy.ts", false, false},
+		"Claude Code, there":    {".claude/settings.json", true, true},
+		"nobody runs it, gone":  {"", false, true},
+		"nobody runs it, there": {"", true, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			env := testEnv(t, allComponents())
+			t.Setenv("PRIME_AGENT_CODING_AGENT_DIR", "")
+			// Nothing on the machine that runs this test is found or run.
+			env.searchDirs = []string{}
+			env.lookPath = func(n string) (string, error) {
+				if n == "nix" {
+					return "/bin/nix", nil
+				}
+				return "", exec.ErrNotFound
+			}
+			environment := func(guard bool) string {
+				dir := t.TempDir()
+				must(t, os.MkdirAll(filepath.Join(dir, "bin"), 0o755))
+				if guard {
+					must(t, os.WriteFile(filepath.Join(dir, "bin", "signet-eval"), []byte("#!/bin/sh\n"), 0o755))
+				}
+				return dir
+			}
+			before, after := environment(true), environment(c.built)
+			link := env.Opts.DevshellLink()
+			must(t, os.MkdirAll(filepath.Dir(link), 0o755))
+			must(t, os.Symlink(before, link))
+			env.run = func(_ context.Context, cmd *exec.Cmd) error {
+				at := slices.Index(cmd.Args, "--out-link")
+				if at < 0 || !strings.HasPrefix(cmd.Args[at+1], link) {
+					return fmt.Errorf("unexpected command %v", cmd.Args)
+				}
+				out := cmd.Args[at+1]
+				_ = os.Remove(out)
+				return os.Symlink(after, out)
+			}
+			if c.wired != "" {
+				file := filepath.Join(env.Opts.Home, c.wired)
+				must(t, os.MkdirAll(filepath.Dir(file), 0o755))
+				must(t, os.WriteFile(file, []byte(`"`+env.Opts.DevshellBin("signet-eval")+` --adapter x"`), 0o600))
+			}
+
+			err := devshellBuildStep{}.Apply(context.Background(), env)
+			if (err == nil) != c.moved {
+				t.Fatalf("got %v", err)
+			}
+			if err != nil && !strings.Contains(err.Error(), c.wired) {
+				t.Errorf("the message doesn't name the file: %v", err)
+			}
+			want := before
+			if c.moved {
+				want = after
+			}
+			if got, _ := os.Readlink(link); got != want {
+				t.Errorf("the link points at %s, want %s", got, want)
+			}
+			if _, err := os.Lstat(link + "-next"); !os.IsNotExist(err) {
+				t.Errorf("the trial link was left behind: %v", err)
+			}
+		})
 	}
 }
