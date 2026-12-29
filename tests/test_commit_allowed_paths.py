@@ -81,6 +81,34 @@ class CommitTests(unittest.TestCase):
         (self.root / "other").unlink()
         self.refused("other", "other")
 
+    def test_assume_unchanged_symlink(self) -> None:
+        self.git("update-index", "--assume-unchanged", "other")
+        other = self.root / "other"
+        other.unlink()
+        other.symlink_to("item")
+        self.assertEqual(self.git("status", "--porcelain"), b" M item\n")
+        self.refused("other")
+        self.assertEqual(self.git("diff", "--cached"), b"")
+
+    def test_skip_worktree_symlink(self) -> None:
+        self.git("update-index", "--skip-worktree", "other")
+        other = self.root / "other"
+        other.unlink()
+        other.symlink_to("item")
+        self.refused("other", "other")
+        self.assertEqual(self.git("diff", "--cached"), b"")
+
+    def test_assume_unchanged_edit(self) -> None:
+        self.git("update-index", "--assume-unchanged", "other")
+        (self.root / "other").write_text("edit")
+        self.refused("other")
+
+    def test_unchanged_flagged_file(self) -> None:
+        self.git("update-index", "--assume-unchanged", "other")
+        result = self.invoke()
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.git("diff", "--name-only", "HEAD^"), b"item\n")
+
     def test_renamed(self) -> None:
         self.git("mv", "other", "moved")
         self.refused("other", "other", "moved")

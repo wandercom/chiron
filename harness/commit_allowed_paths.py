@@ -1,5 +1,7 @@
 """Commit exact regular files in a trusted, idle checkout after checking all changes."""
 
+from __future__ import annotations
+
 import argparse
 import os
 import stat
@@ -12,11 +14,17 @@ def git(*args: str) -> bytes:
     return subprocess.check_output(["git", "--literal-pathspecs", *args])
 
 
-def regular(name: str) -> bool:
+def regular_mode(name: str) -> bytes | None:
     path = Path(name)
-    return all(not parent.is_symlink() for parent in path.parents) and stat.S_ISREG(
-        path.lstat().st_mode
-    )
+    try:
+        if any(parent.is_symlink() for parent in path.parents):
+            return None
+        mode = path.lstat().st_mode
+    except (FileNotFoundError, NotADirectoryError):
+        return None
+    if not stat.S_ISREG(mode):
+        return None
+    return b"100755" if mode & stat.S_IXUSR else b"100644"
 
 
 def changes(allowed: set[str]) -> list[str]:
@@ -25,21 +33,21 @@ def changes(allowed: set[str]) -> list[str]:
                  "--ignore-submodules=none")
     names = []
     refused = []
-    # Status can omit deletions of assume-unchanged (lowercase) or
-    # skip-worktree (S) entries. Check those paths without changing the index.
-    for entry in git("ls-files", "-v", "-z").split(b"\0"):
+    # Status trusts assume-unchanged (lowercase) and skip-worktree (S).
+    # Compare these entries directly without clearing either index flag.
+    for entry in git("ls-files", "-v", "--stage", "-z").split(b"\0"):
         if entry[:1].islower() or entry.startswith(b"S "):
-            name = os.fsdecode(entry[2:])
-            try:
-                os.lstat(name)
-            except (FileNotFoundError, NotADirectoryError):
+            metadata, raw_name = entry.split(b"\t", 1)
+            _, mode, blob, _ = metadata.split()
+            name = os.fsdecode(raw_name)
+            if regular_mode(name) != mode or git("hash-object", "--", name).strip() != blob:
                 refused.append(repr(name))
     for record in status.split(b"\0"):
         if not record:
             continue
         code, name = record[:2], os.fsdecode(record[3:])
         if (name not in allowed or code not in {b"??", b" M", b"M ", b"MM", b"A ", b"AM", b" A"}
-                or not regular(name)):
+                or regular_mode(name) is None):
             refused.append(repr(name))
         else:
             names.append(name)
