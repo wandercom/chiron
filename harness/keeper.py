@@ -578,7 +578,12 @@ class Keeper:
             self._restart(r, "no-answer")
 
     def _finish(self, r, obs):
-        if obs.completed:
+        if obs.completion_issue:
+            self._rest(
+                r, "undecided", reason=obs.completion_issue,
+                pull_request=r.get("pull_request"),
+            )
+        elif obs.completed:
             self._complete(r, obs.completed, obs.completed_commit)
         else:
             # Closing a run is not finishing its task. Nothing that depends on it may start.

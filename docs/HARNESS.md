@@ -1479,7 +1479,9 @@ draft and independent validation receipts; the keeper cannot supply those by
 reporting green checks. If the commit or those receipts are missing or rejected,
 the keeper reports the specific refusal, retains the claim, and does not mark
 the run finished or make the task available for another build. The local
-file source retains its existing completion-record format.
+file source retains its existing completion-record format; a legacy record
+without typed metadata can remain descriptive, but contradictory present
+metadata holds either source under `completion-evidence-invalid`.
 
 Keep the tasks file beside its writable claim records. Each pass reads the current
 owner without extending the lease. If a person gave the task to another worker, the keeper

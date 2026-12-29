@@ -102,6 +102,7 @@ class RunScript:
     usage_limit: bool = False
     completed: str | None = None
     completed_commit: str | None = None
+    completion_issue: str | None = None
 
 
 class ScriptedFault(Exception):
@@ -187,6 +188,7 @@ class ScriptedDriver:
             alive=script.alive, final=script.final, progress=script.progress,
             question=script.question, usage_limit=script.usage_limit,
             completed=script.completed, completed_commit=script.completed_commit,
+            completion_issue=script.completion_issue,
         )
 
     def pull_request(self, name: str) -> PullRequest | None:
