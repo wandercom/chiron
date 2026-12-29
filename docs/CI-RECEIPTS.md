@@ -35,8 +35,8 @@ sudo chmod 700 /Users/receipts
 ```
 
 **3. Give it a copy of Factory** that only root can change. It needs Python 3.12 or later, `git`
-and `gh`, also in places where the building account can't write. A Homebrew that belongs to the
-building account won't do.
+and `gh`, also in places where the building account can't write. That goes for every folder on its
+`PATH`. A Homebrew that belongs to the building account won't do.
 
 ```sh
 sudo git clone FACTORY_REPOSITORY /opt/factory

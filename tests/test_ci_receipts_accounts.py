@@ -151,7 +151,8 @@ class Host:
 
     def as_account(self, account, *command, start=call, **options):
         environment = {"HOME": str(self.home[account]), "LANG": "C.UTF-8",
-                       "PATH": f"{self.base / 'bin'}:/usr/local/bin:/usr/bin:/bin"}
+                       # Some machines let everybody write to /usr/local/bin.
+                       "PATH": f"{self.base / 'bin'}:/usr/bin:/bin"}
         return start("runuser", "-u", account, "--", "env", "-i",
                      *(f"{name}={value}" for name, value in environment.items()),
                      *command, cwd="/", **options)
