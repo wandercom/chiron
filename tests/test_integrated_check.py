@@ -110,5 +110,20 @@ class Unavailable(Passing):
 unittest.main(verbosity={verbosity})
 """, 0, "passed", 1, 0)
 
+    def test_skipped_subtests_preserve_sibling_pass(self):
+        for verbosity in (1, 2):
+            with self.subTest(verbosity=verbosity):
+                self.check(f"""
+import unittest
+class Case(unittest.TestCase):
+    def test_ok(self):
+        pass
+    def test_unavailable(self):
+        for i in range(2):
+            with self.subTest(i=i):
+                self.skipTest('unavailable')
+unittest.main(verbosity={verbosity})
+""", 0, "passed", 1, 0)
+
     def test_unknown(self):
         self.check("print('done')", 4, "unknown_count", None, 0)

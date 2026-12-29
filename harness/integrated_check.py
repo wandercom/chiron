@@ -10,17 +10,25 @@ import tempfile
 from pathlib import Path
 
 
-def _fixture_skips(lines: list[str], ran: int) -> int:
-    """Fixture skips add progress markers without increasing testsRun."""
-    fixtures = 0
+def _extra_skips(lines: list[str], ran: int) -> int:
+    """Count skip events beyond one per skipped test method."""
+    extra = 0
+    seen_subtest_skip = False
     for line in reversed(lines):
         if line.startswith("Ran "):
             break
         if re.fullmatch(r"[.sEFxu]+", line):
             return min(line.count("s"), max(0, len(line) - ran))
         if re.match(r"setUp(?:Class|Module) \(.+\) \.\.\. skipped ", line):
-            fixtures += 1
-    return fixtures
+            extra += 1
+        if re.match(r"  .+ \.\.\. skipped ", line):
+            if seen_subtest_skip:
+                extra += 1
+            seen_subtest_skip = True
+        elif line and not line.startswith(" "):
+            # Verbose unittest indents subtests under each method header.
+            seen_subtest_skip = False
+    return extra
 
 
 def test_count(output: str) -> int | None:
@@ -32,7 +40,7 @@ def test_count(output: str) -> int | None:
         if match := re.fullmatch(r"Ran (\d+) tests? in .+", line):
             ran = int(match[1])
             if skipped:
-                skipped = max(0, skipped - _fixture_skips(lines[:index], ran))
+                skipped = max(0, skipped - _extra_skips(lines[:index], ran))
             return max(0, ran - skipped)
         if line.startswith(("OK (", "FAILED (")) and (match := re.search(r"skipped=(\d+)", line)):
             skipped = int(match[1])
