@@ -18,6 +18,13 @@ the entire commit for extra files, deletions, moves, type changes, conflicts
 or changed symlinks. Git represents moves as a deletion and an addition when
 rename detection is off. Ignored untracked files stay outside the commit.
 
+Before and after staging, the helper walks directories without following
+symlinks or entering Git metadata. It refuses non-ignored special files
+such as named pipes, sockets and devices that Git status can omit.
+All directories, including ignored ones, must be readable. A scan error
+names the inaccessible path, and any Git status diagnostic stops the run
+even if Git exits zero.
+
 Use a full checkout. For entries marked `assume-unchanged` or `skip-worktree`,
 the helper requires a regular file with no symlink in its path and compares
 its executable bit and Git content hash with the index. It refuses any

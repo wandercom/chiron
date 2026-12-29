@@ -6,8 +6,57 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
+
+from harness import commit_allowed_paths as helper
 
 SCRIPT = Path(__file__).resolve().parents[1] / "harness" / "commit_allowed_paths.py"
+
+
+class EnumerationTests(unittest.TestCase):
+    def setUp(self) -> None:
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.addCleanup(os.chdir, os.getcwd())
+        os.chdir(temp.name)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+        clean = patch.dict(os.environ, env, clear=True)
+        clean.start()
+        self.addCleanup(clean.stop)
+        subprocess.run(["git", "init", "-q"], check=True)
+        Path("item").touch()
+        Path("nested").mkdir()
+
+    def test_extra_pipe(self) -> None:
+        os.mkfifo("nested/pipe")
+        with self.assertRaisesRegex(ValueError, "nested/pipe"):
+            helper.changes({"item"})
+
+    def test_ignored_pipe(self) -> None:
+        Path(".git/info/exclude").write_text("nested/\n")
+        os.mkfifo("nested/pipe")
+        self.assertEqual(helper.changes({"item"}), ["item"])
+
+    def test_unreadable_directory(self) -> None:
+        Path("nested/extra").touch()
+        scan = os.scandir
+
+        def guarded(path):
+            if path == Path("nested"):
+                raise PermissionError(13, "Permission denied", str(path))
+            return scan(path)
+
+        with patch.object(os, "scandir", guarded):
+            with self.assertRaisesRegex(PermissionError, "nested"):
+                helper.changes({"item"})
+
+    def test_status_warning_with_zero_exit(self) -> None:
+        warning = subprocess.CompletedProcess(
+            ["git", "status"], 0, b"?? item\0", b"warning: cannot open nested/"
+        )
+        with patch.object(subprocess, "run", return_value=warning):
+            with self.assertRaisesRegex(ValueError, "nested/"):
+                helper.changes({"item"})
 
 
 class CommitTests(unittest.TestCase):

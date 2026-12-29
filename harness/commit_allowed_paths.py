@@ -27,10 +27,32 @@ def regular_mode(name: str) -> bytes | None:
     return b"100755" if mode & stat.S_IXUSR else b"100644"
 
 
+def check_tree(root: Path = Path(".")) -> None:
+    # Git silently omits FIFOs, sockets and devices. Never open these files.
+    with os.scandir(root) as entries:
+        for entry in entries:
+            if entry.name == ".git":
+                continue
+            if entry.is_dir(follow_symlinks=False):
+                check_tree(Path(entry.path))
+            elif not entry.is_symlink() and not entry.is_file(follow_symlinks=False):
+                name = str(Path(entry.path))
+                ignored = subprocess.run(["git", "check-ignore", "-q", "--", "./" + name])
+                if ignored.returncode != 0:
+                    raise ValueError(f"refused path {name!r}")
+
+
 def changes(allowed: set[str]) -> list[str]:
+    check_tree()
     # Splitting renames into deletion + addition catches even an allowlisted move.
-    status = git("status", "--porcelain=v1", "-z", "--no-renames", "-uall",
-                 "--ignore-submodules=none")
+    result = subprocess.run(
+        ["git", "status", "--porcelain=v1", "-z", "--no-renames", "-uall",
+         "--ignore-submodules=none"],
+        capture_output=True,
+    )
+    if result.returncode or result.stderr:
+        raise ValueError("cannot verify status " + os.fsdecode(result.stderr).rstrip())
+    status = result.stdout
     names = []
     refused = []
     # Status trusts assume-unchanged (lowercase) and skip-worktree (S).
