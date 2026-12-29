@@ -1529,6 +1529,36 @@ for all revisions. A pull request there still refuses the ticket with `pull-requ
 because nothing shows which revision it is. Upgrade all keepers of a ledger together: an older one
 would not see the new branches.
 
+`factory receipts --synedrion SETTINGS` can be the caller that vouches for a build where GitHub
+runs its tests. It is a program of its own, with its own name and token at the service:
+
+```json
+{"url": "https://ledger.example", "token_file": "~/.config/ledger-ci-token",
+ "repos": {"shop": {
+   "github": "acme/shop", "branch": "main",
+   "jobs": {".github/workflows/ci.yml": ["unit", "browser"]}, "protected": ["ci/"]}}}
+```
+
+About once a minute it looks at each claimed task that has a draft. It sends `validated` for that
+exact commit once every job in `jobs` has passed on it. `jobs` names them by workflow file, because
+any workflow can have a job called `unit`. It reads the newest run of that file for the pull
+request. Name the jobs that run the tests, not a summary that also passes when they are skipped.
+When another task waits for a finished one, it sends `merged` once GitHub shows that commit's pull
+request as merged into `branch`. It starts no agent, runs nothing from the commit, and changes
+nothing on GitHub.
+
+A receipt it can't give is printed once as a JSON line with the reason, such as `job-not-passed`,
+`job-not-finished` or `not-merged`. A pull request that changes anything under `.github/`, or under
+a path in `protected`, is held as `changes-its-own-checks`, because its own green checks prove
+nothing about it. Somebody else validates that one. List every file there that decides what the
+jobs run. A pull request into another branch is held as `another-target-branch`.
+
+Its receipt says that GitHub ran those jobs for that commit and they passed. It doesn't say that the
+tests are good, or that anybody read the change. On a pull request GitHub usually tests the commit
+merged with its target branch, and not the commit alone. Where the commit alone has to pass, run
+the jobs on `push` and add `"event": "push"`. Run the program where the keeper's account can't read
+its token, or the keeper could vouch for itself.
+
 Keep the tasks file beside its writable claim records. Once a claim has been written, a
 claim file that is missing counts as an outage, because it no longer says who has what.
 Restore it. If no build is running anywhere, delete the `.claims.lock` file beside it too. Each pass reads the current

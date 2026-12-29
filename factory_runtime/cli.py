@@ -223,6 +223,7 @@ def _parser(
     ordinary.add_argument("--log")
     ordinary.add_argument("--budget", type=float)
     commands.add_parser("keeper", help="maintain a pool of local Factory runs")
+    commands.add_parser("receipts", help="tell a Synedrion ledger which builds passed and merged")
     resume = commands.add_parser("resume", help="restart an incomplete Factory run")
     resume.add_argument("run")
     resume.add_argument("--runs", help="runs directory")
@@ -912,8 +913,9 @@ def main(argv: list[str] | None = None) -> int:
     """Run one command; all refused controls exit non-zero with no traceback laundering."""
 
     raw = sys.argv[1:] if argv is None else argv
-    if raw[:1] == ["keeper"]:
-        script = Path(__file__).resolve().parents[1] / "harness/keeper_cli.py"
+    if raw[:1] in (["keeper"], ["receipts"]):
+        name = {"keeper": "keeper_cli.py", "receipts": "ci_receipts.py"}[raw[0]]
+        script = Path(__file__).resolve().parents[1] / "harness" / name
         os.execv(sys.executable, [sys.executable, str(script), *raw[1:]])
     if raw[:1] == ["review-scan"]:
         from factory_runtime.review_scan import ReviewParser, review_command
