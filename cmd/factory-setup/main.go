@@ -1,13 +1,13 @@
 // Command factory-setup provisions a macOS developer machine with Wander's agent
 // tooling: Determinate Nix, the tooling-devshell flake, the Software Factory,
-// the signet-eval tool-call policy, and the configuration that exposes all of
-// it to the coding agents the user selects.
+// and the configuration that exposes all of it to the coding agents the user
+// selects.
 //
 // Interactive by default (a Charm huh form); fully scriptable with flags:
 //
 //	factory-setup                          # menu
 //	factory-setup --yes                    # everything, detected agents
-//	factory-setup --agents claude-code,codex --components devshell,policy,agents
+//	factory-setup --agents claude-code,codex --components devshell,agents
 //	factory-setup --dry-run                # show the plan, change nothing
 package main
 
@@ -80,7 +80,7 @@ func run() error {
 	var (
 		yes           = flag.Bool("yes", false, "skip the menu; install every component for the detected agents and the seats' agents")
 		dryRun        = flag.Bool("dry-run", false, "print the plan and what each step would do; change nothing")
-		components    = flag.String("components", "", "comma-separated components: nix,devshell,factory,policy,agents (default all); kindex installs Kindex and Kinbase without Nix, in place of the devshell")
+		components    = flag.String("components", "", "comma-separated components: nix,devshell,factory,agents (default all); kindex installs Kindex and Kinbase without Nix, in place of the devshell")
 		agentsFlag    = flag.String("agents", "", "comma-separated agents: claude-code,codex,opencode,prime-agent,pi,antigravity (default: those detected, plus with the Factory every one its seats run)")
 		global        = flag.Bool("global-profile", false, "also add the devshell to your nix profile so tools are on PATH everywhere")
 		companyConfig = flag.String("company-config", "", "path to an explicitly selected local company settings JSON (no credential values)")
@@ -230,9 +230,8 @@ func menu(o *setup.Options, detected []setup.AgentID) error {
 	seats := [4]string{o.Seats.Validator.String(), o.Seats.Orchestrator.String(), o.Seats.Coder.String(), o.Seats.Tester.String()}
 	compOpts := []huh.Option[setup.Component]{
 		huh.NewOption("Determinate Nix (package manager the devshell needs)", setup.ComponentNix).Selected(true),
-		huh.NewOption("tooling-devshell (kin, advocate, sim, signet-eval…)", setup.ComponentDevshell).Selected(true),
+		huh.NewOption("tooling-devshell (kin, advocate, sim…)", setup.ComponentDevshell).Selected(true),
 		huh.NewOption("Software Factory (wandercom/chiron: /validate /engineer /test)", setup.ComponentFactory).Selected(true),
-		huh.NewOption("Tool-call policy (signet-eval rules + hooks)", setup.ComponentPolicy).Selected(true),
 		huh.NewOption("Configure coding agents", setup.ComponentAgents).Selected(true),
 		huh.NewOption("Kindex + Kinbase without Nix (in place of the devshell)", setup.ComponentKindex),
 	}

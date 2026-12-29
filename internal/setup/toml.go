@@ -75,40 +75,6 @@ func (d *tomlDoc) table(name string) *tomlTable {
 	return nil
 }
 
-// setKey sets key = value inside table, creating the table at the end of the
-// file when absent and replacing an existing assignment in place. value is
-// written verbatim, so callers pass TOML syntax (`true`, `"str"`, `["a"]`).
-func (d *tomlDoc) setKey(table, key, value string) (changed bool) {
-	t := d.table(table)
-	if t == nil {
-		if len(d.tables) > 0 || len(d.preamble) > 0 {
-			d.tables = append(d.tables, tomlTable{header: "", name: "", lines: nil}) // spacer
-			d.tables[len(d.tables)-1] = tomlTable{header: "\n[" + table + "]", name: table}
-		} else {
-			d.tables = append(d.tables, tomlTable{header: "[" + table + "]", name: table})
-		}
-		t = &d.tables[len(d.tables)-1]
-	}
-	assign := key + " = " + value
-	for i, l := range t.lines {
-		k, _, ok := strings.Cut(strings.TrimSpace(l), "=")
-		if ok && strings.TrimSpace(k) == key {
-			if strings.TrimSpace(l) == assign {
-				return false
-			}
-			t.lines[i] = assign
-			return true
-		}
-	}
-	// Insert before trailing blank lines so the table stays compact.
-	insertAt := len(t.lines)
-	for insertAt > 0 && strings.TrimSpace(t.lines[insertAt-1]) == "" {
-		insertAt--
-	}
-	t.lines = append(t.lines[:insertAt], append([]string{assign}, t.lines[insertAt:]...)...)
-	return true
-}
-
 // ensureTable adds a whole table when no table of that name exists. An
 // existing table is left exactly as the user wrote it.
 func (d *tomlDoc) ensureTable(name string, body []string) (changed bool) {
