@@ -28,7 +28,7 @@ from harness.keeper_prepare import (
     set_stop_at,
 )
 from harness.keeper_pull import UNREACHABLE, PullRequest, Undecided
-from harness.keeper_request import Approved, obtain
+from harness.keeper_request import NO_ANSWER, Approved, obtain
 from harness.keeper_source import (
     FileSource,
     Refused,
@@ -854,6 +854,8 @@ class Keeper:
         foreign = self.driver.foreign()
         # A claim whose answer was lost comes first: nobody offers its task again.
         asked = [Task.unpacked(p["task"]) for p in self.pending.values() if not p["note"]]
+        # A remote that hangs is not asked again for every task, or live runs lose their claims.
+        silent = set()
         for task in [*asked, *ready]:
             if self.blocked or self.offline or self._someone_waits():
                 break
@@ -889,6 +891,8 @@ class Keeper:
                 for built in branches:
                     if url := self.driver.built(task.repo, built):
                         raise Refused("pull-request-exists", {"pull_request": url})
+                if task.request and task.repo in silent:
+                    raise Refused(NO_ANSWER)
                 approved = obtain(self.home, task)
                 if approved and approved.document is not None:
                     if defaults.DOCUMENT in contents:
@@ -898,6 +902,8 @@ class Keeper:
                 self._once("start-refused", row, reason=exc.reason)
                 continue
             except Refused as exc:
+                if exc.reason == NO_ANSWER:
+                    silent.add(task.repo)
                 self._once("start-refused", row, reason=exc.reason, **exc.detail)
                 continue
             except Exception as exc:

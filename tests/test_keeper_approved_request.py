@@ -14,9 +14,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import subprocess
 
 import pytest
 
+from harness import keeper_request
 from tests.keeper_support import git, prepared_request
 from tests.test_keeper_revisions import FIRST, Ticket
 from tests.test_keeper_synedrion import offer
@@ -194,6 +196,86 @@ def test_a_request_starts_once_its_remote_answers_again(world):
     world.remote.with_name("gone.git").rename(world.remote)
     keeper.tick()
     assert world.launches == [FIRST]
+
+
+def test_a_fetch_that_was_cut_off_is_done_again(world):
+    """Catches a commit that arrived without its files, and is taken for the whole of it."""
+    world.approve()
+    # The document is on a branch of its own, so the default branch does not bring it along.
+    git(world.remote, "branch", "requests")
+    git(world.remote, "update-ref", "refs/heads/main", receipt(world)["commit"])
+    _unreachable(world)
+    keeper = held(world, "remote-unreachable")
+    [kept] = (world.home / "origins").iterdir()
+    raw = subprocess.run(
+        ["git", "-C", world.repo, "cat-file", "commit",
+         receipt(world)["task_document_ref"]["commit"]], check=True, capture_output=True).stdout
+    subprocess.run(["git", "-C", kept, "hash-object", "-t", "commit", "-w", "--stdin"],
+                   input=raw, check=True, capture_output=True)
+    world.remote.with_name("gone.git").rename(world.remote)
+    keeper.tick()
+    assert world.launches == [FIRST]
+
+
+def test_a_failed_fetch_leaves_no_partial_pack(world):
+    """Catches a disk that fills up while a fetch keeps failing."""
+    world.approve()
+    _only_here("commit")(world)
+    keeper = held(world, "commit-not-on-remote")
+    [kept] = (world.home / "origins").iterdir()
+    partial = kept / ".git" / "objects" / "pack" / "tmp_pack_cut"
+    partial.write_bytes(b"cut off")
+    keeper.tick()
+    assert not partial.exists()
+
+
+def test_a_remote_that_does_not_answer_is_asked_once_in_a_pass(world, monkeypatch):
+    """Catches several offers that each wait for it, until other runs lose their claims."""
+    world.approve()
+    offer(world, world.ledger, "two")
+    world.ledger.offers[1]["prepared_receipt"] = prepared_request(
+        world.repo, "two", 1)["queue_receipt"]
+    _unreachable(world)
+    asked = []
+    remote = keeper_request._remote
+    monkeypatch.setattr(keeper_request, "_remote", lambda *words, **options: (
+        asked.append(words[1]), remote(*words, **options))[1])
+    world.keeper().tick()
+    assert [e["task"] for e in world.events("start-refused")] == ["one", "two"]
+    assert {e["detail"]["reason"] for e in world.events("start-refused")} == {"remote-unreachable"}
+    assert asked == ["ls-remote"]
+
+
+def test_a_renamed_default_branch_does_not_hold_a_request(world):
+    world.approve()
+    receipt(world)["commit"], right = "f" * 40, receipt(world)["commit"]
+    keeper = held(world, "commit-not-on-remote")
+    git(world.remote, "branch", "-m", "main", "other")
+    git(world.remote, "branch", "-m", "other", "main/v2")
+    receipt(world)["commit"] = right
+    keeper.tick()
+    assert world.launches == [FIRST]
+    clone = world.home / "repos" / FIRST
+    assert git(clone, "for-each-ref", "--format=%(refname)", "refs/remotes").split() == [
+        "refs/remotes/origin/HEAD", "refs/remotes/origin/main/v2"]
+
+
+def test_files_that_git_would_convert_do_not_hold_a_request(world):
+    """Catches a clone that has the default branch's files in the way of the approved commit."""
+    def store(text):
+        blob = subprocess.run(["git", "-C", world.repo, "hash-object", "-w", "--stdin"],
+                              input=text, check=True, capture_output=True).stdout.decode().strip()
+        git(world.repo, "update-index", "--add", "--cacheinfo", f"100644,{blob},notes.txt")
+        git(world.repo, "commit", "--quiet", "-m", "Change the notes")
+
+    commit(world.repo, ".gitattributes", "*.txt text\n")
+    store(b"first\r\n")
+    world.approve()
+    store(b"second\r\n")
+    git(world.repo, "push", "--quiet", "origin", "HEAD:main")
+    world.keeper().tick()
+    assert world.launches == [FIRST]
+    assert git(world.home / "repos" / FIRST, "rev-parse", "HEAD") == receipt(world)["commit"]
 
 
 def test_an_answer_from_before_does_not_replace_the_remote(world):

@@ -1548,14 +1548,19 @@ If any of this fails the keeper claims nothing, and tries again on its next pass
 | Reason | What is wrong |
 | --- | --- |
 | `no-remote` | The checkout has no `origin` |
-| `remote-unreachable` | `git` can't list or fetch from it. Try `git ls-remote origin` in the checkout |
+| `remote-unreachable` | `git` can't list or fetch from it. Try `git ls-remote ADDRESS`, outside the checkout |
 | `no-default-branch` | The remote's `HEAD` names no branch |
-| `commit-not-on-remote` | The remote doesn't give one of the two commits. A checkout that has it doesn't count |
+| `commit-not-on-remote` | The remote didn't give one of the two commits. A checkout that has it doesn't count |
 | `document-missing` | The commit has no ordinary file at that path. A link doesn't count |
 | `document-mismatched` | The path leaves the repository, the digest differs, or the file describes another request |
 
+Of the checkout's own Git settings the keeper takes only the address of `origin`, which has to be
+absolute. Whatever is needed to sign in belongs in the operator's global settings.
+
 What was fetched stays under `origins` in the keeper's home, one folder for each remote. The first
-fetch brings the whole history. The folders can be deleted while no keeper runs. A receipt without
+fetch brings the whole history, and has 15 minutes for it. For a repository that needs longer, run
+`git -C FOLDER fetch -u origin main:main` there once by hand, with the name of its default branch.
+The folders can be deleted while no keeper runs. A receipt without
 a task document pins the commit only. Tasks that are not prepared requests start from the checkout
 as before.
 

@@ -215,6 +215,7 @@ def prepare(
                 "clone",
                 "--local",
                 "--no-hardlinks",
+                *(["--no-checkout"] if approved else []),
                 "--",
                 str(approved.repository if approved else task.repo.resolve(strict=True)),
                 str(repo),

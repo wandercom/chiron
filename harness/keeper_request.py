@@ -11,6 +11,7 @@ An object that is in there was on the remote, which its presence in a checkout n
 import hashlib
 import os
 import re
+import signal
 import subprocess
 from pathlib import Path
 
@@ -21,6 +22,8 @@ from harness.keeper_prepare import Approved, origin_url
 from harness.keeper_source import Refused, Task
 
 DEFAULT_BRANCH = re.compile(r"ref: (refs/heads/[^\s:*?^~\[\\]+)\tHEAD")
+WHOLE = "refs/approved/"
+NO_ANSWER = "remote-unreachable"
 
 
 def obtain(home: Path, task: Task) -> Approved | None:
@@ -44,18 +47,22 @@ def obtain(home: Path, task: Task) -> Approved | None:
     # Asked each time, so that a remote nobody can reach holds the task whatever is kept here.
     answer = _remote(kept, "ls-remote", "--symref", "origin", "HEAD", timeout=defaults.ASK_REMOTE)
     if answer is None:
-        raise Refused("remote-unreachable")
+        raise Refused(NO_ANSWER)
     default = DEFAULT_BRANCH.match(answer)
     if not default:
         raise Refused("no-default-branch")
     branch = default[1]
-    if _fetch(kept, f"+{branch}:{branch}") is None:
-        raise Refused("remote-unreachable")
+    known = run_host_git(kept, ["for-each-ref", "--format=%(refname)", "refs/heads"])
+    for name in known.decode().splitlines():
+        if name != branch:  # Renamed there, and the old name can be in the way of the new one.
+            run_host_git(kept, ["update-ref", "-d", name])
+    if not _fetch(kept, branch, branch):
+        raise Refused(NO_ANSWER)
     run_host_git(kept, ["symbolic-ref", "HEAD", branch])
     for commit in wanted:
-        if not OBJECT_ID.fullmatch(commit) or not (_has(kept, commit) or (
-            _fetch(kept, commit) is not None and _has(kept, commit)
-        )):
+        if not OBJECT_ID.fullmatch(commit) or not (
+            _has(kept, commit) or (_fetch(kept, commit, WHOLE + commit) and _has(kept, commit))
+        ):
             raise Refused("commit-not-on-remote")
     try:
         text = receipt_document(kept, receipt) if document else None
@@ -68,16 +75,24 @@ def obtain(home: Path, task: Task) -> Approved | None:
 
 
 def _has(repository: Path, commit: str) -> bool:
+    """Whether a commit came whole. A fetch that was cut off can leave one without its files."""
     try:
-        return run_host_git(repository, ["cat-file", "-t", commit]) == b"commit\n"
+        found = run_host_git(
+            repository, ["rev-parse", "--verify", f"{WHOLE}{commit}^{{commit}}"])
     except HostGitError:
         return False
+    return found.decode().strip() == commit
 
 
-def _fetch(repository: Path, what: str) -> str | None:
-    return _remote(repository, "-c", "gc.autoDetach=false", "-c", "maintenance.autoDetach=false",
-                   "fetch", "--quiet", "--no-write-fetch-head", "--update-head-ok", "origin", what,
-                   timeout=defaults.FETCH)
+def _fetch(repository: Path, what: str, name: str) -> bool:
+    """Fetch under a name, which Git gives only to something that arrived whole."""
+    answer = _remote(repository, "-c", "gc.autoDetach=false", "-c", "maintenance.autoDetach=false",
+                     "fetch", "--quiet", "--no-write-fetch-head", "--update-head-ok", "origin",
+                     f"+{what}:{name}", timeout=defaults.FETCH)
+    if answer is None:
+        for partial in (repository / ".git" / "objects" / "pack").glob("tmp_*"):
+            partial.unlink(missing_ok=True)
+    return answer is not None
 
 
 def _remote(repository: Path, *arguments: str, timeout: float) -> str | None:
@@ -87,10 +102,16 @@ def _remote(repository: Path, *arguments: str, timeout: float) -> str | None:
     the way to sign in is. It runs only in the keeper's own repository, never in one that an agent
     or a checkout could have configured, and nobody is there to answer a prompt."""
     try:
-        done = subprocess.run(
-            ["git", f"--git-dir={repository / '.git'}", *arguments],
-            cwd=repository, stdin=subprocess.DEVNULL, capture_output=True, timeout=timeout,
-            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}, start_new_session=True, check=False)
-    except (OSError, subprocess.TimeoutExpired):
+        with subprocess.Popen(
+            ["git", f"--git-dir={repository / '.git'}", *arguments], cwd=repository,
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+            env={**os.environ, "GIT_TERMINAL_PROMPT": "0"}, start_new_session=True,
+        ) as asked:
+            try:
+                answer, _ = asked.communicate(timeout=timeout)
+            except subprocess.TimeoutExpired:
+                os.killpg(asked.pid, signal.SIGKILL)  # With the helpers that hold the connection.
+                return None
+    except OSError:
         return None
-    return None if done.returncode else done.stdout.decode(errors="replace")
+    return None if asked.returncode else answer.decode(errors="replace")
