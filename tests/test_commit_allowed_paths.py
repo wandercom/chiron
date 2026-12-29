@@ -69,6 +69,18 @@ class CommitTests(unittest.TestCase):
         (self.root / "other").unlink()
         self.refused("other", "other")
 
+    def test_assume_unchanged_deletion(self) -> None:
+        self.git("update-index", "--assume-unchanged", "other")
+        (self.root / "other").unlink()
+        self.assertEqual(self.git("status", "--porcelain"), b" M item\n")
+        self.refused("other")
+        self.assertEqual(self.git("diff", "--cached"), b"")
+
+    def test_skip_worktree_deletion(self) -> None:
+        self.git("update-index", "--skip-worktree", "other")
+        (self.root / "other").unlink()
+        self.refused("other", "other")
+
     def test_renamed(self) -> None:
         self.git("mv", "other", "moved")
         self.refused("other", "other", "moved")

@@ -18,6 +18,11 @@ the entire commit for extra files, deletions, moves, type changes, conflicts
 or changed symlinks. Git represents moves as a deletion and an addition when
 rename detection is off. Ignored untracked files stay outside the commit.
 
+Use a full checkout. Missing tracked files marked `assume-unchanged` or
+`skip-worktree` count as deletions even when Git status omits them. This
+also rejects files intentionally absent from a sparse checkout. The extra
+check detects missing files only. Git can still hide edits under these flags.
+
 For allowed files the **whole working copy** wins over partial staging.
 The helper stages those files, checks again and runs one local
 `git commit --only` with normal hooks. It never amends or pushes.

@@ -25,6 +25,15 @@ def changes(allowed: set[str]) -> list[str]:
                  "--ignore-submodules=none")
     names = []
     refused = []
+    # Status can omit deletions of assume-unchanged (lowercase) or
+    # skip-worktree (S) entries. Check those paths without changing the index.
+    for entry in git("ls-files", "-v", "-z").split(b"\0"):
+        if entry[:1].islower() or entry.startswith(b"S "):
+            name = os.fsdecode(entry[2:])
+            try:
+                os.lstat(name)
+            except (FileNotFoundError, NotADirectoryError):
+                refused.append(repr(name))
     for record in status.split(b"\0"):
         if not record:
             continue
