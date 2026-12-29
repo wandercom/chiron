@@ -89,8 +89,8 @@ class SynedrionSource:
         if not isinstance(reason, str):
             raise SourceUnavailable(cause="service-unreachable")
         holder = answer.get("holder")
-        named = isinstance(holder, dict) and "worker" in holder
-        raise Refused(reason, {"holder": holder["worker"]} if named else None)
+        worker = holder.get("worker") if isinstance(holder, dict) else None
+        raise Refused(reason, {"holder": worker} if worker else None)
 
     def ready(self) -> list[Task]:
         offers = self._ask("views/offers")

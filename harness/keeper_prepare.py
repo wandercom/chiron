@@ -47,6 +47,7 @@ def seen_path(root: Path) -> Path:
 
 def remember(root: Path, processes: list[dict]) -> None:
     """Note a claimed run's processes. Once tmux and the watcher are gone nothing else can."""
+    seen_path(root).parent.mkdir(mode=0o700, exist_ok=True)
     save(seen_path(root), {"processes": processes})
 
 

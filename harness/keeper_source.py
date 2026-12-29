@@ -219,7 +219,12 @@ class FileSource:
             lock = self.records.with_suffix(defaults.CLAIMS_SUFFIX + ".lock")
             with locked(lock):
                 rows = self._rows()
-                # Once claims were written, a missing file is a loss and not an empty ledger.
+                # Once there was a claims file, a missing one is a loss and not an empty ledger.
+                if not lock.stat().st_size:
+                    if write and not self.records.exists():
+                        save(self.records, {})
+                    if self.records.exists():
+                        lock.write_text("the claims file exists\n")
                 records = read(self.records, None if lock.stat().st_size else {})
                 if not isinstance(records, dict) or any(
                     not isinstance(record, dict) for record in records.values()
@@ -231,8 +236,6 @@ class FileSource:
                 yield rows, records, self.clock().timestamp()
                 if write:
                     save(self.records, records)
-                    if not lock.stat().st_size:
-                        lock.write_text("claims written\n")
         except FileNotFoundError as exc:
             # The tasks directory itself may have disappeared before lock acquisition.
             cause = "claims-unreadable" if self.path.exists() else "missing-file"

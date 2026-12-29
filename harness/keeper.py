@@ -134,10 +134,26 @@ class Keeper:
         """Another ledger can use the same task names, so runs of one never report to another."""
         name = getattr(self.source, "identity", None)
         known = self.data.get("source")
-        waiting = any(r.get("release_pending") for r in self.runs.values())
-        if known and name != known and (self._live() or self.pending or waiting):
+        if known and name != known and self._open():
             raise Refused("another-source", {"source": known})
         self.data["source"] = name
+
+    def _open(self) -> bool:
+        return bool(self._live() or self.pending or any(map(self._owes, self.runs.values())))
+
+    def use(self, **chosen: str | None) -> None:
+        """Record which work source this home reads, for the commands that do not name it."""
+        with self._session():
+            before = {key: self.data.get(key) for key in chosen}
+            # A home from before sources had names shows only which file it was started with.
+            if "source" not in self.data and any(before.values()):
+                if before != chosen and self._open():
+                    raise Refused("another-source", {"source": next(filter(None, before.values()))})
+            self._same_source()
+            for key, path in chosen.items():
+                self.data.pop(key, None)
+                if path:
+                    self.data[key] = path
 
     @contextmanager
     def _session(self):
@@ -294,6 +310,7 @@ class Keeper:
             owed = [r for n, r in self.runs.items() if name in (n, "all") and self._owes(r)]
             for run in owed:
                 self._release_stop(run)
+                failed = failed or not run.get("stopped")
             named = [] if owed and name != "all" else [name]
             for run in self._live().values() if name == "all" else map(self._find, named):
                 try:

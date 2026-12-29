@@ -23,7 +23,7 @@ from harness import (
     seat_attention,
 )
 from harness import keeper_settings as defaults
-from harness.keeper_prepare import remembered
+from harness.keeper_prepare import remember, remembered, seen_path
 from harness.keeper_source import read
 from harness.native_session import Journal
 
@@ -190,6 +190,7 @@ class FactoryDriver:
         root = run_record.run_root(self.runs, name)
         if not root.exists():
             run_record.create(self.runs, name, repo, task_file.read_bytes())
+            remember(root, [])  # From here on a missing record means a deleted one.
         else:
             _, doc = run_record.load(self.runs, name)
             if (
@@ -213,6 +214,7 @@ class FactoryDriver:
                 home / defaults.REPOS / name,
                 (home / defaults.TASKS / name).read_bytes(),
             )
+            remember(root, [])
         _start(self.runs, name)
 
     def observe(self, name: str) -> Observation:
@@ -236,8 +238,8 @@ class FactoryDriver:
             if questions:
                 question = questions[0]["text"]
         coverage, report = run_lifecycle._native_asking(root, "validator")
-        asked = coverage == "reported" and bool(report) and report[-1] in defaults.EXPLAINING
-        explained = asked or _turns(root) > 0
+        asked = coverage == "reported" and report and report[-1] in defaults.EXPLAINING
+        explained = bool(asked) or _turns(root) > 0
         return Observation(
             alive, False, _progress(root, doc), question, limited, explained=explained
         )
@@ -250,8 +252,10 @@ class FactoryDriver:
         if not (root / defaults.RECORD).exists():
             # Nothing launches before the record is written, but a record can also be deleted.
             table = run_lifecycle._processes()
-            if any(run_lifecycle._alive(p, table) for p in remembered(root)):
+            if any(run_lifecycle._alive(p, table) for p in run_lifecycle._recorded(root)):
                 raise ValueError("the run's record is gone, but not its processes")
+            if seen_path(root).is_file() and not remembered(root):
+                raise ValueError("the run's record is gone, and nothing shows what it ran")
             return
         root, doc = run_record.load(self.runs, name)
         with ExitStack() as held:

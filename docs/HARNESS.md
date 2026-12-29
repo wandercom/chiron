@@ -1526,7 +1526,9 @@ A machine that sleeps past the end of a claim stops the run within seconds of wa
 The keeper notes each claim before it asks for it. If the answer is lost, the next pass
 asks for the same claim again, then starts the task or hands it back.
 A run is started or restarted only under a claim renewed just before, after any slow
-clone, and on the offer that was read, so an approval withdrawn meanwhile starts nothing.
+clone. A first start also needs the very offer that was read, so an approval withdrawn
+meanwhile starts nothing. A restart goes on with accepted work and needs the claim only.
+To end a run whose approval was withdrawn later, use `factory keeper stop NAME`.
 Startup looks at the claim again as it opens each seat. A launch that outlasts
 its claim is stopped. A lapsed claim is taken back on the same terms first.
 A task is handed back only once its run has verifiably stopped, also after a failed start.

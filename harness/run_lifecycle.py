@@ -706,6 +706,7 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
     supervisor = importlib.import_module("harness.seat_supervisor")
     kickoff = supervisor.kickoff_validator(root)
     observed: list[dict[str, Any]] = []
+    noted: list[dict[str, Any]] = []
     seen = told = False
     unattended: dict[str, Any] = {}
     orchestrator: dict[str, Any]
@@ -771,11 +772,12 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
                             print(f"lifecycle: unattended check: {error}", file=sys.stderr,
                                   flush=True)
                     return
-                before, observed = observed, lane_watchdog.process_tree(
+                observed = lane_watchdog.process_tree(
                     table, [p for p in observed if _alive(p, table)] + current,
                 )
-                if observed != before and claimed(root):
+                if observed != noted and claimed(root):
                     importlib.import_module("harness.keeper_prepare").remember(root, observed)
+                    noted = observed
                 if kickoff:
                     try:
                         _kickoff_unattended(root, unattended)
