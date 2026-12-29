@@ -41,7 +41,8 @@ Governing standards (cite rule IDs in constraints, reviews and the completion ch
 `$FACTORY_HOME/docs/standards/ARCHITECTURE.md` (A-rules),
 `$FACTORY_HOME/docs/standards/HOW-WE-WRITE-CODE.md` (W-rules),
 `$FACTORY_HOME/docs/standards/TESTING.md` (T-rules),
-`$FACTORY_HOME/docs/standards/REVIEW.md` (design and code passes), and
+`$FACTORY_HOME/docs/standards/CONTRACTS.md` (K-rules),
+`$FACTORY_HOME/docs/standards/REVIEW.md` (design and code passes, challenge lenses), and
 `$FACTORY_HOME/docs/standards/RESPONSE-STANDARD.md` (how you report to the human).
 
 ## Input
@@ -135,7 +136,10 @@ Mark task 2 complete.
 
 ## Phase 2: Constrain
 
-Using research findings, write structured constraints.
+Using research findings, write structured constraints. Before writing them, challenge the task
+with the questions in CONTRACTS.md K3 and K4: the worst result that still satisfies the words,
+whether this is the real problem, who owns each fact, what is stored, and the exact names each
+side of a boundary uses.
 
 ### prompt.md
 ```markdown
@@ -159,6 +163,7 @@ Using research findings, write structured constraints.
 ```yaml
 hard_constraints:
   - description: [Must-have]
+    violation: [What breaking it looks like from outside]
     rationale: [Why, with evidence from research]
 
 soft_constraints:
@@ -234,7 +239,12 @@ Break the problem into implementable components:
 - Define what each component accepts and returns
 - Identify dependencies between components
 - Order implementation to satisfy dependencies
-- Write contracts as markdown: inputs, outputs, invariants, error cases
+- Write each contract as CONTRACTS.md K5–K11 describe: what is done when, what each component
+  owns, and for every operation what it takes, what it returns and how it fails. For more than one
+  component or a new interface, write it as a contract file and run
+  `python $FACTORY_HOME/harness/work_contract.py check FILE`
+- Challenge the design with the lenses in REVIEW.md that fit its risk, and fix what they find now,
+  while a fix is still a sentence
 
 **Use parallel sub-agents** for independent research/exploration during this phase. Use EnterPlanMode for complex architectural decisions that need user alignment.
 
@@ -289,13 +299,12 @@ Mark task 6 complete.
 
 ## Phase 6: Review
 
-Run Advocate for adversarial review:
-
-```bash
-git add -N . && git diff <base> | advocate review --stdin -o $BUILD_DIR/advocate-report.json
-```
-
-Six personas: Red Team, Adversarial, Sage, User, Subject Matter Expert, Good Friend.
+Review the complete diff (`git add -N . && git diff <base>`) with
+`$FACTORY_HOME/docs/standards/REVIEW.md`: the code passes its table requires for this change,
+then the challenge lenses. Give each pass or lens its own read, in a fresh sub-agent where you
+can, holding only that question, the diff and the contract. Every finding cites its evidence and
+has to survive an attempt to refute it. Write the result, clean passes included, to
+`$BUILD_DIR/review.md`.
 
 **Triage findings:**
 - **Critical:** MUST fix. No exceptions.
@@ -303,9 +312,8 @@ Six personas: Red Team, Adversarial, Sage, User, Subject Matter Expert, Good Fri
 - **Medium:** Fix if clean and contained. Note if deferred.
 - **Low/Info:** Note for follow-up.
 
-Re-run after fixes until no critical/high remain.
-
-If advocate is unavailable, perform manual self-review covering all six perspectives.
+Re-run the affected passes after fixes until no critical/high remain. You are reviewing your own
+work, so this finds defects; it is not an independent review.
 
 Mark task 7 complete.
 
@@ -420,8 +428,8 @@ gh pr create --title "<title>" --body "$(cat <<'EOF'
 ## Completion check (self-reported; roles collapsed, oracle independence unproven)
 <what was verified with evidence, and what was not>
 
-## Advocate Review
-<findings addressed>
+## Review
+<passes and lenses run, findings addressed, findings left open>
 
 ## Test Plan
 <what was validated>
@@ -451,7 +459,7 @@ this lane unless the user said so.
 ### Final report
 - PR URL
 - What was built
-- Advocate findings addressed
+- Review findings addressed
 - Deferred items
 - Completion check: what was verified, what was not
 
@@ -491,7 +499,7 @@ If at any point:
 - **Normalizing register** makes the task read the same way in every later phase
 - **Constraints** prevent scope creep and missed requirements
 - **Decomposition** gives contracts that define what to build
-- **Advocate** catches what you missed from six perspectives
+- **Challenge lenses** catch what you stopped seeing, from seven points of view
 - **Kindex** ensures future sessions can pick up where you left off
 - **A completion check** reports evidence; it is never a verdict on your own work
 
