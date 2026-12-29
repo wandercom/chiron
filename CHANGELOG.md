@@ -10,6 +10,10 @@ public API is still pre-1.0.
 - Grok runs through `cursor-agent` again, and setup's default Tester is `grok-4.7-high` on
   it, so a plain setup no longer needs `--tester`. Every other hosted model family still
   runs only on its own vendor's CLI, and the `grok` agent is still refused.
+- `factory report --runs DIR` prints one line of JSON per pass that says what a repository's runs
+  show: what happened, who asks, each lane's commits and paths, and the latest test result. Each
+  line is a whole message with its ID, its sender's version and its time. Other tools read this
+  instead of opening run folders. See [Telling other tools](docs/HARNESS.md#telling-other-tools).
 - The four roles write and challenge the contract themselves. `docs/standards/CONTRACTS.md`
   (K-rules) says what a contract states, how large it should be and who may change it.
   `harness/work_contract.py check` names the gaps in a contract file, and `brief --role

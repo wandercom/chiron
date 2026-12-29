@@ -1727,3 +1727,63 @@ the exception message and task contents.
 `stop NAME` to release one claim. `stop all` also pauses the keeper.
 For a standalone run whose native Validator exited early, use
 `factory resume NAME --runs DIR` after teardown. A deliberate close stays final.
+
+## Telling other tools
+
+A run folder belongs to Factory, and its files can change in any release. A tool that wants to know
+how a run goes reads what Factory says about it:
+
+```sh
+factory report --runs ~/src/orchard/.factory/runs --runs ~/src/shop/.factory/runs
+```
+
+Each pass prints one line of JSON, a minute apart. `--every SECONDS` changes that, and `--once`
+prints one line and ends. The command only reads. It opens no connection and writes to no run,
+clone or store. It ends when its reader does, so it can start a pipe.
+
+A line is a whole message, and a reader that missed one loses nothing by reading the next:
+
+```json
+{"id": "5b1c…", "schema": "factory-runs/1", "from": {"tool": "factory", "version": "0.9.0"},
+ "said_at": "2031-04-03T08:03:10Z", "runs": [{
+  "run": "orchard-labels", "repo": "orchard", "engineer": "ada", "title": "Print fruit labels",
+  "last_event": {"at": "2031-04-03T08:02:00Z", "line": 4},
+  "attention": {"at": "2031-04-03T08:01:30Z", "line": 3, "detail": "Use the backup printer?"},
+  "lanes": {"coder": {"commits": {"1111…": "2031-04-03T08:01:00Z"},
+    "said": {"at": "2031-04-03T08:02:00Z", "line": 4, "detail": "coder: added label layout"}}},
+  "paths": ["labels.py"], "stopped": false,
+  "check": {"result": "validation/round-1/result.json", "finished_at": "2031-04-03T08:03:00Z",
+    "requested": "1111…", "commit": "1111…", "passed": true},
+  "seats": [{"seat": "validator", "why": null, "sessions": [{"session": "…",
+    "heard_at": "2031-04-03T08:02:30Z",
+    "asks": [{"id": "77f0…", "at": "2031-04-03T08:02:30Z", "type": "permission_prompt"}]}]}]}]}
+```
+
+- `id` is a hash of everything else in the message, so the same content has the same ID.
+- `said_at` is when the pass began to read. Of two messages, the later one is the newer account.
+- `repo` is the folder name of the checkout that the run was started for, wherever its run folder is
+  kept. For a keeper's run that is the checkout it cloned.
+- `last_event` and the rows below it carry the line of `events.jsonl` they came from, because two
+  events can share a moment. `attention` is the newest row that waits for a person: an `attention`
+  or a `refusal`.
+- `title` is the first heading of the task, or its first line when it has no heading.
+- `lanes` has each author role that was launched, with its own commits. A role's later rounds count
+  under the same name, and a probe doesn't count. `paths` is every path that one of those commits
+  changed.
+- `check` is the latest finished test result, or null. `commit` is null when the result doesn't
+  name the full commit that was tested. This is the builder's word about its own work. It isn't a
+  validation, and nothing should be marked finished on it alone.
+- `seats` says when each seat's own session last reported, and which questions it raised. An ask
+  keeps its ID in every later message. What the session asked isn't in the message. A seat's `why`
+  is `invalid` when a row of its journal couldn't be read, and `unreadable` when none could. It is
+  `unfinished` when the last row is still being written, so a newer question may be missing.
+
+A run whose files don't say enough has a `why` in place of all but its name, `repo` and `seats`. It
+names the first file at fault, as in `missing: TASK.md` or `git: coder`. When `repo` or `seats` is
+null, it couldn't be told, which isn't the same as none. The other runs of the pass are still told.
+
+A line is never longer than 16 MiB. In a pass that would be, the largest runs are only named, with
+`too large` as their `why`. Fewer `--runs` in one command leaves more room.
+
+A field that a reader doesn't know can appear at any time. A changed meaning gets a
+new `schema`.
