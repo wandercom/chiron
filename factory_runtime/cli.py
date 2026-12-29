@@ -222,6 +222,10 @@ def _parser(
                           "else .factory/runs in the current directory)")
     ordinary.add_argument("--log")
     ordinary.add_argument("--budget", type=float)
+    commands.add_parser("keeper", help="maintain a pool of local Factory runs")
+    resume = commands.add_parser("resume", help="restart an incomplete Factory run")
+    resume.add_argument("run")
+    resume.add_argument("--runs", help="runs directory")
     attach = commands.add_parser("attach", help="open a run's private tmux session")
     attach.add_argument("run")
     attach.add_argument("--runs", help="runs directory (default: $FACTORY_RUNS_DIR, "
@@ -908,6 +912,9 @@ def main(argv: list[str] | None = None) -> int:
     """Run one command; all refused controls exit non-zero with no traceback laundering."""
 
     raw = sys.argv[1:] if argv is None else argv
+    if raw[:1] == ["keeper"]:
+        script = Path(__file__).resolve().parents[1] / "harness/keeper_cli.py"
+        os.execv(sys.executable, [sys.executable, str(script), *raw[1:]])
     if raw[:1] == ["review-scan"]:
         from factory_runtime.review_scan import ReviewParser, review_command
 
@@ -1063,10 +1070,10 @@ def main(argv: list[str] | None = None) -> int:
                                        expected_digest=arguments.expect_digest)
             print(json.dumps(result, sort_keys=True, separators=(",", ":")))
             return 0
-        if arguments.command == "attach":
+        if arguments.command in {"attach", "resume"}:
             script = Path(__file__).resolve().parents[1] / "harness/run_record.py"
             runs = arguments.runs or os.environ.get("FACTORY_RUNS_DIR") or ".factory/runs"
-            os.execv(sys.executable, [sys.executable, str(script), "attach",
+            os.execv(sys.executable, [sys.executable, str(script), arguments.command,
                                      "--runs", runs, "--run", arguments.run])
         if arguments.command == "run":
             import importlib.util

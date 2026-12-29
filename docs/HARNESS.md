@@ -1437,3 +1437,128 @@ An observed denial remains blocked. The report-only command admits at most 4 MiB
 retained run, task and role receipt files; larger retained runs are not changed or invalidated.
 The receipt does not verify full role input bytes or a native control; ordinary run controls
 must perform their own checks.
+
+## Keeping local runs active
+
+Use `factory keeper run --tasks FILE --slots 3` to process a local work source.
+The file uses schema `factory-keeper-tasks/1` and a `tasks` array. Give each task an
+id, workstream, title, absolute repo path, goal, dependency ids in `after`, approval
+(by, at, source), specification (file, sha256) and handover (absolute dir, order).
+List at least two distinct handover files, conversation first and specification
+second, with no repeated entries. Reserve `all` for stopping every live run.
+An optional `completion` string describes where the build ends. A task's string
+takes precedence over the file's default. Without either, the handover decides.
+The keeper never merges, deploys or releases.
+
+Use `factory keeper run --synedrion SETTINGS` instead to take approved work from a
+Synedrion service. The settings file is JSON:
+
+```json
+{"url": "https://ledger.example", "token_file": "~/.config/ledger-token",
+ "worker": "mac-1", "engineer": "ada", "model": "builder-model",
+ "repos": {"shop": "/work/shop"},
+ "handover_order": ["1-conversation.md", "2-spec.md"]}
+```
+
+`worker` is the name the service knows this token by. `repos` maps ledger names to
+checkouts here, and work in any other repository is left for another machine.
+`handover_order` lists the files each handover folder holds, conversation first.
+The ledger names a handover folder by one path, which this machine must be able to
+read. Where it is mounted elsewhere, add `folders`, such as
+`{"/srv/handovers": "/Volumes/handovers"}`, to map the start of the path.
+A claim names the whole offer, so a task that changed since it was read starts nothing.
+A run that is waiting tells the ledger what it waits for, so it never looks idle.
+
+Keep the tasks file beside its writable claim records. Each pass reads the current
+owner without extending the lease. If a person gave the task to another worker, the keeper
+stops its local run and preserves the work.
+
+A started task goes to nobody else until its run is confirmed stopped. The end of a lease
+shows only that a machine went quiet. Its keeper and its watcher may both be dead while the
+seats work on, and nothing on another machine can tell. So the keeper gives every run a name
+of its own, and has the claim kept for that run before it opens the first seat. From then on
+the claim ends only with a stop of that very run that its own machine has verified. Neither
+time nor a general "it stopped" ends it. A claim that never led to a start still lapses with
+its lease.
+
+Until then the other keepers start nothing for that task. They record `not-confirmed-stopped`
+once, and `factory keeper list --json` names the machine and the run it waits for, and since
+when. When that machine is back, its keeper carries the run on or hands the task back.
+`factory keeper stop NAME` on that machine also works while no keeper is running there. It
+ends the seats, looks until nothing of the run is left, and only then releases the task.
+
+A machine can be gone for good. Then somebody can break the glass from another one:
+
+```sh
+factory keeper break-glass TASK --run RUN --may-overlap --by ada --why "that laptop was wiped"
+```
+
+This verifies nothing. If the old run is still going, two builds of the task overlap. It is
+an override and not a way to release, so it has its own `break-glass` event with who, why,
+the run and `may_overlap`. It is refused while the lease still runs, for any other run, and
+on the machine that has the run. Synedrion takes it only from a listed approver. Until then,
+a machine that dies takes its started tasks out of play.
+
+Upgrading from the version before run names strands nothing. Its claims stay held under the
+one name `unnamed`. The keeper that has such a run on record carries it on, or stops it,
+looks until nothing of it is left and releases the task. It looks again even where the older
+version had recorded a stop. With Synedrion, stop the keepers, upgrade the service, then
+upgrade and start each keeper. The runs may stay open. An older keeper that is still up gets
+an error it takes for an outage. It hands nothing back, stops its run before the claim ends,
+and the upgraded keeper on that machine takes over from there.
+
+A claim lasts an hour from the last progress or declared wait. A run stops two minutes
+before its claim can end, so a task is rarely left waiting for a machine that is still up.
+Those two minutes hold a launch that has just begun, the watcher's next look and a
+shutdown that has to be forced. `--lease-seconds` sets the hour, and refuses less than
+480, because a shorter claim could end before its run has stopped.
+The run's own watcher stops it when no keeper is there to do so. A source that stays
+out of reach for most of an hour therefore stops the builds that depend on it. They
+carry on once it answers and the claim is confirmed, and that restart is not counted.
+A run that shows no progress for the whole hour is stopped too, and that one is counted.
+A machine that sleeps past the end of a claim stops the run within seconds of waking.
+
+The keeper notes each claim before it asks for it. If the answer is lost, the next pass
+asks for the same claim again, then starts the task or hands it back.
+A run is started or restarted only under a claim renewed just before, after any slow
+clone, and startup looks at the claim again as it opens each seat. A launch that outlasts
+its claim is stopped. A lapsed claim is taken back on the same terms first.
+A task is handed back only once its run has verifiably stopped, also after a failed start.
+The run's watcher is there before its first seat opens, and no seat opens without it. If the
+keeper dies during a start, the watcher stops what was opened. If the keeper hangs there, the
+watcher stops it two minutes before the claim ends. When the keeper comes back, it starts the
+run again, and that restart is not counted.
+A task is done only when its required checks are green. A run closed without that
+gives its task back, and nothing that depends on it starts. Use a separate durable home per keeper and work source.
+The default is `~/.local/state/factory/keeper`. Set `FACTORY_KEEPER_HOME` or pass
+`--home DIR` on each command to change it. Use `--once` for one pass.
+
+Each run gets an independent branch and private handover copy. The configured
+Validator must support automatic inbox wake and session resume. If either is
+unavailable, the keeper releases the claim and records `validator-unsupported`.
+
+Unattended startup of each fresh clone depends on the operator's existing
+seat-trust setting (`FACTORY_SEAT_TRUST`) for the configured agents. The keeper
+never grants trust or answers a prompt. Without prior trust, each new run pauses
+at its folder-trust question. The keeper reports it as `waiting` and names the
+seat so the operator can inspect its window. A waiting run keeps its slot until
+the operator accepts the explanation. Only then can it yield its slot to another task.
+
+A held run waits for you only once its explanation is open as a question. A silent
+one is asked, then restarted, like any other quiet run.
+
+Review the Validator's explanation before `factory keeper accept NAME --by WHO --source TEXT`.
+That releases the author hold. Use `factory keeper say -- NAME TEXT` for a single
+quoted message and `factory keeper list --json` for current capacity and questions.
+The home retains `events.jsonl` and all work after a stop. A retry reuses a clone
+only if the keeper's record outside the checkout matches the task and source,
+the expected branch is checked out, and there are no staged, modified or untracked
+files. A `leftover-repo` refusal leaves the directory intact and releases the claim.
+For unexpected failures, look for `keeper-error`. Each affected workstream and
+step reports the exception class once until that step succeeds. The event omits
+the exception message and task contents.
+
+`factory keeper pause` suspends new work. Use `unpause` to refill slots or
+`stop NAME` to release one claim. `stop all` also pauses the keeper.
+For a standalone run whose native Validator exited early, use
+`factory resume NAME --runs DIR` after teardown. A deliberate close stays final.

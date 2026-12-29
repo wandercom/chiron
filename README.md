@@ -3,6 +3,7 @@
 Factory coordinates an ordinary repository task with a Validator, a resident strategic Orchestrator, and independent Coder and Tester conversations. Start with `factory run NAME TASK --repo /path/to/repository`. No catalog, approved-model list, signatures or human ratification are required.
 
 The current workflow is [docs/SOFTWARE-FACTORY.md](docs/SOFTWARE-FACTORY.md).
+For a new operator, see the [first-draft setup and qualification guide](docs/FIRST-DRAFT.md).
 
 ## Install
 
@@ -25,7 +26,9 @@ requires Go. It provisions the pinned Factory checkout from `wandercom/chiron` a
 writes machine-specific agent commands. Run `factory-setup --dry-run` to inspect its
 plan, or build locally with `go build ./cmd/factory-setup`. The Go installer lives in
 `cmd/factory-setup` and `internal/setup`; the Python runtime and its `make install`
-workflow remain available below.
+workflow remain available below. Choose organization-specific Kinbase and agent-policy
+filenames using [the explicit company settings file](docs/COMPANY-SETTINGS.md);
+without it no company connection is attempted.
 
 For an existing checkout from the old repository, update its origin before
 running the provisioning installer:
@@ -558,3 +561,6 @@ assets are ignored by installer update notices.
 `FACTORY_SETUP_FORCE_SOURCE=1` forces the startup script to build the selected
 `FACTORY_SETUP_REF` from source; online PR CI uses this so an older released
 binary cannot mask a broken source fallback.
+
+For a local queue of approved tasks, use [`factory keeper run --tasks FILE`](docs/HARNESS.md#keeping-local-runs-active).
+Use `factory resume NAME` to restart a standalone run after an early Validator exit.

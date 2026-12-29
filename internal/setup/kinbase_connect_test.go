@@ -44,7 +44,10 @@ func newKinbaseWorld(t *testing.T, w kinbaseWorld) *kinbaseWorld {
 	t.Setenv("XDG_CONFIG_HOME", filepath.Join(t.TempDir(), "config"))
 	t.Setenv("XDG_STATE_HOME", filepath.Join(t.TempDir(), "state"))
 	w.t = t
-	w.env = testEnv(t, kindexOptions())
+	oWithSettings := kindexOptions()
+	oWithSettings.CompanySettings = fixtureCompanySettings()
+	oWithSettings.CompanyConfigPath = "/fixture/config.json"
+	w.env = testEnv(t, oWithSettings)
 	w.env.Interactive = true
 	o := w.env.Opts
 	bin := t.TempDir()
@@ -118,7 +121,7 @@ func (w *kinbaseWorld) ranLogin() int {
 }
 
 func TestConnectingWaitsForWhatOnlyThePersonCanDo(t *testing.T) {
-	rerun := "~/.local/bin/factory-setup --components kindex"
+	rerun := "~/.local/bin/factory-setup --components kindex --company-config '/fixture/config.json'"
 	for _, c := range []struct {
 		name  string
 		world kinbaseWorld
@@ -127,9 +130,9 @@ func TestConnectingWaitsForWhatOnlyThePersonCanDo(t *testing.T) {
 		not   []string
 	}{
 		{"no terminal", kinbaseWorld{doppler: true, signedIn: true, access: true}, false, []string{"browser", rerun}, nil},
-		{"no Doppler", kinbaseWorld{}, true, []string{"Install the Doppler CLI", "doppler login", "Alex or Shane in Slack", rerun}, nil},
-		{"Doppler signed out", kinbaseWorld{doppler: true}, true, []string{"doppler login", "Alex or Shane in Slack", rerun}, []string{"Install the Doppler CLI"}},
-		{"no access", kinbaseWorld{doppler: true, signedIn: true}, true, []string{"Alex or Shane in Slack", "devshell/agent-tooling", rerun}, []string{"doppler login", "Install the Doppler CLI"}},
+		{"no Doppler", kinbaseWorld{}, true, []string{"Install the Doppler CLI", "doppler login", "organization's Doppler administrator", rerun}, nil},
+		{"Doppler signed out", kinbaseWorld{doppler: true}, true, []string{"doppler login", "organization's Doppler administrator", rerun}, []string{"Install the Doppler CLI"}},
+		{"no access", kinbaseWorld{doppler: true, signedIn: true}, true, []string{"organization's Doppler administrator", "fixture-project/fixture-config", rerun}, []string{"doppler login", "Install the Doppler CLI"}},
 	} {
 		w := newKinbaseWorld(t, c.world)
 		w.env.Interactive = c.tty
@@ -165,9 +168,9 @@ func TestConnectingWritesTheProductionProfileSignsInAndProvesIt(t *testing.T) {
 	must(t, (&kinbaseConnectStep{}).Apply(context.Background(), w.env))
 	dir := kinbaseDir(o)
 	for file, want := range map[string]string{
-		"facts.token":        "value-of-" + factsTokenName,
-		"oidc-client.secret": "value-of-" + oidcSecretName,
-		"root-public.key":    kinbaseRootKey,
+		"facts.token":        "value-of-" + o.CompanySettings.Kinbase.FactsTokenName,
+		"oidc-client.secret": "value-of-" + o.CompanySettings.Kinbase.OIDCSecretName,
+		"root-public.key":    o.CompanySettings.Kinbase.RootPublicKey,
 	} {
 		b, err := os.ReadFile(filepath.Join(dir, file))
 		must(t, err)
@@ -187,7 +190,7 @@ func TestConnectingWritesTheProductionProfileSignsInAndProvesIt(t *testing.T) {
 	}
 	_, err := toml.DecodeFile(filepath.Join(dir, "config.toml"), &cfg)
 	must(t, err)
-	if cfg.Personal.DataRoot != personalRoot(o) || cfg.Company["url"] != kinbaseURL || cfg.Company["oidc_client_id"] != kinbaseClientID ||
+	if cfg.Personal.DataRoot != personalRoot(o) || cfg.Company["url"] != o.CompanySettings.Kinbase.URL || cfg.Company["oidc_client_id"] != o.CompanySettings.Kinbase.OIDCClientID ||
 		cfg.Company["oidc_client_secret_file"] != filepath.Join(dir, "oidc-client.secret") || cfg.Company["snapshot_timeout_seconds"] != int64(120) {
 		t.Fatalf("config.toml: %+v", cfg)
 	}
@@ -199,22 +202,29 @@ func TestConnectingWritesTheProductionProfileSignsInAndProvesIt(t *testing.T) {
 	}
 }
 
-// Step 4 of the instructions: a [company] pointing anywhere else (an old
-// staging tunnel) is backed up and replaced; the rest of the file stays.
-func TestAForeignCompanyIsBackedUpAndReplaced(t *testing.T) {
+// Arbitrary operator-selected endpoints must not recycle an existing
+// session, even if the old installer supported migrating a staging profile.
+func TestAForeignCompanyIsPreservedWithoutProviderCalls(t *testing.T) {
 	w := newKinbaseWorld(t, kinbaseWorld{doppler: true, signedIn: true, access: true})
 	dir := kinbaseDir(w.env.Opts)
-	old := "schema_version = \"1\"\n\n[personal]\ndata_root = \"/mine\"\n\n[company]\nurl = \"http://127.0.0.1:8500\"\nfacts_token_file = \"/old/facts.token\"\n\n[hosts]\nclaude_version = \">=0.0.0\"\n"
-	writeTree(t, dir, map[string]string{"config.toml": old})
-	must(t, (&kinbaseConnectStep{}).Apply(context.Background(), w.env))
-	if b, _ := os.ReadFile(filepath.Join(dir, "config.toml.before-prod")); string(b) != old {
-		t.Fatalf("the old config was not kept: %q", b)
+	old := "schema_version = \"1\"\n\n[personal]\ndata_root = \"/mine\"\n\n[company]\nurl = \"http://127.0.0.1:8500\"\nfacts_token_file = \"/old/facts.token\"\n"
+	writeTree(t, dir, map[string]string{"config.toml": old, "oidc.json": "old-session-fixture"})
+	step := &kinbaseConnectStep{}
+	st, _, err := step.Check(context.Background(), w.env)
+	must(t, err)
+	if st != StatusSkipped || step.Apply(context.Background(), w.env) == nil {
+		t.Fatal("foreign profile was not refused")
 	}
-	b, _ := os.ReadFile(filepath.Join(dir, "config.toml"))
-	got := string(b)
-	if strings.Count(got, "[company]") != 1 || strings.Contains(got, "127.0.0.1") || !strings.Contains(got, `data_root = "/mine"`) ||
-		!strings.Contains(got, "[hosts]") || !strings.Contains(got, kinbaseURL) {
-		t.Fatalf("config.toml:\n%s", got)
+	if len(w.ran) != 0 {
+		t.Fatalf("provider calls before binding verification: %d", len(w.ran))
+	}
+	b, err := os.ReadFile(filepath.Join(dir, "config.toml"))
+	must(t, err)
+	if string(b) != old {
+		t.Fatal("foreign profile changed")
+	}
+	if got, _ := os.ReadFile(filepath.Join(dir, "oidc.json")); string(got) != "old-session-fixture" {
+		t.Fatal("session changed")
 	}
 }
 
@@ -222,7 +232,7 @@ func TestAForeignCompanyIsBackedUpAndReplaced(t *testing.T) {
 // say) that still works is used, not replaced by a new tab.
 func TestAnEarlierSignInIsUsed(t *testing.T) {
 	w := newKinbaseWorld(t, kinbaseWorld{doppler: true, signedIn: true, access: true})
-	writeTree(t, kinbaseDir(w.env.Opts), map[string]string{"oidc.json": `{"session":0}`})
+	writeTree(t, kinbaseDir(w.env.Opts), map[string]string{"oidc.json": `{"session":0}`, "config.toml": companySection(w.env.Opts), "root-public.key": w.env.Opts.CompanySettings.Kinbase.RootPublicKey})
 	must(t, (&kinbaseConnectStep{}).Apply(context.Background(), w.env))
 	if w.ranLogin() != 0 {
 		t.Fatalf("signed in again over a working session")

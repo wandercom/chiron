@@ -107,7 +107,7 @@ func TestPiMCPServersMergeIntoMCPJSON(t *testing.T) {
 	o := allComponents()
 	o.Agents = []AgentID{AgentPi}
 	env := testEnv(t, o)
-	_, mcp, _ := piLayout(piRoot(env.Opts), piMCPFile)
+	_, mcp, _ := piLayout(env.Opts, piRoot(env.Opts), piMCPFile)
 	must(t, os.MkdirAll(filepath.Dir(mcp), 0o755))
 	must(t, os.WriteFile(mcp, []byte(`{"mcpServers":{"docs":{"url":"https://example.com/mcp"}},"foo":1}`), 0o600))
 	must(t, configurePi(context.Background(), env, nil))
@@ -467,7 +467,7 @@ func TestOutdatedPolicyPluginIsRewritten(t *testing.T) {
 		must(t, a.configure(context.Background(), env, a))
 		_, _, plugin := opencodePaths(env.Opts)
 		if id == AgentPi {
-			_, _, plugin = piLayout(piRoot(env.Opts), piMCPFile)
+			_, _, plugin = piLayout(env.Opts, piRoot(env.Opts), piMCPFile)
 		}
 		must(t, os.WriteFile(plugin, []byte(`const tool_name = TOOLS.get(input.tool); if (d === "deny") {}`+"\n"), 0o644))
 		if a.configured(env, a) {

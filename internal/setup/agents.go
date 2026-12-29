@@ -653,7 +653,7 @@ func opencodePaths(o Options) (commands, config, plugin string) {
 	base := filepath.Join(o.Home, ".config", "opencode")
 	return filepath.Join(base, "commands"),
 		filepath.Join(base, "opencode.json"),
-		filepath.Join(base, "plugins", "wander-policy.js")
+		filepath.Join(base, "plugins", o.openCodePolicyFilename())
 }
 
 // opencodePolicyPlugin blocks a tool call when signet-eval denies it. OpenCode
@@ -691,6 +691,11 @@ export const WanderPolicy = async () => ({
 func configureOpenCode(_ context.Context, env *Env, a *Agent) error {
 	o := env.Opts
 	commands, config, plugin := opencodePaths(o)
+	if policyReady(o) {
+		if err := guardPolicyDestination(plugin); err != nil {
+			return err
+		}
+	}
 	if factoryReady(o) {
 		if err := writePromptFiles(env, commands, "$ARGUMENTS", seatHost(a)); err != nil {
 			return err
@@ -733,7 +738,7 @@ func configuredOpenCode(env *Env, _ *Agent) bool {
 		}
 	}
 	// An older plugin sends OpenCode's own tool ids or lets an ask through; rewrite it.
-	return !policyReady(o) || FileContains(plugin, `d === "ask"`)
+	return !policyReady(o) || (guardPolicyDestination(plugin) == nil && FileContains(plugin, `d === "ask"`))
 }
 
 // ---- prime-agent and pi (shared pi-mono layout) ---------------------------
@@ -772,10 +777,10 @@ export default function (pi) {
 // piLayout returns the prompt directory, the file holding MCP servers and the
 // policy extension under an agent root. prime-agent keeps MCP servers in
 // settings.json; pi (0.99 and later) in mcp.json. Both use mcpServers.
-func piLayout(root, mcpFile string) (prompts, mcp, extension string) {
+func piLayout(o Options, root, mcpFile string) (prompts, mcp, extension string) {
 	return filepath.Join(root, "prompts"),
 		filepath.Join(root, mcpFile),
-		filepath.Join(root, "extensions", "wander-policy.ts")
+		filepath.Join(root, "extensions", o.piPolicyFilename())
 }
 
 const (
@@ -785,7 +790,12 @@ const (
 
 func configurePiLike(env *Env, root, mcpFile, host string) error {
 	o := env.Opts
-	prompts, mcp, extension := piLayout(root, mcpFile)
+	prompts, mcp, extension := piLayout(o, root, mcpFile)
+	if policyReady(o) {
+		if err := guardPolicyDestination(extension); err != nil {
+			return err
+		}
+	}
 	if factoryReady(o) {
 		if err := writePromptFiles(env, prompts, "$ARGUMENTS", host); err != nil {
 			return err
@@ -814,7 +824,7 @@ func configurePiLike(env *Env, root, mcpFile, host string) error {
 
 func configuredPiLike(env *Env, a *Agent, root, mcpFile string) bool {
 	o := env.Opts
-	prompts, mcp, extension := piLayout(root, mcpFile)
+	prompts, mcp, extension := piLayout(o, root, mcpFile)
 	if factoryReady(o) && (!promptsPresent(prompts) || !loaderNamesHost(o, a)) {
 		return false
 	}
@@ -825,7 +835,7 @@ func configuredPiLike(env *Env, a *Agent, root, mcpFile string) bool {
 		}
 	}
 	// An older extension sends pi's own tool names or lets an ask through; rewrite it.
-	return !policyReady(o) || FileContains(extension, `d === "ask"`)
+	return !policyReady(o) || (guardPolicyDestination(extension) == nil && FileContains(extension, `d === "ask"`))
 }
 
 func primeRoot(o Options) string {
@@ -933,10 +943,10 @@ func ConfigFiles(o Options, id AgentID) []string {
 		c, cfg, pl := opencodePaths(o)
 		files = append(files, c+"/*.md", cfg, pl)
 	case AgentPrime:
-		p, m, e := piLayout(primeRoot(o), primeMCPFile)
+		p, m, e := piLayout(o, primeRoot(o), primeMCPFile)
 		files = append(files, p+"/*.md", m, e)
 	case AgentPi:
-		p, m, e := piLayout(piRoot(o), piMCPFile)
+		p, m, e := piLayout(o, piRoot(o), piMCPFile)
 		files = append(files, p+"/*.md", m, e)
 	case AgentAntigravity:
 		s, m, h := antigravityPaths(o)

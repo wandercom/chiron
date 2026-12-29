@@ -15,25 +15,9 @@ import (
 	"github.com/BurntSushi/toml"
 )
 
-// Connecting kinbase to the production Company store, as tooling-devshell's
-// wan-kinbase-setup does: the store sits behind the kinbase.wander.com
-// gateway and Google sign-in. Read the shared facts token and the Google
-// client's secret from Doppler, write the [company] section of the person's
-// own kinbase config, sign in, prove it with a fresh signed snapshot, and
-// record the proof clock that kindex and `kinbase project` replay.
-
-// The gateway, its Google Desktop client and the store's root public key are
-// public; the facts token and the client secret come from Doppler.
-const (
-	kinbaseURL      = "https://kinbase.wander.com"
-	kinbaseClientID = "290487036515-vmlvfn9qujbd719dl53622knkqcqbmji.apps.googleusercontent.com"
-	kinbaseRootKey  = "8d669084ee4d4dbdbe2c9f2bb94250382a5cabc33d24b961cef0a6d8f3963dd5"
-
-	dopplerProject = "devshell"
-	dopplerConfig  = "agent-tooling"
-	factsTokenName = "KINBASE_FACTS_TOKEN_PRODUCTION"
-	oidcSecretName = "KINBASE_OIDC_CLIENT_SECRET_PRODUCTION"
-)
+// Connecting to an operator-configured Company store. Secret values remain
+// behind the existing Doppler access and interactive Google sign-in; this
+// installer only consumes the nonsecret coordinates from CompanySettings.
 
 // kinbaseDir is where kinbase reads its config, beside the secrets and the
 // Google session it keeps there.
@@ -51,9 +35,10 @@ func personalRoot(o Options) string {
 	return filepath.Join(o.Home, ".local", "state", "kinbase-personal")
 }
 
-// companySection is the [company] wan-kinbase-setup writes for production.
+// companySection renders the selected endpoint and public identity.
 func companySection(o Options) string {
 	dir := kinbaseDir(o)
+	k := o.CompanySettings.Kinbase
 	return fmt.Sprintf(`[company]
 url = %q
 allow_non_loopback = true
@@ -63,8 +48,8 @@ cache_root = %q
 oidc_issuer = "https://accounts.google.com"
 oidc_client_id = %q
 snapshot_timeout_seconds = 120
-oidc_client_secret_file = %q`, kinbaseURL, filepath.Join(dir, "facts.token"), filepath.Join(dir, "root-public.key"),
-		filepath.Join(dir, "cache-production"), kinbaseClientID, filepath.Join(dir, "oidc-client.secret"))
+oidc_client_secret_file = %q`, k.URL, filepath.Join(dir, "facts.token"), filepath.Join(dir, "root-public.key"),
+		filepath.Join(dir, "cache-production"), k.OIDCClientID, filepath.Join(dir, "oidc-client.secret"))
 }
 
 // kinbaseBin is the kinbase this machine runs: the kindex component's, else
@@ -77,18 +62,27 @@ func kinbaseBin(o Options) string {
 }
 
 // The Doppler steps only the person can do.
-var (
-	partDopplerLogin = NextStep{Title: "Sign in to Doppler", Text: "It opens a browser.", Cmds: []string{"doppler login"}}
-	partDopplerAsk   = NextStep{
-		Title: "Get access to Doppler devshell/agent-tooling, if you don't have it yet",
-		Text:  "Ask Alex or Shane in Slack. Kinbase's shared token and Google client secret live there.",
+var partDopplerLogin = NextStep{Title: "Sign in to Doppler", Text: "It opens a browser.", Cmds: []string{"doppler login"}}
+
+func partDopplerAsk(o Options) NextStep {
+	k := o.CompanySettings.Kinbase
+	return NextStep{
+		Title: "Get access to the configured Doppler project/config if needed",
+		Text:  "Ask your organization's Doppler administrator. Selected project/config: " + k.DopplerProject + "/" + k.DopplerConfig,
 	}
-	partConnect = NextStep{
+}
+
+func partConnect(o Options) NextStep {
+	cmd := "~/.local/bin/factory-setup --components kindex"
+	if o.CompanyConfigPath != "" {
+		cmd += " --company-config '" + strings.ReplaceAll(o.CompanyConfigPath, "'", "'\"'\"'") + "'"
+	}
+	return NextStep{
 		Title: "Connect",
-		Text:  "A Google sign-in tab opens: pick your wander.com account. It waits up to 5 minutes, then checks the connection with a fresh signed snapshot. Nothing else is reinstalled.",
-		Cmds:  []string{"~/.local/bin/factory-setup --components kindex"},
+		Text:  "A Google sign-in tab opens: choose the account authorized for the selected company store. It waits up to 5 minutes, then checks the connection with a fresh signed snapshot. Nothing else is reinstalled.",
+		Cmds:  []string{cmd},
 	}
-)
+}
 
 func dopplerInstall() NextStep {
 	step := NextStep{Title: "Install the Doppler CLI"}
@@ -105,11 +99,11 @@ func dopplerInstall() NextStep {
 }
 
 // connectNextStep is what to do for a machine that cannot connect yet.
-func connectNextStep(why string, parts ...NextStep) NextStep {
+func connectNextStep(o Options, why string, parts ...NextStep) NextStep {
 	return NextStep{
 		Title: "Connect Kinbase",
-		Text:  "Kinbase is Wander's company knowledge store; Claude Code and Codex read it through kindex. " + why,
-		Parts: append(parts, partConnect),
+		Text:  "Kinbase is the company knowledge store; Claude Code and Codex read it through kindex. " + why,
+		Parts: append(parts, partConnect(o)),
 	}
 }
 
@@ -119,7 +113,7 @@ type kinbaseConnectStep struct {
 }
 
 func (*kinbaseConnectStep) ID() string    { return "kinbase.connect" }
-func (*kinbaseConnectStep) Title() string { return "Connect to Kinbase (production)" }
+func (*kinbaseConnectStep) Title() string { return "Connect to the selected Kinbase company store" }
 
 // NextStep is what to do about a skipped Check.
 func (s *kinbaseConnectStep) NextStep() NextStep { return s.next }
@@ -138,41 +132,81 @@ func dopplerBin(env *Env) (string, bool) {
 }
 
 func dopplerSecret(ctx context.Context, env *Env, doppler, name string) (string, error) {
-	return env.Output(ctx, doppler, "secrets", "get", name, "--plain", "--project", dopplerProject, "--config", dopplerConfig)
+	return env.Output(ctx, doppler, "secrets", "get", name, "--plain", "--project", env.Opts.CompanySettings.Kinbase.DopplerProject, "--config", env.Opts.CompanySettings.Kinbase.DopplerConfig)
 }
 
-// companyURL is the url of the [company] section in config, "" when the file
-// has none, and an error when it is not TOML.
-func companyURL(config string) (string, error) {
+// companyBinding contains only profile coordinates, never credential values.
+type companyBinding struct {
+	URL              string `toml:"url"`
+	ClientID         string `toml:"oidc_client_id"`
+	Issuer           string `toml:"oidc_issuer"`
+	RootKeyFile      string `toml:"root_public_key_file"`
+	FactsTokenFile   string `toml:"facts_token_file"`
+	ClientSecretFile string `toml:"oidc_client_secret_file"`
+}
+
+func readCompany(config string) (*companyBinding, error) {
 	b, err := os.ReadFile(config)
 	if os.IsNotExist(err) {
-		return "", nil
+		return nil, nil
 	} else if err != nil {
-		return "", err
+		return nil, err
 	}
 	var c struct {
-		Company *struct {
-			URL string `toml:"url"`
-		} `toml:"company"`
+		Company *companyBinding `toml:"company"`
 	}
 	if _, err := toml.Decode(string(b), &c); err != nil {
-		return "", fmt.Errorf("%s is not valid TOML: %w", config, err)
+		return nil, fmt.Errorf("company config TOML is invalid")
 	}
-	if c.Company == nil {
-		return "", nil
-	}
-	return c.Company.URL, nil
+	return c.Company, nil
 }
 
-// connected reports whether this machine already reads production: the
-// config points at the gateway, the secrets and the Google session are in
-// place, and the proof clock is recorded. A sign-in made with the devshell's
-// own wan-kinbase-setup counts.
+// verifyCompanyBinding refuses implicit provider/identity migration. On a
+// fresh profile the configured coordinates will be written by Apply; an
+// existing profile must match before any provider call or credential write.
+func verifyCompanyBinding(o Options) (bool, error) {
+	k := o.CompanySettings.Kinbase
+	if k == nil {
+		return false, fmt.Errorf("no Kinbase company settings selected")
+	}
+	if err := k.validate(); err != nil {
+		return false, err
+	}
+	dir := kinbaseDir(o)
+	existing, err := readCompany(filepath.Join(dir, "config.toml"))
+	if err != nil {
+		return false, err
+	}
+	mismatch := fmt.Errorf("existing Kinbase profile does not match the selected company identity; coordinate profile migration with the administrator before connecting")
+	if existing == nil {
+		for _, filename := range []string{"oidc.json", "facts.token", "oidc-client.secret", "root-public.key", "cache-production"} {
+			if Exists(filepath.Join(dir, filename)) {
+				return false, mismatch
+			}
+		}
+		return false, nil
+	}
+	if existing.URL != k.URL || existing.ClientID != k.OIDCClientID || existing.Issuer != "https://accounts.google.com" ||
+		existing.RootKeyFile != filepath.Join(dir, "root-public.key") ||
+		existing.FactsTokenFile != filepath.Join(dir, "facts.token") ||
+		existing.ClientSecretFile != filepath.Join(dir, "oidc-client.secret") {
+		return false, mismatch
+	}
+	// This file is the store's public verification key. No other existing
+	// credential file is read to verify the nonsecret binding.
+	key, err := os.ReadFile(existing.RootKeyFile)
+	if err != nil || !strings.EqualFold(strings.TrimSpace(string(key)), k.RootPublicKey) {
+		return false, mismatch
+	}
+	return true, nil
+}
+
 func connected(ctx context.Context, env *Env) bool {
-	dir := kinbaseDir(env.Opts)
-	if url, err := companyURL(filepath.Join(dir, "config.toml")); err != nil || url != kinbaseURL {
+	bound, err := verifyCompanyBinding(env.Opts)
+	if !bound || err != nil {
 		return false
 	}
+	dir := kinbaseDir(env.Opts)
 	for _, f := range []string{"facts.token", "oidc-client.secret", "oidc.json"} {
 		if !nonEmpty(filepath.Join(dir, f)) {
 			return false
@@ -182,26 +216,34 @@ func connected(ctx context.Context, env *Env) bool {
 }
 
 func (s *kinbaseConnectStep) Check(ctx context.Context, env *Env) (Status, string, error) {
+	o := env.Opts
+	k := o.CompanySettings.Kinbase
+	if k == nil {
+		return s.skip(NextStep{Title: "Choose Kinbase company settings", Text: "No company connection selected. Obtain the administrator-approved nonsecret settings file and rerun with --company-config. No provider was contacted."})
+	}
+	if _, err := verifyCompanyBinding(o); err != nil {
+		return s.skip(NextStep{Title: "Verify the selected Kinbase profile", Text: err.Error()})
+	}
 	if connected(ctx, env) {
-		return StatusDone, "connected to " + kinbaseURL, nil
+		return StatusDone, "connected to " + k.URL, nil
 	}
 	if !env.Interactive {
-		return s.skip(connectNextStep("Signing in opens a browser tab, and this run has no terminal to open it from.",
+		return s.skip(connectNextStep(o, "Signing in opens a browser tab, and this run has no terminal to open it from.",
 			NextStep{Title: "Run the connect from a terminal on a machine with a browser"}))
 	}
 	doppler, ok := dopplerBin(env)
 	if !ok {
-		return s.skip(connectNextStep("It reads two values from Doppler, and the Doppler CLI is not installed.",
-			partDopplerAsk, dopplerInstall(), partDopplerLogin))
+		return s.skip(connectNextStep(o, "It reads two values from Doppler, and the Doppler CLI is not installed.",
+			partDopplerAsk(o), dopplerInstall(), partDopplerLogin))
 	}
 	if _, err := env.Output(ctx, doppler, "me"); err != nil {
-		return s.skip(connectNextStep("It reads two values from Doppler, and Doppler is not signed in.",
-			partDopplerAsk, partDopplerLogin))
+		return s.skip(connectNextStep(o, "It reads two values from Doppler, and Doppler is not signed in.",
+			partDopplerAsk(o), partDopplerLogin))
 	}
-	for _, name := range []string{factsTokenName, oidcSecretName} {
+	for _, name := range []string{k.FactsTokenName, k.OIDCSecretName} {
 		if v, err := dopplerSecret(ctx, env, doppler, name); err != nil || strings.TrimSpace(v) == "" {
-			return s.skip(connectNextStep("Doppler is signed in, but cannot read "+name+" from devshell/agent-tooling.",
-				NextStep{Title: "Get access to Doppler devshell/agent-tooling", Text: "Ask Alex or Shane in Slack. Kinbase's shared token and Google client secret live there."}))
+			return s.skip(connectNextStep(o, "Doppler is signed in, but cannot read a required secret from the selected project/config.",
+				partDopplerAsk(o)))
 		}
 	}
 	return StatusMissing, "", nil
@@ -209,15 +251,19 @@ func (s *kinbaseConnectStep) Check(ctx context.Context, env *Env) (Status, strin
 
 func (*kinbaseConnectStep) Apply(ctx context.Context, env *Env) error {
 	o := env.Opts
+	k := o.CompanySettings.Kinbase
+	if _, err := verifyCompanyBinding(o); err != nil {
+		return err
+	}
 	doppler, ok := dopplerBin(env)
 	if !ok {
 		return fmt.Errorf("the Doppler CLI is not installed")
 	}
-	secrets := map[string]string{"root-public.key": kinbaseRootKey}
-	for file, name := range map[string]string{"facts.token": factsTokenName, "oidc-client.secret": oidcSecretName} {
+	secrets := map[string]string{"root-public.key": k.RootPublicKey}
+	for file, name := range map[string]string{"facts.token": k.FactsTokenName, "oidc-client.secret": k.OIDCSecretName} {
 		v, err := dopplerSecret(ctx, env, doppler, name)
 		if err != nil || strings.TrimSpace(v) == "" {
-			return fmt.Errorf("cannot read %s from Doppler %s/%s (doppler login, or ask for access)", name, dopplerProject, dopplerConfig)
+			return fmt.Errorf("cannot read a required secret from the selected Doppler project/config (doppler login, or ask for access)")
 		}
 		secrets[file] = strings.TrimSpace(v)
 	}
@@ -242,24 +288,23 @@ func (*kinbaseConnectStep) Apply(ctx context.Context, env *Env) error {
 			return fmt.Errorf("Google sign-in did not complete; run it again, it keeps the config and only redoes the sign-in (%w)", err)
 		}
 		if !freshSnapshot(ctx, env, kinbase) {
-			return fmt.Errorf("the store did not return a fresh signed snapshot; run it once more, and if it repeats, send Shane the output")
+			return fmt.Errorf("the store did not return a fresh signed snapshot; run it once more, and if it repeats, contact the company store administrator")
 		}
 	}
 	return proofClock(ctx, env, "record")
 }
 
-// writeCompany puts the production [company] in the person's kinbase config,
-// keeping everything else. A [company] pointing anywhere else (an old
-// staging tunnel, say) is replaced, the file backed up first to
-// config.toml.before-prod; one already pointing at production is kept.
+// writeCompany keeps a matching existing company section intact. The caller
+// validated the binding before writing any key material; foreign profiles
+// are never migrated by this installer.
 func writeCompany(env *Env) error {
 	o := env.Opts
 	config := filepath.Join(kinbaseDir(o), "config.toml")
-	url, err := companyURL(config)
+	current, err := readCompany(config)
 	if err != nil {
 		return err
 	}
-	if url == kinbaseURL {
+	if current != nil {
 		return nil
 	}
 	cur, err := os.ReadFile(config)
@@ -269,15 +314,7 @@ func writeCompany(env *Env) error {
 	} else if err != nil {
 		return err
 	}
-	text := string(cur)
-	if url != "" {
-		env.Log("backup %s -> %s.before-prod", config, config)
-		if err := os.WriteFile(config+".before-prod", cur, 0o600); err != nil {
-			return err
-		}
-		text = withoutTable(text, "company")
-	}
-	return env.WriteFile(config, []byte(strings.TrimRight(text, "\n")+"\n\n"+companySection(o)+"\n"), 0o600)
+	return env.WriteFile(config, []byte(strings.TrimRight(string(cur), "\n")+"\n\n"+companySection(o)+"\n"), 0o600)
 }
 
 // withoutTable is TOML text without the [name] table: its header line and

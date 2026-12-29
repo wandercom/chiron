@@ -359,10 +359,10 @@ func factoryLoaderPath(o Options, id AgentID) string {
 		c, _, _ := opencodePaths(o)
 		return filepath.Join(c, "factory.md")
 	case AgentPrime:
-		p, _, _ := piLayout(primeRoot(o), primeMCPFile)
+		p, _, _ := piLayout(o, primeRoot(o), primeMCPFile)
 		return filepath.Join(p, "factory.md")
 	case AgentPi:
-		p, _, _ := piLayout(piRoot(o), piMCPFile)
+		p, _, _ := piLayout(o, piRoot(o), piMCPFile)
 		return filepath.Join(p, "factory.md")
 	case AgentAntigravity:
 		s, _, _ := antigravityPaths(o)

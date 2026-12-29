@@ -142,6 +142,8 @@ class Harness:
     # when neither is open. Stated where the registry is read, so the
     # limit is a recorded blocker and never a silent difference.
     native_blocker: str = ""
+    # Coordinator delivery requires a hosted inbox, beyond author lane messaging.
+    coordinator_inbox: bool = False
 
     def turn(self, *, model: str, effort: str, cwd: Path, resume: str = "",
              last_message_file: str = "", max_turns: int = 400,
@@ -819,7 +821,7 @@ HARNESSES: Mapping[str, Harness] = {
                              "it has not seen; answer it in the lane's window. Until the "
                              "session reports starting it is `starting` and nothing is typed "
                              "to it."),
-                         metered=False),
+                         metered=False, coordinator_inbox=True),
     "claude-ollama": ClaudeOllama("claude-ollama", "claude", ("IS_SANDBOX",), True,
                                   memory="beside-operator", dialect="claude"),
     # `codex exec`, with the operator's whole configuration. Only the lane agent `codex-ollama`
@@ -910,6 +912,12 @@ HARNESSES: Mapping[str, Harness] = {
             "has its own commit-msg hook. "
             "Until the session reports starting it is `starting` and nothing is typed to it.")),
 }
+
+
+def coordinator_wake_resume(name: str) -> bool:
+    """A seat must host inbox delivery and continue its retained conversation."""
+    adapter = HARNESSES.get(name)
+    return bool(adapter and adapter.coordinator_inbox and adapter.resumable)
 
 
 def harness(name: str) -> Harness:
