@@ -555,6 +555,28 @@ def test_compaction_retains_tracked_state_with_metadata_git_does_not_record(run,
     assert (trial / "candidate/.kin/config").is_file()
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="Linux ACLs are extended attributes")
+@pytest.mark.parametrize("labelled", [".kin/config", ".kin"])
+def test_compaction_retains_tracked_state_given_an_acl(run, labelled):
+    trial = validated(run, TRACKED)
+    path = trial / "candidate" / labelled
+    subprocess.run(["chmod", "+a", "everyone allow readattr", str(path)], check=True)
+    row = compact(run)
+    assert row["status"] == "retained"
+    assert row["reason"].endswith(f": {path}")
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="Linux ACLs are extended attributes")
+def test_compaction_ignores_an_acl_the_run_folder_passes_down(run):
+    _, root, _ = run
+    subprocess.run(["chmod", "+a", "everyone allow readattr,file_inherit,directory_inherit",
+                    str(root)], check=True)
+    trial = validated(run, TRACKED)
+    listed = subprocess.check_output(["ls", "-le", str(trial / "candidate/.kin/config")], text=True)
+    assert "inherited" in listed
+    assert compact(run)["status"] == "removed"
+
+
 @pytest.mark.parametrize("tracked", [".kindex/graph", "preserved-kindex/graph"])
 def test_compaction_retains_protected_state_even_when_committed(run, tracked):
     trial = validated(run, {tracked: "graph\n"})

@@ -1,6 +1,8 @@
 """Reclaim only validation workspaces declared disposable before execution."""
 from __future__ import annotations
 
+import ctypes
+import errno
 import filecmp
 import os
 import re
@@ -71,12 +73,45 @@ def _measure(root: Path, device: int, committable: list[Path]) -> int:
     return total
 
 
+def _has_own_acl(path: Path) -> bool:
+    """Whether someone gave ``path`` a macOS ACL entry, rather than its folder passing one down.
+
+    Linux keeps its ACLs in extended attributes, which are compared as such.
+    """
+    if sys.platform != "darwin":
+        return False
+    library = ctypes.CDLL("/usr/lib/libSystem.B.dylib", use_errno=True)
+    library.acl_get_link_np.argtypes = [ctypes.c_char_p, ctypes.c_int]
+    library.acl_get_link_np.restype = ctypes.c_void_p
+    library.acl_to_text.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+    library.acl_to_text.restype = ctypes.c_void_p
+    library.acl_free.argtypes = [ctypes.c_void_p]
+    extended = 0x100  # ACL_TYPE_EXTENDED, the only type macOS supports
+    acl = library.acl_get_link_np(os.fsencode(path), extended)
+    if not acl:
+        code = ctypes.get_errno()
+        if code in {errno.ENOENT, errno.ENOTSUP, errno.EOPNOTSUPP}:
+            return False  # the path was just read, so this means it has no ACL
+        raise OSError(code, os.strerror(code), str(path))
+    try:
+        text = library.acl_to_text(acl, None)
+        if not text:
+            raise ValueError(f"cannot read the ACL of {path}")
+        try:
+            _, *entries = ctypes.string_at(text).decode(errors="replace").splitlines()
+        finally:
+            library.acl_free(text)
+    finally:
+        library.acl_free(acl)
+    # An entry reads kind:uuid:name:id:allow[,inherited...]:permissions.
+    return any("inherited" not in entry.split(":")[-2].split(",") for entry in entries)
+
+
 def _uncommitted(path: Path, committed: Path) -> Path | None:
     """The first path that is not what the commit holds there, or None.
 
     A path the commit has and the workspace lacks is not reported: nothing would be lost, and
-    an interrupted removal leaves exactly that. File modes and extended attributes count, as they
-    do for the archive.
+    an interrupted removal leaves exactly that. File modes, extended attributes and ACLs count.
     """
     if not os.path.lexists(committed):
         return path
@@ -86,7 +121,7 @@ def _uncommitted(path: Path, committed: Path) -> Path | None:
     # Git records no extended attributes, so only those a fresh copy also gets can be lost.
     reproduced = _xattrs(committed)
     if any(reproduced.get(name) != value for name, value in _xattrs(path).items()
-           if name not in _SYSTEM_XATTRS):
+           if name not in _SYSTEM_XATTRS) or _has_own_acl(path):
         return path
     if stat.S_ISLNK(here.st_mode):
         return None if os.readlink(path) == os.readlink(committed) else path
