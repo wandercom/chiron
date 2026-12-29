@@ -43,11 +43,12 @@ sudo git clone FACTORY_REPOSITORY /opt/factory
 sudo chmod -R go-w /opt/factory
 ```
 
-**4. Make its token**, in a file that only it can read. The second command prints the hash. Never
-print the token.
+**4. Make its token**, in a file that only it can read. The account's own shell makes the file, and
+with `set -C` it refuses to write over one that is there. If it says that the file exists, find out
+whose it is before you remove it. The second command prints the hash. Never print the token.
 
 ```sh
-sudo -u receipts -H sh -c 'umask 077; python3 -c "import secrets; print(secrets.token_urlsafe(32))" > ~/ledger-token'
+sudo -u receipts -H sh -c 'set -C; umask 077; python3 -c "import secrets; print(secrets.token_urlsafe(32))" > ~/ledger-token'
 sudo -u receipts -H sh -c 'python3 -c "import hashlib, sys; print(hashlib.sha256(sys.stdin.read().strip().encode()).hexdigest())" < ~/ledger-token'
 ```
 
@@ -93,14 +94,23 @@ sudo -u receipts -H gh api repos/acme/shop --jq .full_name
 sudo -u receipts -H python3 /opt/factory/harness/ci_receipts.py --synedrion ~receipts/receipts.json --check
 ```
 
-It prints `{"separate": true}`, or exits 77 and says what is wrong. To see it from the other side,
-try to read the token as the building account. Both commands have to be denied. `--check` can't see
-the rules of `sudo` itself.
+It prints `{"separate": true}`, or exits 77 and says what is wrong. `--check` can't see the rules of
+`sudo` itself, so look at it from the other side too. Use a file without a secret, in the same
+folder and with the same owner and mode as the token. Never try it on the token, because where the
+separation fails that would show it.
 
 ```sh
-sudo -u builds cat ~receipts/ledger-token
-sudo -u builds sudo -n cat ~receipts/ledger-token
+sudo -u receipts -H sh -c 'set -C; umask 077; echo nothing > ~/token-probe; ls -l ~/ledger-token ~/token-probe'
+sudo -u receipts cat ~receipts/token-probe > /dev/null 2>&1; echo "owner: exit $?"
+sudo -u builds cat ~receipts/token-probe > /dev/null 2>&1; echo "builder: exit $?"
+sudo -u builds sudo -n cat ~receipts/token-probe > /dev/null 2>&1; echo "builder with sudo: exit $?"
+sudo -u receipts -H sh -c 'rm ~/token-probe'
 ```
+
+The two lines of `ls` have to show the same mode, `-rw-------`, and the same owner, `receipts`. The
+owner's line has to say `exit 0`, which shows that the file can be read at all. The two lines of the
+builder have to say another number. If one says 0, the account that builds could have read the token.
+Take its hash out of the ledger's callers file before you do anything else.
 
 **8. Start it.** Let the system's service manager run the same command without `--check` for this
 account, and start it again when it ends. `factory receipts` is the same program.
