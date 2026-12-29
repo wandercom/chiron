@@ -12,12 +12,14 @@ from pathlib import Path
 from typing import Any
 
 from factory_runtime.host_git import HostGitError, materialize_commit
-from factory_runtime.storage import _active, _json_record, _name, run_storage_lock
+from factory_runtime.storage import _active, _json_record, _name, _xattrs, run_storage_lock
 
 #: Never removed, whoever wrote them.
 _PROTECTED = frozenset({".git", ".kindex", "preserved-kindex"})
 #: Targets commit these, so only what the validated commit does not hold is protected.
 _COMMITTABLE = frozenset({".kin", ".factory"})
+#: Labels the operating system puts on a file for where or by what it was written.
+_SYSTEM_XATTRS = frozenset({"com.apple.provenance", "security.selinux"})
 
 
 def _directory(path: Path) -> os.stat_result:
@@ -79,6 +81,11 @@ def _uncommitted(path: Path, committed: Path) -> Path | None:
         return path
     here, there = path.lstat(), committed.lstat()
     if stat.S_IFMT(here.st_mode) != stat.S_IFMT(there.st_mode):
+        return path
+    # Git records no extended attributes, so only those a fresh copy also gets can be lost.
+    reproduced = _xattrs(committed)
+    if any(reproduced.get(name) != value for name, value in _xattrs(path).items()
+           if name not in _SYSTEM_XATTRS):
         return path
     if stat.S_ISLNK(here.st_mode):
         return None if os.readlink(path) == os.readlink(committed) else path

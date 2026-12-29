@@ -360,10 +360,8 @@ def test_archive_destination_inside_source_is_refused(run):
     assert snapshot(root) == before
 
 
-def test_custom_extended_metadata_survives_archive_and_restore(run, tmp_path):
-    runs, root, _ = run
-    path = root / "metadata.txt"
-    path.write_text("retain me")
+def set_custom_metadata(path: Path) -> str:
+    """Give ``path`` an extended attribute and return its name, or skip if unsupported."""
     name = "com.factory.storage-test" if sys.platform == "darwin" else "user.factory-storage-test"
     if hasattr(os, "setxattr"):
         try:
@@ -374,6 +372,14 @@ def test_custom_extended_metadata_survives_archive_and_restore(run, tmp_path):
         subprocess.run(["xattr", "-w", name, "precious metadata", str(path)], check=True)
     else:
         pytest.skip("extended attributes unavailable")
+    return name
+
+
+def test_custom_extended_metadata_survives_archive_and_restore(run, tmp_path):
+    runs, root, _ = run
+    path = root / "metadata.txt"
+    path.write_text("retain me")
+    name = set_custom_metadata(path)
     path.chmod(0o400)
     before = snapshot(root)
     p = cli(*archive_args(runs), "--apply")
@@ -536,6 +542,16 @@ def test_compaction_retains_state_a_check_added_or_changed_and_names_it(run, che
     assert row["status"] == "retained"
     assert row["reason"].endswith(f": {trial / 'candidate' / named}")
     assert snapshot(trial / "candidate") == before
+
+
+@pytest.mark.parametrize("labelled", [".kin/config", ".kin", "nested/.kin/deep"])
+def test_compaction_retains_tracked_state_with_metadata_git_does_not_record(run, labelled):
+    trial = validated(run, TRACKED)
+    set_custom_metadata(trial / "candidate" / labelled)
+    row = compact(run)
+    assert row["status"] == "retained"
+    assert row["reason"].endswith(f": {trial / 'candidate' / labelled}")
+    assert (trial / "candidate/.kin/config").is_file()
 
 
 @pytest.mark.parametrize("tracked", [".kindex/graph", "preserved-kindex/graph"])
