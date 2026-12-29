@@ -52,6 +52,21 @@ jobs:
           fi
           tmux -V
 
+      - name: Install the sandbox of the commit validator
+        # This runner's kernel lets only programs with a profile make a user namespace.
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+
+      - name: Prove that the commit validator and the builder are two accounts
+        # Root makes the accounts. Neither may reach this runner's own Python and checkout.
+        run: |
+          sudo python3 -m venv /opt/commit-validator
+          sudo /opt/commit-validator/bin/python -m pip install pytest jsonschema
+          sudo /opt/commit-validator/bin/python -m pytest -rs -p no:cacheprovider \
+            tests/test_commit_validator_accounts.py
+
       - name: Run deterministic Factory gate
         # One worker per core; oversubscribing starves the native-lane tests' 30s tmux timeouts.
         run: make ship PYTEST_ARGS="-n auto"

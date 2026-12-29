@@ -7,6 +7,11 @@ public API is still pre-1.0.
 
 ### Added
 
+- `factory commit-validator` validates finished builds in Synedrion from an account of its own.
+  It fetches the drafted commit itself, runs the jobs that its own settings name in a sandbox
+  without network or token, and records the receipt with which the keeper finishes the task. It
+  refuses to start unless it can show that it is separate from the builder's account. See
+  [Commit validator](docs/COMMIT-VALIDATOR.md).
 - The Validator reports run progress on one Dash task. The Orchestrator checks delivery
   from local status. Authors share progress and evidence internally through commits and
   the lane protocol. Run status retains local observations for all four seats.
