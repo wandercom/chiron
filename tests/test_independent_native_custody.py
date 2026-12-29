@@ -61,7 +61,7 @@ def test_freeze_keeps_retained_native_custody_despite_current_defaults(
     assert lanes.lane("tester").returncode == 0
     current = dict(lanes.env)
     if fault == "cross-family":
-        current.update(FACTORY_TESTER_AGENT="cursor-agent", FACTORY_TESTER_MODEL="grok-fixture")
+        current.update(FACTORY_TESTER_AGENT="cursor-agent", FACTORY_TESTER_MODEL="gemini-fixture")
     else:
         Path(current["FACTORY_CONFIG"]).write_text("not [valid toml :::")
     before = lanes.tmux_log.read_text()
@@ -82,7 +82,7 @@ def test_retire_probe_explicit_no_effect_without_new_model_selection(tmp_path: P
                   "--round", "fixture-probe", "--reason", "fixture unavailable",
                   "--runs", str(lanes.root.parent)], lanes.operator,
                  {**lanes.env, "FACTORY_TESTER_AGENT": "cursor-agent",
-                  "FACTORY_TESTER_MODEL": "grok-fixture"})
+                  "FACTORY_TESTER_MODEL": "gemini-fixture"})
     assert result.returncode != 0
     assert "retire-probe is not implemented" in result.stderr
     assert lanes.tmux_log.read_text() == before

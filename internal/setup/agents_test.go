@@ -35,8 +35,6 @@ func testEnv(t *testing.T, o Options) *Env {
 func allComponents() Options {
 	o := DefaultOptions()
 	o.Components = AllComponents
-	// Explicit fixture-native Tester; the shipped Grok intent is currently unsupported.
-	o.Seats.Tester = Seat{Agent: "cursor-agent", Model: "composer-fixture"}
 	return o
 }
 

@@ -19,8 +19,8 @@ Each harness is data here; launchers (``tmux_lane.sh``, ``factory.sh``,
 harness is one entry.
 
 Each model runs in its own vendor's harness where one exists (it was trained there): Claude in
-Claude Code, GPT in Codex, Gemini in Antigravity, Muse in Muse Code, Grok in its native CLI
-(not yet adapted), and GLM in Claude Code pointed at the local Ollama server.
+Claude Code, GPT in Codex, Gemini in Antigravity, Muse in Muse Code, Grok in Cursor's agent
+(the Grok CLI has no adapter), and GLM in Claude Code pointed at the local Ollama server.
 
 Billing (founder direction, 2026-10-16): a seat runs on the operator's signed-in plan, never on a
 per-use API key, unless the operator launches it metered. ``api_env`` names the variables that

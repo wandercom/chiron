@@ -7,6 +7,9 @@ public API is still pre-1.0.
 
 ### Added
 
+- Grok runs through `cursor-agent` again, and setup's default Tester is `grok-4.7-high` on
+  it, so a plain setup no longer needs `--tester`. Every other hosted model family still
+  runs only on its own vendor's CLI, and the `grok` agent is still refused.
 - The four roles write and challenge the contract themselves. `docs/standards/CONTRACTS.md`
   (K-rules) says what a contract states, how large it should be and who may change it.
   `harness/work_contract.py check` names the gaps in a contract file, and `brief --role
