@@ -43,3 +43,65 @@ func TestCloneStepTreatsThePinAsAMinimum(t *testing.T) {
 		t.Fatalf("checkout behind the pin: status %v, want missing", status)
 	}
 }
+
+func TestCloneStepNamedRefs(t *testing.T) {
+	t.Setenv("GIT_CONFIG_GLOBAL", os.DevNull)
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	git := func(dir string, args ...string) string {
+		t.Helper()
+		out, err := exec.Command("git", append([]string{"-C", dir, "-c", "user.email=t@example.invalid", "-c", "user.name=test"}, args...)...).CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v: %s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	repo := t.TempDir()
+	git(repo, "init", "-q", "-b", "main")
+	git(repo, "commit", "-q", "--allow-empty", "-m", "release")
+	tag := git(repo, "rev-parse", "HEAD")
+	git(repo, "tag", "-a", "v1", "-m", "release")
+	git(repo, "commit", "-q", "--allow-empty", "-m", "topic")
+	branch := git(repo, "rev-parse", "HEAD")
+	git(repo, "branch", "topic")
+	git(repo, "commit", "-q", "--allow-empty", "-m", "latest")
+
+	ctx := context.Background()
+	env := NewEnv(Options{Home: t.TempDir()})
+	for ref, want := range map[string]string{"v1": tag, "topic": branch} {
+		t.Run(ref, func(t *testing.T) {
+			step := &cloneStep{repo: repo, ref: ref, dest: t.TempDir() + "/checkout"}
+			check := func(want Status) {
+				t.Helper()
+				if got, detail, err := step.Check(ctx, env); err != nil || got != want {
+					t.Fatalf("Check = %v (%s), %v, want %v", got, detail, err, want)
+				}
+			}
+			apply := func() {
+				t.Helper()
+				if err := step.Apply(ctx, env); err != nil {
+					t.Fatal(err)
+				}
+				if got := git(step.dest, "rev-parse", "HEAD"); got != want {
+					t.Fatalf("HEAD = %s, want %s", got, want)
+				}
+				check(StatusDone)
+			}
+			apply()
+			git(step.dest, "checkout", "-q", "main")
+			if ref == "topic" {
+				git(step.dest, "branch", "topic")
+			}
+			check(StatusMissing)
+			apply()
+			git(step.dest, "checkout", "-q", "main")
+			before := git(step.dest, "rev-parse", "HEAD")
+			if err := os.WriteFile(step.dest+"/notes", []byte("draft"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			check(StatusBlocked)
+			if err := step.Apply(ctx, env); err == nil || git(step.dest, "rev-parse", "HEAD") != before {
+				t.Fatal("expected dirty checkout to remain blocked and unmoved")
+			}
+		})
+	}
+}

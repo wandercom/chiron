@@ -147,10 +147,8 @@ func (s nixFlakesStep) Apply(_ context.Context, env *Env) error {
 	return err
 }
 
-// cloneStep clones a repository and checks out a pinned revision. An existing
-// checkout is accepted only when it tracks the same origin, is clean, and is
-// at the pinned revision; anything else blocks with the reason, because a
-// checkout the installer did not produce is the user's to reconcile.
+// cloneStep requires a clean checkout of the expected origin. Commit pins
+// are minimums, while named refs select an exact commit.
 type cloneStep struct {
 	id, title, repo, ref, dest string
 }
@@ -181,8 +179,8 @@ func (c *cloneStep) Check(ctx context.Context, env *Env) (Status, string, error)
 	if normalizeRepo(origin) != normalizeRepo(c.repo) {
 		return StatusBlocked, fmt.Sprintf("%s tracks %s, expected %s", c.dest, origin, c.repo), nil
 	}
-	if dirty, _ := env.Output(ctx, "git", "-C", c.dest, "status", "--porcelain"); dirty != "" {
-		return StatusBlocked, c.dest + " has uncommitted changes; commit or stash them before the installer touches it", nil
+	if err := c.requireClean(ctx, env); err != nil {
+		return StatusBlocked, err.Error(), nil
 	}
 	head, err := env.Output(ctx, "git", "-C", c.dest, "rev-parse", "HEAD")
 	if err != nil {
@@ -199,8 +197,34 @@ func (c *cloneStep) Check(ctx context.Context, env *Env) (Status, string, error)
 		}
 		return StatusMissing, fmt.Sprintf("at %s, pinned %s; will fetch and check out the pin", shortRef(head), shortRef(c.ref)), nil
 	}
-	// A branch or tag was requested explicitly; accept whatever it resolves to.
+	target, err := c.namedCommit(ctx, env)
+	if err != nil || head != target {
+		return StatusMissing, fmt.Sprintf("at %s; will fetch and check out %s", shortRef(head), c.ref), nil
+	}
 	return StatusDone, shortRef(head) + " (" + c.ref + ")", nil
+}
+
+func (c *cloneStep) requireClean(ctx context.Context, env *Env) error {
+	dirty, err := env.Output(ctx, "git", "-C", c.dest, "status", "--porcelain")
+	if err != nil {
+		return fmt.Errorf("cannot check working tree of %s: %w", c.dest, err)
+	}
+	if dirty != "" {
+		return fmt.Errorf("%s has uncommitted changes; commit or stash them before the installer touches it", c.dest)
+	}
+	return nil
+}
+
+// Prefer the remote branch when a branch and tag share a name. Peel
+// annotated tags so both Check and Apply use the commit ID.
+func (c *cloneStep) namedCommit(ctx context.Context, env *Env) (string, error) {
+	for _, prefix := range []string{"refs/remotes/origin/", "refs/tags/"} {
+		commit, err := env.Output(ctx, "git", "-C", c.dest, "rev-parse", "--verify", prefix+c.ref+"^{commit}")
+		if err == nil {
+			return commit, nil
+		}
+	}
+	return "", fmt.Errorf("cannot resolve origin branch or tag %q", c.ref)
 }
 
 func (c *cloneStep) Apply(ctx context.Context, env *Env) error {
@@ -214,11 +238,18 @@ func (c *cloneStep) Apply(ctx context.Context, env *Env) error {
 	} else if err := env.Run(ctx, c.dest, "git", "fetch", "--quiet", "origin"); err != nil {
 		return err
 	}
-	// Detached checkout of the pin. For a branch name this still lands on the
-	// remote-tracking tip rather than a possibly stale local branch.
 	target := c.ref
-	if !shaRE.MatchString(c.ref) {
-		target = "origin/" + c.ref
+	if !env.DryRun {
+		if !shaRE.MatchString(c.ref) {
+			commit, err := c.namedCommit(ctx, env)
+			if err != nil {
+				return err
+			}
+			target = commit
+		}
+		if err := c.requireClean(ctx, env); err != nil {
+			return err
+		}
 	}
 	if err := env.Run(ctx, c.dest, "git", "checkout", "--quiet", "--detach", target); err != nil {
 		return fmt.Errorf("checkout %s: %w (does the revision exist upstream?)", c.ref, err)
