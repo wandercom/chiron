@@ -20,8 +20,8 @@ import sys
 from pathlib import Path
 from typing import Any
 
-from harness import keeper_driver, lane_watchdog, run_record
-from harness.keeper import FactoryDriver, Keeper
+from harness import keeper_driver, lane_dialogue, lane_watchdog, run_record
+from harness.keeper import FactoryDriver, Keeper, StartBlocked
 from tests.keeper_support import REPO_ROOT, World, git
 
 GITHUB_REPO = "fixture-owner/product"
@@ -135,6 +135,7 @@ class RealRuns(World):
         monkeypatch.setattr(keeper_driver, "_require_validator", lambda: None)
         monkeypatch.setattr(keeper_driver, "_start", self._seats)
         self.launches: list[str] = []
+        self.signed_out = False
         self.validators: list[subprocess.Popen[bytes]] = []
 
     def keeper(self, **settings: Any) -> Keeper:
@@ -147,6 +148,8 @@ class RealRuns(World):
         """What a start leaves behind: a live Validator bound to the run."""
         from harness import run_lifecycle
 
+        if self.signed_out:
+            raise StartBlocked("sign-in")
         self.launches.append(name)
         root = runs / name
         run_lifecycle.reopen_incomplete(root)
@@ -186,6 +189,25 @@ class RealRuns(World):
         commit = git(clone, "rev-parse", "HEAD")
         self.github.push(f"keeper/{name}", commit)
         return commit
+
+    def ask(self, name: str, text: str) -> None:
+        """A question that stays open in the run's own dialogue until it is answered."""
+        self.question, _ = lane_dialogue.record_question(self.root_of(name), "coder", text)
+
+    def answer(self, name: str) -> None:
+        root = self.root_of(name)
+        answer = lane_dialogue.plan_message(
+            root, sender="validator", lane="coder", message_kind="spec-answer", text="Yes.",
+            basis="the owner", authority="human-answer",
+            question_id=self.question["question_id"])
+        lane_dialogue.record_delivery(
+            root, message_id=answer["message_id"], transport="resume",
+            thread_id="12345678-1234-4234-8234-123456789abc")
+
+    def inbox(self, name: str) -> list[str]:
+        """What the keeper told the Validator, oldest first."""
+        rows = (self.root_of(name) / "validator" / "inbox.jsonl").read_text().splitlines()
+        return [json.loads(row)["text"] for row in rows]
 
     def body(self, name: str) -> str:
         _, doc = run_record.load(self.home / "runs", name)

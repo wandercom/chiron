@@ -6,13 +6,10 @@ import re
 import shutil
 import stat
 import subprocess
-import time
-from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from pathlib import Path
 
 from factory_runtime.host_git import run_host_git
-from factory_runtime.storage import run_storage_lock
 from harness import (
     agents,
     keeper_pull,
@@ -238,13 +235,33 @@ class FactoryDriver:
     def pull_request(self, name: str) -> keeper_pull.PullRequest | None:
         """What a run that is over left on GitHub, or `Undecided` if GitHub does not say."""
         root = run_record.run_root(self.runs, name)
-        found = keeper_pull.recorded(root)
+        found = None
+        if keeper_pull.lost(root) or not (root / run_lifecycle.TRACK).exists():
+            found = self._adopt(name)
+        found = found or keeper_pull.recorded(root)
         if not found or found.draft or found.state == "CLOSED":
             return found
         completed = completion(root)
         if found.state == "MERGED" and not completed:
             raise keeper_pull.Undecided("merged-without-green-checks", found.url)
         return replace(found, completed=completed)
+
+    def _adopt(self, name: str) -> keeper_pull.PullRequest | None:
+        if not (run_record.run_root(self.runs, name) / defaults.RECORD).exists():
+            return None
+        root, doc = run_record.load(self.runs, name)
+        return keeper_pull.adopt(root, doc, defaults.BRANCH_PREFIX + name)
+
+    def recover(self, name: str) -> keeper_pull.PullRequest | None:
+        """Look for a pull request only if the run asked for one and lost the answer."""
+        lost = keeper_pull.lost(run_record.run_root(self.runs, name))
+        return self._adopt(name) if lost else None
+
+    def built(self, repo: Path, branch: str) -> str | None:
+        """A pull request from this branch that an earlier build of the task left on GitHub."""
+        name = keeper_pull.github_repo(repo)
+        found = keeper_pull.on_branch(name, branch) if name else []
+        return found[0]["url"] if found else None
 
     def deliver(self, name: str, text: str) -> None:
         run_record.message(run_record.run_root(self.runs, name), "validator", "founder", text)
@@ -253,17 +270,7 @@ class FactoryDriver:
         if not (run_record.run_root(self.runs, name) / defaults.RECORD).exists():
             return  # Nothing launches before the record is written.
         root, doc = run_record.load(self.runs, name)
-        with ExitStack() as held:
-            # The run's own watcher holds this at every look, and while it stops the run itself.
-            until = time.monotonic() + defaults.STOP_WAIT
-            while True:
-                try:
-                    held.enter_context(run_storage_lock(root, lifecycle=True))
-                    break
-                except BlockingIOError:
-                    if time.monotonic() > until:
-                        raise
-                    time.sleep(defaults.LOCK_RETRY)
+        with keeper_pull.alone(root):
             run_lifecycle.stop_unfinished(root, doc)
 
     def foreign(self) -> int:

@@ -1543,6 +1543,19 @@ reason: `github-unreachable`, `pull-request-head-changed` when its head is not t
 run recorded, or `merged-without-green-checks`. The first ends once `gh` can read the pull request again. For the others,
 `factory keeper stop NAME` gives the task back once somebody has decided.
 
+A machine can die after GitHub opened a pull request and before the run wrote that down. So
+the run notes what it asks for first, and the keeper looks on GitHub before it restarts such a
+run or calls any run failed. It takes a pull request over, and records `adopted`, only with
+proof that it is this run's own: the same branch, a head that this run committed, and the run's
+attribution in its commits and in the pull request. A similar title proves nothing. A resumed
+Validator is told about it. If the proof is missing the run is `undecided` with
+`pull-request-not-proven`, or `several-pull-requests` if more than one has it.
+
+The keeper also looks before it builds. A task whose branch already has an open or merged pull
+request is refused with `pull-request-exists`, because a build here would be a second one. Close
+the pull request to have the task built again. Without an answer from GitHub, as when `gh` is not
+signed in, tasks from a GitHub checkout wait with `github-unreachable`.
+
 Use a separate durable home per keeper and work source.
 The default is `~/.local/state/factory/keeper`. Set `FACTORY_KEEPER_HOME` or pass
 `--home DIR` on each command to change it. Use `--once` for one pass.

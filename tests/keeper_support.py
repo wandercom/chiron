@@ -53,6 +53,7 @@ EVENT_KINDS = frozenset({
     "restart", "parked", "unparked", "limit", "finished", "failure", "claim-lost", "stop",
     "paused", "unpaused", "say", "sign-in-needed", "disk-low", "source-unreachable",
     "keeper-error", "not-confirmed-stopped", "break-glass", "awaiting-review", "undecided",
+    "adopted",
 })
 LIVE_STATES = frozenset({"held", "working", "quiet", "waiting", "parked", "limit", "dead", "review",
                          "undecided"})
@@ -192,6 +193,12 @@ class ScriptedDriver:
         if isinstance(found, Exception):
             raise found
         return found
+
+    def recover(self, name: str) -> PullRequest | None:
+        return None  # its scripted runs never lose a receipt
+
+    def built(self, repo: Path, branch: str) -> str | None:
+        return None
 
     def deliver(self, name: str, text: str) -> None:
         self._fault("deliver", name)
