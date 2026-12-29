@@ -1469,6 +1469,11 @@ checkouts here, and work in any other repository is left for another machine.
 The ledger names a handover folder by one path, which this machine must be able to
 read. Where it is mounted elsewhere, add `folders`, such as
 `{"/srv/handovers": "/Volumes/handovers"}`, to map the start of the path.
+A ledger on this machine can have an `http` address, such as `http://127.0.0.1:8787`. It then needs
+`ledger_account`, the account that runs the ledger here, because without TLS nothing else shows who
+answers. The keeper sends its token only while that account alone holds the port. When it finds
+another one there, it sends nothing and records `source-unreachable` with the cause
+`another-serves-ledger`.
 A claim names the whole offer, so a task that changed since it was read starts nothing.
 A run that is waiting tells the ledger what it waits for, so it never looks idle.
 

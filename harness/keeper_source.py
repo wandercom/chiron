@@ -31,7 +31,10 @@ class Refused(Exception):
         self.detail = detail or {}
 
 
-CAUSES = {"missing-file", "claims-unreadable", "service-unreachable"}
+CAUSES = {
+    "missing-file", "claims-unreadable", "service-unreachable",
+    "another-serves-ledger", "unknown-account", "cannot-check",
+}
 
 
 class SourceUnavailable(Exception):

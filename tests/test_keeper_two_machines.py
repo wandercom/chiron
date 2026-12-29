@@ -11,6 +11,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import pwd
 import shutil
 import sqlite3
 import subprocess
@@ -85,7 +86,8 @@ def ledger(tmp_path):
         home.mkdir()
         (home / "token").write_text(f"fixture-{name}-0123456789")
         (home / "synedrion.json").write_text(json.dumps({
-            "url": url, "token_file": str(home / "token"), "worker": name, "engineer": "ada",
+            "url": url, "token_file": str(home / "token"),
+            "ledger_account": pwd.getpwuid(os.geteuid()).pw_name, "worker": name, "engineer": "ada",
             "model": name, "repos": {"shop": str(world.repo)}, "handover_order": list(ORDER)}))
         return home / "synedrion.json"
 

@@ -224,7 +224,7 @@ class Keeper:
     def _once(self, kind, run=None, /, **detail):
         about_one = kind in {"start-refused", "not-confirmed-stopped"}
         task = (run or {}).get("task") if about_one else None
-        key = [kind, task, detail.get("reason")]
+        key = [kind, task, detail.get("reason") or detail.get("cause")]
         if key not in self.data["episodes"] and key not in self.conditions:
             self.event(kind, run, **detail)
         self.conditions.append(key)

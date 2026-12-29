@@ -2,62 +2,31 @@
 
 import json
 import re
-import urllib.error
-import urllib.request
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
 from harness import keeper_settings as defaults
+from harness import receipts_account
+from harness.commit_validator_separation import NotSeparate
 from harness.keeper_source import Refused, SourceUnavailable, Task
 
 Call = Callable[[str, dict[str, str] | None], dict[str, Any]]
 
 
-def service(url: str, token_file: Path) -> Call:
-    """One authenticated request per call. The token is read each time and never logged."""
-    parts = urlsplit(url)
-    if parts.scheme != "https" and parts.hostname not in defaults.LOOPBACK:
-        raise ValueError("the Synedrion address needs https unless it is on this machine")
-    opener = urllib.request.build_opener(_NoRedirect)
+def service(account: receipts_account.Account) -> Call:
+    """One authenticated request per call. The token is read each time and never logged.
+
+    Whoever takes the ledger's port on this machine gets no token. That is an outage like any
+    other to a run that is going, and the event names what was found."""
 
     def call(path: str, body: dict[str, str] | None = None) -> dict[str, Any]:
         try:
-            request = urllib.request.Request(
-                f"{url.rstrip('/')}/v1/{path}",
-                data=None if body is None else json.dumps(body).encode(),
-                headers={
-                    "Authorization": "Bearer " + token_file.read_text().strip(),
-                    "Content-Type": "application/json",
-                },
-            )
-            try:
-                with opener.open(request, timeout=defaults.SOCKET_TIMEOUT) as response:
-                    answer = json.load(response)
-            except urllib.error.HTTPError as error:
-                if error.code == 404 and path.startswith("receipt/"):
-                    error.close()
-                    # An unknown task is a 400, so this service has no such command.
-                    raise Refused("receipts-unsupported") from error
-                if error.code != 409:
-                    raise
-                with error:
-                    answer = json.load(error)
-        except (OSError, ValueError) as error:
-            raise SourceUnavailable(cause="service-unreachable") from error
-        if not isinstance(answer, dict):
-            raise SourceUnavailable(cause="service-unreachable")
-        return answer
+            return account.call(path, body)
+        except NotSeparate as found:
+            raise SourceUnavailable(cause=found.reason) from found
 
     return call
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """A redirect would carry the token to another address."""
-
-    def redirect_request(self, *args: object, **kwargs: object) -> None:
-        return None
 
 
 class SynedrionSource:
@@ -267,7 +236,7 @@ def load(path: Path) -> tuple[SynedrionSource, str]:
     settings = json.loads(path.read_text())
     try:
         source = SynedrionSource(
-            service(settings["url"], Path(settings["token_file"]).expanduser()),
+            service(receipts_account.load(settings, path)),
             engineer=settings["engineer"],
             model=settings["model"],
             repos={name: Path(folder) for name, folder in settings["repos"].items()},

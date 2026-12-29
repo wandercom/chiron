@@ -58,6 +58,10 @@ public API is still pre-1.0.
   `ledger_account` in its settings, and `--check` says whether they hold. It now also leaves builds
   to somebody else that change existing tests or how they are tested. See
   [Validating from GitHub's jobs](docs/CI-RECEIPTS.md).
+- `factory keeper` sends its Synedrion token to an `http` ledger on the same machine only while the
+  account in `ledger_account` holds the port, as `factory receipts` already did. **Add
+  `ledger_account` to the keeper's settings if their address starts with `http://`.** Without it
+  every keeper command refuses to load them. Requests to the ledger no longer go through a proxy.
 
 ### Fixed
 

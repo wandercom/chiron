@@ -246,7 +246,7 @@ class Host:
         token = self.give(BUILDER, "token", TOKENS["builder-1"])
         self.give(BUILDER, "world/synedrion.json", json.dumps({
             "url": self.url, "token_file": str(token), "worker": "builder-1", "engineer": "ada",
-            "model": "m", "repos": {"shop": str(root / "origin")},
+            "ledger_account": "root", "model": "m", "repos": {"shop": str(root / "origin")},
             "handover_order": list(ORDER)}))
 
     def build(self, step, *words):
