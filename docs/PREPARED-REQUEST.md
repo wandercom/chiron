@@ -84,3 +84,62 @@ raw evidence. The local Orchestrator notice is queued by the existing validation
 boundary, not delivered or reviewed. The fixture does not launch native seats,
 connect providers or grant authority, and never reports product acceptance from
 a check result. Scratch evidence is retained; no existing Factory run is touched.
+
+## Revisioned queue receipt and local run admission
+
+Version 1 remains the source-only preparation interface above. Version 2 adds
+`revision`, a positive safe integer, to the existing `request` object and
+changes `schema` to `factory-prepared-request/2`. The stable `request.id`
+is the ticket's identity across its revisions. An authorized operator selects
+the local repository and the corresponding opaque repository ID separately
+from the document:
+
+```sh
+factory prepare-queue-handoff --fixture request-v2.json \
+  --repo /path/to/local/repository --repository-id fixture-repository
+```
+
+The result is `factory-prepared-handoff/2` and contains `request_revision`
+and a `queue_receipt` (`factory-prepared-queue-receipt/1`). The receipt has
+`task_id`, `revision`, repository ID, exact commit/tree, task and handoff
+digests, and the deterministic run ID. The handoff digest includes the entire
+canonical version-2 request, including its revision. The command checks the
+specified commit actually exists in the selected local Git repository and
+names the exact requested tree using the established closed host-Git reader.
+A nonmatching repository ID, missing commit or mismatched tree refuses. Held
+requests retain their original held reason with no queue receipt or run ID.
+No external source is consulted. The caller's repository-ID selection is
+context, not proof of authorization or an authenticated remote identity.
+
+The queue receipt deliberately carries `authority=none`, `dispatch=false`
+and `acceptance=not-evaluated`. It is data to be reconciled by an authorized
+queue consumer, not a claim to a queue slot, evidence of queue admission, or
+permission to launch a native agent. The queue consumer must deduplicate the
+same ID/revision and reject conflicting content for that revision. A newly
+issued revision has a different handoff digest; the consumer owns whether it
+supersedes the old revision. No external queue is written by this command.
+
+For a separate, explicitly authorized **local record creation** operation,
+the existing `harness.run_record create` accepts the version-2 request
+instead of a separate task file. Use the run ID produced by the prior
+projection and the same externally selected repository ID:
+
+```sh
+python -m harness.run_record create --runs /path/to/local/runs \
+  --run RUN_ID_FROM_RECEIPT --repo /path/to/local/repository \
+  --repository-id fixture-repository --prepared-request request-v2.json
+```
+
+The command recomputes the handoff; it does not trust an input receipt. It
+requires the repository HEAD and retained tree to match the exact prepared
+pins and the run ID and task digest to match the handoff before creating run
+state. A missing or different checkout is refused; it is never checked out
+or repaired by the command. The receipt is retained as `prepared_work` in
+`harness.json`. An existing run name is not overwritten. This creates
+the local immutable run record only; it does not start a seat or change the
+ordinary native Factory launch path, access conditions or acceptance rules.
+
+The version-2 CLI and record creation can be exercised against disposable
+synthetic Git repositories with `pytest tests/test_prepared_queue_handoff.py`.
+Actual queue admission, cross-machine transport and dispatch require a
+separately integrated and authorized consumer and are not proved here.

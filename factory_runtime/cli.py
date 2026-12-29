@@ -82,6 +82,13 @@ def _parser(
     )
     prepared.add_argument("--fixture", required=True, type=Path, action="append",
                           help="one regular synthetic prepared request JSON file")
+    prepared_queue = commands.add_parser(
+        "prepare-queue-handoff", allow_abbrev=False,
+        help="render a revisioned queue receipt for an exact local repository commit",
+    )
+    prepared_queue.add_argument("--fixture", required=True, type=Path, action="append")
+    prepared_queue.add_argument("--repo", required=True, type=Path)
+    prepared_queue.add_argument("--repository-id", required=True)
     routing = commands.add_parser(
         "product-routing", allow_abbrev=False, help="report synthetic product routing advice",
     )
@@ -926,6 +933,16 @@ def main(argv: list[str] | None = None) -> int:
             from factory_runtime.prepared_request import prepare_request, read_fixture
             print(json.dumps(prepare_request(read_fixture(arguments.fixture[0])),
                              sort_keys=True, allow_nan=False))
+            return 0
+        if arguments.command == "prepare-queue-handoff":
+            if len(arguments.fixture) != 1:
+                raise ValueError("prepare-queue-handoff requires exactly one --fixture")
+            from factory_runtime.prepared_request import prepare_queue_handoff, read_fixture
+
+            print(json.dumps(prepare_queue_handoff(
+                read_fixture(arguments.fixture[0]), repository=arguments.repo,
+                repository_id=arguments.repository_id,
+            ), sort_keys=True, allow_nan=False))
             return 0
         if arguments.command == "arch-feedback":
             if len(arguments.fixture) != 1:

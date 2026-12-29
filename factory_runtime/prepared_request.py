@@ -122,6 +122,80 @@ def prepare_request(document: object) -> dict[str, Any]:
     return result
 
 
+def prepare_queue_handoff(
+    document: object, *, repository: Path, repository_id: str,
+) -> dict[str, Any]:
+    """Render a revisioned queue receipt against an explicitly selected local Git root.
+
+    The caller supplies the repository-ID binding. This is a local object check,
+    not source authentication, access authorization, queue admission or dispatch.
+    """
+    from factory_runtime.host_git import HostGitError, resolve_commit_tree, run_host_git
+
+    data = _object(document, {"schema", "request", "target", "plan"})
+    if data["schema"] != "factory-prepared-request/2":
+        raise ValueError("revisioned prepared request schema is unsupported")
+    request = _object(
+        data["request"], {"id", "revision", "source_ref", "source_state", "evidence_sha256"}
+    )
+    revision = request["revision"]
+    if type(revision) is not int or not 1 <= revision <= 2**53 - 1:
+        raise ValueError("prepared request has invalid revision")
+    binding = _matches(repository_id, _ID)
+    legacy = {
+        **data,
+        "schema": "factory-prepared-request/1",
+        "request": {key: value for key, value in request.items() if key != "revision"},
+    }
+    result = prepare_request(legacy)
+    result.update(
+        schema="factory-prepared-handoff/2", request_revision=revision, queue_receipt=None,
+    )
+    if result["disposition"] != "prepared":
+        return result
+    target = result["target"]
+    if target["repository_id"] != binding:
+        raise ValueError("prepared request repository does not match selected repository ID")
+    try:
+        root = repository.resolve(strict=True)
+        top = Path(run_host_git(root, ["rev-parse", "--show-toplevel"]).decode().strip())
+        if top.resolve() != root:
+            raise ValueError("prepared request requires the repository root")
+        actual_tree = resolve_commit_tree(root, target["commit"])
+    except (OSError, HostGitError, RuntimeError, UnicodeError):
+        # Do not disclose local paths, repository diagnostics or caller input.
+        raise ValueError("prepared request target commit could not be verified") from None
+    if actual_tree != target["tree"]:
+        raise ValueError("prepared request target tree does not match exact commit")
+
+    # The full canonical input, including revision, binds the immutable artifact.
+    # A queue must reconcile different revisions of the same task ID itself.
+    address = digest_obj(data).removeprefix("sha256:")
+    task = result["task_markdown"].replace(
+        "\n\nSource reference:", f"\n\nRequest revision: {revision}\nSource reference:", 1
+    )
+    task_sha256 = digest_bytes(task.encode("utf-8")).removeprefix("sha256:")
+    run_id = f"prepared-{address}"
+    result.update(
+        task_markdown=task, task_sha256=task_sha256, handoff_sha256=address, run_id=run_id,
+        queue_receipt={
+            "schema": "factory-prepared-queue-receipt/1",
+            "task_id": result["request_id"],
+            "revision": revision,
+            "repository_id": binding,
+            "commit": target["commit"],
+            "tree": target["tree"],
+            "task_sha256": task_sha256,
+            "handoff_sha256": address,
+            "run_id": run_id,
+            "authority": "none",
+            "dispatch": False,
+            "acceptance": "not-evaluated",
+        },
+    )
+    return result
+
+
 def read_fixture(path: Path) -> object:
     """Read one bounded strict UTF-8 document without writing or starting."""
 
