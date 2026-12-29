@@ -197,8 +197,11 @@ func (c *cloneStep) Check(ctx context.Context, env *Env) (Status, string, error)
 		}
 		return StatusMissing, fmt.Sprintf("at %s, pinned %s; will fetch and check out the pin", shortRef(head), shortRef(c.ref)), nil
 	}
-	target, err := c.namedCommit(ctx, env)
-	if err != nil || head != target {
+	target, err := c.originCommit(ctx, env)
+	if err != nil {
+		return StatusBlocked, err.Error(), nil
+	}
+	if head != target {
 		return StatusMissing, fmt.Sprintf("at %s; will fetch and check out %s", shortRef(head), c.ref), nil
 	}
 	return StatusDone, shortRef(head) + " (" + c.ref + ")", nil
@@ -215,13 +218,23 @@ func (c *cloneStep) requireClean(ctx context.Context, env *Env) error {
 	return nil
 }
 
-// Prefer the remote branch when a branch and tag share a name. Peel
-// annotated tags so both Check and Apply use the commit ID.
-func (c *cloneStep) namedCommit(ctx context.Context, env *Env) (string, error) {
-	for _, prefix := range []string{"refs/remotes/origin/", "refs/tags/"} {
-		commit, err := env.Output(ctx, "git", "-C", c.dest, "rev-parse", "--verify", prefix+c.ref+"^{commit}")
-		if err == nil {
-			return commit, nil
+// Check must see upstream changes without fetching into the checkout.
+func (c *cloneStep) originCommit(ctx context.Context, env *Env) (string, error) {
+	branch, tag := "refs/heads/"+c.ref, "refs/tags/"+c.ref
+	out, err := env.Output(ctx, "git", "-C", c.dest, "ls-remote", "origin", branch, tag, tag+"^{}")
+	if err != nil {
+		return "", fmt.Errorf("cannot query origin for %q: %w", c.ref, err)
+	}
+	refs := make(map[string]string)
+	for _, line := range strings.Split(out, "\n") {
+		if id, name, ok := strings.Cut(line, "\t"); ok {
+			refs[name] = id
+		}
+	}
+	// Prefer branches, then peeled annotated tags, then lightweight tags.
+	for _, name := range []string{branch, tag + "^{}", tag} {
+		if id := refs[name]; id != "" {
+			return id, nil
 		}
 	}
 	return "", fmt.Errorf("cannot resolve origin branch or tag %q", c.ref)
@@ -241,7 +254,7 @@ func (c *cloneStep) Apply(ctx context.Context, env *Env) error {
 	target := c.ref
 	if !env.DryRun {
 		if !shaRE.MatchString(c.ref) {
-			commit, err := c.namedCommit(ctx, env)
+			commit, err := c.originCommit(ctx, env)
 			if err != nil {
 				return err
 			}

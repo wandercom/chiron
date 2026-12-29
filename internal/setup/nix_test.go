@@ -93,6 +93,13 @@ func TestCloneStepNamedRefs(t *testing.T) {
 			}
 			check(StatusMissing)
 			apply()
+			if ref == "topic" {
+				// Advance origin without updating the checkout's tracking ref.
+				git(repo, "branch", "-f", "topic", "main")
+				want = git(repo, "rev-parse", "topic")
+				check(StatusMissing)
+				apply()
+			}
 			git(step.dest, "checkout", "-q", "main")
 			before := git(step.dest, "rev-parse", "HEAD")
 			if err := os.WriteFile(step.dest+"/notes", []byte("draft"), 0o600); err != nil {
