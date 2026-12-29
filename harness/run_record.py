@@ -195,6 +195,7 @@ def create(
     *,
     budget: float | None = None,
     log: str = os.devnull,
+    prepared: dict[str, Any] | None = None,
 ) -> Path:
     from factory_runtime.host_git import run_host_git
 
@@ -225,6 +226,13 @@ def create(
     top = Path(run_host_git(repository, ["rev-parse", "--show-toplevel"]).decode().strip())
     if top.resolve() != repository:
         raise ValueError("--repo must name the repository root")
+    if prepared is not None:
+        # Compare the very commit and tree retained below, not a second HEAD
+        # lookup that could observe another checkout revision.
+        if (prepared.get("run_id") != run or prepared.get("commit") != commit
+                or prepared.get("tree") != tree or prepared.get("task_sha256")
+                != hashlib.sha256(task).hexdigest()):
+            raise ValueError("prepared work does not match this run, task or checked-out target")
     import importlib
 
     from factory_runtime.version import build_identity
@@ -254,6 +262,8 @@ def create(
     )
     if agent_binding is not None:
         record["agent_bin"] = agent_binding
+    if prepared is not None:
+        record["prepared_work"] = prepared
     owner = None
     if _dash_requested():
         owner = importlib.import_module("harness.dash_policy").policy(root, record)
@@ -529,7 +539,8 @@ def publish_pr(runs: Path, run: str, repository: Path, commit: str, operation: s
             snapshot = fetch_pr(url or "")
             report = check_builder(root, doc, repository, commit, pr=snapshot)
             evidence = retain_provenance(root, report)
-            if url and snapshot["headRefOid"] == actual and not draft:
+            if url and snapshot["headRefOid"] == actual:
+                # A draft too: green checks still count only once it is no longer one.
                 lifecycle.track(root, url, actual, shutdown_checks,
                                 preserve_checks=operation == "edit")
             return dict(outcome, verification=report["status"], evidence=str(evidence))
@@ -2218,7 +2229,11 @@ def main() -> int:
     parser.add_argument("--summary", action="store_true",
                         help="status: print a short readable summary instead of the full record")
     parser.add_argument("--repo", type=Path)
-    parser.add_argument("--task-file", type=Path)
+    task_input = parser.add_mutually_exclusive_group()
+    task_input.add_argument("--task-file", type=Path)
+    task_input.add_argument("--prepared-request", type=Path,
+                            help="create: one revisioned prepared request JSON file")
+    parser.add_argument("--repository-id", help="create: selected opaque prepared repository ID")
     parser.add_argument("--commit", help="exact candidate or revision to check")
     parser.add_argument("--expect-digest",
                         help="validator-context: refuse if the retained context has changed")
@@ -2248,18 +2263,30 @@ def main() -> int:
     args = parser.parse_args()
     try:
         if args.action == "create":
-            if args.repo is None or args.task_file is None:
-                parser.error("create requires --repo and --task-file")
-            print(
-                create(
-                    args.runs,
-                    args.run,
-                    args.repo,
-                    args.task_file.read_bytes(),
-                    budget=args.budget,
-                    log=args.log,
+            if args.repo is None or (args.task_file is None and args.prepared_request is None):
+                parser.error("create requires --repo and --task-file or --prepared-request")
+            prepared = None
+            if args.prepared_request is not None:
+                from factory_runtime.prepared_request import prepare_queue_handoff, read_fixture
+
+                if not args.repository_id:
+                    parser.error("create with --prepared-request requires --repository-id")
+                handoff = prepare_queue_handoff(
+                    read_fixture(args.prepared_request), repository=args.repo,
+                    repository_id=args.repository_id,
                 )
-            )
+                if handoff["disposition"] != "prepared":
+                    raise ValueError("prepared request is held; no run created")
+                prepared = handoff["queue_receipt"]
+                task = handoff["task_markdown"].encode("utf-8")
+            else:
+                if args.repository_id is not None:
+                    parser.error("--repository-id requires --prepared-request")
+                task = args.task_file.read_bytes()
+            print(create(
+                args.runs, args.run, args.repo, task, budget=args.budget,
+                log=args.log, prepared=prepared,
+            ))
         elif args.action in {"start", "resume"}:
             if args.action == "resume":
                 root = run_root(args.runs, args.run)

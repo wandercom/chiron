@@ -28,7 +28,14 @@ from harness import (
     run_lifecycle,
 )
 from harness import keeper_settings as defaults
-from harness.keeper import FactoryDriver, FileSource, Refused, ReleasePending, SourceUnavailable
+from harness.keeper import (
+    FactoryDriver,
+    FileSource,
+    PullRequest,
+    Refused,
+    ReleasePending,
+    SourceUnavailable,
+)
 from tests.keeper_support import FAULT_MARKER, SwitchableSource, World
 from tests.test_keeper_synedrion import offer, service, source  # noqa: F401
 from tests.test_run_lifecycle import busy, wait_until  # noqa: F401
@@ -374,6 +381,23 @@ def test_a_run_that_can_never_be_started_again_gives_its_task_back(world):
     assert world.holder("t1") == world.worker
     keeper.tick()
     assert world.holder("t1") is None and world.events("failure")
+
+
+@pytest.mark.parametrize("cause", ["resume", "handover"])
+def test_a_run_given_up_on_with_an_open_pull_request_waits_for_its_review(world, cause):
+    world.add_task("t1", "alpha")
+    keeper = world.keeper()
+    world.start_working(keeper, "alpha")
+    url = "https://example.invalid/pull/1"
+    world.driver.pulls["alpha"] = PullRequest(url, "0" * 40, "OPEN", True)
+    if cause == "handover":
+        (world.home / "handover/alpha/2-spec.md").write_text("something else")
+    world.driver.kill("alpha")
+    world.driver.faults.add(("resume", "alpha"))
+    for _ in range(defaults.START_TRIES):
+        keeper.tick()
+    assert world.run(keeper, "alpha")["state"] == "review"
+    assert world.holder("t1") == world.worker and world.events("failure") == []
 
 
 def test_a_sign_in_is_waited_for_however_long_it_takes(world):

@@ -1538,7 +1538,21 @@ watcher stops it two minutes before the claim ends. When the keeper comes back, 
 run again, and that restart is not counted.
 A task is done only when its required checks are green. A run closed without that
 gives its task back, and nothing that depends on it starts. A run that cannot be started
-again after ten passes gives its task back too. One that only waits for a sign-in does not.
+again after ten passes ends the same way. One that only waits for a sign-in does not.
+
+A run that is over but left an open pull request has not failed. Its state is `review`, and
+`awaiting-review` names the pull request once. A draft counts, and is not completed work: the
+task stays claimed, nobody builds it again and nothing that depends on it starts. The run gives
+up its slot and has no process left. Each minute the keeper asks GitHub again. The task is done
+when the pull request is no draft and its required checks are green, and it fails when somebody
+closes the pull request.
+
+Where GitHub does not settle that, the state is `undecided` and `factory keeper list` gives the
+reason: `github-unreachable`, `pull-request-head-changed` when its head is not the commit the
+run recorded, or `merged-without-green-checks`. The first ends once `gh` can read the pull
+request again. For the others, `factory keeper stop NAME` gives the task back once somebody has
+decided.
+
 Use a separate durable home per keeper and work source. While a home has open runs, its
 keeper refuses any other source with `another-source`.
 The default is `~/.local/state/factory/keeper`. Set `FACTORY_KEEPER_HOME` or pass

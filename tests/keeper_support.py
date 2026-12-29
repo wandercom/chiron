@@ -33,6 +33,7 @@ from harness.keeper import (
     FileSource,
     Keeper,
     Observation,
+    PullRequest,
     Refused,
     SourceUnavailable,
     StartBlocked,
@@ -51,9 +52,10 @@ EVENT_KINDS = frozenset({
     "keeper-started", "keeper-stopped", "start", "start-refused", "accepted", "question",
     "restart", "parked", "unparked", "limit", "finished", "failure", "claim-lost", "stop",
     "paused", "unpaused", "say", "sign-in-needed", "disk-low", "source-unreachable",
-    "keeper-error", "not-confirmed-stopped", "break-glass",
+    "keeper-error", "not-confirmed-stopped", "break-glass", "awaiting-review", "undecided",
 })
-LIVE_STATES = frozenset({"held", "working", "quiet", "waiting", "parked", "limit", "dead"})
+LIVE_STATES = frozenset({"held", "working", "quiet", "waiting", "parked", "limit", "dead", "review",
+                         "undecided"})
 TIMESTAMP = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z$")
 # A string no keeper has a reason to write: scripted faults carry it in their message so a
 # test can show the message never reaches the event log.
@@ -134,6 +136,8 @@ class ScriptedDriver:
         self.validator_unsupported = False
         self.start_attempts: list[str] = []
         self.unobservable: set[str] = set()
+        # What GitHub shows of a run that is over: a pull request, or an error to raise.
+        self.pulls: dict[str, PullRequest | Exception] = {}
         # (step, run name) pairs whose call fails with an unexpected error
         self.faults: set[tuple[str, str]] = set()
         # What happens elsewhere while a start or resume of the named run is under way.
@@ -182,6 +186,12 @@ class ScriptedDriver:
             question=script.question, usage_limit=script.usage_limit,
             completed=script.completed,
         )
+
+    def pull_request(self, name: str) -> PullRequest | None:
+        found = self.pulls.get(name)
+        if isinstance(found, Exception):
+            raise found
+        return found
 
     def deliver(self, name: str, text: str) -> None:
         self._fault("deliver", name)

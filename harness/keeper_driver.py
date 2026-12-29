@@ -8,13 +8,14 @@ import stat
 import subprocess
 import time
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from factory_runtime.host_git import run_host_git
 from factory_runtime.storage import run_storage_lock
 from harness import (
     agents,
+    keeper_pull,
     lane_dialogue,
     lane_watchdog,
     model_settings,
@@ -243,6 +244,17 @@ class FactoryDriver:
         return Observation(
             alive, False, _progress(root, doc), question, limited, explained=explained
         )
+
+    def pull_request(self, name: str) -> keeper_pull.PullRequest | None:
+        """What a run that is over left on GitHub, or `Undecided` if GitHub does not say."""
+        root = run_record.run_root(self.runs, name)
+        found = keeper_pull.recorded(root)
+        if not found or found.draft or found.state == "CLOSED":
+            return found
+        completed = completion(root)
+        if found.state == "MERGED" and not completed:
+            raise keeper_pull.Undecided("merged-without-green-checks", found.url)
+        return replace(found, completed=completed)
 
     def deliver(self, name: str, text: str) -> None:
         run_record.message(run_record.run_root(self.runs, name), "validator", "founder", text)

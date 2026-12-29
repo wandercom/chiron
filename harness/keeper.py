@@ -27,6 +27,7 @@ from harness.keeper_prepare import (
     seen_path,
     set_stop_at,
 )
+from harness.keeper_pull import UNREACHABLE, PullRequest, Undecided
 from harness.keeper_source import (
     FileSource,
     Refused,
@@ -50,18 +51,23 @@ __all__ = [
     "SourceUnavailable",
     "StartBlocked",
     "Observation",
+    "PullRequest",
+    "Undecided",
     "RunDriver",
     "hold_state",
 ]
 
 FINAL = {"stopped", "lost", "failed", "finished"}
-WAIT = {"waiting", "parked", "limit"}
+# Over, with nothing left running, but its pull request still has to be settled by somebody.
+RESTING = {"review", "undecided"}
+WAIT = {"waiting", "parked", "limit", *RESTING}
 
 
 class RunDriver(Protocol):
     def start(self, name: str, *, task_file: Path, repo: Path) -> None: ...
     def resume(self, name: str) -> None: ...
     def observe(self, name: str) -> Observation: ...
+    def pull_request(self, name: str) -> PullRequest | None: ...
     def deliver(self, name: str, text: str) -> None: ...
     def stop(self, name: str) -> None: ...
     def foreign(self) -> int: ...
@@ -218,7 +224,7 @@ class Keeper:
         """A failed operation stays in one episode until that operation succeeds."""
         try:
             yield
-        except (Refused, SourceUnavailable, StartBlocked):
+        except (Refused, SourceUnavailable, StartBlocked, Undecided):
             raise
         except Exception as exc:
             self._record_error(run, where, exc)
@@ -253,19 +259,21 @@ class Keeper:
         return live[name]
 
     def _occupied(self, foreign):
-        return foreign + sum(r["state"] != "parked" for r in self._live().values())
+        return foreign + sum(r["state"] not in {"parked", *RESTING} for r in self._live().values())
 
     def list(self) -> dict:
         with self._session():
             foreign = self.driver.foreign()
-            fields = "workstream task state restarts since question branch run_root".split()
+            fields = (
+                "workstream task state restarts since question branch run_root pull_request reason"
+            ).split()
             return dict(
                 paused=self.data["paused"],
                 slots=self.data["slots"],
                 foreign=foreign,
                 occupied=self._occupied(foreign),
                 silent=self.data.get("silent", []),
-                runs=[{k: r[k] for k in fields} for r in self.runs.values()],
+                runs=[{k: r.get(k) for k in fields} for r in self.runs.values()],
             )
 
     def _pause(self, value):
@@ -378,6 +386,8 @@ class Keeper:
     def _state(self, r, state):
         if r["state"] != state:
             r.update(state=state, since=stamp(self.time), changed=self.seconds)
+            if state not in RESTING:
+                r["reason"] = None
             if state in FINAL:
                 # The claim is over, so what an operator does with the run is their own.
                 for path in (lease_path, seen_path):
@@ -541,7 +551,7 @@ class Keeper:
         except SourceUnavailable as exc:
             self.unverified[r["workstream"]] = exc
             self._error(r, exc)
-            if due and (r["state"] != "dead" or r.get("launching")):
+            if due and (r["state"] not in {"dead", *RESTING} or r.get("launching")):
                 r["excused"] = True
                 self._stop(r)
                 self._state(r, "dead")
@@ -564,7 +574,14 @@ class Keeper:
     def _visit(self, r, slept):
         if r["state"] in FINAL:
             return
+        resting = r["state"] in RESTING
+        if resting and self.seconds < r["look_at"]:
+            self._beat(r, True)
+            return
         obs = self._observe(r)
+        if resting and not obs.final and not obs.alive:
+            self._settle(r, r["ended"])
+            return
         if obs.final:
             self._finish(r, obs)
             return
@@ -624,13 +641,56 @@ class Keeper:
             self._restart(r, "no-answer")
 
     def _finish(self, r, obs):
-        if not obs.completed:
+        if obs.completed:
+            self._complete(r, obs.completed)
+        else:
             # Closing a run is not finishing its task. Nothing that depends on it may start.
-            r["note"] = "closed without completion evidence"
-            self._fail(r)
-            return
+            self._settle(r, "closed without completion evidence")
+
+    def _settle(self, r, ended):
+        """A run that is over left a pull request, or nothing. Only the second is a failure."""
         self._own(r)
-        r["evidence"] = f"Run {r['workstream']}: {obs.completed}"
+        r["ended"] = ended
+        try:
+            with self._step(r, "pull-request"):
+                pull = self.driver.pull_request(r["workstream"])
+        except Undecided as exc:
+            if r["state"] in RESTING and exc.reason == UNREACHABLE:
+                # Not hearing from GitHub changes nothing about what it said before.
+                r["look_at"] = self.clock().timestamp() + defaults.LOOK
+                self._beat(r, True)
+                return
+            self._rest(r, "undecided", reason=exc.reason, pull_request=exc.url)
+            return
+        if pull is None or pull.state == "CLOSED":
+            r["note"] = ended if pull is None else f"its pull request {pull.url} was closed"
+            self._fail(r)
+        elif pull.completed:
+            self._complete(r, pull.completed)
+        else:
+            self._rest(r, "review", pull_request=pull.url, head=pull.head)
+
+    def _rest(self, r, state, **detail):
+        """Keep the task, so nobody builds it again, but not the slot, the seats or a question."""
+        if r["state"] not in RESTING:
+            self._stop(r)
+            r.pop("launching", None)
+        known = (r["state"], r.get("reason"))
+        r.update(
+            question=None,
+            reason=detail.get("reason"),
+            pull_request=detail.get("pull_request"),
+            look_at=self.clock().timestamp() + defaults.LOOK,
+        )
+        if (state, r["reason"]) != known:
+            self.event("awaiting-review" if state == "review" else state, r, **detail)
+        self._state(r, state)
+        r["note"] = state
+        self._beat(r, True)
+
+    def _complete(self, r, completed):
+        self._own(r)
+        r["evidence"] = f"Run {r['workstream']}: {completed}"
         # Finishing also gives up the paths, so nothing of the run may still touch them.
         self._stop(r)
         save(self.path, self.data)
@@ -669,12 +729,11 @@ class Keeper:
         # neither did one whose keeper ended while starting it.
         spent = why not in {"claim-ended", "interrupted"}
         if spent and r["restarts"] >= self.maximum:
-            self._fail(r)
+            self._settle(r, r["note"])
             return
         folder = self.home / defaults.HANDOVER / name
         if r.get("handover", {}) not in ({}, digests(folder, r["order"])):
-            r["note"] = "the private handover copy changed"
-            self._fail(r)
+            self._settle(r, "the private handover copy changed")
             return
         self._own(r)
         self._renew(r)
@@ -693,8 +752,7 @@ class Keeper:
             r["tries"] = r.get("tries", 0) + 1
             if r["tries"] < defaults.START_TRIES:
                 raise
-            r["note"] = "could not be started again"
-            self._fail(r)
+            self._settle(r, "could not be started again")
             return
         r["tries"] = 0
         r["restarts"] += spent

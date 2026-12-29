@@ -20,6 +20,8 @@ START_TRIES = 10
 FENCE = 120
 SHORTEST_LEASE = 4 * FENCE
 SLEEP_GAP = 300
+# How often GitHub is asked again about a pull request that nobody has finished with yet.
+LOOK = 60
 GIB = 2**30
 FREE = 5 * GIB
 SOCKET_TIMEOUT = 8
@@ -33,6 +35,8 @@ WAITS = {
     "waiting": "answer the run's question",
     "parked": "answer the run's question",
     "limit": "the provider's usage limit resets",
+    "review": "somebody reviews its pull request",
+    "undecided": "somebody settles what became of its pull request",
 }
 ASK = "What are you waiting on? A reply in your own session is enough."
 ASK_HELD = (
