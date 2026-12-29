@@ -125,5 +125,19 @@ class Case(unittest.TestCase):
 unittest.main(verbosity={verbosity})
 """, 0, "passed", 1, 0)
 
+    def test_verbose_skips_are_grouped_by_method(self):
+        script = """
+import unittest
+class Case(unittest.TestCase):
+    def test_first(self):
+        for i in range(2):
+            with self.subTest(i=i):
+                self.skipTest('unavailable')
+    test_second = test_first
+"""
+        run = "unittest.main(verbosity=2)"
+        self.check(script + run, 3, "zero_tests", 0, 0)
+        self.check(script + "    def test_ok(self): pass\n" + run, 0, "passed", 1, 0)
+
     def test_unknown(self):
         self.check("print('done')", 4, "unknown_count", None, 0)
