@@ -127,11 +127,7 @@ For each major component of the task:
 - If still low confidence after 5: the approach is wrong. Re-evaluate.
 
 ### 1e. Normalize register
-If transmogrifier is available:
-```bash
-transmogrify translate "<task-text>" --register technical
-```
-Save to `$BUILD_DIR/task_normalized.txt`.
+Restate the task in plain technical terms, keeping every requirement and adding none. Save to `$BUILD_DIR/task_normalized.txt`.
 
 Mark task 2 complete.
 
@@ -139,7 +135,7 @@ Mark task 2 complete.
 
 ## Phase 2: Constrain
 
-Using research findings, synthesize structured constraints. Use `constrain` CLI if available, otherwise write manually.
+Using research findings, write structured constraints.
 
 ### prompt.md
 ```markdown
@@ -233,15 +229,7 @@ Mark task 4 complete.
 
 ## Phase 4: Decompose
 
-Break the problem into implementable components. Use Pact if available:
-
-```bash
-pact init "$BUILD_DIR/pact" --budget 10
-cp $BUILD_DIR/constrain/prompt.md $BUILD_DIR/pact/task.md
-pact run $BUILD_DIR/pact --constrain-dir $BUILD_DIR/constrain --once
-```
-
-If Pact is unavailable or the task doesn't warrant it, decompose manually:
+Break the problem into implementable components:
 - List components with clear interfaces
 - Define what each component accepts and returns
 - Identify dependencies between components
@@ -252,13 +240,7 @@ If Pact is unavailable or the task doesn't warrant it, decompose manually:
 
 ### 4b. Architecture Assessment
 
-If the target codebase exists and has substantial code, run `pact assess` to check for structural friction before building:
-
-```bash
-pact assess <target-repo-src-dir> [--json]
-```
-
-Review findings for:
+If the target codebase exists and has substantial code, check the modules the change touches for structural friction before building. Read their imports and callers (search for who imports each one), and look for:
 - **Hub dependencies** (high fan-in) -- changes to these modules have wide blast radius; plan carefully
 - **Tight coupling** (mutual imports, SCCs) -- these modules will be hard to test independently
 - **Shallow modules** (low depth ratio) -- candidates for deepening or consolidation
@@ -506,9 +488,9 @@ If at any point:
 - **ONE AT A TIME** — finish one step before starting the next (within a phase; use parallel agents across independent streams)
 
 ### From /engineer
-- **Transmogrifier** normalizes register for downstream LLM accuracy
-- **Constrain** prevents scope creep and missed requirements
-- **Pact** decomposes into contracts that define what to build
+- **Normalizing register** makes the task read the same way in every later phase
+- **Constraints** prevent scope creep and missed requirements
+- **Decomposition** gives contracts that define what to build
 - **Advocate** catches what you missed from six perspectives
 - **Kindex** ensures future sessions can pick up where you left off
 - **A completion check** reports evidence; it is never a verdict on your own work

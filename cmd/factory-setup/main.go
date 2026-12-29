@@ -230,7 +230,7 @@ func menu(o *setup.Options, detected []setup.AgentID) error {
 	seats := [4]string{o.Seats.Validator.String(), o.Seats.Orchestrator.String(), o.Seats.Coder.String(), o.Seats.Tester.String()}
 	compOpts := []huh.Option[setup.Component]{
 		huh.NewOption("Determinate Nix (package manager the devshell needs)", setup.ComponentNix).Selected(true),
-		huh.NewOption("tooling-devshell (kin, constrain, pact, advocate, sim, signet-eval…)", setup.ComponentDevshell).Selected(true),
+		huh.NewOption("tooling-devshell (kin, advocate, sim, signet-eval…)", setup.ComponentDevshell).Selected(true),
 		huh.NewOption("Software Factory (wandercom/chiron: /validate /engineer /test)", setup.ComponentFactory).Selected(true),
 		huh.NewOption("Tool-call policy (signet-eval rules + hooks)", setup.ComponentPolicy).Selected(true),
 		huh.NewOption("Configure coding agents", setup.ComponentAgents).Selected(true),

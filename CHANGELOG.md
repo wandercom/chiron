@@ -28,6 +28,13 @@ public API is still pre-1.0.
   by default and requires `FACTORY_OTEL_ENDPOINT`. See [Optional telemetry](README.md#optional-telemetry)
   for the `FACTORY_OTEL_*` settings and the optional `factory-core[otel]` extra.
 
+### Removed
+
+- Setup no longer requires, registers or calls Constrain, Pact and Transmogrifier. Running
+  `factory-setup` again removes the MCP entries it wrote for them; a server of your own under
+  one of those names stays. `/build` now does their steps itself: it restates the task, writes
+  the constraints and contracts, and checks the structure of the code the change touches.
+
 ### Fixed
 
 - Codex lanes now report their turns, so the watchdog no longer stops a lane that finished

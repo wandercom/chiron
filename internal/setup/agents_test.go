@@ -93,7 +93,7 @@ func TestClaudeConfigMergesExistingKeys(t *testing.T) {
 	}
 	mm := readJSONT(t, mcp)
 	servers := mm["mcpServers"].(map[string]any)
-	for _, want := range []string{"other", "kindex", "constrain", "pact", "transmogrifier", "signet"} {
+	for _, want := range []string{"other", "kindex", "signet"} {
 		if servers[want] == nil {
 			t.Fatalf("mcp server %q missing", want)
 		}
@@ -123,7 +123,7 @@ func TestPiMCPServersMergeIntoMCPJSON(t *testing.T) {
 	if kin["command"] != env.Opts.DevshellBin("kin-mcp") || kin["type"] != "stdio" {
 		t.Fatalf("kindex entry wrong: %v", kin)
 	}
-	for _, name := range []string{"constrain", "pact", "transmogrifier", "signet"} {
+	for _, name := range []string{"kindex", "signet"} {
 		if servers[name] == nil {
 			t.Errorf("mcp server %q missing", name)
 		}

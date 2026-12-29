@@ -143,6 +143,33 @@ func (d *tomlDoc) replaceTable(name string, body []string) (changed bool) {
 	return true
 }
 
+// dropTable removes the table named name and its subtables: [name.env] alone
+// would leave Codex a server with no command. A comment that ends a removed
+// table usually describes the one after it, so it stays.
+func (d *tomlDoc) dropTable(name string) {
+	keep := &d.preamble
+	var tables []tomlTable
+	for _, t := range d.tables {
+		if t.name != name && !strings.HasPrefix(t.name, name+".") {
+			tables = append(tables, t)
+			keep = &tables[len(tables)-1].lines
+			continue
+		}
+		tail := len(t.lines)
+		for tail > 0 {
+			if l := strings.TrimSpace(t.lines[tail-1]); l != "" && !strings.HasPrefix(l, "#") {
+				break
+			}
+			tail--
+		}
+		rest := t.lines[tail:]
+		if slices.ContainsFunc(rest, func(l string) bool { return strings.TrimSpace(l) != "" }) {
+			*keep = append(*keep, rest...)
+		}
+	}
+	d.tables = tables
+}
+
 // editTOML applies fn to the file at path and writes the result only when it
 // changed and still parses as TOML. A missing file starts empty.
 func (e *Env) editTOML(path string, fn func(d *tomlDoc) bool) error {
