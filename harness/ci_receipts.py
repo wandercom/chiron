@@ -28,12 +28,14 @@ from harness.keeper_source import Refused, SourceUnavailable  # noqa: E402
 from harness.keeper_synedrion import Call, service  # noqa: E402
 
 EVERY = 60
+LONGEST = 24 * 60 * 60
 PAGE = 100
-# GitHub lists no more files of a pull request than this.
-MOST_FILES = 3000
-APP = "github-actions"
+# GitHub lists no more files than this when it compares two commits.
+MOST_FILES = 300
+EVENT = "pull_request"
 # A commit that changes these can change what its own green checks mean.
 PROTECTED = (".github/",)
+WORKFLOWS = ".github/workflows/"
 PULL = re.compile(r"https://github\.com/([\w.-]+/[\w.-]+)/pull/([0-9]+)")
 
 GitHub = Callable[[str], Any]
@@ -49,8 +51,12 @@ class Held(Exception):
 
 @dataclass(frozen=True)
 class Repository:
+    """Where the ledger's repository lives, and which jobs of which workflow run its tests."""
+
     github: str
-    jobs: tuple[str, ...]
+    branch: str
+    jobs: Mapping[str, tuple[str, ...]]
+    event: str = EVENT
     protected: tuple[str, ...] = PROTECTED
 
 
@@ -63,22 +69,25 @@ def github(path: str) -> Any:
         raise Held("github-unreachable") from error
 
 
-def pages(ask: GitHub, path: str, key: str | None = None) -> Iterator[dict[str, Any]]:
-    joint = "&" if "?" in path else "?"
+def pages(ask: GitHub, path: str, key: str) -> Iterator[dict[str, Any]]:
     number = 1
     while True:
-        answer = ask(f"{path}{joint}per_page={PAGE}&page={number}")
-        rows = answer[key] if key else answer
+        rows = ask(f"{path}&per_page={PAGE}&page={number}")[key]
         yield from rows
         if len(rows) < PAGE:
             return
         number += 1
 
 
+def _job(path: str, name: str) -> str:
+    return f"{path.removeprefix(WORKFLOWS)}: {name}"
+
+
 class Receipts:
     def __init__(self, call: Call, repos: Mapping[str, Repository],
                  ask: GitHub = github) -> None:
         self.call, self.repos, self.github = call, dict(repos), ask
+        self.name: str | None = None  # The ledger knows it from the token, and says it back.
 
     def _ledger(self, path: str, **body: str) -> dict[str, Any]:
         answer = self.call(path, body or None)
@@ -93,8 +102,8 @@ class Receipts:
         for row in stopped["waiting"]:
             if "worker" in row and row["repo"] in self.repos:
                 built.add(row["task"])
-            elif row["why"] == "needs-merged":
-                landed.update(on["name"] for on in row["on"])
+            elif "worker" not in row:
+                landed.update(on["name"] for on in row["on"] if on["kind"] == "task")
         for kind, tasks in (("validated", built), ("merged", landed)):
             for task in sorted(tasks):
                 if row := self._settle(kind, task):
@@ -102,14 +111,18 @@ class Receipts:
 
     def _settle(self, kind: str, task: str) -> dict[str, Any] | None:
         shown = self._ledger("task/show", task=task)["task"]
-        since: list[dict[str, Any]] = []  # The last draft, and what was recorded after it.
-        for receipt in shown.get("receipts", []):
-            since = [receipt] if receipt["kind"] == "draft" else [*since, receipt]
+        receipts = shown.get("receipts", [])
+        draft = next((r for r in reversed(receipts) if r["kind"] == "draft"), None)
         repo = self.repos.get(shown["repo"])
-        if not repo or not since or since[0]["kind"] != "draft":
+        if not repo or not draft or (kind == "merged" and not shown["evidence"]):
             return None
-        commit, link = since[0]["commit"], since[0]["link"]
-        if any(r["kind"] == kind and r["commit"] == commit for r in since):
+        decided = shown.get("decisions", [])
+        if kind == "validated" and not all(row["start"] for row in decided):
+            return None
+        commit, link = draft["commit"], draft["link"]
+        rests_on = (shown["finished"].get("decisions", {}) if shown.get("finished")
+                    else {row["decision"]: row["revision"] for row in decided})
+        if any(self._stands(receipt, kind, commit, rests_on) for receipt in receipts):
             return None
         row = {"task": task, "commit": commit, "link": link}
         try:
@@ -122,7 +135,17 @@ class Receipts:
             return dict(row, held=kind, reason=why.reason, **why.detail)
         except (KeyError, TypeError, AttributeError):
             return dict(row, held=kind, reason="github-unclear")
-        return dict(row, receipt=kind, by=sent["receipt"]["by"])
+        self.name = sent["receipt"]["by"]
+        return dict(row, receipt=kind, by=self.name)
+
+    def _stands(self, receipt: dict[str, Any], kind: str, commit: str,
+                rests_on: Mapping[str, int]) -> bool:
+        """Whether the ledger still counts a receipt. A question asked again ends it, and so does
+        its giver taking the task, which only this caller is known never to do."""
+        given = receipt.get("decisions", {})
+        return (receipt["kind"] == kind and receipt["commit"] == commit
+                and (kind == "merged" or receipt["by"] == self.name)
+                and all(given.get(key, 0) >= revision for key, revision in rests_on.items()))
 
     def _pull(self, repo: Repository, commit: str, link: str | None) -> dict[str, Any]:
         found = PULL.fullmatch(link or "")
@@ -131,35 +154,47 @@ class Receipts:
         pull = self.github(f"repos/{repo.github}/pulls/{found[2]}")
         if pull["head"]["sha"] != commit:
             raise Held("pull-request-head-changed", head=pull["head"]["sha"])
+        if pull["base"]["ref"] != repo.branch:
+            raise Held("another-target-branch", branch=pull["base"]["ref"])
         return pull
 
     def _jobs(self, repo: Repository, commit: str, link: str | None) -> list[dict[str, str]]:
         pull = self._pull(repo, commit, link)
         if pull["state"] != "open" and not pull["merged"]:
             raise Held("pull-request-closed")
-        ran: dict[str, list[dict[str, Any]]] = {name: [] for name in repo.jobs}
-        runs = f"repos/{repo.github}/commits/{commit}/check-runs?filter=latest"
-        for run in pages(self.github, runs, "check_runs"):
-            if run["name"] in ran and run["app"]["slug"] == APP:
-                ran[run["name"]].append(run)
-        # Several workflows can hold a job of one name. Each of them has to pass.
-        bad = sorted({f"{name}: {run['conclusion']}" for name, runs in ran.items()
-                      for run in runs if run["conclusion"] not in (None, "success")})
+        self._unprotected(repo, pull, commit)
+        ran = list(self._ran(repo, pull["number"], commit))
+        bad = sorted(f"{name}: {result}" for name, result in ran if result not in (None, "success"))
         if bad:
             raise Held("job-not-passed", jobs=bad)
-        missing = sorted(name for name, runs in ran.items()
-                         if not runs or any(run["conclusion"] is None for run in runs))
-        if missing:
+        ended = {name for name, _ in ran} - {name for name, result in ran if result is None}
+        wanted = [_job(path, name) for path, names in repo.jobs.items() for name in names]
+        if missing := sorted(set(wanted) - ended):
             raise Held("job-not-finished", jobs=missing)
-        self._unprotected(repo, pull)
-        return [{"name": name, "result": "passed"} for name in repo.jobs]
+        return [{"name": name, "result": "passed"} for name in wanted]
 
-    def _unprotected(self, repo: Repository, pull: dict[str, Any]) -> None:
-        if pull["changed_files"] > MOST_FILES:
+    def _ran(self, repo: Repository, number: int, commit: str) -> Iterator[tuple[str, str | None]]:
+        """The named jobs in the newest run of each named workflow, for this pull request."""
+        actions = f"repos/{repo.github}/actions/runs"
+        newest: dict[str, dict[str, Any]] = {}
+        for run in pages(self.github, f"{actions}?head_sha={commit}&event={repo.event}",
+                         "workflow_runs"):
+            path = run["path"]
+            # The same commit can sit in a second pull request, whose base has other workflows.
+            pulls = {pull["number"] for pull in run["pull_requests"]}
+            if path in repo.jobs and (not pulls or number in pulls):
+                newest[path] = max(newest.get(path, run), run, key=lambda row: row["id"])
+        for path, run in newest.items():
+            for job in pages(self.github, f"{actions}/{run['id']}/jobs?filter=latest", "jobs"):
+                if job["name"] in repo.jobs[path]:
+                    yield _job(path, job["name"]), job["conclusion"]
+
+    def _unprotected(self, repo: Repository, pull: dict[str, Any], commit: str) -> None:
+        # Two exact commits, because the pull request's own list of files moves with its head.
+        between = f"{pull['base']['sha']}...{commit}"
+        files = self.github(f"repos/{repo.github}/compare/{between}")["files"]
+        if len(files) >= MOST_FILES:
             raise Held("too-many-files")
-        files = list(pages(self.github, f"repos/{repo.github}/pulls/{pull['number']}/files"))
-        if len(files) != pull["changed_files"]:
-            raise Held("files-unclear")
         names = {row[key] for row in files for key in ("filename", "previous_filename")
                  if row.get(key)}
         changed = sorted(name for name in names if name.startswith(repo.protected))
@@ -176,19 +211,29 @@ class Receipts:
         return merged
 
 
+def _names(value: object) -> tuple[str, ...]:
+    if not isinstance(value, list) or len(set(value)) != len(value):
+        raise TypeError
+    if not all(isinstance(name, str) and name for name in value):
+        raise TypeError
+    return tuple(value)
+
+
+def _repository(row: Mapping[str, Any]) -> Repository:
+    jobs = {path: _names(names) for path, names in row["jobs"].items()}
+    texts = (row["github"], row["branch"], row.get("event", EVENT))
+    if not all(isinstance(text, str) and text for text in texts):
+        raise TypeError
+    if not jobs or not all(jobs.values()) or not all(p.startswith(WORKFLOWS) for p in jobs):
+        raise TypeError
+    return Repository(texts[0], texts[1], jobs, texts[2],
+                      (*PROTECTED, *_names(row.get("protected", []))))
+
+
 def load(path: Path) -> Receipts:
     settings = json.loads(path.read_text())
     try:
-        repos = {}
-        for name, row in settings["repos"].items():
-            jobs, extra = row["jobs"], row.get("protected", [])
-            for names in (jobs, extra):
-                if not isinstance(names, list) or not all(
-                        isinstance(item, str) and item for item in names):
-                    raise TypeError
-            if not jobs or not isinstance(row["github"], str):
-                raise TypeError
-            repos[name] = Repository(row["github"], tuple(jobs), (*PROTECTED, *extra))
+        repos = {name: _repository(row) for name, row in settings["repos"].items()}
         return Receipts(service(settings["url"], Path(settings["token_file"]).expanduser()), repos)
     except (KeyError, TypeError, AttributeError) as error:
         raise ValueError(f"the settings in {path.name} are incomplete") from error
@@ -224,8 +269,8 @@ def main(argv: list[str]) -> int:
     parser.add_argument("--every", type=float, default=EVERY)
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args(argv)
-    if args.every <= 0:
-        parser.error("--every must be more than 0")
+    if not 0 < args.every <= LONGEST:  # Not a number fails this too.
+        parser.error(f"--every must be more than 0 and at most {LONGEST} seconds")
     try:
         return watch(load(args.synedrion), every=args.every, once=args.once)
     except KeyboardInterrupt:

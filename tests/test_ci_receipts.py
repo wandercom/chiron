@@ -10,6 +10,7 @@ import json
 import os
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -20,37 +21,58 @@ from harness.keeper_source import SourceUnavailable
 from tests.test_keeper_two_machines import ledger  # noqa: F401 - the shared service fixture
 
 ROOT = Path(__file__).resolve().parent.parent
-HEAD, OTHER, MERGED = "a" * 40, "b" * 40, "c" * 40
+HEAD, OTHER, MERGED, BASE = "a" * 40, "b" * 40, "c" * 40, "d" * 40
 LINK = "https://github.com/acme/shop/pull/7"
-SHOP = Repository("acme/shop", ("unit", "browser"))
+CI = ".github/workflows/ci.yml"
+WEB = ".github/workflows/web.yml"
+SHOP = Repository("acme/shop", "main", {CI: ("unit",), WEB: ("browser",)})
+SETTINGS = {"github": "acme/shop", "branch": "main", "jobs": {CI: ["unit"], WEB: ["browser"]}}
+REPOS = "repos/acme/shop"
 
 
-def run(name, conclusion="success", app="github-actions"):
-    return {"name": name, "conclusion": conclusion, "app": {"slug": app}}
+def job(name, conclusion="success"):
+    return {"name": name, "conclusion": conclusion}
 
 
 class GitHub:
-    """One pull request with its files and its check runs, in GitHub's pages."""
+    """One pull request, the files its commit changes and its workflow runs, in pages."""
 
     def __init__(self):
         self.pull = {"number": 7, "state": "open", "merged": False, "merge_commit_sha": OTHER,
-                     "head": {"sha": HEAD}}
+                     "head": {"sha": HEAD}, "base": {"sha": BASE, "ref": "main"}}
         self.files = [{"filename": "src/fees.py"}]
-        self.runs = [run("unit"), run("browser"), run("deploy preview", "failure")]
+        self.runs = {}
+        self.jobs = {}
         self.asked = []
+        self.ran(1, CI, job("unit"), job("lint", "failure"))
+        self.ran(2, WEB, job("browser"))
+
+    def ran(self, number, path, *jobs, pulls=(7,)):
+        self.runs[number] = {"id": number, "path": path,
+                             "pull_requests": [{"number": pull} for pull in pulls]}
+        self.jobs[number] = list(jobs)
+
+    def answers(self):
+        """Every route this change can be asked for, without its pages."""
+        runs = f"{REPOS}/actions/runs"
+        return {
+            f"{REPOS}/pulls/7": self.pull,
+            f"{REPOS}/compare/{BASE}...{HEAD}": {"files": self.files},
+            runs: {"workflow_runs": list(self.runs.values())},
+            **{f"{runs}/{number}/jobs": {"jobs": rows} for number, rows in self.jobs.items()}}
 
     def __call__(self, path):
         self.asked.append(path)
         route, _, query = path.partition("?")
-        if route == "repos/acme/shop/pulls/7":
-            return {"changed_files": len(self.files), **self.pull}
-        size, page = (int(dict(p.split("=") for p in query.split("&"))[k])
-                      for k in ("per_page", "page"))
-        part = slice(size * (page - 1), size * page)
-        if route == "repos/acme/shop/pulls/7/files":
-            return self.files[part]
-        assert route == f"repos/acme/shop/commits/{HEAD}/check-runs"
-        return {"total_count": len(self.runs), "check_runs": self.runs[part]}
+        answer = self.answers()[route]
+        if not query:
+            return answer
+        asked = dict(part.split("=") for part in query.split("&"))
+        if route.endswith("/runs"):
+            assert (asked["head_sha"], asked["event"]) == (HEAD, "pull_request")
+        [(key, rows)] = answer.items()
+        size, page = int(asked["per_page"]), int(asked["page"])
+        return {key: rows[size * (page - 1):size * page]}
 
 
 class Ledger:
@@ -59,15 +81,18 @@ class Ledger:
         self.waiting = [{"task": "alpha", "repo": "shop", "worker": "mac-1", "why": "x",
                          "on": [{"kind": "outside", "name": "ada"}]}]
         self.sent = []
+        self.decisions = []
+        self.evidence = None
 
     def __call__(self, path, body=None):
         if path == "views/stopped":
             return {"ok": True, "waiting": self.waiting, "idle": []}
         if path == "task/show":
-            return {"ok": True, "task": {"id": "alpha", "repo": "shop",
-                                         "receipts": self.receipts}}
+            return {"ok": True, "task": {"id": "alpha", "repo": "shop", "evidence": self.evidence,
+                                         "receipts": self.receipts, "decisions": self.decisions}}
         self.sent.append((path, body))
-        receipt = {"kind": path.split("/")[1], "commit": body["commit"], "by": "ci"}
+        receipt = {"kind": path.split("/")[1], "commit": body["commit"], "by": "ci",
+                   "decisions": {row["decision"]: row["revision"] for row in self.decisions}}
         self.receipts.append(receipt)
         return {"ok": True, "receipt": receipt}
 
@@ -77,10 +102,16 @@ def world():
     class World:
         github, book = GitHub(), Ledger()
 
-        def look(self, repo=SHOP):
-            return list(Receipts(self.book, {"shop": repo}, self.github).look())
+        def __init__(self):
+            self.program = Receipts(self.book, {"shop": SHOP}, self.asks)
 
-    World.github, World.book = GitHub(), Ledger()
+        def asks(self, path):
+            return self.github(path)
+
+        def look(self, repo=SHOP):
+            self.program.repos = {"shop": repo}
+            return list(self.program.look())
+
     return World()
 
 
@@ -91,33 +122,62 @@ def test_every_named_job_passing_on_the_drafted_commit_validates_it_once(world):
     [(path, body)] = world.book.sent
     assert path == "receipt/validated"
     assert (body["task"], body["commit"], body["link"]) == ("alpha", HEAD, LINK)
-    assert json.loads(body["jobs"]) == [{"name": "unit", "result": "passed"},
-                                        {"name": "browser", "result": "passed"}]
+    assert json.loads(body["jobs"]) == [{"name": "ci.yml: unit", "result": "passed"},
+                                        {"name": "web.yml: browser", "result": "passed"}]
     world.github.asked.clear()
     assert world.look() == []
     assert len(world.book.sent) == 1 and not world.github.asked
 
 
-@pytest.mark.parametrize(("runs", "reason", "jobs"), [
-    ([run("unit")], "job-not-finished", ["browser"]),
-    ([run("unit"), run("browser", None)], "job-not-finished", ["browser"]),
-    ([run("unit"), run("browser", "skipped")], "job-not-passed", ["browser: skipped"]),
-    ([run("unit"), run("browser", "neutral")], "job-not-passed", ["browser: neutral"]),
-    ([run("unit"), run("browser"), run("unit", "failure")], "job-not-passed", ["unit: failure"]),
-    # Any app can post a check of the same name.
-    ([run("unit"), run("browser", app="somebody-else")], "job-not-finished", ["browser"]),
+def test_a_receipt_the_ledger_no_longer_counts_is_given_again(world):
+    """After an answered question is asked again, and next to a giver who may take the task."""
+    world.book.receipts.append({"kind": "validated", "commit": HEAD, "by": "somebody"})
+    assert [row["by"] for row in world.look()] == ["ci"]
+    world.book.decisions = [{"decision": "round", "revision": 1, "start": False}]
+    assert world.look() == []
+    world.book.decisions[0]["start"] = True
+    assert [row["by"] for row in world.look()] == ["ci"]
+    assert world.look() == []
+    assert len(world.book.sent) == 2
+
+
+@pytest.mark.parametrize(("jobs", "reason", "named"), [
+    ([], "job-not-finished", ["web.yml: browser"]),
+    ([job("browser", None)], "job-not-finished", ["web.yml: browser"]),
+    ([job("browser"), job("browser", None)], "job-not-finished", ["web.yml: browser"]),
+    ([job("browser", "skipped")], "job-not-passed", ["web.yml: browser: skipped"]),
+    ([job("browser", "neutral")], "job-not-passed", ["web.yml: browser: neutral"]),
+    ([job("browser"), job("browser", "failure")], "job-not-passed", ["web.yml: browser: failure"]),
+    ([job(f"other {n}") for n in range(100)] + [job("browser", "failure")],
+     "job-not-passed", ["web.yml: browser: failure"]),
 ])
-def test_a_job_that_did_not_pass_validates_nothing(world, runs, reason, jobs):
-    world.github.runs = runs
+def test_a_job_that_did_not_pass_validates_nothing(world, jobs, reason, named):
+    world.github.ran(2, WEB, *jobs)
     [row] = world.look()
-    assert (row["held"], row["reason"], row["jobs"]) == ("validated", reason, jobs)
+    assert (row["held"], row["reason"], row["jobs"]) == ("validated", reason, named)
     assert not world.book.sent
 
 
-def test_a_failure_past_the_first_page_still_counts(world):
-    world.github.runs = [run(f"other {n}") for n in range(100)] + [run("unit", "failure")]
+def test_a_job_of_that_name_somewhere_else_does_not_count(world):
+    """Another workflow, or the same commit in a pull request whose base has other workflows."""
+    world.github.ran(2, ".github/workflows/preview.yml", job("browser"))
+    [row] = world.look()
+    assert (row["reason"], row["jobs"]) == ("job-not-finished", ["web.yml: browser"])
+    world.github.ran(3, WEB, job("browser"), pulls=(8,))
+    [row] = world.look()
+    assert row["reason"] == "job-not-finished"
+    world.github.ran(3, WEB, job("browser"), pulls=(8, 7))
+    [row] = world.look()
+    assert row["receipt"] == "validated"
+
+
+def test_the_newest_run_of_a_workflow_decides(world):
+    world.github.ran(3, WEB, job("browser", "failure"))
     [row] = world.look()
     assert row["reason"] == "job-not-passed"
+    world.github.ran(4, WEB, job("browser"), pulls=())  # GitHub names no closed or outside one.
+    [row] = world.look()
+    assert row["receipt"] == "validated"
 
 
 @pytest.mark.parametrize("row", [
@@ -127,17 +187,15 @@ def test_a_failure_past_the_first_page_still_counts(world):
 ])
 def test_a_commit_that_changes_its_own_checks_is_left_to_somebody_else(world, row):
     world.github.files = [{"filename": f"src/{n}.py"} for n in range(100)] + [row]
-    repo = Repository("acme/shop", SHOP.jobs, (".github/", "ci/"))
-    [held] = world.look(repo)
+    [held] = world.look(replace(SHOP, protected=(".github/", "ci/")))
     assert held["reason"] == "changes-its-own-checks"
     assert not world.book.sent
 
 
 @pytest.mark.parametrize(("change", "reason"), [
     ({"head": {"sha": OTHER}}, "pull-request-head-changed"),
+    ({"base": {"sha": BASE, "ref": "feature"}}, "another-target-branch"),
     ({"state": "closed"}, "pull-request-closed"),
-    ({"changed_files": 3001}, "too-many-files"),
-    ({"changed_files": 2}, "files-unclear"),
     ({"head": None}, "github-unclear"),
 ])
 def test_a_pull_request_that_does_not_settle_it_validates_nothing(world, change, reason):
@@ -145,6 +203,12 @@ def test_a_pull_request_that_does_not_settle_it_validates_nothing(world, change,
     [row] = world.look()
     assert row["reason"] == reason
     assert not world.book.sent
+
+
+def test_a_change_too_big_for_github_to_list_is_left_to_somebody_else(world):
+    world.github.files = [{"filename": f"src/{n}.py"} for n in range(300)]
+    [row] = world.look()
+    assert row["reason"] == "too-many-files"
 
 
 @pytest.mark.parametrize("link", [
@@ -167,16 +231,25 @@ def test_only_the_newest_draft_counts(world):
     assert (row["receipt"], row["commit"]) == ("validated", HEAD)
 
 
-def test_a_merge_is_recorded_only_where_a_task_waits_for_it(world):
-    world.book.waiting = [{"task": "beta", "repo": "shop", "why": "needs-merged",
+@pytest.mark.parametrize("why", ["needs-merged", "needs-released"])
+def test_a_merge_is_recorded_only_where_a_task_waits_for_it(world, why):
+    world.book.waiting = [{"task": "beta", "repo": "shop", "why": why,
                            "on": [{"kind": "task", "name": "alpha"}]}]
+    assert world.look() == []  # Alpha isn't finished, so its merge can't be recorded yet.
+    world.book.evidence = HEAD
     [row] = world.look()
     assert (row["held"], row["reason"]) == ("merged", "not-merged")
     world.github.pull.update(merged=True, state="closed", merge_commit_sha=MERGED)
+    side = dict(world.github.pull, base={"sha": BASE, "ref": "feature"})
+    world.github.pull, landed = side, world.github.pull
+    [row] = world.look()
+    assert row["reason"] == "another-target-branch"
+    world.github.pull = landed
     [row] = world.look()
     assert row["receipt"] == "merged"
     assert world.book.sent == [("receipt/merged", {
         "task": "alpha", "commit": HEAD, "link": LINK, "merge-commit": MERGED})]
+    assert world.look() == []
 
 
 def test_what_the_ledger_refuses_is_said_and_the_rest_goes_on(world):
@@ -196,7 +269,7 @@ def test_what_the_ledger_refuses_is_said_and_the_rest_goes_on(world):
 
 
 def test_a_standing_reason_is_said_once(world, capsys, monkeypatch):
-    world.github.runs = []
+    world.github.runs = {}
     receipts = Receipts(world.book, {"shop": SHOP}, world.github)
     looks = iter([False, False, True])
     monkeypatch.setattr(ci_receipts.threading, "Event", lambda: type("E", (), {
@@ -220,14 +293,23 @@ def test_silence_on_either_side_is_named_and_not_guessed(world, capsys):
 
 
 @pytest.mark.parametrize("change", [
-    {"jobs": []}, {"jobs": "unit"}, {"jobs": [""]}, {"github": None}, {"protected": "ci/"}])
+    {"jobs": {}}, {"jobs": {CI: []}}, {"jobs": {CI: "unit"}}, {"jobs": {CI: [""]}},
+    {"jobs": {CI: ["unit", "unit"]}}, {"jobs": {"CI": ["unit"]}}, {"jobs": ["unit"]},
+    {"github": None}, {"branch": ""}, {"protected": "ci/"}])
 def test_settings_that_would_check_nothing_are_refused(tmp_path, change):
     path = tmp_path / "ci.json"
     path.write_text(json.dumps({
         "url": "http://127.0.0.1:1", "token_file": "token",
-        "repos": {"shop": {"github": "acme/shop", "jobs": ["unit"], **change}}}))
+        "repos": {"shop": {**SETTINGS, **change}}}))
     with pytest.raises(ValueError, match="incomplete"):
         ci_receipts.load(path)
+
+
+@pytest.mark.parametrize("every", ["0", "-1", "nan", "inf", "1e9"])
+def test_a_wait_that_is_no_wait_is_refused(tmp_path, every):
+    with pytest.raises(SystemExit) as refused:
+        ci_receipts.main(["--synedrion", str(tmp_path / "none"), "--every", every])
+    assert refused.value.code == 2
 
 
 def test_from_a_drafted_build_to_the_task_that_waited_for_its_merge(
@@ -243,7 +325,7 @@ def test_from_a_drafted_build_to_the_task_that_waited_for_its_merge(
     mine = tmp_path / "ci.json"
     mine.write_text(json.dumps({
         "url": shared["url"], "token_file": shared["token_file"],
-        "repos": {"shop": {"github": "acme/shop", "jobs": ["unit", "browser"]}}}))
+        "repos": {"shop": SETTINGS}}))
     synedrion("task", "add", "beta", "--repo", "shop", "--title", "Totals", "--paths", "src",
               "--contribution", "c", "--item", "1", "--after", "alpha")
     builder = ("alpha", "--worker", "mac-1")
@@ -264,11 +346,7 @@ def test_from_a_drafted_build_to_the_task_that_waited_for_its_merge(
     def shows(**pull):
         github = GitHub()
         github.pull.update(pull)
-        base = "repos/acme/shop"
-        state.write_text(json.dumps({
-            f"{base}/pulls/7": {**github.pull, "changed_files": 1},
-            f"{base}/pulls/7/files": github.files,
-            f"{base}/commits/{HEAD}/check-runs": {"check_runs": github.runs}}))
+        state.write_text(json.dumps(github.answers()))
 
     def factory():
         done = subprocess.run(
@@ -280,6 +358,21 @@ def test_from_a_drafted_build_to_the_task_that_waited_for_its_merge(
     shows()
     [row] = factory()
     assert (row["receipt"], row["by"]) == ("validated", "mac-2")
+
+    # What was asked again has to be checked again, for whoever takes the task over.
+    ask = ("decision", "add", "round", "--person", "ada", "--holds", "alpha",
+           "--question", "Round the fee?")
+    assert synedrion(*ask)["ok"]
+    assert factory() == []
+    assert synedrion("release", *builder)["ok"]
+    assert synedrion("decision", "answer", "round", "--person", "ada", "--revision", "1",
+                     "--answer", "yes", "--start", "yes")["ok"]
+    builder = ("alpha", "--worker", "mac-3")
+    assert synedrion("claim", *builder, "--engineer", "ada")["ok"]
+    assert synedrion("receipt", "draft", *builder, "--commit", HEAD, "--link", LINK)["ok"]
+    assert synedrion("beat", *builder, "--waits-on", "ada", "--why", "validation")["ok"]
+    assert synedrion("done", *builder, "--commit", HEAD)["reason"] == "not-validated"
+    assert [row["receipt"] for row in factory()] == ["validated"]
     finished = synedrion("done", *builder, "--commit", HEAD)
     assert finished["ok"], finished
     assert [offer["task"]["id"] for offer in synedrion("view", "offers")["offers"]] == []
