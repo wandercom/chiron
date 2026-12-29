@@ -1472,6 +1472,18 @@ read. Where it is mounted elsewhere, add `folders`, such as
 A claim names the whole offer, so a task that changed since it was read starts nothing.
 A run that is waiting tells the ledger what it waits for, so it never looks idle.
 
+Only Synedrion plans that work: it says what comes first, who has each task and when it is
+finished. The keeper confirms each claim there before it starts or carries on a run. What it
+keeps itself is a copy. `factory keeper list --json` names the ledger in `copy_of` and says in
+`copied_at` when it last answered. Without an answer from the ledger, nothing new starts and
+nothing is finished.
+
+Set `FACTORY_KEEPER_SYNEDRION` to the settings file on a machine whose work is planned in
+Synedrion. `factory keeper run` then needs no source, and `--tasks` is refused with
+`planned-by-synedrion`, because the claims beside a tasks file are a second ledger that
+Synedrion can't see. A home that has taken work from Synedrion refuses a tasks file for the
+same reason, with or without that setting.
+
 Synedrion finishes a task by receipts for one exact commit. The keeper asks GitHub for the
 pull request again, and records a `draft` receipt with its head and link once GitHub shows
 the commit the run recorded. It does so for a pull request that awaits review too, so whoever

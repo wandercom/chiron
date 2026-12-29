@@ -166,6 +166,9 @@ class Keeper:
                 if before != chosen and self._open():
                     raise Refused("another-source", {"source": next(filter(None, before.values()))})
             self._same_source()
+            if before.get("synedrion") and chosen.get("tasks"):
+                # Two places would then say who has a task. Another home can use a file.
+                raise Refused("planned-by-synedrion", {"source": before["synedrion"]})
             for key, path in chosen.items():
                 self.data.pop(key, None)
                 if path:
@@ -284,6 +287,9 @@ class Keeper:
                 slots=self.data["slots"],
                 foreign=foreign,
                 occupied=self._occupied(foreign),
+                # Who has each task is the source's word. This is what it said, and when.
+                copy_of=self.data.get("source"),
+                copied_at=self.data.get("copied_at"),
                 silent=self.data.get("silent", []),
                 runs=[{k: r.get(k) for k in fields} for r in self.runs.values()],
             )
@@ -435,6 +441,7 @@ class Keeper:
         if not self.offline:
             ready = self.source.ready()
             self._report_silent()
+            self.data["copied_at"] = stamp(self.clock())
             if space >= self.floor and not self.data["paused"] and not self.blocked:
                 self._fill(ready)
             for key in list(self.pending):

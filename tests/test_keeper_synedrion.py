@@ -13,8 +13,10 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
-from harness import keeper_synedrion
+from harness import keeper_cli, keeper_synedrion
+from harness import keeper_settings as defaults
 from harness.keeper import Refused, SourceUnavailable
+from harness.keeper_source import stamp
 from tests.keeper_support import ORDER, SPECIFICATION, World, make_handover, sha256_file
 
 TOKEN = "fixture-token"  # noqa: S105
@@ -336,3 +338,41 @@ def test_an_unusable_answer_is_an_outage_and_stops_no_run(world, service, source
 def test_a_token_never_goes_over_plain_http_to_another_machine(tmp_path):
     with pytest.raises(ValueError, match="https"):
         keeper_synedrion.service("http://ledger.example", tmp_path / "token")
+
+
+# -- only the ledger plans ------------------------------------------------------------------
+def test_the_listing_is_a_copy_that_says_whose_and_how_old(world, service, source):
+    """A copy that hides its age reads as the ledger's own word long after the ledger is gone."""
+    offer(world, service, "t1", "alpha")
+    keeper = world.keeper(source=source)
+    keeper.tick()
+    first = keeper.list()
+    assert (first["copy_of"], first["copied_at"]) == (source.identity, stamp(world.clock()))
+    service.override = 503, {"ok": False}
+    world.clock.advance(300)
+    keeper.tick()
+    assert keeper.list()["copied_at"] == first["copied_at"]
+
+
+def test_a_home_planned_by_the_ledger_never_turns_to_a_tasks_file(world, source):
+    """The claims beside a tasks file are a second ledger that the first one can't see."""
+    keeper = world.keeper(source=source)
+    keeper.use(tasks=None, synedrion="settings.json")
+    before = (world.home / defaults.STATE).read_text()
+    local = world.keeper()
+    with pytest.raises(Refused, match="planned-by-synedrion"):
+        local.use(tasks=str(world.tasks_path), synedrion=None)
+    assert json.loads((world.home / defaults.STATE).read_text()) == json.loads(before)
+    keeper.use(tasks=None, synedrion="settings.json")
+
+
+def test_a_machine_that_names_its_planner_uses_it_and_refuses_a_tasks_file(
+        world, service, source, tmp_path, monkeypatch):
+    offer(world, service, "t1", "alpha")
+    monkeypatch.setenv(defaults.PLANNER, str(tmp_path / "synedrion.json"))
+    run = ["run", "--once", "--allow-temporary-home", "--slots", "1", "--home", str(world.home)]
+    assert keeper_cli.main([*run, "--tasks", str(world.tasks_path)]) == 77
+    assert not world.home.exists()
+    # A full disk keeps this pass from starting a real build.
+    assert keeper_cli.main([*run, "--min-free-gb", "1e9"]) == 0
+    assert json.loads((world.home / defaults.STATE).read_text())["source"] == source.identity

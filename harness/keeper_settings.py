@@ -3,6 +3,8 @@
 from pathlib import Path
 
 DEFAULT_HOME = Path("~/.local/state/factory/keeper")
+# The Synedrion settings of a machine whose work is planned there and nowhere else.
+PLANNER = "FACTORY_KEEPER_SYNEDRION"
 DEFAULT_RUNS = Path(".factory/runs")
 TEMPORARY_ROOTS = ("/tmp", "/private/tmp", "/var/folders", "/private/var/folders")
 
