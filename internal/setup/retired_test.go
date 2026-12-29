@@ -273,7 +273,8 @@ func TestARebuildNeverTakesTheOldGuardFromUnderItsHooks(t *testing.T) {
 				return "", exec.ErrNotFound
 			}
 			environment := func(guard bool) string {
-				dir := t.TempDir()
+				dir, err := filepath.EvalSymlinks(t.TempDir()) // a Mac's is behind a link
+				must(t, err)
 				must(t, os.MkdirAll(filepath.Join(dir, "bin"), 0o755))
 				if guard {
 					must(t, os.WriteFile(filepath.Join(dir, "bin", "signet-eval"), []byte("#!/bin/sh\n"), 0o755))
