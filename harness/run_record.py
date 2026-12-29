@@ -231,6 +231,11 @@ def create(
 
     settings = (importlib.import_module("harness.model_settings") if __package__
                 else importlib.import_module("model_settings"))
+    proof_arbiter = None
+    if os.environ.get("FACTORY_PROOF_ARBITER", "").strip():
+        # Pinned here, so a resume from another shell can't quietly drop it.
+        proof_arbiter = importlib.import_module("harness.proof_record").arbiter(
+            os.environ["FACTORY_PROOF_ARBITER"], repository, root.parent.resolve())
 
     # Freeze the namespace before starting a server so cleanup can prove absence
     # even if the caller later changes TMUX_TMPDIR.
@@ -254,6 +259,8 @@ def create(
     )
     if agent_binding is not None:
         record["agent_bin"] = agent_binding
+    if proof_arbiter is not None:
+        record["proof_arbiter"] = proof_arbiter
     owner = None
     if _dash_requested():
         owner = importlib.import_module("harness.dash_policy").policy(root, record)
@@ -531,7 +538,7 @@ def publish_pr(runs: Path, run: str, repository: Path, commit: str, operation: s
             evidence = retain_provenance(root, report)
             if url and snapshot["headRefOid"] == actual and not draft:
                 lifecycle.track(root, url, actual, shutdown_checks,
-                                preserve_checks=operation == "edit")
+                                preserve_checks=operation == "edit", repository=repository)
             return dict(outcome, verification=report["status"], evidence=str(evidence))
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         outcome["reason"] = (

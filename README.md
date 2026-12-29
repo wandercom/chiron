@@ -176,6 +176,52 @@ resolves to, so link to a stable path: a link into a versioned install directory
 changes when that install is upgraded. Factory checks paths against accidental
 configuration changes. Keep the wrapper contents stable for the lifetime of a run.
 
+### Proof before done
+
+Passing checks normally finish a run. To also require proof that the work does what it should,
+name an arbiter outside Factory before `factory run`:
+
+```sh
+FACTORY_PROOF_ARBITER="/path/to/arbiter --its-options" factory run ...
+```
+
+Factory records the command for the run and refuses one inside the target or the runs directory.
+Once the required checks pass, it adds `--repo`, `--base`, `--head`, `--repository`, `--format json`
+and, when there is one, `--proof` with the run's proof folder. Only the verdict `done` for that
+exact commit finishes the run. Any other answer, a failure or no answer leaves it running, and the
+host tells the Validator what is missing. Unset, nothing is asked and runs finish as before.
+
+Any command works that exits 0 and prints one JSON object with `verdict`, `message`, and the
+`head` and `repository` it was given.
+
+`harness/proof.sh <run>` makes the proof from the target's `target.conf`:
+
+```
+provision: ./scripts/up
+teardown:  ./scripts/down
+probe:     tests:: ./scripts/check
+picture:   cart:: ./scripts/shoot /cart "$PROOF_FILE.png"
+video:     checkout:: ./scripts/record /checkout "$PROOF_FILE.webm"
+link:      sandbox:: https://sandbox.example.com/shop
+repository: example/shop
+keep:      ./scripts/keep "$PROOF_DIR" "$PROOF_KEPT_AT"
+kept-at:   https://proof.example.com/{run}/{commit}
+readers:   engineering, support
+```
+
+- **Capture:** each `picture` and `video` command leaves one file, named by `$PROOF_FILE` plus its
+  type, while the environment is up.
+- **Record:** `proof.json` in the run's `proof` folder ties every file to the commit checked out,
+  by SHA-256. A checkout with uncommitted changes, or one that moves on the way, gets no record.
+- **Keep:** `keep` copies the folder to a place that outlasts the run. Factory has no default
+  place, and when the copy fails there is no record. `kept-at` is that place's address without a
+  query, a fragment or a sign-in, since whoever reads the record sees it.
+
+`repository`, `keep`, `kept-at` and `readers` go together. Without them `proof.sh` works as before
+and writes no record. Evidence is taken to show made-up data; declare `data: real` when it doesn't.
+`FACTORY_PROOF_MAKER` names the seat making the proof. It is the maker's word, and unset it reads
+as the author's own.
+
 ### Packaged runtime paths
 
 `FACTORY_HOME` optionally selects a directory containing `prompts/` and `docs/`.

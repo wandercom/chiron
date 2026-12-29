@@ -7,6 +7,11 @@ public API is still pre-1.0.
 
 ### Added
 
+- `FACTORY_PROOF_ARBITER` names a command outside Factory that rules on a run's proof. Passing
+  required checks then finish the run only when it answers `done` for that commit; otherwise the
+  run stays open and the Validator is told what is missing. Unset, nothing changes. `proof.sh` can
+  take pictures and videos, record each file against the exact commit in `proof.json`, and copy
+  the proof to a place the target declares. See [Proof before done](README.md#proof-before-done).
 - The Validator reports run progress on one Dash task. The Orchestrator checks delivery
   from local status. Authors share progress and evidence internally through commits and
   the lane protocol. Run status retains local observations for all four seats.
