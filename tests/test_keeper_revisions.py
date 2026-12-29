@@ -18,12 +18,11 @@ import pytest
 
 from harness import keeper_synedrion
 from harness.keeper import SourceUnavailable
-from tests.keeper_support import ORDER, World
+from tests.keeper_support import ORDER, World, make_remote, prepared_request
 from tests.test_keeper_receipts import Build, Ledger
 from tests.test_keeper_synedrion import offer
 
 FIRST, SECOND = "one-r1", "one-r2"
-WORDS = {"path": "requests/one.json", "commit": "c" * 40, "sha256": "d" * 64}
 
 
 class Tickets(Ledger):
@@ -31,13 +30,18 @@ class Tickets(Ledger):
 
     current = latest = 1
 
+    def __init__(self):
+        super().__init__()
+        self.requests = {}
+
     def approve(self, world):
         """A person approves the revision the ticket stands at, so the ledger offers it."""
         self.offers.clear()
         offer(world, self, "one")
-        self.offers[0].update(offer=f"digest-{self.current}", prepared_receipt={
-            "task_id": "one", "revision": self.current, "commit": "b" * 40,
-            "task_document_ref": WORDS})
+        if self.current not in self.requests:
+            self.requests[self.current] = prepared_request(world.repo, "one", self.current)
+        self.offers[0].update(offer=f"digest-{self.current}",
+                              prepared_receipt=self.requests[self.current]["queue_receipt"])
 
     def revise(self):
         self.latest += 1
@@ -120,7 +124,8 @@ def test_the_run_is_told_which_revision_it_builds(world):
     world.keeper().tick()
     text = (world.home / "tasks" / FIRST).read_text()
     assert "revision 1 of the prepared request one" in text
-    assert all(value in text for value in WORDS.values())
+    words = world.ledger.offers[0]["prepared_receipt"]["task_document_ref"]
+    assert all(words[key] in text for key in ("path", "commit", "sha256"))
     assert "earlier revision may still be open" in text
 
 
@@ -230,6 +235,7 @@ def test_an_older_run_on_record_does_not_hide_a_revision(world):
 def test_no_revision_starts_beside_a_run_that_could_not_be_stopped(tmp_path):
     """Its claim can be gone, as after break-glass, while its processes go on here."""
     world = World(tmp_path, worker="mac-1")
+    make_remote(world.repo, tmp_path / "remote.git")
     ledger = Tickets()
     ledger.approve(world)
     source = keeper_synedrion.SynedrionSource(
@@ -251,6 +257,7 @@ def test_no_revision_starts_beside_a_run_that_could_not_be_stopped(tmp_path):
 
 def test_an_answer_without_a_revision_is_an_outage(tmp_path):
     world = World(tmp_path)
+    make_remote(world.repo, tmp_path / "remote.git")
     ledger = Tickets()
     ledger.approve(world)
     del ledger.offers[0]["prepared_receipt"]["revision"]

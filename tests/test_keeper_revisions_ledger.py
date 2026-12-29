@@ -12,10 +12,9 @@ from datetime import UTC, datetime
 
 import pytest
 
-from factory_runtime.prepared_request import prepare_queue_handoff
 from harness import keeper_synedrion
 from tests.keeper_github import RealRuns
-from tests.keeper_support import SPECIFICATION, git, sha256_file
+from tests.keeper_support import SPECIFICATION, git, prepared_request, sha256_file
 from tests.test_keeper_receipts import GOOD
 from tests.test_keeper_receipts_ledger import independently, keeper_for, offered, receipts
 from tests.test_keeper_two_machines import ledger  # noqa: F401 - the shared service fixture
@@ -36,29 +35,14 @@ def world(tmp_path, fixture_coordinator_env, monkeypatch, ledger):  # noqa: F811
     world.crash()
 
 
-def arrives(world, revision):
+def arrives(world, revision, **receipt):
     """The producer's own output for a revision, as a planner hands it to the ledger."""
-    repo, path = world.repo, f"requests/{TICKET}-{revision}.json"
-    core = dict(
-        request=dict(id=TICKET, revision=revision, source_ref="thread-7",
-                     source_state="verified", evidence_sha256="a" * 64),
-        target=dict(repository_id="shop", commit=git(repo, "rev-parse", "HEAD"),
-                    tree=git(repo, "rev-parse", "HEAD^{tree}")),
-        plan=dict(capability=f"Show the fee, take {revision}.", architecture="Only the app.",
-                  testing="With and without a fee."),
-        spec_identity=dict(goal="See the fee.", contract="Same total.", risk="None known."))
-    (repo / "requests").mkdir(exist_ok=True)
-    (repo / path).write_text(json.dumps(
-        dict(core, schema="factory-prepared-task-document/1")))
-    git(repo, "add", path)
-    git(repo, "commit", "--quiet", "-m", f"Request revision {revision}")
-    document = dict(repository_id="shop", commit=git(repo, "rev-parse", "HEAD"), path=path,
-                    sha256=sha256_file(repo / path))
-    handoff = prepare_queue_handoff(
-        dict(core, schema="factory-prepared-request/3", task_document_ref=document),
-        repository=repo, repository_id="shop")
+    handoff = prepared_request(world.repo, TICKET, revision)
+    if receipt:
+        handoff = {**handoff["queue_receipt"], **receipt}
     answer = world.synedrion("prepared", "add", "--receipt", json.dumps(handoff))
     assert answer["ok"], answer
+    return handoff
 
 
 def approve(world, revision):
@@ -174,3 +158,32 @@ def test_another_keeper_builds_a_revision_whose_first_one_is_still_open(world):
     assert second.states(rival) == {SECOND: "held"}
     assert world.launches == [FIRST, SECOND]
     assert world.github.prs[0]["state"] == "OPEN"
+
+
+def test_a_run_is_built_from_the_very_request_that_was_approved(world):
+    """The checkout and the default branch both moved after the request was prepared."""
+    receipt = arrives(world, 1)["queue_receipt"]
+    assert tie(world, 1)["ok"]
+    words = receipt["task_document_ref"]
+    approved = (world.repo / words["path"]).read_bytes()
+    (world.repo / words["path"]).write_text("{}")
+    git(world.repo, "commit", "--quiet", "-am", "Change the request after its approval")
+    git(world.repo, "push", "--quiet", "origin", "HEAD:main")
+    world.start_working(keeper_for(world), FIRST)
+    clone = world.home / "repos" / FIRST
+    assert git(clone, "rev-parse", "HEAD") == receipt["commit"]
+    [given] = (world.home / "handover" / FIRST).glob("approved-request.json")
+    assert given.read_bytes() == approved
+    assert approved in (world.root_of(FIRST) / "TASK.md").read_bytes()
+
+
+def test_a_receipt_that_misnames_its_document_is_offered_but_never_built(world):
+    """The ledger takes the first revision's receipt as sent if it has no clone to read."""
+    words = prepared_request(world.repo, "ticket-02", 1)["task_document_ref"]
+    arrives(world, 1, task_document_ref=words)
+    assert tie(world, 1)["ok"] and offered(world) == [TICKET]
+    keeper = keeper_for(world)
+    world.pass_time(keeper, 200)
+    assert world.launches == [] and offered(world) == [TICKET]
+    [refused] = world.events("start-refused")
+    assert refused["detail"]["reason"] == "document-mismatched"

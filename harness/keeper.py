@@ -28,6 +28,7 @@ from harness.keeper_prepare import (
     set_stop_at,
 )
 from harness.keeper_pull import UNREACHABLE, PullRequest, Undecided
+from harness.keeper_request import NO_ANSWER, Approved, obtain
 from harness.keeper_source import (
     FileSource,
     Refused,
@@ -853,6 +854,8 @@ class Keeper:
         foreign = self.driver.foreign()
         # A claim whose answer was lost comes first: nobody offers its task again.
         asked = [Task.unpacked(p["task"]) for p in self.pending.values() if not p["note"]]
+        # A remote that hangs is not asked again for every task, or live runs lose their claims.
+        silent = set()
         for task in [*asked, *ready]:
             if self.blocked or self.offline or self._someone_waits():
                 break
@@ -888,10 +891,19 @@ class Keeper:
                 for built in branches:
                     if url := self.driver.built(task.repo, built):
                         raise Refused("pull-request-exists", {"pull_request": url})
+                if task.request and task.repo in silent:
+                    raise Refused(NO_ANSWER)
+                approved = obtain(self.home, task)
+                if approved and approved.document is not None:
+                    if defaults.DOCUMENT in contents:
+                        raise Refused("handover-incomplete", {"reserved": defaults.DOCUMENT})
+                    contents[defaults.DOCUMENT] = approved.document
             except Undecided as exc:
                 self._once("start-refused", row, reason=exc.reason)
                 continue
             except Refused as exc:
+                if exc.reason == NO_ANSWER:
+                    silent.add(task.repo)
                 self._once("start-refused", row, reason=exc.reason, **exc.detail)
                 continue
             except Exception as exc:
@@ -901,7 +913,7 @@ class Keeper:
             if not self._claim(task, branch):
                 continue
             try:
-                self._start(task, row, branch, contents)
+                self._start(task, row, branch, contents, approved)
                 if park and row["state"] in {"held", "waiting"}:
                     self._state(park, "parked")
                     self.event("parked", park)
@@ -959,7 +971,7 @@ class Keeper:
         del self.pending[key]
         save(self.path, self.data)
 
-    def _start(self, task, r, branch, contents):
+    def _start(self, task, r, branch, contents, approved: Approved | None):
         name = task.workstream
         r.update(
             run=self.pending[task.id]["run"],
@@ -972,12 +984,12 @@ class Keeper:
             changed=self.seconds,
             note="held",
             progress="",
-            order=task.handover_order,
+            order=list(contents),
             revision=task.revision,
             request=task.request,
         )
         with self._step(r, "prepare"):
-            file, repo = prepare(self.home, task, contents, branch)
+            file, repo = prepare(self.home, task, contents, branch, approved)
         r["handover"] = digests(file.parent.parent / defaults.HANDOVER / name, r["order"])
         # During a slow clone the claim can end, and the approval can be withdrawn.
         self._confirm(r)
@@ -1004,6 +1016,8 @@ class Keeper:
             raise
         Path(r["run_root"]).mkdir(parents=True, mode=0o700, exist_ok=True)
         named = {"full_name": task.full_name} if task.full_name else {}
+        if approved:
+            named.update(base=approved.commit, newer_on_default_branch=approved.newer)
         self.event("start", r, branch=branch, run_root=r["run_root"], **named)
         if r["state"] == "held":
             obs = self._observe(r)

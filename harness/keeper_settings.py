@@ -26,6 +26,9 @@ GIB = 2**30
 FREE = 5 * GIB
 SOCKET_TIMEOUT = 8
 LOCK_RETRY = 0.05
+# A remote that says nothing for this long is not there. The first fetch brings all history.
+ASK_REMOTE = 30
+FETCH = 900
 # Longer than a watcher takes to ask a stubborn run to end and then force it.
 STOP_WAIT = 45
 # The one run of a claim kept by a version that did not name runs yet. Synedrion agrees.
@@ -65,6 +68,8 @@ COMPLETION = (
 RUNS = "runs"
 REPOS = "repos"
 CLONES = "clones"
+# What came from the remotes of prepared requests, and nothing from any checkout.
+ORIGINS = "origins"
 HANDOVER = "handover"
 TASKS = "tasks"
 HOLDS = "holds"
@@ -78,6 +83,8 @@ WAITING_LOCK = "waiting.lock"
 DEFAULT_TASK_FILE = "tasks.json"
 CLAIMS_SUFFIX = ".claims"
 BRANCH_PREFIX = "keeper/"
+# A prepared request's own document, as the run gets it with its handover.
+DOCUMENT = "approved-request.json"
 
 # Existing run-record layout, relative to each run root.
 RECORD = "harness.json"
