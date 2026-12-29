@@ -1,5 +1,7 @@
 """Test two pinned local revisions together without changing the source checkout."""
 
+from __future__ import annotations
+
 import argparse
 import json
 import os
@@ -10,16 +12,22 @@ import tempfile
 from pathlib import Path
 
 
-def _extra_skips(lines: list[str], ran: int) -> int:
+def _extra_skips(lines: list[str], ran: int, skipped: int) -> int:
     """Count skip events beyond one per skipped test method."""
     extra = 0
+    completed = 0
     seen_subtest_skip = False
     for line in reversed(lines):
         if line.startswith("Ran "):
             break
         if re.fullmatch(r"[.sEFxu]+", line):
-            return min(line.count("s"), max(0, len(line) - ran))
-        if re.match(r"setUp(?:Class|Module) \(.+\) \.\.\. skipped ", line):
+            # Diagnostics can obscure skip markers. Each visible non-skip
+            # marker still accounts for a method in the Ran total.
+            completed += len(line) - line.count("s")
+            if completed >= ran:
+                break
+        # Older verbose runners omit the header for fixture and repeat skips.
+        if line.startswith("skipped ") or re.match(r"setUp(?:Class|Module) \(.+\) \.\.\. skipped ", line):
             extra += 1
         if re.match(r"  .+ \.\.\. skipped ", line):
             if seen_subtest_skip:
@@ -28,10 +36,10 @@ def _extra_skips(lines: list[str], ran: int) -> int:
         elif line and not line.startswith(" "):
             # Verbose unittest indents subtests under each method header.
             seen_subtest_skip = False
-    return extra
+    return max(extra, completed + skipped - ran)
 
 
-def test_count(output: str) -> int | None:
+def test_count(output: str, exit_code: int = 0) -> int | None:
     """Count executed cases from the last recognized summary."""
     skipped = 0
     lines = output.splitlines()
@@ -40,11 +48,13 @@ def test_count(output: str) -> int | None:
         if match := re.fullmatch(r"Ran (\d+) tests? in .+", line):
             ran = int(match[1])
             if skipped:
-                skipped = max(0, skipped - _extra_skips(lines[:index], ran))
+                skipped = max(0, skipped - _extra_skips(lines[:index], ran, skipped))
             return max(0, ran - skipped)
         if line.startswith(("OK (", "FAILED (")) and (match := re.search(r"skipped=(\d+)", line)):
             skipped = int(match[1])
         summary = line.strip("= ")
+        if exit_code == 5 and re.fullmatch(r"\d+ warnings? in [\d.]+s.*", summary):
+            return 0
         if re.fullmatch(r"no tests ran(?: in .+)?", summary):
             return 0
         if re.fullmatch(r"\d+ \w+(?:, \d+ \w+)*(?: in [\d.]+s.*)?", summary):
@@ -103,7 +113,7 @@ def main() -> int:
             )
             print(result.stdout, file=sys.stderr, end="")
             report["exit_code"] = result.returncode
-            count = report["count"] = test_count(result.stdout)
+            count = report["count"] = test_count(result.stdout, result.returncode)
             if count == 0:
                 report["status"] = "zero_tests"
                 return 3

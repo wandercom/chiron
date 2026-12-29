@@ -31,9 +31,15 @@ The checker itself uses these codes.
 
 Use one plain-text unittest or pytest summary. The last recognized summary
 wins. Skips and deselections do not count. Keep unittest's default or verbose
-progress output when fixtures or subtests can skip. Multiple skipped
+progress output when fixtures or subtests can skip. If diagnostics interrupt
+the progress line, visible non-skip markers on progress-only lines give a
+lower bound on executed methods. Avoid logging lines that look like progress
+markers. Multiple skipped
 subtests under one method consume one method from the count. A quiet
 summary alone cannot distinguish these skips from skipped methods, so the
-checker subtracts all skips in that case. For another runner, wrap it to
+checker subtracts all skips in that case. For pytest, a warning-only summary with
+exit 5 means no tests were collected. An error-only summary with a failing
+exit remains a failure with a null count because collection errors do not
+establish how many tests ran. For another runner, wrap it to
 print a final line such as `12 passed` with the actual count and preserve
 its exit code. The checker trusts the reported numbers.

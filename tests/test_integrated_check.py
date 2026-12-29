@@ -92,6 +92,30 @@ unittest.main()
     def test_no_collection(self):
         self.check("print('no tests ran in 0.01s'); exit(5)", 3, "zero_tests", 0, 5)
 
+    def test_warning_only_no_collection(self):
+        self.check("print('=== 1 warning in 0.01s ==='); exit(5)", 3, "zero_tests", 0, 5)
+
+    def test_warning_only_success_is_unknown(self):
+        self.check("print('1 warning in 0.01s')", 4, "unknown_count", None, 0)
+
+    def test_error_only_is_failure(self):
+        self.check("print('1 error in 0.01s'); exit(2)", 1, "failed", None, 2)
+
+    def test_logging_after_fixture_skip(self):
+        self.check("""
+import sys, unittest
+class Missing(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        raise unittest.SkipTest('fixture unavailable')
+    def test_missing(self):
+        pass
+class Passing(unittest.TestCase):
+    def test_ok(self):
+        print('checking', file=sys.stderr)
+unittest.main()
+""", 0, "passed", 1, 0)
+
     def test_skipped(self):
         self.check("print('Ran 2 tests in 0.01s\\nOK (skipped=2)')", 3, "zero_tests", 0, 0)
 
