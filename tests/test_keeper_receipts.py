@@ -203,11 +203,16 @@ def test_a_result_for_an_earlier_commit_does_not_speak_for_a_later_one(world):
     assert world.ledger.finished == []
 
 
-def test_a_damaged_result_is_named_and_is_no_pass(world):
+@pytest.mark.parametrize("damage", [
+    lambda result: result.write_text("{"), lambda result: result.unlink(),
+], ids=["damaged", "cut-off"])
+def test_a_result_that_cannot_be_read_is_named_and_is_no_pass(world, damage):
+    """Catches a check that was stopped half way hidden behind another that passed."""
     keeper, commit = world.begin()
-    world.check(commit, GOOD)
+    world.check(commit, "true")
     [result] = (world.root_of("one") / "validation").glob("*/result.json")
-    result.write_text("{")
+    world.check(commit, GOOD)
+    damage(result)
     world.deliver(commit)
     world.pass_time(keeper, 200)
     assert world.held(keeper) == ("undecided", "validation-unreadable")

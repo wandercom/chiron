@@ -37,6 +37,7 @@ def service(url: str, token_file: Path) -> Call:
                     answer = json.load(response)
             except urllib.error.HTTPError as error:
                 if error.code == 404 and path.startswith("receipt/"):
+                    error.close()
                     # An unknown task is a 400, so this service has no such command.
                     raise Refused("receipts-unsupported") from error
                 if error.code != 409:

@@ -1493,7 +1493,7 @@ ledger give the reason, and the event lists the results that the run kept for th
 | `validation-failed` | A check failed or timed out, and has not passed since |
 | `not-validated` | No check ran on this commit |
 | `validated-another-commit` | Checks ran, on other commits only |
-| `validation-unreadable` | A result that cannot be read |
+| `validation-unreadable` | A result is damaged, or a check was cut off before it wrote one |
 
 An independent validator needs its own caller name at the service, with a token that the keeper's
 account cannot read. That takes another account, another machine or a build system. It takes the

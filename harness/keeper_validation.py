@@ -26,7 +26,9 @@ def recorded(root: Path, commit: str) -> Validation:
     results: list[str] = []
     latest: dict[str, tuple[str, str]] = {}  # A check that ran again counts by its last result.
     elsewhere = False
-    for path in sorted(root.glob("validation/*/result.json")):
+    unreadable: list[str] = []
+    # A check that was cut off leaves its folder and no result.
+    for path in sorted(folder / "result.json" for folder in root.glob("validation/*")):
         name = str(path.relative_to(root))
         try:
             row = run_record.read_json(path)
@@ -39,10 +41,12 @@ def recorded(root: Path, commit: str) -> Validation:
                     latest[command] = max(latest.get(command, ("", "")), (finished, status))
             elsewhere |= ran and tested != commit
         except (OSError, ValueError, KeyError, TypeError):
-            return Validation("validation-unreadable", (name,))
+            unreadable.append(name)
     outcomes = {status for _, status in latest.values()}
     if outcomes & FAILED:
         reason = "validation-failed"
+    elif unreadable:
+        return Validation("validation-unreadable", tuple(unreadable))
     elif outcomes:
         reason = "needs-independent-validation"
     else:

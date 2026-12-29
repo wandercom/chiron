@@ -4,9 +4,11 @@ Real: the ledger's own service over loopback on a throwaway store, the keeper, i
 run record and its ``pr`` command, the Validator's ``validate_candidate``, git and teardown.
 Doubles: ``gh``, the seats (scripted here) and the keeper's clock.
 
-The independent validation comes from a separate process with its own token and its own clone.
-It runs the job itself and reads nothing of the run. The keeper is never given that token. Both
-still run on this machine's one account, so this shows the path and not a real separation.
+The independent validation comes from a second Validator: a separate process with its own token,
+clone and run. It checks the drafted commit with ``validate_candidate`` and sends what the result
+file of that check says. It reads nothing of the first run, and the keeper is not given its token.
+Still simulated: both work on this machine's one account, so this shows the path and not a real
+separation, and a script stands where an agent would judge the work.
 
 Set FACTORY_TEST_SYNEDRION to a Synedrion checkout to run it.
 """
@@ -25,8 +27,12 @@ from tests.test_keeper_receipts import BAD, GOOD, REPO_ROOT
 from tests.test_keeper_two_machines import ledger  # noqa: F401 - the shared service fixture
 
 CHECKER = """
-import json, pathlib, subprocess, sys, urllib.error, urllib.request
-settings, clone, remote, task, job = sys.argv[1:]
+import json, pathlib, shlex, subprocess, sys, urllib.error, urllib.request
+harness, settings, home, remote, task, job = sys.argv[1:]
+sys.path.insert(0, harness)
+from harness import run_record
+home = pathlib.Path(home)
+clone, runs = home / "clone", home / "runs"
 settings = json.loads(pathlib.Path(settings).read_text())
 
 def ask(path, **body):
@@ -42,10 +48,16 @@ def ask(path, **body):
 commit = [r for r in ask("task/show", task=task)["task"]["receipts"]
           if r["kind"] == "draft"][-1]["commit"]
 subprocess.run(["git", "clone", "--quiet", remote, clone], check=True)
-subprocess.run(["git", "-C", clone, "checkout", "--quiet", commit], check=True)
-passed = subprocess.run(["sh", "-c", job], cwd=clone).returncode == 0
-jobs = [{"name": "smoke", "result": "passed" if passed else "failed"}]
-print(json.dumps(ask("receipt/validated", task=task, commit=commit, jobs=json.dumps(jobs))))
+runs.mkdir()
+run_record.create(runs, "second", clone, b"Check the drafted commit.")
+subprocess.run([sys.executable, harness + "/harness/validate_candidate.py", "second", commit,
+                "--runs", runs, "--repo", clone, "--", "sh", "-c", job], stdout=sys.stderr)
+[path] = runs.glob("second/validation/*/result.json")
+result = json.loads(path.read_text())
+jobs = [{"name": shlex.join(result["command"]),
+         "result": "passed" if result["status"] == "tests-passed" else result["status"]}]
+print(json.dumps(ask("receipt/validated", task=task, commit=result["candidate"]["commit"],
+                     jobs=json.dumps(jobs))))
 """
 
 
@@ -93,8 +105,10 @@ def built(world, command):
 
 
 def independently(world, command):
+    home = world.root / "second-validator"
+    home.mkdir()
     done = subprocess.run(
-        [sys.executable, "-I", "-c", CHECKER, str(world.checker), str(world.root / "second-clone"),
+        [sys.executable, "-I", "-c", CHECKER, str(REPO_ROOT), str(world.checker), str(home),
          str(world.home / "repos" / "alpha"), "alpha", command],
         capture_output=True, text=True, timeout=60)
     assert done.returncode == 0, done.stderr
@@ -114,7 +128,13 @@ def test_a_request_goes_through_to_the_task_that_waits_for_it(world):
     assert receipts(world) == [("draft", "mac-1", commit)]
     assert world.run(keeper, "alpha")["reason"] == "needs-independent-validation"
 
-    assert independently(world, GOOD)["ok"]
+    answer = independently(world, GOOD)
+    print(json.dumps(answer))
+    [job] = answer["receipt"]["jobs"]
+    [file] = world.root.glob("second-validator/runs/second/validation/*/result.json")
+    written = json.loads(file.read_text())
+    assert (written["status"], written["candidate"]["commit"]) == ("tests-passed", commit)
+    assert job == {"name": "sh -c 'grep -q built app.py'", "result": "passed"}
     show(world, keeper, "validated by somebody else")
     world.pass_time(keeper, 200)
     show(world, keeper, "after the keeper's next look")
