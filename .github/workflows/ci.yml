@@ -60,12 +60,13 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
       - name: Prove that the commit validator and the builder are two accounts
-        # Root makes the accounts. Neither may reach this runner's own Python and checkout.
+        # Root makes the accounts. Neither may reach this runner's own Python and checkout. Root must
+        # leave no compiled files in the checkout, because the gate below can't replace them.
         run: |
           sudo python3 -m venv /opt/commit-validator
           sudo /opt/commit-validator/bin/python -m pip install pytest jsonschema
-          sudo /opt/commit-validator/bin/python -m pytest -rs -p no:cacheprovider \
-            tests/test_commit_validator_accounts.py
+          sudo env PYTHONDONTWRITEBYTECODE=1 /opt/commit-validator/bin/python -m pytest -rs \
+            -p no:cacheprovider tests/test_commit_validator_accounts.py
 
       - name: Run deterministic Factory gate
         # One worker per core; oversubscribing starves the native-lane tests' 30s tmux timeouts.
