@@ -105,9 +105,9 @@ def test_count(output: str, exit_code: int = 0, counts: Path | None = None) -> i
         if re.fullmatch(r"no tests ran(?: in .+)?", summary):
             return 0
         if re.fullmatch(r"\d+ \w+(?:, \d+ \w+)*(?: in [\d.]+s.*)?", summary):
-            counts = re.findall(r"(\d+) (?:passed|failed|xfailed|xpassed)\b", summary)
-            if counts or "skipped" in summary or "deselected" in summary:
-                return sum(map(int, counts))
+            outcomes = re.findall(r"(\d+) (?:passed|failed|xfailed|xpassed)\b", summary)
+            if outcomes or "skipped" in summary or "deselected" in summary:
+                return sum(map(int, outcomes))
     return None
 
 
@@ -169,7 +169,9 @@ def main() -> int:
             count = report["count"] = test_count(
                 result.stdout, result.returncode, observer / "counts"
             )
-            if count == 0:
+            # pytest and recent unittest versions use 5 for no tests collected.
+            # A fixture error can also report zero but exits with failure.
+            if count == 0 and result.returncode in (0, 5):
                 report["status"] = "zero_tests"
                 return 3
             if result.returncode:

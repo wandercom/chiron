@@ -23,9 +23,9 @@ The checker itself uses these codes.
 | Code | Status | Meaning |
 | --- | --- | --- |
 | 0 | passed | Command exited zero with a positive count |
-| 1 | failed | Command failed without a zero-test summary |
+| 1 | failed | Command exited nonzero, except for exit 5 with a zero count |
 | 2 | conflict | Git left unresolved entries and the command never ran |
-| 3 | zero_tests | Summary reported no executed tests, even if the runner exited nonzero |
+| 3 | zero_tests | Summary reported zero executed tests and the command exited 0 or 5 |
 | 4 | unknown_count | Command succeeded without a recognized count |
 | 5 | error | Setup, merge infrastructure or command launch failed |
 
@@ -33,7 +33,9 @@ Use one plain-text unittest or pytest summary. The last recognized summary
 wins. Skips and deselections do not count. A unittest method with one or
 more completed or failed subtests counts once, even if another subtest skips.
 A method containing only skipped subtests counts zero. Fixture skips do not
-subtract from the number of executed methods.
+subtract from the number of executed methods. If a broken class fixture
+prevents any method from running, unittest exits 1 and the checker reports
+failed with count 0. Exit 5 with a zero count means no tests were collected.
 
 Even verbose unittest output can omit successful subtests. The checker
 prepends a temporary directory to the command's PYTHONPATH. Its sitecustomize

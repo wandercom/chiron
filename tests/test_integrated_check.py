@@ -89,6 +89,28 @@ unittest.main()
         script = "import unittest as u; u.TextTestRunner().run(u.TestSuite())"
         self.check(script, 3, "zero_tests", 0, 0)
 
+    def test_class_fixture_error(self):
+        self.check("""
+import unittest
+class Case(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        raise RuntimeError('broken fixture')
+    def test_unreachable(self):
+        pass
+unittest.main()
+""", 1, "failed", 0, 1)
+
+    def test_diagnostic_after_skip_summary(self):
+        self.check("""
+import unittest
+class Case(unittest.TestCase):
+    def test_skip(self):
+        self.skipTest('unavailable')
+unittest.main(exit=False)
+print('1 item')
+""", 3, "zero_tests", 0, 0)
+
     def test_no_collection(self):
         self.check("print('no tests ran in 0.01s'); exit(5)", 3, "zero_tests", 0, 5)
 
