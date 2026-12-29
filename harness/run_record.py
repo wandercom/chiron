@@ -529,7 +529,8 @@ def publish_pr(runs: Path, run: str, repository: Path, commit: str, operation: s
             snapshot = fetch_pr(url or "")
             report = check_builder(root, doc, repository, commit, pr=snapshot)
             evidence = retain_provenance(root, report)
-            if url and snapshot["headRefOid"] == actual and not draft:
+            if url and snapshot["headRefOid"] == actual:
+                # A draft too: green checks still count only once it is no longer one.
                 lifecycle.track(root, url, actual, shutdown_checks,
                                 preserve_checks=operation == "edit")
             return dict(outcome, verification=report["status"], evidence=str(evidence))
