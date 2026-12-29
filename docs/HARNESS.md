@@ -1483,6 +1483,30 @@ file source retains its existing completion-record format; a legacy record
 without typed metadata can remain descriptive, but contradictory present
 metadata holds either source under `completion-evidence-invalid`.
 
+`factory receipts --synedrion SETTINGS` can be the caller that vouches for a build where GitHub
+runs its tests. It is a program of its own, with its own name and token at the service:
+
+```json
+{"url": "https://ledger.example", "token_file": "~/.config/ledger-ci-token",
+ "repos": {"shop": {"github": "acme/shop", "jobs": ["unit", "browser"], "protected": ["ci/"]}}}
+```
+
+About once a minute it looks at each claimed task that has a draft. It sends `validated` for that
+exact commit once every job in `jobs` has passed on it in GitHub Actions. Name the jobs that run
+the tests, not a summary that also passes when they are skipped. When another task waits for a
+merge, it sends `merged` once GitHub shows that commit's pull request as merged. It starts no
+agent, runs nothing from the commit, and changes nothing on GitHub.
+
+A receipt it can't give is printed once as a JSON line with the reason, such as `job-not-passed`,
+`job-not-finished` or `not-merged`. A pull request that changes anything under `.github/`, or under
+a path in `protected`, is held as `changes-its-own-checks`, because its own green checks prove
+nothing about it. Somebody else validates that one. List every file there that decides what the
+jobs run.
+
+Its receipt says that GitHub ran those jobs on that commit and they passed. It doesn't say that the
+tests are good, or that anybody read the change. Run it where the keeper's account can't read its
+token, or the keeper could vouch for itself.
+
 Keep the tasks file beside its writable claim records. Once a claim has been written, a
 claim file that is missing counts as an outage, because it no longer says who has what.
 Restore it. If no build is running anywhere, delete the `.claims.lock` file beside it too. Each pass reads the current
