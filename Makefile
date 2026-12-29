@@ -188,7 +188,7 @@ lint: check-python ## ruff over core/runtime/scripts/tests and executable Python
 		harness/host_capacity.py harness/capacity_*.py \
 		harness/dash_admission.py harness/dash_client.py harness/dash_policy.py \
 		harness/agent_exec.py harness/agreement_contract.py harness/agreement_probe.py harness/run_report.py \
-		harness/boundary_register.py harness/claude_custody.py harness/author_custody.py \
+		harness/boundary_register.py harness/work_contract.py harness/claude_custody.py harness/author_custody.py \
 		harness/attention_gate.py harness/codex_lane_session.py harness/dispatcher.py \
 		harness/host_git.py harness/agy_billing.py harness/agents.py harness/lane_agent.py harness/protocol_host.py harness/lane_budget.py harness/lane_dialogue.py \
 		harness/lane_repository.py harness/workspace_sync.py \
@@ -206,7 +206,7 @@ typecheck: check-python ## mypy over core/runtime/scripts and executable Python 
 	$(PY) -m mypy factory_core factory_runtime scripts \
 		harness/dash_admission.py harness/dash_client.py harness/dash_policy.py \
 		harness/agent_exec.py harness/agreement_contract.py harness/agreement_probe.py harness/run_report.py \
-		harness/boundary_register.py harness/claude_custody.py harness/author_custody.py \
+		harness/boundary_register.py harness/work_contract.py harness/claude_custody.py harness/author_custody.py \
 		harness/attention_gate.py harness/codex_lane_session.py harness/dispatcher.py \
 		harness/host_git.py harness/agy_billing.py harness/agents.py harness/lane_agent.py harness/protocol_host.py harness/lane_budget.py harness/lane_dialogue.py \
 		harness/lane_repository.py harness/workspace_sync.py \

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 )
@@ -118,6 +119,40 @@ func (devshellBuildStep) Check(_ context.Context, env *Env) (Status, string, err
 	return StatusMissing, "", nil
 }
 
+// oldGuardWired names a harness file that still runs the signet-eval an earlier
+// release registered out of the devshell link, or "" when none does. A file
+// that can't be read counts: nothing shows that the guard isn't in it.
+func oldGuardWired(o Options) string {
+	_, settings, _ := claudePaths(o)
+	files := []string{
+		settings, filepath.Join(o.Home, ".claude", "settings.json"),
+		filepath.Join(codexHome(o), "hooks.json"), filepath.Join(o.Home, ".codex", "hooks.json"),
+		filepath.Join(o.Home, ".gemini", "config", "hooks.json"),
+	}
+	// The company settings could name these files, so look at every one.
+	for _, dir := range []string{
+		filepath.Join(o.Home, ".config", "opencode", "plugins"),
+		filepath.Join(primeRoot(o), "extensions"), filepath.Join(piRoot(o), "extensions"),
+	} {
+		entries, err := os.ReadDir(dir)
+		if err != nil && !os.IsNotExist(err) {
+			return dir
+		}
+		for _, e := range entries {
+			if !e.IsDir() {
+				files = append(files, filepath.Join(dir, e.Name()))
+			}
+		}
+	}
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if err != nil && !os.IsNotExist(err) || strings.Contains(string(b), o.DevshellBin("signet-eval")) {
+			return f
+		}
+	}
+	return ""
+}
+
 func (devshellBuildStep) Apply(ctx context.Context, env *Env) error {
 	o := env.Opts
 	if err := os.MkdirAll(o.StateDir(), 0o755); err != nil && !env.DryRun {
@@ -128,6 +163,28 @@ func (devshellBuildStep) Apply(ctx context.Context, env *Env) error {
 	args := []string{"build", ".#default", "--out-link", o.DevshellLink()}
 	if tok, err := env.Output(ctx, "gh", "auth", "token"); err == nil && tok != "" {
 		args = append(args, "--option", "access-tokens", "github.com="+tok)
+	}
+	if user := oldGuardWired(o); user != "" && !env.DryRun {
+		// A hook whose program is gone lets every call through. So build
+		// beside the link first, and move the link only to an environment
+		// that still has the program.
+		next := append([]string{}, args...)
+		next[3] = o.DevshellLink() + "-next"
+		if err := env.Run(ctx, o.DevshellDir(), "nix", next...); err != nil {
+			return err
+		}
+		defer os.Remove(next[3])
+		if _, err := exec.LookPath(filepath.Join(next[3], "bin", "signet-eval")); err != nil {
+			return fmt.Errorf("%s still runs signet-eval from %s, and this devshell no longer has it. The devshell you have was kept, because moving on would leave that agent with no tool-call guard. Register another guard and take the signet-eval hook out, or pin an older revision with --tooling-devshell-ref", user, o.DevshellLink())
+		}
+		// Link the very output that was looked at. Building the checkout
+		// again could give another one. nix makes the link rather than a
+		// rename, so that its garbage collector knows it.
+		built, err := filepath.EvalSymlinks(next[3])
+		if err != nil {
+			return err
+		}
+		args[1] = built
 	}
 	if err := env.Run(ctx, o.DevshellDir(), "nix", args...); err != nil {
 		return err

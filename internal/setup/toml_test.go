@@ -45,7 +45,7 @@ func TestCodexConfigMergesIntoExistingFeaturesTable(t *testing.T) {
 	o := allComponents()
 	o.Agents = []AgentID{AgentCodex}
 	env := testEnv(t, o)
-	_, config, _ := codexPaths(env.Opts)
+	_, config := codexPaths(env.Opts)
 	must(t, os.MkdirAll(filepath.Dir(config), 0o700))
 	must(t, os.WriteFile(config, []byte(userCodexConfig), 0o600))
 
@@ -59,8 +59,8 @@ func TestCodexConfigMergesIntoExistingFeaturesTable(t *testing.T) {
 	}
 	m := decodeTOML(t, config)
 	features := m["features"].(map[string]any)
-	if features["js_repl"] != false || features["hooks"] != true {
-		t.Fatalf("features table not merged: %v", features)
+	if features["js_repl"] != false || len(features) != 1 {
+		t.Fatalf("features table changed: %v", features)
 	}
 	// User content preserved byte-for-byte where untouched.
 	for _, want := range []string{`model = "gpt-5"`, `[mcp_servers.exa]`, `args = ["-y", "exa-mcp-server"]`, `[projects."/Users/alex/Documents/polarity"]`, `inherit = "all"`} {
@@ -69,7 +69,7 @@ func TestCodexConfigMergesIntoExistingFeaturesTable(t *testing.T) {
 		}
 	}
 	servers := m["mcp_servers"].(map[string]any)
-	for _, want := range []string{"exa", "kindex", "signet"} {
+	for _, want := range []string{"exa", "kindex"} {
 		if servers[want] == nil {
 			t.Errorf("mcp server %q missing", want)
 		}
@@ -96,7 +96,7 @@ func TestCodexConfigLeavesUserServerOfSameName(t *testing.T) {
 	o := allComponents()
 	o.Agents = []AgentID{AgentCodex}
 	env := testEnv(t, o)
-	_, config, _ := codexPaths(env.Opts)
+	_, config := codexPaths(env.Opts)
 	must(t, os.MkdirAll(filepath.Dir(config), 0o700))
 	must(t, os.WriteFile(config, []byte("[mcp_servers.signet]\ncommand = \"/opt/my/signet\"\n"), 0o600))
 	must(t, configureCodex(context.Background(), env, nil))
@@ -116,7 +116,7 @@ func TestCodexConfigMovesAnOlderKindexToTheNewOne(t *testing.T) {
 	o := allComponents()
 	o.Agents = []AgentID{AgentCodex}
 	env := testEnv(t, o)
-	_, config, _ := codexPaths(env.Opts)
+	_, config := codexPaths(env.Opts)
 	must(t, os.MkdirAll(filepath.Dir(config), 0o700))
 	must(t, os.WriteFile(config, []byte("[mcp_servers.kindex]\ncommand = \"/opt/old/kin-mcp\"\n\n[model]\nname = \"mine\"\n"), 0o600))
 	if configuredCodex(env, nil) {
@@ -142,7 +142,7 @@ func TestCodexConfigRefusesMalformedInput(t *testing.T) {
 	o := allComponents()
 	o.Agents = []AgentID{AgentCodex}
 	env := testEnv(t, o)
-	_, config, _ := codexPaths(env.Opts)
+	_, config := codexPaths(env.Opts)
 	must(t, os.MkdirAll(filepath.Dir(config), 0o700))
 	broken := "[features]\njs_repl = false\n[features]\nhooks = true\n"
 	must(t, os.WriteFile(config, []byte(broken), 0o600))
@@ -159,28 +159,14 @@ func TestCodexConfigFromScratchParses(t *testing.T) {
 	o := allComponents()
 	o.Agents = []AgentID{AgentCodex}
 	env := testEnv(t, o)
-	_, config, _ := codexPaths(env.Opts)
+	_, config := codexPaths(env.Opts)
 	must(t, configureCodex(context.Background(), env, nil))
 	m := decodeTOML(t, config)
-	if m["features"].(map[string]any)["hooks"] != true {
-		t.Fatalf("hooks not enabled: %v", m)
+	if m["mcp_servers"].(map[string]any)["kindex"] == nil || m["features"] != nil {
+		t.Fatalf("want kindex and no features table: %v", m)
 	}
 	if _, err := os.Stat(config + BackupSuffix); err == nil {
 		t.Fatal("no backup should be written when the file did not exist")
-	}
-}
-
-func TestTOMLSetKeyReplacesInPlace(t *testing.T) {
-	d := parseTOMLDoc("[features]\nhooks = false\nother = 1\n")
-	if !d.setKey("features", "hooks", "true") {
-		t.Fatal("expected change")
-	}
-	if d.setKey("features", "hooks", "true") {
-		t.Fatal("expected no change on repeat")
-	}
-	out := d.String()
-	if strings.Count(out, "hooks") != 1 || !strings.Contains(out, "hooks = true") || !strings.Contains(out, "other = 1") {
-		t.Fatalf("unexpected result:\n%s", out)
 	}
 }
 

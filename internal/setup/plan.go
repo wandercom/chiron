@@ -1,6 +1,6 @@
 // Package setup installs and configures Wander's agent development tooling on a
 // developer machine: Determinate Nix, the tooling-devshell flake, the Software
-// Factory, the signet-eval policy hook, and the per-agent configuration that
+// Factory, and the per-agent configuration that
 // makes all of it reachable from Claude Code, Codex, OpenCode, prime-agent, pi,
 // and Antigravity.
 //
@@ -27,7 +27,6 @@ const (
 	ComponentNix      Component = "nix"
 	ComponentDevshell Component = "devshell"
 	ComponentFactory  Component = "factory"
-	ComponentPolicy   Component = "policy"
 	ComponentAgents   Component = "agents"
 	// ComponentKindex is Kindex and Kinbase without Nix, for a machine that
 	// skips the devshell. It is not in AllComponents: the devshell already
@@ -37,7 +36,7 @@ const (
 
 // AllComponents lists components in install order.
 var AllComponents = []Component{
-	ComponentNix, ComponentDevshell, ComponentFactory, ComponentPolicy, ComponentAgents,
+	ComponentNix, ComponentDevshell, ComponentFactory, ComponentAgents,
 }
 
 // Options is everything the user chose, from the TUI or from flags.
@@ -162,6 +161,9 @@ func (o Options) Validate() error {
 	if len(o.Components) == 0 {
 		return errors.New("nothing selected")
 	}
+	if o.Has("policy") {
+		return errors.New("the policy component is gone: setup no longer installs signet-eval, and leaves one that is already here as it is. Drop \"policy\" from --components; nessus takes its place, and setup does not install that: register the guard you use yourself")
+	}
 	if o.Has(ComponentFactory) {
 		if err := o.Seats.Validate(); err != nil {
 			return err
@@ -246,9 +248,6 @@ func BuildPlan(o Options) (*Plan, error) {
 	if o.Has(ComponentKindex) {
 		// kinbase builds with cargo, so Rust goes in first.
 		add(&rustInstallStep{minor: kinbaseRustMinor}, &kinbaseInstallStep{}, &kindexInstallStep{})
-	}
-	if o.Has(ComponentPolicy) {
-		add(&policyRulesStep{})
 	}
 	if o.Has(ComponentAgents) {
 		for _, id := range o.Agents {

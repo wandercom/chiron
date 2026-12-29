@@ -11,6 +11,13 @@ public API is still pre-1.0.
   show: what happened, who asks, each lane's commits and paths, and the latest test result. Each
   line is a whole message with its ID, its sender's version and its time. Other tools read this
   instead of opening run folders. See [Telling other tools](docs/HARNESS.md#telling-other-tools).
+- The four roles write and challenge the contract themselves. `docs/standards/CONTRACTS.md`
+  (K-rules) says what a contract states, how large it should be and who may change it.
+  `harness/work_contract.py check` names the gaps in a contract file, and `brief --role
+  coder|tester` renders one revision for both authors, with architecture guidance for the
+  Coder only. No launch requires the file.
+- `docs/standards/REVIEW.md` has seven challenge lenses for a contract or a finished change. The
+  Orchestrator applies them to the contract before authors build on it.
 - The Validator reports run progress on one Dash task. The Orchestrator checks delivery
   from local status. Authors share progress and evidence internally through commits and
   the lane protocol. Run status retains local observations for all four seats.
@@ -34,11 +41,22 @@ public API is still pre-1.0.
 
 ### Removed
 
+- Setup no longer installs signet-eval: the `policy` component is gone, no agent gets its
+  hooks or its MCP server, and the devshell need not carry it. **A machine set up from now
+  on has no tool-call guard until you register one**; nessus takes its place, and setup does
+  not install that either. Running setup again leaves an installed signet-eval, its hooks
+  and `~/.signet` as they are, and refuses a devshell that no longer has the program while
+  a hook still runs it. The pinned devshell still contains it. `agent_policy` in the company settings is read and has no effect.
 - Setup no longer requires or registers Constrain, Pact and Transmogrifier. Running
   `factory-setup` again removes the MCP entries it wrote for them; an entry you changed or
   wrote yourself stays. A devshell that still ships the three commands keeps working.
   `/build` no longer calls them: it restates the task, writes the constraints and contracts,
   and measures the structure of the code the change touches itself.
+
+### Changed
+
+- `/build` reviews with the code passes and challenge lenses in `docs/standards/REVIEW.md`. It no
+  longer calls the `advocate` command.
 
 ### Fixed
 
