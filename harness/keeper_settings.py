@@ -12,6 +12,8 @@ QUIET = 1800
 ANSWER = 600
 RESTARTS = 2
 LEASE = 3600
+# A run that cannot even be started again gives its task back after this many tries in a row.
+START_TRIES = 10
 # How long before its claim can lapse a run is stopped. It covers a launch that has just
 # begun, the watcher's next look, a slow shutdown and clocks that differ, so nobody else
 # can start while it still runs. A claim too short to hold that much is refused.
@@ -69,6 +71,8 @@ STATE = "keeper.json"
 EVENTS = "events.jsonl"
 RUN_LOCK = "run.lock"
 STATE_LOCK = "state.lock"
+# Held by a pause or stop that waits for the state lock, so that a pass starts nothing more.
+WAITING_LOCK = "waiting.lock"
 DEFAULT_TASK_FILE = "tasks.json"
 CLAIMS_SUFFIX = ".claims"
 BRANCH_PREFIX = "keeper/"
@@ -82,6 +86,8 @@ VALIDATOR_PROCESS = "validator-process.json"
 DIALOGUE = "dialogue/journal.jsonl"
 LANE_WATCH = "tmux-lanes/*-watch.json"
 PROGRESS_FILES = ("*/inbox.jsonl", "validation/*/result.json", DIALOGUE)
+EXPLAINING = ("elicitation_dialog", "agent_needs_input")
+LINUX_SOCKETS = Path("/proc/net/unix")
 COORDINATORS = ("validator", "orchestrator")
 COORDINATOR_LOGS = tuple(f"{role}-lane.log" for role in COORDINATORS)
 SOCKET_DIGEST_LENGTH = 20

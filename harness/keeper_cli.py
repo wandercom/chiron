@@ -65,11 +65,8 @@ def parser() -> Parser:
 
 def _run(k, args):
     with locked(k.home / defaults.RUN_LOCK, fcntl.LOCK_EX | fcntl.LOCK_NB):
-        with k._session():
-            for name, path in (("tasks", args.tasks), ("synedrion", args.synedrion)):
-                k.data.pop(name, None)
-                if path:
-                    k.data[name] = str(path.resolve())
+        chosen = dict(tasks=args.tasks, synedrion=args.synedrion)
+        k.use(**{name: str(path.resolve()) if path else None for name, path in chosen.items()})
         stopped = threading.Event()
         previous = signal.signal(signal.SIGTERM, lambda *_: stopped.set())
         detail = dict(slots=k.slots, temporary=keeper.temporary(k.home))
@@ -159,6 +156,13 @@ def main(argv: list[str]) -> int:
         for name in exc.detail.get("live", []):
             print(name, file=sys.stderr)
         return 77
+    except keeper.ReleasePending:
+        print(
+            "factory keeper: stopped, but the work source did not answer, so the task stays "
+            "claimed. The keeper hands it back on its next pass, or run this again.",
+            file=sys.stderr,
+        )
+        return 75
     except BlockingIOError:
         print("factory keeper: a keeper is already running there", file=sys.stderr)
         return 75

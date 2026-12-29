@@ -22,7 +22,8 @@ def hold_state(run_root: Path) -> str:
     try:
         state = read(path)["state"]
     except FileNotFoundError:
-        return "none"
+        # A claimed run was given its hold before its lease, so here the hold went missing.
+        return "held" if claimed(run_root) else "none"
     if state not in ("held", "accepted"):
         raise ValueError("invalid keeper hold state")
     return state
@@ -39,6 +40,21 @@ def set_stop_at(root: Path, time: float) -> None:
     save(path, {"stop_at": time})
 
 
+def seen_path(root: Path) -> Path:
+    """Beside the lease, so it outlives the run's own folder and everything that wrote it."""
+    return root.parent.parent / defaults.LEASES / (root.name + ".processes")
+
+
+def remember(root: Path, processes: list[dict]) -> None:
+    """Note a claimed run's processes. Once tmux and the watcher are gone nothing else can."""
+    seen_path(root).parent.mkdir(mode=0o700, exist_ok=True)
+    save(seen_path(root), {"processes": processes})
+
+
+def remembered(root: Path) -> list[dict]:
+    return read(seen_path(root), {"processes": []})["processes"]
+
+
 def claimed(root: Path) -> bool:
     """Whether a keeper started this run under a claim that can end."""
     return root.parent.name == defaults.RUNS and lease_path(root).is_file()
@@ -52,8 +68,10 @@ def claim_ending(root: Path, time: float) -> bool:
 
 
 def checked(task: Task, names: Collection[str]) -> dict[str, bytes]:
-    if not task.approval or not (task.approval.get("by") or "").strip():
+    if not all(((task.approval or {}).get(key) or "").strip() for key in ("by", "at", "source")):
         raise Refused("no-approval")
+    if not (task.repo.is_absolute() and task.handover_dir.is_absolute()):
+        raise Refused("relative-path")  # It would mean another folder for every caller.
     contents = {}
     missing = []
     order = task.handover_order
@@ -82,6 +100,16 @@ def checked(task: Task, names: Collection[str]) -> dict[str, bytes]:
     ):
         raise Refused("name-in-use")
     return contents
+
+
+def digests(folder: Path, order: Sequence[str]) -> dict[str, str | None]:
+    """What the private handover copy holds now, so a restart can tell that it changed."""
+    found = {}
+    for name in order:
+        path = folder / name
+        plain = path.is_file() and not path.is_symlink()
+        found[name] = hashlib.sha256(path.read_bytes()).hexdigest() if plain else None
+    return found
 
 
 def reminder(folder: Path, order: Sequence[str]) -> str:
@@ -168,8 +196,9 @@ def prepare(home: Path, task: Task, contents: dict[str, bytes], branch: str) -> 
             os.fchmod(stream.fileno(), 0o600)
             stream.write(data)
     called = f"The full name of this run is {task.full_name}. " if task.full_name else ""
-    prompt = called + (
-        reminder(folder, task.handover_order) + ". Repeat after every restart. "
+    prompt = (
+        f"Task: {task.title}\nGoal: {task.goal}\n\n"
+        + called + reminder(folder, task.handover_order) + ". Repeat after every restart. "
         "Explain the job back as a question to the operator in your Validator inbox. "
         "The launcher blocks Coder and Tester lanes until the operator records acceptance. "
         "Wait for acceptance or a correction in your inbox. If the keeper asks what you "

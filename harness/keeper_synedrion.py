@@ -81,8 +81,9 @@ class SynedrionSource:
         repos: Mapping[str, Path],
         handover_order: tuple[str, ...],
         folders: Mapping[str, str] | None = None,
+        identity: str = "synedrion",
     ) -> None:
-        self.call = call
+        self.call, self.identity = call, identity
         self.engineer, self.model = engineer, model
         self.repos, self.order = dict(repos), handover_order
         self.folders = dict(folders or {})
@@ -94,8 +95,9 @@ class SynedrionSource:
         reason = answer.get("reason")
         if not isinstance(reason, str):
             raise SourceUnavailable(cause="service-unreachable")
-        holder = answer.get("holder") or {}
-        raise Refused(reason, {"holder": holder["worker"]} if "worker" in holder else None)
+        holder = answer.get("holder")
+        worker = holder.get("worker") if isinstance(holder, dict) else None
+        raise Refused(reason, {"holder": worker} if worker else None)
 
     def ready(self) -> list[Task]:
         offers = self._ask("views/offers")
@@ -149,8 +151,15 @@ class SynedrionSource:
         return "\n".join([*lines, defaults.COMPLETION])
 
     def holder(self, task_id: str) -> str | None:
-        claim = self._ask("task/show", task=task_id)["task"]["claim"]
-        return claim["worker"] if claim else None
+        answer = self._ask("task/show", task=task_id)
+        try:
+            claim = answer["task"]["claim"]
+            holder = claim["worker"] if claim is not None else None
+        except (KeyError, TypeError) as error:
+            raise SourceUnavailable(cause="service-unreachable") from error
+        if claim is not None and not (isinstance(holder, str) and holder):
+            raise SourceUnavailable(cause="service-unreachable")
+        return holder
 
     def claim(
         self,
@@ -245,6 +254,7 @@ def load(path: Path) -> tuple[SynedrionSource, str]:
             repos={name: Path(folder) for name, folder in settings["repos"].items()},
             handover_order=tuple(settings["handover_order"]),
             folders=settings.get("folders"),
+            identity=settings["url"].rstrip("/"),
         )
         return source, settings["worker"]
     except (KeyError, TypeError, AttributeError) as error:

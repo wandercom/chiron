@@ -145,7 +145,7 @@ class RealRuns(World):
                       disk_free=lambda _path: self.free_bytes, **settings)
 
     def _seats(self, runs: Path, name: str) -> None:
-        """What a start leaves behind: a live Validator bound to the run."""
+        """What a start leaves behind: a live Validator bound to the run, which has explained."""
         from harness import run_lifecycle
 
         if self.signed_out:
@@ -161,6 +161,8 @@ class RealRuns(World):
             "schema": "factory-worker-process/1", "slot": "validator",
             "worker": {"pid": process.pid, "started": table[process.pid]["started"]},
         }))
+        with (root / keeper_driver.defaults.VALIDATOR_EVENTS).open("a") as events:
+            events.write('{"event": "Stop"}\n')
 
     def crash(self) -> None:
         """Every process of the run is gone at once, as after a power cut."""

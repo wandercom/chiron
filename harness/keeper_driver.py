@@ -22,6 +22,7 @@ from harness import (
     seat_attention,
 )
 from harness import keeper_settings as defaults
+from harness.keeper_prepare import remember, remembered, seen_path
 from harness.keeper_source import read
 from harness.native_session import Journal
 
@@ -42,6 +43,8 @@ class Observation:
     completed: str | None = None
     completed_commit: str | None = None
     completion_issue: str | None = None
+    # Whether the Validator can have explained the job back. None if the driver can't tell.
+    explained: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -222,6 +225,7 @@ class FactoryDriver:
         root = run_record.run_root(self.runs, name)
         if not root.exists():
             run_record.create(self.runs, name, repo, task_file.read_bytes())
+            remember(root, [])  # From here on a missing record means a deleted one.
         else:
             _, doc = run_record.load(self.runs, name)
             if (
@@ -245,6 +249,7 @@ class FactoryDriver:
                 home / defaults.REPOS / name,
                 (home / defaults.TASKS / name).read_bytes(),
             )
+            remember(root, [])
         _start(self.runs, name)
 
     def observe(self, name: str) -> Observation:
@@ -272,7 +277,12 @@ class FactoryDriver:
             questions = lane_dialogue.pending_questions(root)
             if questions:
                 question = questions[0]["text"]
-        return Observation(alive, False, _progress(root, doc), question, limited)
+        coverage, report = run_lifecycle._native_asking(root, "validator")
+        asked = coverage == "reported" and report and report[-1] in defaults.EXPLAINING
+        explained = bool(asked) or _turns(root) > 0
+        return Observation(
+            alive, False, _progress(root, doc), question, limited, explained=explained
+        )
 
     def pull_request(self, name: str) -> keeper_pull.PullRequest | None:
         """What a run that is over left on GitHub, or `Undecided` if GitHub does not say."""
@@ -321,28 +331,39 @@ class FactoryDriver:
         run_record.message(run_record.run_root(self.runs, name), "validator", "founder", text)
 
     def stop(self, name: str) -> None:
-        if not (run_record.run_root(self.runs, name) / defaults.RECORD).exists():
-            return  # Nothing launches before the record is written.
+        root = run_record.run_root(self.runs, name)
+        if not (root / defaults.RECORD).exists():
+            # Nothing launches before the record is written, but a record can also be deleted.
+            table = run_lifecycle._processes()
+            if any(run_lifecycle._alive(p, table) for p in run_lifecycle._recorded(root)):
+                raise ValueError("the run's record is gone, but not its processes")
+            if seen_path(root).is_file() and not remembered(root):
+                raise ValueError("the run's record is gone, and nothing shows what it ran")
+            return
         root, doc = run_record.load(self.runs, name)
         with keeper_pull.alone(root):
             run_lifecycle.stop_unfinished(root, doc)
 
     def foreign(self) -> int:
         # Read the kernel socket list without connecting to another run's server.
-        if not shutil.which("netstat"):
-            return self._configured_foreign()
-        result = subprocess.run(
-            ["netstat", "-an", "-f", "unix"],
-            capture_output=True,
-            text=True,
-            timeout=defaults.SOCKET_TIMEOUT,
-        )
-        if result.returncode:
+        if defaults.LINUX_SOCKETS.is_file():
+            listing = defaults.LINUX_SOCKETS.read_text(errors="replace")
+        elif shutil.which("netstat"):
+            result = subprocess.run(
+                ["netstat", "-an", "-f", "unix"],
+                capture_output=True,
+                text=True,
+                timeout=defaults.SOCKET_TIMEOUT,
+            )
+            if result.returncode:
+                return self._configured_foreign()
+            listing = result.stdout
+        else:
             return self._configured_foreign()
         sockets = set(
             re.findall(
                 rf"/tmux-{os.getuid()}/(factory-[0-9a-f]{{{defaults.SOCKET_DIGEST_LENGTH}}})\b",
-                result.stdout,
+                listing,
             )
         )
         from harness.keeper_prepare import hold_state

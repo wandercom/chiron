@@ -1,5 +1,6 @@
 """Reconcile durable local slots with claims and observed runs, never process names."""
 
+import fcntl
 import hashlib
 import json
 import os
@@ -17,11 +18,13 @@ from harness import keeper_settings as defaults
 from harness.keeper_driver import FactoryDriver, Observation, StartBlocked
 from harness.keeper_prepare import (
     checked,
+    digests,
     hold_path,
     hold_state,
     lease_path,
     prepare,
     reminder,
+    seen_path,
     set_stop_at,
 )
 from harness.keeper_pull import UNREACHABLE, PullRequest, Undecided
@@ -89,6 +92,10 @@ def _accepted(run: dict) -> bool:
     return hold_state(Path(run["run_root"])) == "accepted"
 
 
+class ReleasePending(Exception):
+    """The run is stopped, but its source did not answer, so the task is still claimed."""
+
+
 def free(path: Path) -> int:
     return shutil.disk_usage(path).free
 
@@ -124,6 +131,44 @@ class Keeper:
         self.slots, self.floor, self.lease = slots, min_free_bytes, lease_seconds
         self.quiet, self.answer, self.maximum = quiet_seconds, answer_seconds, max_restarts
         self.gap = sleep_gap_seconds
+
+    @contextmanager
+    def _urgent(self):
+        """The session of a command that must not wait for every free slot to be filled first."""
+        with locked(self.home / defaults.WAITING_LOCK, fcntl.LOCK_SH), self._session():
+            yield
+
+    def _someone_waits(self) -> bool:
+        try:
+            with locked(self.home / defaults.WAITING_LOCK, fcntl.LOCK_EX | fcntl.LOCK_NB):
+                return False
+        except BlockingIOError:
+            return True
+
+    def _same_source(self):
+        """Another ledger can use the same task names, so runs of one never report to another."""
+        name = getattr(self.source, "identity", None)
+        known = self.data.get("source")
+        if known and name != known and self._open():
+            raise Refused("another-source", {"source": known})
+        self.data["source"] = name
+
+    def _open(self) -> bool:
+        return bool(self._live() or self.pending or any(map(self._owes, self.runs.values())))
+
+    def use(self, **chosen: str | None) -> None:
+        """Record which work source this home reads, for the commands that do not name it."""
+        with self._session():
+            before = {key: self.data.get(key) for key in chosen}
+            # A home from before sources had names shows only which file it was started with.
+            if "source" not in self.data and any(before.values()):
+                if before != chosen and self._open():
+                    raise Refused("another-source", {"source": next(filter(None, before.values()))})
+            self._same_source()
+            for key, path in chosen.items():
+                self.data.pop(key, None)
+                if path:
+                    self.data[key] = path
 
     @contextmanager
     def _session(self):
@@ -248,7 +293,7 @@ class Keeper:
             self.event("paused" if value else "unpaused")
 
     def pause(self) -> None:
-        with self._session():
+        with self._urgent():
             self._pause(True)
 
     def unpause(self) -> None:
@@ -264,6 +309,8 @@ class Keeper:
     def accept(self, name: str, *, by: str, source: str) -> None:
         with self._session():
             run = self._find(name)
+            if self._observe(run).explained is False:
+                raise Refused("not-explained")
             save(hold_path(Path(run["run_root"])), dict(state="accepted", by=by, source=source))
             if run["state"] in {"held", "quiet"}:
                 self._state(run, "working")
@@ -274,11 +321,17 @@ class Keeper:
             )
 
     def stop(self, name: str) -> None:
-        with self._session():
+        with self._urgent():
+            self._same_source()
             if name == "all":
                 self._pause(True)
             failed = False
-            for run in self._live().values() if name == "all" else [self._find(name)]:
+            owed = [r for n, r in self.runs.items() if name in (n, "all") and self._owes(r)]
+            for run in owed:
+                self._release_stop(run)
+                failed = failed or not run.get("stopped")
+            named = [] if owed and name != "all" else [name]
+            for run in self._live().values() if name == "all" else map(self._find, named):
                 try:
                     self._stop(run)
                 except Exception as exc:
@@ -290,9 +343,16 @@ class Keeper:
                 self.event("stop", run, branch=run["branch"])
                 save(self.path, self.data)
                 self._release_stop(run)
+                owed.append(run)
+            save(self.path, self.data)
             if failed:
-                save(self.path, self.data)
                 raise RuntimeError("could not stop every requested run")
+            if any(map(self._owes, owed)):
+                raise ReleasePending
+
+    @staticmethod
+    def _owes(run) -> bool:
+        return bool(run.get("release_pending"))
 
     def _release_stop(self, run):
         try:
@@ -309,6 +369,7 @@ class Keeper:
     def break_glass(self, task: str, *, run: str, by: str, why: str) -> None:
         """Take a task from a machine that is gone. Its run may still be going there."""
         with self._session():
+            self._same_source()
             if task in self.pending or any(r["task"] == task for r in self._live().values()):
                 raise Refused("running-here")
             self.source.break_glass(task, run=run, by=by, why=why)
@@ -340,10 +401,12 @@ class Keeper:
                 r["reason"] = None
             if state in FINAL:
                 # The claim is over, so what an operator does with the run is their own.
-                lease_path(Path(r["run_root"])).unlink(missing_ok=True)
+                for path in (lease_path, seen_path):
+                    path(Path(r["run_root"])).unlink(missing_ok=True)
 
     def tick(self) -> None:
         with self._session():
+            self._same_source()
             self.data["slots"] = self.slots
             slept = self.seconds - self.data.get("last", self.seconds) > self.gap
             self.data["last"] = self.seconds
@@ -357,20 +420,24 @@ class Keeper:
                 if not run.get("lost_to"):
                     self._reconcile(run, self._visit, slept)
             try:
-                space = self.disk_free(self.home)
-                if space < self.floor:
-                    self._once("disk-low", free_bytes=space)
-                # Keep source outage episodes accurate even while starts are paused.
-                if not self.offline:
-                    ready = self.source.ready()
-                    self._report_silent()
-                    if space >= self.floor and not self.data["paused"] and not self.blocked:
-                        self._fill(ready)
-                    for key in list(self.pending):
-                        self._give_back(key, "not started")
+                with self._step(dict(workstream=None), "schedule"):
+                    self._schedule()
             except Exception as exc:
                 self._error({}, exc)
             self.data["episodes"] = self.conditions
+
+    def _schedule(self):
+        space = self.disk_free(self.home)
+        if space < self.floor:
+            self._once("disk-low", free_bytes=space)
+        # Keep source outage episodes accurate even while starts are paused.
+        if not self.offline:
+            ready = self.source.ready()
+            self._report_silent()
+            if space >= self.floor and not self.data["paused"] and not self.blocked:
+                self._fill(ready)
+            for key in list(self.pending):
+                self._give_back(key, "not started")
 
     def _report_silent(self):
         """Say whose word a task waits for when nobody can tell that its run has stopped."""
@@ -454,6 +521,19 @@ class Keeper:
         r["stop_at"] = time + self.lease - defaults.FENCE
         set_stop_at(Path(r["run_root"]), r["stop_at"])
 
+    def _confirm(self, r):
+        """Claim again on the very terms offered, for they can have moved or been withdrawn."""
+        time = self.clock().timestamp()
+        self.source.claim(
+            r["task"],
+            self.worker,
+            branch=r["branch"],
+            lease_seconds=self.lease,
+            revision=r.get("revision"),
+            keep=r["run"],
+        )
+        self._held_from(r, time)
+
     def _renew(self, r, waiting=False):
         time = self.clock().timestamp()
         # Kept, because from here on the run can outlive its keeper, its watcher and its lease.
@@ -474,16 +554,7 @@ class Keeper:
             holder = self.source.holder(r["task"])
             lapsed = self.clock().timestamp() >= r["stop_at"] + defaults.FENCE
             if holder is None or (holder == self.worker and lapsed):
-                time = self.clock().timestamp()
-                self.source.claim(
-                    r["task"],
-                    self.worker,
-                    branch=r["branch"],
-                    lease_seconds=self.lease,
-                    revision=r.get("revision"),
-                    keep=r["run"],
-                )
-                self._held_from(r, time)
+                self._confirm(r)
             elif holder != self.worker:
                 raise Refused("held-by", {"holder": holder})
             elif due and slept:
@@ -717,6 +788,10 @@ class Keeper:
         if spent and r["restarts"] >= self.maximum:
             self._settle(r, r["note"])
             return
+        folder = self.home / defaults.HANDOVER / name
+        if r.get("handover", {}) not in ({}, digests(folder, r["order"])):
+            self._settle(r, "the private handover copy changed")
+            return
         self._own(r)
         try:
             self._look(r, self.driver.recover)
@@ -729,16 +804,24 @@ class Keeper:
             r["restart"] = None
             self._state(r, "dead")
         self._renew(r)
-        if r.get("launching"):
+        if not r.get("stopped"):
+            # A Validator that is gone does not show that its lanes are.
             self._stop(r)
         try:
             launched = self._launch(r, "resume", why, lambda: self.driver.resume(name))
-        except ValueError:
+        except StartBlocked:
+            raise  # It waits for a person, however long that takes.
+        except Exception as exc:
             obs = self._observe(r)
-            if not obs.final:
+            if isinstance(exc, ValueError) and obs.final:
+                self._finish(r, obs)
+                return
+            r["tries"] = r.get("tries", 0) + 1
+            if r["tries"] < defaults.START_TRIES:
                 raise
-            self._finish(r, obs)
+            self._settle(r, "could not be started again")
             return
+        r["tries"] = 0
         r["restarts"] += spent
         if not launched:
             return
@@ -757,7 +840,7 @@ class Keeper:
         # A claim whose answer was lost comes first: nobody offers its task again.
         asked = [Task.unpacked(p["task"]) for p in self.pending.values() if not p["note"]]
         for task in [*asked, *ready]:
-            if self.blocked or self.offline:
+            if self.blocked or self.offline or self._someone_waits():
                 break
             if any(r["task"] == task.id for r in self.runs.values()):
                 continue
@@ -774,8 +857,14 @@ class Keeper:
             try:
                 contents = checked(task, self.runs)
                 root = self.home / defaults.RUNS / task.workstream
-                # Never adopt a hand-started run just because its name matches.
-                if root.exists() and hold_state(root) == "none":
+                clone = self.home / defaults.REPOS / task.workstream
+                # Never adopt a hand-started run just because its name matches. An earlier run
+                # of the keeper's can have left its hold, so the record must name its clone too.
+                if root.exists() and (
+                    hold_state(root) == "none"
+                    or read(root / defaults.RECORD, {"repository": str(clone)})["repository"]
+                    != str(clone)
+                ):
                     raise Refused("name-in-use")
                 branch = defaults.BRANCH_PREFIX + task.workstream
                 url = self.driver.built(task.repo, branch)
@@ -865,8 +954,9 @@ class Keeper:
         )
         with self._step(r, "prepare"):
             file, repo = prepare(self.home, task, contents, branch)
-        # A slow clone can outlast the claim, and then another worker may have the task.
-        self._renew(r)
+        r["handover"] = digests(file.parent.parent / defaults.HANDOVER / name, r["order"])
+        # During a slow clone the claim can end, and the approval can be withdrawn.
+        self._confirm(r)
         self.runs[name] = r
         asked = self.pending.pop(task.id)
         save(self.path, self.data)

@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import pytest
 
-from harness.keeper import Refused
+from harness.keeper import Refused, ReleasePending
 from tests.keeper_support import DroppedReplies, SwitchableSource, World
 
 OTHER = "host-b:keeper"
@@ -77,7 +77,8 @@ def test_a_stop_the_older_version_could_not_report_is_verified_again(world, riva
     keeper = world.keeper(source=source)
     world.start_working(keeper, "alpha")
     source.reachable = False
-    keeper.stop("alpha")
+    with pytest.raises(ReleasePending):
+        keeper.stop("alpha")
     world.before_runs_had_names()
     world.driver.runs["alpha"].alive = True
     world.driver.faults.add(("stop", "alpha"))
@@ -118,9 +119,10 @@ def test_a_claim_kept_just_before_its_keeper_died_is_not_stranded(world):
     keeper had it kept, and was killed before it noted a run."""
 
     class DiesOnceKept(SwitchableSource):
-        def beat(self, *args, **kwargs):
-            super().beat(*args, **kwargs)
-            raise SystemExit
+        def claim(self, *args, keep=None, **kwargs):
+            super().claim(*args, keep=keep, **kwargs)
+            if keep:
+                raise SystemExit
 
     with pytest.raises(SystemExit):
         world.keeper(source=DiesOnceKept(world.source())).tick()

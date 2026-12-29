@@ -283,8 +283,12 @@ def test_control_commands_from_another_process_are_honoured_by_a_keeper_on_that_
     run_root = used_home / "runs" / "alpha"
     assert Path(alpha["run_root"]).resolve() == run_root.resolve()
 
-    accepted = factory("keeper", "accept", "--home", str(used_home), "alpha",
-                       "--by", "owner", "--source", "the planning talk, 21:05")
+    accept = ("keeper", "accept", "--home", str(used_home), "alpha",
+              "--by", "owner", "--source", "the planning talk, 21:05")
+    early = factory(*accept)
+    assert (early.returncode, early.stderr) == (77, "factory keeper: refused: not-explained\n")
+    (run_root / "validator-native-events.jsonl").write_text('{"event": "Stop"}\n')
+    accepted = factory(*accept)
     assert accepted.returncode == 0, accepted.stderr
     keeper.tick()
     assert hold_state(run_root) == "accepted"

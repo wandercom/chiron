@@ -367,17 +367,22 @@ def test_a_task_given_to_another_worker_stops_the_local_run_in_whatever_state_it
     work = world.home / "repos" / "alpha" / "unfinished-work.txt"
     work.write_text("half a feature\n", encoding="utf-8")
     stopped_before = list(world.driver.stopped)
+    checked_before = list(world.driver.confirmed)
 
     world.hand_to("t1", "alpha", OTHER)
     world.clock.advance(100)
     keeper.tick()
 
     assert world.run(keeper, "alpha")["state"] == "lost"
-    assert world.driver.stopped == [*stopped_before, "alpha"]
+    if state == "dead":  # its Validator is gone already: what is left of it is looked for
+        assert world.driver.confirmed == [*checked_before, "alpha"]
+    else:
+        assert world.driver.stopped == [*stopped_before, "alpha"]
+    ended = list(world.driver.stopped)
     keeper.tick()
     world.pass_time(keeper, 200)
 
-    assert world.driver.stopped == [*stopped_before, "alpha"]
+    assert world.driver.stopped == ended
     assert world.driver.resumed == []
     [lost] = world.events("claim-lost")
     assert (lost["workstream"], lost["task"]) == ("alpha", "t1")
@@ -678,9 +683,10 @@ def test_a_keeper_that_dies_right_after_its_claim_is_kept_starts_that_run(world)
     world.add_task("t1", "alpha")
 
     class DiesOnceKept(SwitchableSource):
-        def beat(self, *args, **kwargs):
-            super().beat(*args, **kwargs)
-            raise KeyboardInterrupt
+        def claim(self, *args, keep=None, **kwargs):
+            super().claim(*args, keep=keep, **kwargs)
+            if keep:
+                raise KeyboardInterrupt
 
     with pytest.raises(KeyboardInterrupt):
         world.keeper(source=DiesOnceKept(world.source())).tick()
@@ -894,7 +900,7 @@ def test_a_run_given_up_on_is_stopped_before_its_task_is_handed_back(world):
 
     world.driver.faults.clear()
     keeper.tick()
-    assert world.driver.stopped == ["alpha"]
+    assert world.driver.confirmed == ["alpha"]
     assert world.holder("t1") is None and len(world.events("failure")) == 1
 
 
