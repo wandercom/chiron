@@ -238,7 +238,7 @@ func TestAgentsGetTheLeanKindexServerWithoutTheDevshell(t *testing.T) {
 	for _, s := range mcpServers(env.Opts) {
 		byName[s.Name] = s.Command
 	}
-	if byName["kindex"] != env.Opts.LocalBin("kin-mcp") || byName["constrain"] != env.Opts.DevshellBin("constrain-mcp") {
+	if byName["kindex"] != env.Opts.LocalBin("kin-mcp") || byName["signet"] != env.Opts.DevshellBin("signet-eval") {
 		t.Fatalf("with the devshell: %v", byName)
 	}
 }

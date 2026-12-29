@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
@@ -195,11 +196,87 @@ type MCPServer struct {
 func devshellMCPServers(o Options) []MCPServer {
 	return []MCPServer{
 		{"kindex", o.DevshellBin("kin-mcp"), nil},
+		{"signet", o.DevshellBin("signet-eval"), []string{"serve"}},
+	}
+}
+
+// retiredMCPServers are the devshell servers earlier releases registered and
+// this one does not. Left in place, their entries would point at nothing once
+// the devshell drops the tools, so a re-run removes them.
+func retiredMCPServers(o Options) []MCPServer {
+	return []MCPServer{
 		{"constrain", o.DevshellBin("constrain-mcp"), nil},
 		{"pact", o.DevshellBin("pact-mcp"), nil},
 		{"transmogrifier", o.DevshellBin("transmog-mcp"), nil},
-		{"signet", o.DevshellBin("signet-eval"), []string{"serve"}},
 	}
+}
+
+// mcpEntry renders a server the way one agent's JSON config spells it.
+type mcpEntry func(MCPServer) map[string]any
+
+// plainMCPEntry is Antigravity's: a command and its arguments.
+func plainMCPEntry(s MCPServer) map[string]any {
+	entry := map[string]any{"command": s.Command}
+	if len(s.Args) > 0 {
+		entry["args"] = s.Args
+	}
+	return entry
+}
+
+// stdioMCPEntry is Claude Code's, pi's and prime-agent's.
+func stdioMCPEntry(s MCPServer) map[string]any {
+	entry := plainMCPEntry(s)
+	entry["type"] = "stdio"
+	return entry
+}
+
+// openCodeMCPEntry holds the command and its arguments in one list.
+func openCodeMCPEntry(s MCPServer) map[string]any {
+	return map[string]any{
+		"type":    "local",
+		"command": append([]string{s.Command}, s.Args...),
+		"enabled": true,
+	}
+}
+
+// retiredWired names the retired servers an agent still holds exactly as setup
+// wrote them. An entry that differs in any way, by an argument or a setting,
+// is the user's now and stays.
+func retiredWired(servers map[string]any, o Options, entry mcpEntry) []string {
+	var names []string
+	for _, s := range retiredMCPServers(o) {
+		have, _ := json.Marshal(servers[s.Name])
+		wrote, _ := json.Marshal(entry(s))
+		if string(have) == string(wrote) {
+			names = append(names, s.Name)
+		}
+	}
+	return names
+}
+
+// registerMCP writes setup's servers into an agent's MCP servers and removes
+// the retired ones.
+func registerMCP(servers map[string]any, o Options, entry mcpEntry) {
+	for _, name := range retiredWired(servers, o, entry) {
+		delete(servers, name)
+	}
+	for _, s := range mcpServers(o) {
+		servers[s.Name] = entry(s)
+	}
+}
+
+// serverCommand is the command an agent's MCP server entry runs, or "".
+func serverCommand(entry map[string]any) string {
+	switch cmd := entry["command"].(type) {
+	case string:
+		return cmd
+	case []any: // OpenCode's: the command and its arguments in one list
+		if len(cmd) > 0 {
+			s, _ := cmd[0].(string)
+			return s
+		}
+	}
+	return ""
 }
 
 // mcpServers are the MCP servers to register with an agent: the devshell's
@@ -235,17 +312,11 @@ func kindexCommand(o Options) string {
 	return ""
 }
 
-// kindexWired reports whether an agent's MCP servers run this kindex: an
-// entry for an older kindex, from an earlier install or another one, is not.
-func kindexWired(servers map[string]any, o Options) bool {
-	entry := subMap(servers, "kindex")
-	switch cmd := entry["command"].(type) {
-	case string:
-		return cmd == kindexCommand(o)
-	case []any: // OpenCode's: the command and its arguments in one list
-		return len(cmd) > 0 && cmd[0] == kindexCommand(o)
-	}
-	return false
+// mcpWired reports whether an agent's MCP servers are the ones setup would
+// leave: they run this kindex, not an older one from an earlier install or
+// another one, and hold no retired server.
+func mcpWired(servers map[string]any, o Options, entry mcpEntry) bool {
+	return serverCommand(subMap(servers, "kindex")) == kindexCommand(o) && len(retiredWired(servers, o, entry)) == 0
 }
 
 // policyHookCommand is the PreToolUse command for agents that speak the
@@ -442,14 +513,7 @@ func configureClaude(_ context.Context, env *Env, a *Agent) error {
 	}
 	if len(mcpServers(o)) > 0 {
 		if err := env.mergeJSON(mcp, func(m map[string]any) {
-			servers := subMap(m, "mcpServers")
-			for _, s := range mcpServers(o) {
-				entry := map[string]any{"type": "stdio", "command": s.Command}
-				if len(s.Args) > 0 {
-					entry["args"] = s.Args
-				}
-				servers[s.Name] = entry
-			}
+			registerMCP(subMap(m, "mcpServers"), o, stdioMCPEntry)
 		}); err != nil {
 			return err
 		}
@@ -470,7 +534,7 @@ func configuredClaude(env *Env, a *Agent) bool {
 	}
 	if len(mcpServers(o)) > 0 {
 		m, err := readJSON(mcp)
-		if err != nil || !kindexWired(subMap(m, "mcpServers"), o) {
+		if err != nil || !mcpWired(subMap(m, "mcpServers"), o, stdioMCPEntry) {
 			return false
 		}
 	}
@@ -559,6 +623,10 @@ func configureCodex(_ context.Context, env *Env, a *Agent) error {
 		if err := env.editTOML(config, func(d *tomlDoc) bool {
 			changed := false
 			if len(mcpServers(o)) > 0 {
+				for _, table := range retiredCodexTables(d, o) {
+					d.dropTable(table)
+					changed = true
+				}
 				for _, s := range mcpServers(o) {
 					// A user-defined server of the same name wins; only add
 					// what is absent. kindex's is the installer's: it follows
@@ -589,6 +657,32 @@ func configureCodex(_ context.Context, env *Env, a *Agent) error {
 		})
 	}
 	return nil
+}
+
+// retiredCodexTables names the tables in config.toml that hold a retired
+// server exactly as setup wrote it. The whole file is decoded as well as the
+// table's own lines, so a server with settings elsewhere (an env subtable), or
+// a table whose lines run into a header this line-based view missed, stays.
+func retiredCodexTables(d *tomlDoc, o Options) []string {
+	var doc struct {
+		Servers map[string]map[string]any `toml:"mcp_servers"`
+	}
+	if _, err := toml.Decode(d.String(), &doc); err != nil {
+		return nil
+	}
+	var names []string
+	for _, s := range retiredMCPServers(o) {
+		wrote := map[string]any{"command": s.Command}
+		t := d.table("mcp_servers." + s.Name)
+		if t == nil || !reflect.DeepEqual(doc.Servers[s.Name], wrote) {
+			continue
+		}
+		var own map[string]any
+		if _, err := toml.Decode(strings.Join(t.lines, "\n"), &own); err == nil && reflect.DeepEqual(own, wrote) {
+			names = append(names, "mcp_servers."+s.Name)
+		}
+	}
+	return names
 }
 
 // codexConfigHas reports whether config.toml parses and contains the table
@@ -632,8 +726,17 @@ func configuredCodex(env *Env, a *Agent) bool {
 	if factoryReady(o) && (!skillDirsPresent(skills) || !loaderNamesHost(o, a)) {
 		return false
 	}
-	if len(mcpServers(o)) > 0 && !codexConfigHas(config, "mcp_servers.kindex", "command", kindexCommand(o)) {
-		return false
+	if len(mcpServers(o)) > 0 {
+		if !codexConfigHas(config, "mcp_servers.kindex", "command", kindexCommand(o)) {
+			return false
+		}
+		src, err := os.ReadFile(config)
+		if err != nil {
+			return false
+		}
+		if d := parseTOMLDoc(string(src)); len(retiredCodexTables(&d, o)) > 0 {
+			return false
+		}
 	}
 	if policyReady(o) && !codexConfigHas(config, "features", "hooks") {
 		return false
@@ -706,14 +809,7 @@ func configureOpenCode(_ context.Context, env *Env, a *Agent) error {
 			if _, ok := m["$schema"]; !ok {
 				m["$schema"] = "https://opencode.ai/config.json"
 			}
-			mcp := subMap(m, "mcp")
-			for _, s := range mcpServers(o) {
-				mcp[s.Name] = map[string]any{
-					"type":    "local",
-					"command": append([]string{s.Command}, s.Args...),
-					"enabled": true,
-				}
-			}
+			registerMCP(subMap(m, "mcp"), o, openCodeMCPEntry)
 		}); err != nil {
 			return err
 		}
@@ -733,7 +829,7 @@ func configuredOpenCode(env *Env, _ *Agent) bool {
 	}
 	if len(mcpServers(o)) > 0 {
 		m, err := readJSON(config)
-		if err != nil || !kindexWired(subMap(m, "mcp"), o) {
+		if err != nil || !mcpWired(subMap(m, "mcp"), o, openCodeMCPEntry) {
 			return false
 		}
 	}
@@ -803,14 +899,7 @@ func configurePiLike(env *Env, root, mcpFile, host string) error {
 	}
 	if len(mcpServers(o)) > 0 {
 		if err := env.mergeJSON(mcp, func(m map[string]any) {
-			servers := subMap(m, "mcpServers")
-			for _, s := range mcpServers(o) {
-				entry := map[string]any{"type": "stdio", "command": s.Command}
-				if len(s.Args) > 0 {
-					entry["args"] = s.Args
-				}
-				servers[s.Name] = entry
-			}
+			registerMCP(subMap(m, "mcpServers"), o, stdioMCPEntry)
 		}); err != nil {
 			return err
 		}
@@ -830,7 +919,7 @@ func configuredPiLike(env *Env, a *Agent, root, mcpFile string) bool {
 	}
 	if len(mcpServers(o)) > 0 {
 		m, err := readJSON(mcp)
-		if err != nil || !kindexWired(subMap(m, "mcpServers"), o) {
+		if err != nil || !mcpWired(subMap(m, "mcpServers"), o, stdioMCPEntry) {
 			return false
 		}
 	}
@@ -887,14 +976,7 @@ func configureAntigravity(_ context.Context, env *Env, a *Agent) error {
 	}
 	if len(mcpServers(o)) > 0 {
 		if err := env.mergeJSON(mcp, func(m map[string]any) {
-			servers := subMap(m, "mcpServers")
-			for _, s := range mcpServers(o) {
-				entry := map[string]any{"command": s.Command}
-				if len(s.Args) > 0 {
-					entry["args"] = s.Args
-				}
-				servers[s.Name] = entry
-			}
+			registerMCP(subMap(m, "mcpServers"), o, plainMCPEntry)
 		}); err != nil {
 			return err
 		}
@@ -915,7 +997,7 @@ func configuredAntigravity(env *Env, a *Agent) bool {
 	}
 	if len(mcpServers(o)) > 0 {
 		m, err := readJSON(mcp)
-		if err != nil || !kindexWired(subMap(m, "mcpServers"), o) {
+		if err != nil || !mcpWired(subMap(m, "mcpServers"), o, plainMCPEntry) {
 			return false
 		}
 	}

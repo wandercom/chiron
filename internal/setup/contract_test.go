@@ -48,7 +48,7 @@ func goodFactoryTree() map[string]string {
 
 func goodDevshellTree() map[string]string {
 	return map[string]string{
-		"flake.nix":        "default = pkgs.buildEnv { }; signet-eval kindex constrain pact-agents transmogrifier",
+		"flake.nix":        "default = pkgs.buildEnv { }; signet-eval kindex",
 		"flake.lock":       "{}",
 		"nix-bootstrap.sh": "#!/bin/bash\nnix profile add 'nixpkgs#direnv' 'nixpkgs#nix-direnv'\necho '# tooling-devshell: source nix-direnv when its helpers are not already loaded'\n",
 		".envrc":           "use flake\n",
@@ -109,7 +109,7 @@ func TestFactoryContractWarnsWhenLocationNameGone(t *testing.T) {
 func TestDevshellContractBlocksOnFlakeRefactor(t *testing.T) {
 	env := testEnv(t, allComponents())
 	tree := goodDevshellTree()
-	tree["flake.nix"] = "default = pkgs.buildEnv { }; kindex constrain pact-agents transmogrifier" // signet-eval dropped
+	tree["flake.nix"] = "default = pkgs.buildEnv { }; kindex" // signet-eval dropped
 	delete(tree, "nix-bootstrap.sh")
 	writeTree(t, env.Opts.DevshellDir(), tree)
 	st, detail, _ := (&contractStep{c: devshellContract()}).Check(context.Background(), env)
@@ -165,7 +165,7 @@ func TestDevshellBinariesStepNamesMissing(t *testing.T) {
 	env := testEnv(t, allComponents())
 	bin := filepath.Join(env.Opts.DevshellLink(), "bin")
 	must(t, os.MkdirAll(bin, 0o755))
-	for _, name := range []string{"kin-mcp", "constrain-mcp", "pact-mcp", "transmog-mcp", "kin", "constrain", "pact", "advocate", "transmogrify", "sim", "meditate", "gum", "doppler"} {
+	for _, name := range []string{"kin-mcp", "kin", "advocate", "sim", "meditate", "gum", "doppler"} {
 		must(t, os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"), 0o755))
 	}
 	st, detail, _ := devshellBinariesStep{}.Check(context.Background(), env)
