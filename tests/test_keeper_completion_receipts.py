@@ -85,8 +85,11 @@ def mocked(tmp_path):
     return world, service, state, keeper
 
 
-@pytest.mark.parametrize("reason", ["no-draft", "wrong-commit", "not-validated", "commit-needed"])
-def test_a_missing_ledger_receipt_holds_the_stopped_run_until_accepted(mocked, reason):
+@pytest.mark.parametrize("reason", [
+    "no-draft", "wrong-commit", "not-validated", "commit-needed", "contract-not-landed",
+    "coding-waits",
+])
+def test_what_the_ledger_still_lacks_holds_the_stopped_run_until_accepted(mocked, reason):
     world, service, state, keeper = mocked
     state["deny"] = reason
     world.driver.finish("one")

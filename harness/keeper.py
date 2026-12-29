@@ -66,6 +66,7 @@ WAIT = {"waiting", "parked", "limit", *RESTING}
 # What the source may still lack before it takes a finished build. None of it loses the claim.
 LACKS = {
     "commit-needed", "no-draft", "wrong-commit", "not-validated", "receipts-unsupported",
+    "contract-not-landed", "coding-waits",
 }
 
 

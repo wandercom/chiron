@@ -1505,7 +1505,13 @@ tokens on one account would satisfy the ledger and separate nothing.
 `receipts-unsupported` means that the service is older than receipts. The build waits for the
 upgrade, and other work goes on. A record without a typed commit is held as `commit-needed`, and
 contradictory check evidence holds either source under `completion-evidence-invalid`.
-To give a held task up, use `factory keeper stop NAME`.
+`contract-not-landed` and `coding-waits` mean that the ledger still wants the contract that the
+task changes or builds to. To give a held task up, use `factory keeper stop NAME`.
+
+One refusal hands the build back. `decision-changed` means that a question the task rests on was
+asked again after the run began, and Synedrion takes that work only from a later claim. The
+keeper releases the task and says `claim-lost`. The handover names the drafted commit and its
+pull request, and no keeper builds it again while that pull request is open or merged.
 
 Keep the tasks file beside its writable claim records. Once a claim has been written, a
 claim file that is missing counts as an outage, because it no longer says who has what.

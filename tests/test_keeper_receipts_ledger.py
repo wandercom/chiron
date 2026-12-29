@@ -81,35 +81,35 @@ def offered(world):
     return [row["task"]["id"] for row in world.synedrion("view", "offers")["offers"]]
 
 
-def receipts(world):
-    task = world.synedrion("task", "show", "alpha")["task"]
+def receipts(world, name="alpha"):
+    task = world.synedrion("task", "show", name)["task"]
     return [(row["kind"], row["by"], row["commit"]) for row in task.get("receipts", [])]
 
 
-def built(world, command):
+def built(world, command, name="alpha"):
     """Claimed, accepted, built, checked by its Validator, and opened as a ready change."""
-    assert offered(world) == ["alpha"]
+    assert offered(world) == [name]
     keeper = keeper_for(world)
-    world.start_working(keeper, "alpha")
-    commit = world.build("alpha")
+    world.start_working(keeper, name)
+    commit = world.build(name)
     checked = subprocess.run(
-        [sys.executable, str(REPO_ROOT / "harness" / "validate_candidate.py"), "alpha", commit,
-         "--runs", str(world.home / "runs"), "--repo", str(world.home / "repos" / "alpha"),
+        [sys.executable, str(REPO_ROOT / "harness" / "validate_candidate.py"), name, commit,
+         "--runs", str(world.home / "runs"), "--repo", str(world.home / "repos" / name),
          "--", "sh", "-c", command], capture_output=True, text=True, timeout=60)
     print(checked.stdout.splitlines()[0:2])
-    assert world.publish("alpha", commit).returncode == 0
+    assert world.publish(name, commit).returncode == 0
     world.github.change(1, draft=False, checks="SUCCESS")
-    world.close("alpha")
+    world.close(name)
     world.pass_time(keeper, 200)
     return keeper, commit
 
 
-def independently(world, command):
+def independently(world, command, name="alpha"):
     home = world.root / "second-validator"
     home.mkdir()
     done = subprocess.run(
         [sys.executable, "-I", "-c", CHECKER, str(REPO_ROOT), str(world.checker), str(home),
-         str(world.home / "repos" / "alpha"), "alpha", command],
+         str(world.home / "repos" / name), name, command],
         capture_output=True, text=True, timeout=60)
     assert done.returncode == 0, done.stderr
     return json.loads(done.stdout)
@@ -190,3 +190,83 @@ def test_a_lost_answer_to_done_still_finishes_once(world, monkeypatch):
     kinds = [e["kind"] for e in world.synedrion("events", "--task", "alpha")["events"]]
     assert kinds.count("done") == 1 and "release" not in kinds
     assert [kind for kind, _, _ in receipts(world)] == ["draft", "validated"]
+
+
+CONTRACT = """
+provider = "ada"
+owner = "ada"
+users = ["checkout"]
+[[promises]]
+says = "A fee has a name."
+source = "The planning talk"
+why = "A fee without a name cannot be explained."
+author = "ada"
+strength = "should"
+directive = "Does every fee have a name?"
+judge = { level = "person" }
+data = { use = "merged-result" }
+match = { do = "tell" }
+tests = [{ given = "bad", match = true }, { given = "good", match = false }]
+"""
+
+
+def test_a_build_that_changes_a_contract_is_held_until_the_contract_lands(world):
+    """Catches a finished build handed back for want of its contract. The ledger lets only the
+    task's holder land that, so without the claim nobody could finish this build any more."""
+    for words in (
+        ["claim", "alpha", "--worker", "somebody", "--engineer", "ada"],
+        ["task", "add", "gamma", "--repo", "shop", "--title", "Agree the fee",
+         "--changes", "fee", "--paths", "contracts", "--contribution", "c", "--item", "1"],
+    ):
+        assert world.synedrion(*words)["ok"], words
+    keeper, _ = built(world, GOOD, "gamma")
+    assert independently(world, GOOD, "gamma")["ok"]
+    world.pass_time(keeper, 200)
+    held = world.run(keeper, "gamma")
+    assert (held["state"], held["reason"]) == ("undecided", "contract-not-landed")
+    assert offered(world) == [], "nobody builds it again"
+
+    folder = world.root / "agreed" / "contracts" / "fee"
+    folder.mkdir(parents=True)
+    (folder / "fee.toml").write_text(CONTRACT)
+    for case in ("good", "bad"):
+        (folder / case).write_text(case)
+    landed = world.synedrion(
+        "contract", "land", "fee", "--revision", "1", "--task", "gamma", "--worker", "mac-1",
+        "--root", str(world.root / "agreed"), "--file", "contracts/fee/fee.toml",
+        "--agreed-by", "ada")
+    assert landed["ok"], landed
+    world.pass_time(keeper, 200)
+    assert world.run(keeper, "gamma")["state"] == "finished"
+    kinds = [e["kind"] for e in world.synedrion("events", "--task", "gamma")["events"]]
+    assert "release" not in kinds and kinds.count("done") == 1
+
+
+def test_a_question_asked_again_hands_the_work_on_and_no_keeper_builds_it_twice(world):
+    """The ledger takes work begun on an answer that was taken back only from a later claim, so
+    holding it would hold it for good. Catches the commit lost on the way, and a second build."""
+    ask = ["decision", "answer", "go", "--person", "ada", "--answer", "yes", "--start", "yes",
+           "--revision"]
+    assert world.synedrion("decision", "add", "go", "--person", "ada", "--question", "Go?",
+                           "--holds", "alpha")["ok"]
+    assert world.synedrion(*ask, "1")["ok"]
+    keeper, commit = built(world, GOOD)
+    assert world.synedrion("decision", "change", "go", "--revision", "1",
+                           "--why", "New facts")["ok"]
+    world.pass_time(keeper, 200)
+    assert world.run(keeper, "alpha")["state"] == "lost"
+    assert world.events("claim-lost")[0]["detail"] == {"holder": "decision-changed"}
+    assert offered(world) == [], "the question is open"
+
+    assert world.synedrion(*ask, "2")["ok"]
+    assert offered(world) == ["alpha"]
+    second = world.sibling("keeper-home-b", "mac-2")
+    rival = second.keeper(source=keeper_synedrion.load(world.checker)[0])
+    world.pass_time(keeper, 200)
+    second.pass_time(rival, 200)
+    assert world.launches == ["alpha"], "one build, on either machine"
+    [refused] = second.events("start-refused")
+    url = world.github.prs[0]["url"]
+    assert refused["detail"] == {"reason": "pull-request-exists", "pull_request": url}
+    handover = world.synedrion("claim", "alpha", "--worker", "cy", "--engineer", "ada")["handover"]
+    assert (handover["commit"], handover["link"]) == (commit, url)
