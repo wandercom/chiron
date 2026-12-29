@@ -222,11 +222,12 @@ and write that bucket in `~/.harness/secrets/` as `AWS_ACCESS_KEY_ID` and `AWS_S
 install the AWS CLI, and fill in your own bucket and endpoint:
 
 ```
-keep: "$FACTORY_PYTHON" "$PROOF_HARNESS/with_secret.py" AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY -- aws s3 cp --recursive --region auto --endpoint-url https://ACCOUNT.r2.cloudflarestorage.com "$PROOF_DIR" "$PROOF_KEPT_AT"
-kept-at: s3://BUCKET/{run}/{commit}
+keep: "$FACTORY_PYTHON" "$PROOF_HARNESS/with_secret.py" AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY -- aws s3 cp --recursive --region auto --endpoint-url https://ACCOUNT.r2.cloudflarestorage.com "$PROOF_DIR" "s3://$PROOF_KEPT_AT"
+kept-at: BUCKET/{run}/{commit}
 ```
 
-The key reaches only that command and is removed from its output. Leave the bucket's public access
+An arbiter may accept only `https://` web addresses, so `kept-at` names the bucket without
+`s3://`. The key reaches only that command and is removed from its output. Leave the bucket's public access
 off, so that only people with access to it can open the proof.
 
 `repository`, `keep`, `kept-at` and `readers` go together. Without them `proof.sh` works as before
