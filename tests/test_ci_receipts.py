@@ -1,13 +1,16 @@
 """Receipts for a ledger from what GitHub shows, by a caller that is not the builder.
 
 Double: GitHub, as a table of its documented answers. The first tests double the ledger too.
-The last one runs the real service and command; set FACTORY_TEST_SYNEDRION to a checkout.
+The last ones run the real service and command; set FACTORY_TEST_SYNEDRION to a checkout. They
+run on the builder's own account, so there the checks of the account are a double. The real ones,
+between two accounts, are in ``test_ci_receipts_accounts``.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import pwd
 import subprocess
 import sys
 from dataclasses import replace
@@ -16,7 +19,8 @@ from pathlib import Path
 import pytest
 
 from harness import ci_receipts
-from harness.ci_receipts import Held, Receipts, Repository
+from harness.ci_receipts import PROTECTED, TESTS, Held, Receipts, Repository
+from harness.commit_validator_separation import NotSeparate
 from harness.keeper_source import SourceUnavailable
 from tests.test_keeper_two_machines import ledger  # noqa: F401 - the shared service fixture
 
@@ -28,6 +32,8 @@ WEB = ".github/workflows/web.yml"
 SHOP = Repository("acme/shop", "main", {CI: ("unit",), WEB: ("browser",)})
 SETTINGS = {"github": "acme/shop", "branch": "main", "jobs": {CI: ["unit"], WEB: ["browser"]}}
 REPOS = "repos/acme/shop"
+BRANCH = "keeper/alpha"
+ME = pwd.getpwuid(os.geteuid()).pw_name
 
 
 def job(name, conclusion="success"):
@@ -39,16 +45,18 @@ class GitHub:
 
     def __init__(self):
         self.pull = {"number": 7, "state": "open", "merged": False, "merge_commit_sha": OTHER,
-                     "head": {"sha": HEAD}, "base": {"sha": BASE, "ref": "main"}}
-        self.files = [{"filename": "src/fees.py"}]
+                     "head": {"sha": HEAD, "ref": BRANCH}, "base": {"sha": BASE, "ref": "main"}}
+        self.files = [{"filename": "src/fees.py", "status": "modified"}]
+        self.others, self.events = [], [{"event": "head_ref_force_pushed"}]
         self.runs = {}
         self.jobs = {}
         self.asked = []
         self.ran(1, CI, job("unit"), job("lint", "failure"))
         self.ran(2, WEB, job("browser"))
 
-    def ran(self, number, path, *jobs, pulls=(7,)):
-        self.runs[number] = {"id": number, "path": path,
+    def ran(self, number, path, *jobs, pulls=(7,), branch=BRANCH, fork="acme/shop"):
+        self.runs[number] = {"id": number, "path": path, "head_branch": branch,
+                             "head_repository": {"full_name": fork},
                              "pull_requests": [{"number": pull} for pull in pulls]}
         self.jobs[number] = list(jobs)
 
@@ -57,6 +65,8 @@ class GitHub:
         runs = f"{REPOS}/actions/runs"
         return {
             f"{REPOS}/pulls/7": self.pull,
+            f"{REPOS}/pulls": [self.pull, *self.others],
+            f"{REPOS}/issues/7/events": self.events,
             f"{REPOS}/compare/{BASE}...{HEAD}": {"files": self.files},
             runs: {"workflow_runs": list(self.runs.values())},
             **{f"{runs}/{number}/jobs": {"jobs": rows} for number, rows in self.jobs.items()}}
@@ -68,6 +78,10 @@ class GitHub:
         if not query:
             return answer
         asked = dict(part.split("=") for part in query.split("&"))
+        if route.endswith("/pulls"):
+            assert (asked["state"], asked["head"]) == ("all", "acme%3Akeeper/alpha")
+        if isinstance(answer, list):
+            return answer[:int(asked["per_page"])]
         if route.endswith("/runs"):
             assert (asked["head_sha"], asked["event"]) == (HEAD, "pull_request")
         [(key, rows)] = answer.items()
@@ -103,7 +117,13 @@ def world():
         github, book = GitHub(), Ledger()
 
         def __init__(self):
-            self.program = Receipts(self.book, {"shop": SHOP}, self.asks)
+            self.program = Receipts(self.book, {"shop": SHOP}, self.asks, self.separate)
+            self.builders, self.refusal = [], None
+
+        def separate(self, builder):
+            self.builders.append(builder)
+            if self.refusal:
+                raise self.refusal
 
         def asks(self, path):
             return self.github(path)
@@ -177,7 +197,52 @@ def test_the_newest_run_of_a_workflow_decides(world):
     assert row["reason"] == "job-not-passed"
     world.github.ran(4, WEB, job("browser"), pulls=())  # GitHub names no closed or outside one.
     [row] = world.look()
+    assert row["reason"] == "job-not-passed", "it is open, so GitHub would have named that run"
+    world.github.pull.update(state="closed", merged=True)
+    [row] = world.look()
     assert row["receipt"] == "validated"
+
+
+@pytest.mark.parametrize("where", [{"branch": "elsewhere"}, {"fork": "eve/shop"}])
+def test_a_run_of_the_same_commit_on_another_branch_does_not_count(world, where):
+    world.github.pull.update(state="closed", merged=True)
+    world.github.ran(3, WEB, job("browser"), pulls=(), **where)
+    assert [row["receipt"] for row in world.look()] == ["validated"], "run 2 is still the newest"
+    del world.github.runs[2]
+    world.book.receipts.pop()
+    [row] = world.look()
+    assert row["reason"] == "job-not-finished"
+
+
+@pytest.mark.parametrize(("others", "events", "reason"), [
+    ([{"base": {"ref": "easy"}}], [], "was-for-another-branch"),
+    ([], ["base_ref_changed"], "was-for-another-branch"),
+    ([], ["automatic_base_change_succeeded"], "was-for-another-branch"),
+    ([], ["labeled"] * 100, "too-much-history"),
+    ([{"base": {"ref": "main"}}], ["labeled"], None),
+])
+def test_a_build_that_was_offered_to_another_branch_is_left_to_somebody_else(
+        world, others, events, reason):
+    """There other workflows could pass for it, under the names that count here."""
+    world.github.others, world.github.events = others, [{"event": name} for name in events]
+    [row] = world.look()
+    assert row.get("reason") == reason
+    assert bool(world.book.sent) == (reason is None)
+
+
+def test_who_built_it_is_looked_at_right_before_each_validation(world):
+    world.refusal = NotSeparate("same-account", "ada builds, and this is ada's account")
+    [row] = world.look()
+    assert (row["held"], row["reason"]) == ("validated", "same-account")
+    assert "ada's account" in row["detail"] and not world.book.sent
+    world.refusal = None
+    [row] = world.look()
+    assert row["receipt"] == "validated" and world.builders == ["mac-1", "mac-1"]
+
+
+def test_without_a_look_at_the_account_nothing_is_validated(world):
+    [row] = Receipts(world.book, {"shop": SHOP}, world.github).look()
+    assert row["reason"] == "cannot-check" and not world.book.sent
 
 
 @pytest.mark.parametrize("row", [
@@ -203,6 +268,75 @@ def test_a_pull_request_that_does_not_settle_it_validates_nothing(world, change,
     [row] = world.look()
     assert row["reason"] == reason
     assert not world.book.sent
+
+
+def changed(name, status="modified", **more):
+    return {"filename": name, "status": status, **more}
+
+
+@pytest.mark.parametrize("row", [
+    changed("tests/test_fees.py"), changed("tests/test_fees.py", "removed"),
+    changed("web/src/fees.test.ts"), changed("internal/fees_test.go"),
+    changed("src/test/java/FeesTest.java"), changed("web/__tests__/fees.tsx"),
+    changed("tests/data/fees.json"), changed("Tests/Test_Fees.py"),
+    changed("tests/test_new.py", "renamed", previous_filename="tests/test_fees.py"),
+    changed("src/plain.py", "renamed", previous_filename="tests/test_fees.py"),
+    changed("tests/test_new.py", "some-later-status"),
+    changed("tests"),  # As a link, or as another repository.
+    # New, but the tests that were there may load or read it.
+    changed("tests/helpers.py", "added"), changed("tests/unit/__init__.py", "added"),
+    changed("internal/testdata/fees.json", "added"),
+])
+def test_a_commit_that_touches_an_older_test_is_left_to_somebody_else(world, row):
+    world.github.files.append(row)
+    [held] = world.look()
+    assert (held["reason"], held["files"]) == ("changes-existing-tests", [row["filename"]])
+    assert not world.book.sent
+
+
+@pytest.mark.parametrize("name", [
+    "conftest.py", "tests/conftest.py", "tests/unit/conftest.py", "pyproject.toml", "pytest.ini",
+    "src/_pytest/main.py", "Makefile", "web/package.json", "web/vitest.config.ts",
+    "web/src/__mocks__/fees.ts", ".Cargo/config.toml", "MAKEFILE",
+])
+@pytest.mark.parametrize("status", ["added", "modified", "removed"])
+def test_a_commit_that_decides_how_it_is_tested_is_left_to_somebody_else(world, name, status):
+    world.github.files.append(changed(name, status))
+    [held] = world.look()
+    assert (held["reason"], held["files"]) == ("changes-its-own-checks", [name])
+
+
+def test_a_new_test_and_ordinary_changes_are_fine(world):
+    world.github.files += [
+        changed(name, "added") for name in (
+            "tests/test_total.py", "tests/unit/test_total.py", "web/src/total.test.ts",
+            "internal/total_test.go", "src/latest.py", "docs/testing.md")]
+    world.github.files += [changed("src/contest.py"), changed("docs/tests.md", "removed")]
+    [row] = world.look()
+    assert row["receipt"] == "validated"
+
+
+def test_settings_add_to_what_is_held_and_take_nothing_away(world, tmp_path):
+    path = tmp_path / "ci.json"
+    path.write_text(json.dumps({
+        **LEDGER, "repos": {"shop": {**SETTINGS, "protected": ["ci/", "gates-*.json"],
+                                     "tests": ["checks/*.sh", "proofs/"]}}}))
+    repo = ci_receipts.load(path).repos["shop"]
+    assert set(PROTECTED) < set(repo.protected) and set(TESTS) < set(repo.tests)
+    usual = world.github.files
+    for name, status, reason in (
+            ("ci/run.sh", "added", "changes-its-own-checks"),
+            ("ci", "modified", "changes-its-own-checks"),
+            ("lib/gates-1.json", "added", "changes-its-own-checks"),
+            ("proofs/plain.json", "added", "changes-existing-tests"),
+            ("proofs/test_new.py", "added", None),
+            ("checks/old.sh", "modified", "changes-existing-tests"),
+            ("tests/test_fees.py", "modified", "changes-existing-tests"),
+            ("checks/new.sh", "added", None)):
+        world.github.files = [*usual, changed(name, status)]
+        del world.book.receipts[1:]
+        [row] = world.look(repo)
+        assert row.get("reason") == reason, name
 
 
 def test_a_change_too_big_for_github_to_list_is_left_to_somebody_else(world):
@@ -276,7 +410,7 @@ def test_what_the_ledger_refuses_is_said_and_the_rest_goes_on(world):
             return {"ok": False, "reason": "validator-is-builder"}
         return real(path, body)
 
-    rows = list(Receipts(refusing, {"shop": SHOP}, world.github).look())
+    rows = list(Receipts(refusing, {"shop": SHOP}, world.github, world.separate).look())
     assert [(r["task"], r.get("reason")) for r in rows] == [
         ("alpha", "validator-is-builder"), ("beta", None)]
 
@@ -305,15 +439,17 @@ def test_silence_on_either_side_is_named_and_not_guessed(world, capsys):
     assert row["reason"] == "github-unreachable"
 
 
+# An http address is on this machine, so the settings say whose port it is.
+LEDGER = {"url": "http://127.0.0.1:1", "token_file": "token", "ledger_account": ME}
+
+
 @pytest.mark.parametrize("change", [
     {"jobs": {}}, {"jobs": {CI: []}}, {"jobs": {CI: "unit"}}, {"jobs": {CI: [""]}},
     {"jobs": {CI: ["unit", "unit"]}}, {"jobs": {"CI": ["unit"]}}, {"jobs": ["unit"]},
-    {"github": None}, {"branch": ""}, {"protected": "ci/"}])
+    {"github": None}, {"branch": ""}, {"protected": "ci/"}, {"tests": "checks/"}])
 def test_settings_that_would_check_nothing_are_refused(tmp_path, change):
     path = tmp_path / "ci.json"
-    path.write_text(json.dumps({
-        "url": "http://127.0.0.1:1", "token_file": "token",
-        "repos": {"shop": {**SETTINGS, **change}}}))
+    path.write_text(json.dumps({**LEDGER, "repos": {"shop": {**SETTINGS, **change}}}))
     with pytest.raises(ValueError, match="incomplete"):
         ci_receipts.load(path)
 
@@ -321,7 +457,7 @@ def test_settings_that_would_check_nothing_are_refused(tmp_path, change):
 def test_only_an_explicit_null_leaves_the_validating_to_somebody_else(tmp_path):
     path = tmp_path / "ci.json"
     row = {**SETTINGS, "jobs": None}
-    settings = {"url": "http://127.0.0.1:1", "token_file": "token", "repos": {"shop": row}}
+    settings = {**LEDGER, "repos": {"shop": row}}
     path.write_text(json.dumps(settings))
     assert ci_receipts.load(path).repos["shop"].jobs == {}
     del row["jobs"]
@@ -335,6 +471,15 @@ def test_a_wait_that_is_no_wait_is_refused(tmp_path, every):
     with pytest.raises(SystemExit) as refused:
         ci_receipts.main(["--synedrion", str(tmp_path / "none"), "--every", every])
     assert refused.value.code == 2
+
+
+# The builder's own account can't validate, so this one is taken for another.
+ELSEWHERE = """
+import sys
+from harness import ci_receipts, receipts_account
+receipts_account.Account.separate = lambda *_: None
+sys.exit(ci_receipts.main(sys.argv[1:]))
+"""
 
 
 @pytest.fixture
@@ -375,10 +520,12 @@ def program(ledger, tmp_path, monkeypatch):  # noqa: F811
 
         def __call__(self):
             mine.write_text(json.dumps({
-                "url": shared["url"], "token_file": shared["token_file"],
+                "url": shared["url"], "token_file": shared["token_file"], "ledger_account": ME,
                 "repos": {"shop": {**SETTINGS, "jobs": self.jobs}}}))
+            command = (["-c", ELSEWHERE] if self.jobs
+                       else ["-m", "factory_runtime.cli", "receipts"])
             done = subprocess.run(
-                [sys.executable, "-m", "factory_runtime.cli", "receipts", "--synedrion",
+                [sys.executable, *command, "--synedrion",
                  str(mine), "--once"], cwd=ROOT, capture_output=True, text=True, timeout=60)
             assert done.returncode == 0, done.stderr
             return [json.loads(line) for line in done.stdout.splitlines()]

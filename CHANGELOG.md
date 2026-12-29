@@ -7,6 +7,11 @@ public API is still pre-1.0.
 
 ### Added
 
+- `factory receipts` validates a build only if it can show that it runs on another account than the
+  keeper, with a token that only it can read. It needs `name`, `builders` and, for an `http` ledger,
+  `ledger_account` in its settings, and `--check` says whether they hold. It now also leaves builds
+  to somebody else that change existing tests or how they are tested. See
+  [Validating from GitHub's jobs](docs/CI-RECEIPTS.md).
 - The Validator reports run progress on one Dash task. The Orchestrator checks delivery
   from local status. Authors share progress and evidence internally through commits and
   the lane protocol. Run status retains local observations for all four seats.
