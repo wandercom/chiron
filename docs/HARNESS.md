@@ -1472,6 +1472,15 @@ read. Where it is mounted elsewhere, add `folders`, such as
 A claim names the whole offer, so a task that changed since it was read starts nothing.
 A run that is waiting tells the ledger what it waits for, so it never looks idle.
 
+For Synedrion completion, the stopped run sends the exact full commit from its
+recorded CI evidence, matching its tracked pull request. Descriptive evidence
+alone never supplies that commit. Synedrion still requires its own matching
+draft and independent validation receipts; the keeper cannot supply those by
+reporting green checks. If the commit or those receipts are missing or rejected,
+the keeper reports the specific refusal, retains the claim, and does not mark
+the run finished or make the task available for another build. The local
+file source retains its existing completion-record format.
+
 Keep the tasks file beside its writable claim records. Each pass reads the current
 owner without extending the lease. If a person gave the task to another worker, the keeper
 stops its local run and preserves the work.

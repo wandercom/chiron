@@ -34,6 +34,7 @@ class PullRequest:
     completed: str | None = None
     # Just found on GitHub, because the run had no receipt for it.
     adopted: bool = False
+    completed_commit: str | None = None
 
 
 class Undecided(Exception):

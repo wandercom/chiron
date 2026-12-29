@@ -1,6 +1,7 @@
 """Feed the keeper from a Synedrion service, so approved goals become running builds."""
 
 import json
+import re
 import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping
@@ -210,8 +211,16 @@ class SynedrionSource:
         fields = {"task": task_id, "worker": worker, "note": note, "stopped": stopped}
         self._send("release", fields)
 
-    def done(self, task_id: str, worker: str, *, evidence: str, stopped: str | None = None) -> None:
-        fields = {"task": task_id, "worker": worker, "evidence": evidence, "stopped": stopped}
+    def done(
+        self, task_id: str, worker: str, *, evidence: str, stopped: str | None = None,
+        commit: str | None = None,
+    ) -> None:
+        if not isinstance(commit, str) or not re.fullmatch(r"[0-9a-f]{40}", commit):
+            raise Refused("commit-needed")
+        fields = {
+            "task": task_id, "worker": worker, "evidence": evidence,
+            "stopped": stopped, "commit": commit,
+        }
         self._send("done", fields)
 
 

@@ -39,19 +39,48 @@ class Observation:
     question: str | None
     usage_limit: bool
     completed: str | None = None
+    completed_commit: str | None = None
 
 
-def completion(root: Path) -> str | None:
+@dataclass(frozen=True)
+class Completion:
+    evidence: str
+    commit: str | None
+
+
+def completion(root: Path) -> Completion | None:
     """Only green required checks complete a run. Being closed or exiting proves nothing."""
     terminal = read(root / run_lifecycle.TERMINAL, {})
     if terminal.get("outcome") == "ci-green":
-        found = terminal["evidence"]
+        found = terminal.get("evidence")
     else:
         # A close can beat the watcher's next look at the checks.
         found = run_lifecycle.green(root)
-    if not found:
+    if not isinstance(found, dict):
         return None
-    return f"required checks green on {found['pr']['url']} at {found['pr']['head']}"
+    # This is CI evidence, not an independent Synedrion validation. The ledger
+    # decides whether its own draft and validation receipts qualify this commit.
+    pr = found.get("pr")
+    if not isinstance(pr, dict):
+        return None
+    url, head = pr.get("url"), pr.get("head")
+    if not isinstance(url, str) or not isinstance(head, str):
+        return None
+    evidence = f"required checks green on {url} at {head}"
+    # Legacy file-source records may contain descriptive CI evidence without
+    # a canonical commit. Preserve that display, but never send it as a commit.
+    if not run_lifecycle.PR_URL.fullmatch(url) or not run_lifecycle.SHA.fullmatch(head):
+        return Completion(evidence, None)
+    track = read(root / run_lifecycle.TRACK, {})
+    checks = found.get("checks")
+    if (
+        not isinstance(track, dict) or track.get("url") != url or track.get("head") != head
+        or not isinstance(checks, list) or not checks
+        or any(not isinstance(check, dict) or not check.get("name")
+               or check.get("state") != "SUCCESS" for check in checks)
+    ):
+        return Completion(evidence, None)
+    return Completion(evidence, head)
 
 
 def final(root: Path) -> bool:
@@ -213,7 +242,11 @@ class FactoryDriver:
     def observe(self, name: str) -> Observation:
         root = run_record.run_root(self.runs, name)
         if final(root):
-            return Observation(False, True, "", None, False, completion(root))
+            done = completion(root)
+            return Observation(
+                False, True, "", None, False,
+                done.evidence if done else None, done.commit if done else None,
+            )
         identity = run_lifecycle._validator(root)
         table = lane_watchdog.process_snapshot() if identity else {}
         if table is None:
@@ -244,7 +277,12 @@ class FactoryDriver:
         completed = completion(root)
         if found.state == "MERGED" and not completed:
             raise keeper_pull.Undecided("merged-without-green-checks", found.url)
-        return replace(found, completed=completed)
+        return replace(
+            found, completed=completed.evidence if completed else None,
+            completed_commit=(
+                completed.commit if completed and completed.commit == found.head else None
+            ),
+        )
 
     def _adopt(self, name: str) -> keeper_pull.PullRequest | None:
         if not (run_record.run_root(self.runs, name) / defaults.RECORD).exists():

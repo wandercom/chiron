@@ -176,6 +176,7 @@ def test_approved_offers_become_runs_and_slots_refill(world, service, source):
     assert {token for _, _, token in service.calls} == {f"Bearer {TOKEN}"}
 
     world.driver.finish("one")
+    world.driver.runs["one"].completed_commit = "a" * 40
     keeper.tick()
     assert world.driver.started_names() == ["one", "two", "three"]
     assert [body["task"] for body in service.bodies("done")] == ["one"]
