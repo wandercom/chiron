@@ -69,6 +69,8 @@ class Task:
     revision: str | None = None
     # The name as given, where the run needs a shorter one. It is no part of the terms.
     full_name: str | None = field(default=None, repr=False)
+    # Which revision of a ticket this is, where the source revises tickets.
+    request: int | None = field(default=None, repr=False)
 
     def named(self) -> "Task":
         """The same task under a name that every tool behind a run can carry."""
@@ -120,9 +122,11 @@ class WorkSource(Protocol):
         note: str,
         waiting: bool = False,
         keep: str | None = None,
-    ) -> None:
+    ) -> int | None:
         """Renew a claim. Once kept for a run, it goes to nobody else until its worker has
-        verified that this run stopped. An ended lease does not show that."""
+        verified that this run stopped. An ended lease does not show that.
+
+        The answer is the ticket's newer revision, if one waits for this claim to end."""
         ...
 
     def silent(self) -> list[dict[str, str]]:
