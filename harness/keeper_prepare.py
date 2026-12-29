@@ -95,7 +95,7 @@ def checked(task: Task, names: Collection[str]) -> dict[str, bytes]:
         raise Refused("reserved-name")
     if (
         len(task.workstream) > defaults.MAX_WORKSTREAM_LENGTH
-        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", task.workstream)
+        or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", task.full_name or task.workstream)
         or task.workstream in names
     ):
         raise Refused("name-in-use")
@@ -195,9 +195,10 @@ def prepare(home: Path, task: Task, contents: dict[str, bytes], branch: str) -> 
         with dest.open("wb") as stream:
             os.fchmod(stream.fileno(), 0o600)
             stream.write(data)
+    called = f"The full name of this run is {task.full_name}. " if task.full_name else ""
     prompt = (
         f"Task: {task.title}\nGoal: {task.goal}\n\n"
-        + reminder(folder, task.handover_order) + ". Repeat after every restart. "
+        + called + reminder(folder, task.handover_order) + ". Repeat after every restart. "
         "Explain the job back as a question to the operator in your Validator inbox. "
         "The launcher blocks Coder and Tester lanes until the operator records acceptance. "
         "Wait for acceptance or a correction in your inbox. If the keeper asks what you "

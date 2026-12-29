@@ -37,6 +37,7 @@ from harness.keeper_source import (
     locked,
     now,
     read,
+    run_name,
     save,
     stamp,
 )
@@ -256,6 +257,7 @@ class Keeper:
 
     def _find(self, name):
         live = self._live()
+        name = run_name(name)
         if name not in live:
             raise Refused("unknown-workstream", {"live": list(live)})
         return live[name]
@@ -267,7 +269,8 @@ class Keeper:
         with self._session():
             foreign = self.driver.foreign()
             fields = (
-                "workstream task state restarts since question branch run_root pull_request reason"
+                "workstream full_name task state restarts since question branch run_root "
+                "pull_request reason"
             ).split()
             return dict(
                 paused=self.data["paused"],
@@ -810,7 +813,8 @@ class Keeper:
                 )
                 if not park or self._occupied(foreign) > self.slots:
                     break
-            row = dict(task=task.id, workstream=task.workstream)
+            task = task.named()
+            row = dict(task=task.id, workstream=task.workstream, full_name=task.full_name)
             try:
                 contents = checked(task, self.runs)
                 root = self.home / defaults.RUNS / task.workstream
@@ -936,7 +940,8 @@ class Keeper:
                 save(self.path, self.data)
             raise
         Path(r["run_root"]).mkdir(parents=True, mode=0o700, exist_ok=True)
-        self.event("start", r, branch=branch, run_root=r["run_root"])
+        named = {"full_name": task.full_name} if task.full_name else {}
+        self.event("start", r, branch=branch, run_root=r["run_root"], **named)
         if r["state"] == "held":
             obs = self._observe(r)
             r["progress"] = obs.progress
