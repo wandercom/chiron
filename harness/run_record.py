@@ -528,6 +528,11 @@ def publish_pr(runs: Path, run: str, repository: Path, commit: str, operation: s
         argv += [f"--title={title}"]
     argv += [f"--body-file={body_file.resolve(strict=True)}"]
     outcome = dict(operation=operation, mutation="uncertain", verification="unavailable", pr=pr)
+    if operation == "create":
+        # GitHub can open it and this process die before the answer is written down.
+        lifecycle.store(root / lifecycle.ASKED, dict(
+            github_repo=github_repo, head=head, commit=actual,
+            repository=str(repository.resolve()), expected_checks=sorted(set(shutdown_checks))))
     try:
         completed = github_command(argv)
         if completed.returncode:
@@ -543,6 +548,7 @@ def publish_pr(runs: Path, run: str, repository: Path, commit: str, operation: s
                 # A draft too: green checks still count only once it is no longer one.
                 lifecycle.track(root, url, actual, shutdown_checks,
                                 preserve_checks=operation == "edit")
+                (root / lifecycle.ASKED).unlink(missing_ok=True)
             return dict(outcome, verification=report["status"], evidence=str(evidence))
     except (OSError, ValueError, RuntimeError, subprocess.SubprocessError):
         outcome["reason"] = (

@@ -68,6 +68,8 @@ class RunDriver(Protocol):
     def resume(self, name: str) -> None: ...
     def observe(self, name: str) -> Observation: ...
     def pull_request(self, name: str) -> PullRequest | None: ...
+    def recover(self, name: str) -> PullRequest | None: ...
+    def built(self, repo: Path, branch: str) -> str | None: ...
     def deliver(self, name: str, text: str) -> None: ...
     def stop(self, name: str) -> None: ...
     def foreign(self) -> int: ...
@@ -580,7 +582,10 @@ class Keeper:
             return
         obs = self._observe(r)
         if resting and not obs.final and not obs.alive:
-            self._settle(r, r["ended"])
+            if r.get("restart"):
+                self._restart(r, r["restart"])
+            else:
+                self._settle(r, r["ended"])
             return
         if obs.final:
             self._finish(r, obs)
@@ -650,17 +655,11 @@ class Keeper:
     def _settle(self, r, ended):
         """A run that is over left a pull request, or nothing. Only the second is a failure."""
         self._own(r)
-        r["ended"] = ended
+        r.update(ended=ended, restart=None)
         try:
-            with self._step(r, "pull-request"):
-                pull = self.driver.pull_request(r["workstream"])
+            pull = self._look(r, self.driver.pull_request)
         except Undecided as exc:
-            if r["state"] in RESTING and exc.reason == UNREACHABLE:
-                # Not hearing from GitHub changes nothing about what it said before.
-                r["look_at"] = self.clock().timestamp() + defaults.LOOK
-                self._beat(r, True)
-                return
-            self._rest(r, "undecided", reason=exc.reason, pull_request=exc.url)
+            self._undecided(r, exc)
             return
         if pull is None or pull.state == "CLOSED":
             r["note"] = ended if pull is None else f"its pull request {pull.url} was closed"
@@ -670,6 +669,22 @@ class Keeper:
         else:
             self._rest(r, "review", pull_request=pull.url, head=pull.head)
 
+    def _look(self, r, look):
+        with self._step(r, "pull-request"):
+            pull = look(r["workstream"])
+        if pull and pull.adopted:
+            r["pull_request"] = pull.url
+            self.event("adopted", r, pull_request=pull.url, head=pull.head)
+        return pull
+
+    def _undecided(self, r, exc):
+        if r["state"] in RESTING and exc.reason == UNREACHABLE:
+            # Not hearing from GitHub changes nothing about what it said before.
+            r["look_at"] = self.clock().timestamp() + defaults.LOOK
+            self._beat(r, True)
+        else:
+            self._rest(r, "undecided", reason=exc.reason, pull_request=exc.url)
+
     def _rest(self, r, state, **detail):
         """Keep the task, so nobody builds it again, but not the slot, the seats or a question."""
         if r["state"] not in RESTING:
@@ -677,7 +692,7 @@ class Keeper:
             r.pop("launching", None)
         known = (r["state"], r.get("reason"))
         r.update(
-            question=None,
+            question=r["question"] if r.get("restart") else None,
             reason=detail.get("reason"),
             pull_request=detail.get("pull_request"),
             look_at=self.clock().timestamp() + defaults.LOOK,
@@ -736,6 +751,16 @@ class Keeper:
             self._settle(r, "the private handover copy changed")
             return
         self._own(r)
+        try:
+            self._look(r, self.driver.recover)
+        except Undecided as exc:
+            # A resumed run that does not know of its pull request could open another.
+            r["restart"] = why
+            self._undecided(r, exc)
+            return
+        if r["state"] in RESTING:
+            r["restart"] = None
+            self._state(r, "dead")
         self._renew(r)
         if not r.get("stopped"):
             # A Validator that is gone does not show that its lanes are.
@@ -760,7 +785,13 @@ class Keeper:
             return
         self._state(r, "held" if hold_state(Path(r["run_root"])) == "held" else "working")
         self.event("restart", r, attempt=r["restarts"], why=why)
-        self._deliver(r, reminder(self.home / defaults.HANDOVER / name, r["order"]))
+        text = reminder(self.home / defaults.HANDOVER / name, r["order"])
+        if r.get("pull_request"):
+            text += (
+                f". This run already opened {r['pull_request']}, and its record names it. "
+                "Continue with that one and open no other"
+            )
+        self._deliver(r, text)
 
     def _fill(self, ready: Sequence[Task]) -> None:
         foreign = self.driver.foreign()
@@ -792,6 +823,13 @@ class Keeper:
                     != str(clone)
                 ):
                     raise Refused("name-in-use")
+                branch = defaults.BRANCH_PREFIX + task.workstream
+                url = self.driver.built(task.repo, branch)
+                if url:
+                    raise Refused("pull-request-exists", {"pull_request": url})
+            except Undecided as exc:
+                self._once("start-refused", row, reason=exc.reason)
+                continue
             except Refused as exc:
                 self._once("start-refused", row, reason=exc.reason, **exc.detail)
                 continue
@@ -799,7 +837,6 @@ class Keeper:
                 self._record_error(row, "prepare", exc)
                 self._error(row, exc)
                 continue
-            branch = defaults.BRANCH_PREFIX + task.workstream
             if not self._claim(task, branch):
                 continue
             try:

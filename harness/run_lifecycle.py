@@ -27,6 +27,8 @@ run_record = importlib.import_module("harness.run_record")
 
 TERMINAL = "lifecycle-terminal.json"
 TRACK = "lifecycle-pr.json"
+# What was asked of GitHub, from before the asking until the answer is in TRACK.
+ASKED = "lifecycle-pr-asked.json"
 VALIDATOR_MODE = "validator-mode.json"
 GUARD = "startup-guard.json"
 GUARD_READY_SECONDS = 60
