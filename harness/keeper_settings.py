@@ -35,6 +35,12 @@ WAITS = {
     "limit": "the provider's usage limit resets",
     "review": "somebody reviews its pull request",
     "undecided": "somebody settles what became of its pull request",
+    "needs-independent-validation": "somebody who never held the task validates its commit",
+    "not-validated": "somebody who never held the task validates its commit",
+    "validated-another-commit": "somebody who never held the task validates its commit",
+    "validation-failed": "somebody looks at the validation that failed on its commit",
+    "validation-unreadable": "somebody looks at the damaged validation record of its run",
+    "receipts-unsupported": "somebody upgrades this ledger to one with receipts",
 }
 ASK = "What are you waiting on? A reply in your own session is enough."
 ASK_HELD = (

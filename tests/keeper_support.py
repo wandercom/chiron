@@ -38,6 +38,7 @@ from harness.keeper import (
     SourceUnavailable,
     StartBlocked,
 )
+from harness.keeper_validation import Validation
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 TASKS_SCHEMA = "factory-keeper-tasks/1"
@@ -195,7 +196,17 @@ class ScriptedDriver:
         found = self.pulls.get(name)
         if isinstance(found, Exception):
             raise found
+        script = self.runs.get(name)
+        if not found and script and script.completed_commit:
+            # Its pull request still shows the commit its checks were green on.
+            return PullRequest(
+                f"https://github.com/fixture/product/pull/{name}", script.completed_commit,
+                "OPEN", False, completed=script.completed,
+                completed_commit=script.completed_commit)
         return found
+
+    def validation(self, name: str, commit: str) -> Validation:
+        return Validation("not-validated")  # its scripted runs keep no results
 
     def recover(self, name: str) -> PullRequest | None:
         return None  # its scripted runs never lose a receipt
@@ -250,6 +261,8 @@ class ScriptedDriver:
 class SwitchableSource:
     """The real file work source behind a switch that makes it unreachable."""
 
+    receipts = False
+
     def __init__(self, inner: FileSource) -> None:
         self.inner = inner
         self.reachable = True
@@ -285,6 +298,10 @@ class SwitchableSource:
                 stopped: str | None = None) -> None:
         self._gate()
         self.inner.release(task_id, worker, note=note, branch=branch, stopped=stopped)
+
+    def draft(self, task_id: str, worker: str, *, commit: str, link: str | None) -> None:
+        self._gate()
+        self.inner.draft(task_id, worker, commit=commit, link=link)
 
     def done(self, task_id: str, worker: str, *, evidence: str,
              stopped: str | None = None, commit: str | None = None) -> None:

@@ -41,8 +41,8 @@ service.main("serve", rest)
 @pytest.fixture
 def ledger(tmp_path):
     """A running service with one approved task, and the settings of two machines."""
-    if not SYNEDRION or not shutil.which("tmux"):
-        pytest.skip("needs FACTORY_TEST_SYNEDRION and tmux")
+    if not SYNEDRION:
+        pytest.skip("needs FACTORY_TEST_SYNEDRION")
     store = str(tmp_path / "store")
 
     def synedrion(*words):
@@ -98,6 +98,8 @@ def ledger(tmp_path):
 def left_alone(tmp_path, monkeypatch, fixture_coordinator_env, ledger):
     """A run whose keeper and watcher are both dead while its seats work on."""
     _, settings, ahead = ledger
+    if not shutil.which("tmux"):
+        pytest.skip("needs tmux")
     binary = tmp_path / "bin"
     binary.mkdir()
     for name in ("codex", "agy"):

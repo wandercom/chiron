@@ -38,6 +38,7 @@ from harness.keeper_source import (
     save,
     stamp,
 )
+from harness.keeper_validation import Validation
 
 __all__ = [
     "Keeper",
@@ -59,6 +60,10 @@ FINAL = {"stopped", "lost", "failed", "finished"}
 # Over, with nothing left running, but its pull request still has to be settled by somebody.
 RESTING = {"review", "undecided"}
 WAIT = {"waiting", "parked", "limit", *RESTING}
+# What the source may still lack before it takes a finished build. None of it loses the claim.
+LACKS = {
+    "commit-needed", "no-draft", "wrong-commit", "not-validated", "receipts-unsupported",
+}
 
 
 class RunDriver(Protocol):
@@ -67,6 +72,7 @@ class RunDriver(Protocol):
     def observe(self, name: str) -> Observation: ...
     def pull_request(self, name: str) -> PullRequest | None: ...
     def recover(self, name: str) -> PullRequest | None: ...
+    def validation(self, name: str, commit: str) -> Validation: ...
     def built(self, repo: Path, branch: str) -> str | None: ...
     def deliver(self, name: str, text: str) -> None: ...
     def stop(self, name: str) -> None: ...
@@ -583,13 +589,16 @@ class Keeper:
                 r, "undecided", reason=obs.completion_issue,
                 pull_request=r.get("pull_request"),
             )
+        elif obs.completed and self.source.receipts:
+            # The checks were green once. A receipt is for what the pull request holds now.
+            self._settle(r, "closed without completion evidence", obs.completed)
         elif obs.completed:
             self._complete(r, obs.completed, obs.completed_commit)
         else:
             # Closing a run is not finishing its task. Nothing that depends on it may start.
             self._settle(r, "closed without completion evidence")
 
-    def _settle(self, r, ended):
+    def _settle(self, r, ended, completed=None):
         """A run that is over left a pull request, or nothing. Only the second is a failure."""
         self._own(r)
         r.update(ended=ended, restart=None)
@@ -598,13 +607,20 @@ class Keeper:
         except Undecided as exc:
             self._undecided(r, exc)
             return
-        if pull is None or pull.state == "CLOSED":
+        if pull is None and completed:
+            self._complete(r, completed)  # No head to confirm, so there is no commit to send.
+        elif pull is None or pull.state == "CLOSED":
             r["note"] = ended if pull is None else f"its pull request {pull.url} was closed"
             self._fail(r)
         elif pull.completed:
-            self._complete(r, pull.completed, pull.completed_commit)
+            self._complete(r, pull.completed, pull.completed_commit, pull.url)
         else:
             self._rest(r, "review", pull_request=pull.url, head=pull.head)
+            try:
+                self.source.draft(r["task"], self.worker, commit=pull.head, link=pull.url)
+            except Refused as exc:
+                if exc.reason != "receipts-unsupported":
+                    raise
 
     def _look(self, r, look):
         with self._step(r, "pull-request"):
@@ -637,27 +653,33 @@ class Keeper:
         if (state, r["reason"]) != known:
             self.event("awaiting-review" if state == "review" else state, r, **detail)
         self._state(r, state)
-        r["note"] = state
+        r["note"] = r["reason"] if r["reason"] in defaults.WAITS else state
         self._beat(r, True)
 
-    def _complete(self, r, completed, commit=None):
+    def _complete(self, r, completed, commit=None, link=None):
         self._own(r)
         r["evidence"] = f"Run {r['workstream']}: {completed}"
         # Finishing also gives up the paths, so nothing of the run may still touch them.
         self._stop(r)
         save(self.path, self.data)
         try:
+            if commit:
+                self.source.draft(r["task"], self.worker, commit=commit, link=link)
             self.source.done(
                 r["task"], self.worker, evidence=r["evidence"],
                 stopped=self._verified(r), commit=commit,
             )
         except Refused as exc:
-            if exc.reason not in {"commit-needed", "no-draft", "wrong-commit", "not-validated"}:
+            if exc.reason not in LACKS:
                 raise
             # The source has NOT accepted completion. Keep the claim and its
             # paths, and report the missing receipt instead of releasing work.
             r.pop("evidence", None)
-            self._rest(r, "undecided", reason=exc.reason, pull_request=r.get("pull_request"))
+            detail = dict(reason=exc.reason, pull_request=link or r.get("pull_request"))
+            if exc.reason == "not-validated":
+                found = self.driver.validation(r["workstream"], commit)
+                detail.update(reason=found.reason, commit=commit, results=list(found.results))
+            self._rest(r, "undecided", **detail)
             return
         self._finished(r)
 

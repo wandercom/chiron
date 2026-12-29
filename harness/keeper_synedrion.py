@@ -36,6 +36,9 @@ def service(url: str, token_file: Path) -> Call:
                 with opener.open(request, timeout=defaults.SOCKET_TIMEOUT) as response:
                     answer = json.load(response)
             except urllib.error.HTTPError as error:
+                if error.code == 404 and path.startswith("receipt/"):
+                    # An unknown task is a 400, so this service has no such command.
+                    raise Refused("receipts-unsupported") from error
                 if error.code != 409:
                     raise
                 with error:
@@ -65,6 +68,8 @@ class SynedrionSource:
     repository is left for a machine that has it. `folders` maps the start of a
     handover path in the ledger to where this machine mounts it.
     """
+
+    receipts = True
 
     def __init__(
         self,
@@ -210,6 +215,10 @@ class SynedrionSource:
         # The claim already names the branch, and the ledger hands it to the next worker.
         fields = {"task": task_id, "worker": worker, "note": note, "stopped": stopped}
         self._send("release", fields)
+
+    def draft(self, task_id: str, worker: str, *, commit: str, link: str | None) -> None:
+        self._send("receipt/draft",
+                   {"task": task_id, "worker": worker, "commit": commit, "link": link})
 
     def done(
         self, task_id: str, worker: str, *, evidence: str, stopped: str | None = None,

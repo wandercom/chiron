@@ -13,6 +13,7 @@ from factory_runtime.host_git import run_host_git
 from harness import (
     agents,
     keeper_pull,
+    keeper_validation,
     lane_dialogue,
     lane_watchdog,
     model_settings,
@@ -295,6 +296,9 @@ class FactoryDriver:
                 completed.commit if completed and completed.commit == found.head else None
             ),
         )
+
+    def validation(self, name: str, commit: str) -> keeper_validation.Validation:
+        return keeper_validation.recorded(run_record.run_root(self.runs, name), commit)
 
     def _adopt(self, name: str) -> keeper_pull.PullRequest | None:
         if not (run_record.run_root(self.runs, name) / defaults.RECORD).exists():
