@@ -149,6 +149,25 @@ class Case(unittest.TestCase):
 unittest.main(verbosity={verbosity})
 """, 0, "passed", 1, 0)
 
+    def test_failure_with_summary_only(self):
+        self.check("print('Ran 1 test in 0.01s\\nFAILED (failures=1, skipped=1)'); exit(1)",
+                   1, "failed", 1, 1)
+
+    def test_mixed_subtests(self):
+        for verbosity in (1, 2):
+            for code, status in ((0, "passed"), (1, "failed")):
+                with self.subTest(verbosity=verbosity, status=status):
+                    self.check(f"""
+import unittest
+class Case(unittest.TestCase):
+    def test_mixed(self):
+        with self.subTest(i=1):
+            self.skipTest('unavailable')
+        with self.subTest(i=2):
+            self.assertEqual({code}, 0)
+unittest.main(verbosity={verbosity})
+""", code, status, 1, code)
+
     def test_verbose_skips_are_grouped_by_method(self):
         script = """
 import unittest

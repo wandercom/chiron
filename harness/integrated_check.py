@@ -12,6 +12,46 @@ import tempfile
 from pathlib import Path
 
 
+# unittest omits successful subtests from even its verbose output. Observe
+# result callbacks in the child without changing the supplied command.
+_UNITTEST_OBSERVER = """
+import unittest
+from pathlib import Path
+
+Result = unittest.TextTestResult
+start = Result.startTest
+subtest = Result.addSubTest
+stop = Result.stopTest
+finish = Result.stopTestRun
+
+def start_test(self, test):
+    self._integrated_skips = len(self.skipped)
+    self._integrated_executed = False
+    return start(self, test)
+
+def add_subtest(self, test, sub, err):
+    self._integrated_executed = True
+    return subtest(self, test, sub, err)
+
+def stop_test(self, test):
+    if not self._integrated_executed and len(self.skipped) > self._integrated_skips:
+        self._integrated_empty = getattr(self, '_integrated_empty', 0) + 1
+    return stop(self, test)
+
+def finish_run(self):
+    if self.skipped:
+        count = self.testsRun - getattr(self, '_integrated_empty', 0)
+        Path(__file__).with_name('counts').write_text(
+            f'{self.testsRun} {len(self.skipped)} {count}')
+    return finish(self)
+
+Result.startTest = start_test
+Result.addSubTest = add_subtest
+Result.stopTest = stop_test
+Result.stopTestRun = finish_run
+"""
+
+
 def _extra_skips(lines: list[str], ran: int, skipped: int) -> int:
     """Count skip events beyond one per skipped test method."""
     extra = 0
@@ -39,19 +79,26 @@ def _extra_skips(lines: list[str], ran: int, skipped: int) -> int:
     return max(extra, completed + skipped - ran)
 
 
-def test_count(output: str, exit_code: int = 0) -> int | None:
+def test_count(output: str, exit_code: int = 0, counts: Path | None = None) -> int | None:
     """Count executed cases from the last recognized summary."""
     skipped = 0
+    has_failure = False
     lines = output.splitlines()
     for index in reversed(range(len(lines))):
         line = lines[index]
         if match := re.fullmatch(r"Ran (\d+) tests? in .+", line):
             ran = int(match[1])
+            if skipped and counts is not None and counts.is_file():
+                total, events, executed = map(int, counts.read_text().split())
+                if (total, events) == (ran, skipped):
+                    return executed
             if skipped:
                 skipped = max(0, skipped - _extra_skips(lines[:index], ran, skipped))
-            return max(0, ran - skipped)
+            # Multiple failed subtests can belong to one method.
+            return max(int(has_failure and ran > 0), ran - skipped)
         if line.startswith(("OK (", "FAILED (")) and (match := re.search(r"skipped=(\d+)", line)):
             skipped = int(match[1])
+            has_failure = bool(re.search(r"failures=[1-9]", line))
         summary = line.strip("= ")
         if exit_code == 5 and re.fullmatch(r"\d+ warnings? in [\d.]+s.*", summary):
             return 0
@@ -93,7 +140,8 @@ def main() -> int:
             report[key] = git(repo, "rev-parse", "--verify", "--end-of-options",
                               ref + "^{commit}")
         with tempfile.TemporaryDirectory(prefix="integrated-") as tmp:
-            work = Path(tmp)
+            work = Path(tmp) / "clone"
+            work.mkdir()
             git(work, "clone", "-q", "--no-local", "--no-checkout", str(repo), ".")
             git(work, "fetch", "-q", "origin", report["base"], report["head"])
             git(work, "remote", "remove", "origin")
@@ -107,13 +155,20 @@ def main() -> int:
                     return 2
                 raise
             report["merged_tree"] = git(work, "write-tree")
+            observer = Path(tmp) / "observer"
+            observer.mkdir()
+            (observer / "sitecustomize.py").write_text(_UNITTEST_OBSERVER)
+            search = env.get("PYTHONPATH")
+            env["PYTHONPATH"] = str(observer) + (os.pathsep + search if search else "")
             result = subprocess.run(
                 args.command, cwd=work, env=env, stdout=subprocess.PIPE,
                 stderr=subprocess.STDOUT, text=True, errors="replace",
             )
             print(result.stdout, file=sys.stderr, end="")
             report["exit_code"] = result.returncode
-            count = report["count"] = test_count(result.stdout, result.returncode)
+            count = report["count"] = test_count(
+                result.stdout, result.returncode, observer / "counts"
+            )
             if count == 0:
                 report["status"] = "zero_tests"
                 return 3

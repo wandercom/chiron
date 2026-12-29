@@ -30,14 +30,26 @@ The checker itself uses these codes.
 | 5 | error | Setup, merge infrastructure or command launch failed |
 
 Use one plain-text unittest or pytest summary. The last recognized summary
-wins. Skips and deselections do not count. Keep unittest's default or verbose
-progress output when fixtures or subtests can skip. If diagnostics interrupt
-the progress line, visible non-skip markers on progress-only lines give a
-lower bound on executed methods. Avoid logging lines that look like progress
-markers. Multiple skipped
-subtests under one method consume one method from the count. A quiet
-summary alone cannot distinguish these skips from skipped methods, so the
-checker subtracts all skips in that case. For pytest, a warning-only summary with
+wins. Skips and deselections do not count. A unittest method with one or
+more completed or failed subtests counts once, even if another subtest skips.
+A method containing only skipped subtests counts zero. Fixture skips do not
+subtract from the number of executed methods.
+
+Even verbose unittest output can omit successful subtests. The checker
+prepends a temporary directory to the command's PYTHONPATH. Its sitecustomize
+module observes standard unittest.TextTestResult callbacks and writes counts
+outside the clone. It forwards the callbacks to the original implementation.
+This can shadow an existing sitecustomize module. Use one runner per command.
+
+If Python ignores the observer (for example with -I or -S), the checker
+falls back to text. Keep default or verbose progress output for this case.
+Visible non-skip markers on progress-only lines give a lower bound. Avoid
+logging lines that look like progress markers. Text alone cannot reliably
+distinguish a passing subtest beside a skip from a fully skipped method.
+For exact counts in that situation, use a wrapper that reports executed
+methods explicitly.
+
+For pytest, a warning-only summary with
 exit 5 means no tests were collected. An error-only summary with a failing
 exit remains a failure with a null count because collection errors do not
 establish how many tests ran. For another runner, wrap it to
