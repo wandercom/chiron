@@ -17,9 +17,9 @@ review role and release impact. Use the existing component topology when one
 is ratified. Include shared files, schemas, package locks, workflows and
 interfaces in the write set. A cross-repo dependency is still a dependency.
 
-A released Constrain advisory work-group report can compare explicit caller
-topology and declared write sets. It is not a reservation, execution permission,
-or a record of actual prerequisite completion. Unknown ownership, resource
+An advisory comparison of explicit caller topology and declared write sets can
+help plan the lanes. It is not a reservation, execution permission, or a record
+of actual prerequisite completion. Unknown ownership, resource
 overlap or missing prerequisites are holds, not assumed independent work.
 
 One ready lane per active repo is a minimum planning objective, not an excuse

@@ -143,6 +143,31 @@ func (d *tomlDoc) replaceTable(name string, body []string) (changed bool) {
 	return true
 }
 
+// dropTable removes the table named name. A comment that ends it usually
+// describes the table after it, so it stays.
+func (d *tomlDoc) dropTable(name string) {
+	i := slices.IndexFunc(d.tables, func(t tomlTable) bool { return t.name == name })
+	if i < 0 {
+		return
+	}
+	lines := d.tables[i].lines
+	tail := len(lines)
+	for tail > 0 {
+		if l := strings.TrimSpace(lines[tail-1]); l != "" && !strings.HasPrefix(l, "#") {
+			break
+		}
+		tail--
+	}
+	d.tables = slices.Delete(d.tables, i, i+1)
+	if rest := lines[tail:]; strings.TrimSpace(strings.Join(rest, "")) != "" {
+		before := &d.preamble
+		if i > 0 {
+			before = &d.tables[i-1].lines
+		}
+		*before = append(*before, rest...)
+	}
+}
+
 // editTOML applies fn to the file at path and writes the result only when it
 // changed and still parses as TOML. A missing file starts empty.
 func (e *Env) editTOML(path string, fn func(d *tomlDoc) bool) error {
