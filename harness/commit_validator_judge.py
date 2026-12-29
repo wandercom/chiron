@@ -15,26 +15,36 @@ import json
 import os
 import stat
 import subprocess
+import sys
 import uuid
 from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import asdict, dataclass, field
 from hashlib import sha256
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any
 from xml.etree import ElementTree
 
-from factory_runtime.host_git import HostGitError, materialize_commit, run_host_git
+from factory_runtime.host_git import (
+    HostGitError,
+    materialize_commit,
+    run_host_git,
+    run_host_git_bounded,
+)
 from harness.commit_validator_sandbox import Folder, Sandbox
 from harness.keeper_source import save
 
 REPORT = "{report}"
-MAX_REPORT = 64 * 1024 * 1024
+MAX_REPORT = 16 * 1024 * 1024
+MAX_NAME = 1000
+MAX_LISTING = 64 * 1024 * 1024
 MAX_FILES = 1_000_000
-MAX_BYTES = 16 * 1024**3
+MAX_BYTES = 2 * 1024**3
 FETCH_SECONDS = 1800
 SHOWN = 20
 PASSED = "passed"
+# Python runs one of these in place of the source beside it, and nobody can read it in a review.
+COMPILED = ("*.pyc",)
 
 
 @dataclass(frozen=True)
@@ -67,6 +77,19 @@ class Repo:
     @property
     def sandbox(self) -> Sandbox:
         return Sandbox(self.readable, self.environment)
+
+    @property
+    def programs(self) -> list[Path]:
+        """What a job starts, where its command names it by path."""
+        return [Path(job.command[0]) for job in self.jobs if job.command[0].startswith("/")]
+
+    @property
+    def folders(self) -> list[Path]:
+        """The folders of this machine that decide a job's result besides the commit."""
+        remote = self.remote.removeprefix("file://")
+        places = [entry for entry in (*self.sandbox.path.split(":"), remote)
+                  if entry.startswith("/")]
+        return [*self.readable, *map(Path, places)]
 
 
 @dataclass(frozen=True)
@@ -107,7 +130,7 @@ def judge(repo: Repo, commit: str, home: Path, logs: Path) -> Verdict:
     try:
         store = fetch(repo, commit, home / "repos" / digest(repo.remote))
         base = started_from(store, commit)
-        unchanged_checks(repo, changes(store, base, commit))
+        unchanged_checks(repo, changes(files(store, base), files(store, commit)))
         jobs = []
         found: dict[Job, Counter[str]] = {}
         for number, job in enumerate(repo.jobs):
@@ -123,21 +146,28 @@ def judge(repo: Repo, commit: str, home: Path, logs: Path) -> Verdict:
         return Verdict(PASSED, PASSED, tuple(jobs), base=base)
     except Held as held:
         return Verdict("held", held.reason, detail=held.detail, base=base)
+    except HostGitError as error:
+        return Verdict("held", "checkout-refused", detail=(str(error)[-400:],), base=base)
 
 
 def fetch(repo: Repo, commit: str, store: Path) -> Path:
     """Bring the commit and its target branch into a store of the Validator's own.
 
     Git names a commit by its content, so whoever serves it cannot pass off another one."""
-    if not store.exists():
-        _git("init", "--quiet", "--bare", "--template=", str(store))
-    _git("-C", str(store), "fetch", "--quiet", "--no-tags", "--no-recurse-submodules",
-         "--no-write-fetch-head", repo.remote, f"+refs/heads/{repo.base}:refs/heads/base")
+    fetching = ("-C", str(store), "fetch", "--quiet", "--no-tags", "--no-recurse-submodules",
+                "--no-write-fetch-head", repo.remote)
     try:
-        run_host_git(store, ["cat-file", "-e", f"{commit}^{{commit}}"])
-    except HostGitError:
-        _git("-C", str(store), "fetch", "--quiet", "--no-tags", "--no-recurse-submodules",
-             "--no-write-fetch-head", repo.remote, commit)
+        if not store.exists():
+            _git("init", "--quiet", "--bare", "--template=", str(store))
+        _git(*fetching, f"+refs/heads/{repo.base}:refs/heads/base")
+        try:
+            run_host_git(store, ["cat-file", "-e", f"{commit}^{{commit}}"])
+        except HostGitError:
+            _git(*fetching, commit)
+    except FetchFailed:
+        # One that was cut off can leave a lock or half a store. The next try starts a new one.
+        clear(store)
+        raise
     return store
 
 
@@ -156,28 +186,53 @@ def _git(*words: str) -> None:
 
 
 def started_from(store: Path, commit: str) -> str:
-    """The commit of the target branch that the change started from."""
+    """The commit of the target branch that the change started from.
+
+    Whoever makes the change also makes its history, so it could start from any commit that the
+    target branch ever took in, such as one in the middle of an older change that had the tests
+    out of the way. Only what the branch itself stood at counts, and only if there is just one."""
     try:
-        base = run_host_git(store, ["merge-base", "refs/heads/base", commit]).decode().strip()
+        bases = run_host_git(
+            store, ["merge-base", "--all", "refs/heads/base", commit]).decode().split()
     except HostGitError as error:
         raise Held("no-shared-history") from error
-    if base == commit:
+    if commit in bases:
         # Already part of the target branch, so nothing tells any more what it changed there.
         raise Held("already-in-base")
-    return base
+    line = run_host_git(store, ["rev-list", "--first-parent", "refs/heads/base"]).decode().split()
+    if len(bases) != 1 or bases[0] not in line:
+        raise Held("unclear-base", bases)
+    return bases[0]
 
 
-def changes(store: Path, base: str, commit: str) -> list[tuple[str, str]]:
+def files(store: Path, commit: str) -> dict[str, list[str]]:
+    """Every file of a commit with its mode and content, if it can be written out as listed.
+
+    Git streams this list, so a tree that unfolds without end is cut off, and never built up."""
+    listing = run_host_git_bounded(
+        store, ["ls-tree", "-r", "-z", "-l", "--full-tree", commit], max_bytes=MAX_LISTING)
+    found: dict[str, list[str]] = {}
+    size = 0
+    for row in listing.decode("utf-8", "surrogateescape").split("\0")[:-1]:
+        content, _, path = row.partition("\t")
+        if str(PurePosixPath(path)) != path:
+            raise Held("checkout-refused", [f"{path} is another way to write a path"])
+        *found[path], length = content.split()  # Its mode, kind and name, and then its size.
+        size += int(length) if length.isdigit() else 0
+    if size > MAX_BYTES or len(found) > MAX_FILES:
+        raise Held("too-large", [f"{len(found)} files, {size} bytes"])
+    return found
+
+
+def changes(before: Mapping[str, Any], after: Mapping[str, Any]) -> list[tuple[str, str]]:
     """Every path that differs, with git's letter for how. A move is a deletion and an addition."""
-    listing = run_host_git(store, [
-        "diff-tree", "-r", "-z", "--no-renames", "--no-ext-diff", "--name-status", base, commit])
-    fields = listing.decode("utf-8", "surrogateescape").split("\0")[:-1]
-    return list(zip(fields[::2], fields[1::2], strict=True))
+    return [("D" if path not in after else "A" if path not in before else "M", path)
+            for path in sorted({*before, *after}) if before.get(path) != after.get(path)]
 
 
 def unchanged_checks(repo: Repo, changed: Sequence[tuple[str, str]]) -> None:
     """The change may add tests. It may not decide how it is tested, or touch an older test."""
-    configuration = [path for _, path in changed if matches(path, repo.protected)]
+    configuration = [path for _, path in changed if matches(path, (*repo.protected, *COMPILED))]
     if configuration:
         raise Held("test-configuration-changed", configuration)
     tests = [path for how, path in changed if how != "A" and matches(path, repo.tests)]
@@ -233,6 +288,9 @@ def clear(folder: Path) -> None:
     """Remove a hostile tree. The tools do it, because it can be too deep for a function here.
 
     What cannot be removed only takes space, since no later job is given the same folder."""
+    if sys.platform == "darwin":
+        subprocess.run(["/usr/bin/chflags", "-R", "nouchg", str(folder)], check=False,
+                       capture_output=True)
     subprocess.run(["chmod", "-R", "u+rwx", str(folder)], check=False, capture_output=True)
     subprocess.run(["rm", "-rf", "--", str(folder)], check=False, capture_output=True)
 
@@ -261,12 +319,14 @@ def report(folder: Folder) -> tuple[Counter[str], int] | None:
         return None
 
 
-def tally(root: ElementTree.Element) -> tuple[Counter[str], int]:
+def tally(root: ElementTree.Element) -> tuple[Counter[str], int] | None:
     passed: Counter[str] = Counter()
     failed = 0
     pending = [(root, "")]
     while pending:
         element, where = pending.pop()
+        if len(where) > MAX_NAME:
+            return None  # Repeated for every test below, such names would fill the memory.
         if element.tag == "testsuite":
             where += element.get("name", "") + " > "
         if element.tag == "testcase":

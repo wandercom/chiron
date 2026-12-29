@@ -96,14 +96,15 @@ class Host:
                    "--junitxml={report}", "tests"]
         shop = {"remote": f"file://{self.remote}", "base": "main", "protected": [
             "pytest.ini", "conftest.py", "pyproject.toml", "setup.cfg", "tox.ini"],
-            "tests": ["tests/*"], "readable": [],
+            "tests": ["tests/*"], "readable": [], "environment": {"PATH": "/usr/bin:/bin"},
             "jobs": [{"name": "unit", "command": command, "seconds": 60}], **(repo or {})}
         self.give(VALIDATOR, "settings.json", json.dumps({
             "url": self.url, "token_file": str(self.token), "name": "validator-1",
-            "builders": {"builder-1": BUILDER}, "repos": {"shop": shop}, **changed}))
+            "builders": {"builder-1": BUILDER}, "ledger_account": "root",
+            "repos": {"shop": shop}, **changed}))
 
     def as_account(self, account, *command, start=call, **options):
-        environment = {"HOME": str(self.home[account]), "PATH": os.environ["PATH"],
+        environment = {"HOME": str(self.home[account]), "PATH": "/usr/local/bin:/usr/bin:/bin",
                        "LANG": "C.UTF-8"}
         return start("runuser", "-u", account, "--", "env", "-i",
                      *(f"{name}={value}" for name, value in environment.items()),
@@ -460,7 +461,7 @@ def test_a_resident_validator_needs_nobody(host):
     host.server.kill()
     host.server.wait()
     said = json.loads(running.stdout.readline())
-    assert said["state"] == "not-recorded" and "no account is seen" in said["why"]
+    assert said["state"] == "not-recorded" and "Unanswered" in said["why"]
     host.serve(host.port)
     host.build("build", "alpha", GOOD)
     # The draft can be there before the code host has the commit. Then it is asked for again.
@@ -498,6 +499,14 @@ def settings_the_builder_can_change(host):
     host.home[VALIDATOR].chmod(0o770)
 
 
+def a_tool_the_builder_can_change(host):
+    tools = host.base / "tools"
+    tools.mkdir()
+    (tools / "check").write_text("#!/bin/sh\nexit 0\n")
+    shutil.chown(tools / "check", BUILDER)
+    host.configure(repo={"readable": [str(tools)]})
+
+
 def the_builders_own_account(host):
     host.configure(builders={"builder-1": VALIDATOR})
 
@@ -524,6 +533,7 @@ def a_keeper_on_the_validators_account(host):
     (a_token_of_the_builder, "token-exposed"),
     (a_program_the_builder_can_change, "builder-can-change"),
     (settings_the_builder_can_change, "builder-can-change"),
+    (a_tool_the_builder_can_change, "builder-can-change"),
     (the_builders_own_account, "same-account"),
     (an_account_that_is_not_here, "unknown-account"),
     (a_builder_who_is_an_administrator, "builder-is-administrator"),
@@ -567,34 +577,44 @@ def test_it_refuses_another_name_in_the_ledger(machine, changed, reason):
     assert done.returncode == 77 and f"refused: {reason}:" in done.stderr
 
 
-def test_the_token_is_not_sent_to_a_builder_who_took_the_ledgers_port(machine):
+@pytest.mark.parametrize("lent", [False, True])
+def test_the_token_is_not_sent_to_a_builder_who_took_the_ledgers_port(machine, lent):
     """While the ledger is down any account can take its port. Without TLS only the port's owner
-    tells them apart."""
+    tells them apart. The system also lends an account further numbers to act under, which
+    belong to no account at all. Root sets such a number here, as newuidmap would."""
     machine.open_ledger()
     assert machine.validator("check").returncode == 0
     machine.server.kill()
     machine.server.wait()
-    heard = machine.home[BUILDER] / "heard"
+    heard = machine.base / "heard"
+    heard.touch()
+    heard.chmod(0o666)
     trap = ("import http.server, sys, pathlib\n"
             "class H(http.server.BaseHTTPRequestHandler):\n"
             "    def do_POST(self): pathlib.Path(sys.argv[2]).write_text(str(self.headers))\n"
             "s = http.server.HTTPServer(('127.0.0.1', int(sys.argv[1])), H)\n"
             "print('up', flush=True); s.serve_forever()")
-    server = machine.as_account(
-        BUILDER, sys.executable, "-c", trap, machine.port, heard,
-        start=lambda *w, **o: subprocess.Popen([str(word) for word in w], text=True,
-                                               stdout=subprocess.PIPE, **o))
-    assert server.stdout.readline() == "up\n"
-    done = machine.validator("check")
-    assert done.returncode == 77 and "refused: builder-serves-ledger" in done.stderr
-    assert not heard.exists()
+    number = 296609 if lent else pwd.getpwnam(BUILDER).pw_uid
+    server = subprocess.Popen(
+        ["setpriv", f"--reuid={number}", f"--regid={number}", "--clear-groups", sys.executable,
+         "-c", trap, str(machine.port), str(heard)], text=True, stdout=subprocess.PIPE, cwd="/")
+    try:
+        assert server.stdout.readline() == "up\n"
+        done = machine.validator("check")
+    finally:
+        server.kill()
+        server.wait()
+    print("CASE", json.dumps(dict(at=f"account number {number} took the ledger's port",
+                                  exit=done.returncode, said=done.stderr.strip())))
+    assert done.returncode == 77 and "refused: another-serves-ledger" in done.stderr
+    assert heard.read_text() == ""
 
 
 def test_without_the_sandbox_nothing_runs(machine):
     machine.open_ledger()
     empty = machine.base / "bin"
     empty.mkdir()
-    for name in ("git", "ps"):
+    for name in ("git", "ps", "chmod", "rm"):
         (empty / name).symlink_to(shutil.which(name))
     done = machine.as_account(
         VALIDATOR, "env", f"PATH={empty}", sys.executable,

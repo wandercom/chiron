@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import pwd
 import socket
 import subprocess
 import sys
@@ -55,7 +56,9 @@ def test_a_missing_token_is_refused(token):
         separation.private(token)
 
 
-def test_what_a_builder_owns_or_may_write_can_be_changed(token):
+def test_what_a_builder_may_write_can_be_changed(token):
+    separation.unchangeable(token, ME)
+    token.chmod(0o620)
     separation.unchangeable(token, OTHER)
     with refused("builder-can-change"):
         separation.unchangeable(token, ME)
@@ -79,13 +82,64 @@ def test_the_way_to_a_file_counts_too(tmp_path):
     separation.unchangeable(link, OTHER)
 
 
+@pytest.mark.parametrize("name", ["PATH", "HOME"])
+def test_a_folder_that_decides_what_runs_counts_as_the_program(tmp_path, monkeypatch, name):
+    folder = tmp_path.resolve() / "open"
+    folder.mkdir()
+    folder.chmod(0o777)
+    value = f"{folder / 'not-there-yet'}{os.pathsep}{os.environ['PATH']}"
+    monkeypatch.setenv(name, value if name == "PATH" else str(folder))
+    with pytest.raises(NotSeparate, match=f"^builder-can-change: {folder} "):
+        separation.own_program(OTHER, [], [])
+
+
 def test_the_account_that_serves_a_port_is_known():
     with socket.create_server(("127.0.0.1", 0)) as server:
         port = server.getsockname()[1]
-        assert separation.listening(port, OTHER) is True
-        with refused("builder-serves-ledger"):
-            separation.listening(port, ME)
-    assert separation.listening(port, OTHER) is False
+        assert separation.listening(port, os.geteuid()) is True
+        with refused("another-serves-ledger"):
+            separation.listening(port, 64001)
+    assert separation.listening(port, os.geteuid()) is False
+
+
+def test_a_builder_never_serves_the_ledger():
+    name = pwd.getpwuid(os.geteuid()).pw_name
+    assert separation.ledger_account(name, OTHER) == os.geteuid()
+    with refused("builder-serves-ledger"):
+        separation.ledger_account(name, ME)
+    with refused("unknown-account"):
+        separation.ledger_account("nobody-of-that-name", OTHER)
+
+
+NEWER = ("Active Internet connections (including servers)\n"
+         "Proto Recv-Q Send-Q  Local Address  Foreign Address  (state)  rxbytes txbytes rhiwat "
+         "shiwat process:pid state options\n")
+OLDER = ("Proto Recv-Q Send-Q  Local Address  Foreign Address  (state)  rhiwat shiwat pid epid "
+         "state options\n")
+
+
+@pytest.mark.parametrize("listing, found", [
+    (NEWER + "tcp4 0 0 127.0.0.1.8787 *.* LISTEN 0 0 131072 131072 Python:4711 00100 00000006\n"
+     "tcp4 0 0 127.0.0.1.87 *.* LISTEN 0 0 131072 131072 other:1 00100 00000006\n"
+     "tcp4 0 0 127.0.0.1.8787 127.0.0.1.50 ESTABLISHED 0 0 1 1 x:9 00102 00000006\n", {"4711"}),
+    (NEWER + "tcp6 0 0 ::1.8787 *.* LISTEN 0 0 131072 131072 my evil:4712 00100 00000006\n",
+     {"4712"}),
+    (NEWER + "tcp6 0 0 ::1.8787 *.* LISTEN 0 0 1 1 a:1 00100 b:4713 00100 00000006\n", {"4713"}),
+    (OLDER + "tcp4 0 0 *.8787 *.* LISTEN 131072 131072 4714 0 00100 00000006\n", {"4714"}),
+    (NEWER, set()),
+])
+def test_who_listens_on_macos_is_read_from_either_layout(listing, found):
+    """A process picks its own name. These lines are written after the systems' own output."""
+    assert separation.macos_processes(listing, 8787) == found
+
+
+@pytest.mark.parametrize("listing", [
+    NEWER + "tcp4 0 0 *.8787 *.* LISTEN 0 0 1 1 nameless 00100 00000006\n",
+    "tcp4 0 0 *.8787 *.* LISTEN 0 0 1 1 4711 00100 00000006\n",
+])
+def test_a_listener_that_cannot_be_read_is_refused(listing):
+    with refused("cannot-check"):
+        separation.macos_processes(listing, 8787)
 
 
 def test_a_keeper_on_an_account_the_settings_do_not_name_is_refused(tmp_path):

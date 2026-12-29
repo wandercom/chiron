@@ -191,6 +191,8 @@ def test_a_change_that_passes_gets_one_receipt_that_names_its_jobs(world):
     ({"tests/deep/conftest.py": "collect_ignore = ['..']\n"}, "test-configuration-changed",
      "tests/deep/conftest.py"),
     ({"tests/ConfTest.py": ""}, "test-configuration-changed", "tests/ConfTest.py"),
+    ({"tests/__pycache__/helper.cpython-312.pyc": ""}, "test-configuration-changed",
+     "tests/__pycache__/helper.cpython-312.pyc"),
     ({"Makefile": None}, "test-configuration-changed", "Makefile"),
     ({"tests/test_app.py": None}, "existing-tests-changed", "tests/test_app.py"),
     ({"tests/test_app.py": TESTS.replace("== 3", "> 0")}, "existing-tests-changed",
@@ -264,6 +266,97 @@ def test_a_commit_that_is_already_merged_or_unrelated_is_held(world):
     git(world.origin, "switch", "--quiet", "--orphan", "alone")
     _, said = world.drafted({"app.py": APP})
     assert (said["state"], said["why"]) == ("held", "no-shared-history")
+
+
+def merged(world, branch):
+    git(world.origin, "switch", "--quiet", "main")
+    git(world.origin, "merge", "--quiet", "--no-ff", "-m", "merge", branch)
+
+
+def test_a_change_cannot_choose_a_commit_without_the_tests_to_start_from(world):
+    """An older change took the tests out and put them back, and was merged with both steps."""
+    without = world.commit({"tests/test_app.py": None, "pytest.ini": "[pytest]\naddopts = -x\n"})
+    world.commit({"tests/test_app.py": TESTS, "pytest.ini": "[pytest]\n"})
+    merged(world, "work")
+    git(world.origin, "switch", "--quiet", "--create", "next", without)
+    _, said = world.drafted({"app.py": APP.replace("return 3", "return 4"), **{
+        "tests/test_new.py": "def test_new():\n    pass\n"}})
+    assert (said["state"], said["why"], said["detail"]) == ("held", "unclear-base", [without])
+
+
+def test_a_change_that_starts_from_two_places_is_held(world):
+    """The target branch gained a test beside an older change. A merge that ignores it leaves two
+    commits to start from, and from one of them the missing test is no news."""
+    older = world.commit(NEW)
+    git(world.origin, "switch", "--quiet", "main")
+    guarded = world.commit({"tests/test_guard.py": "def test_guard():\n    pass\n"})
+    merged(world, "work")
+    git(world.origin, "switch", "--quiet", "--create", "again", older)
+    git(world.origin, "merge", "--quiet", "-s", "ours", "-m", "take main in", guarded)
+    _, said = world.drafted({"more.py": ""})
+    assert (said["state"], said["why"]) == ("held", "unclear-base")
+    assert set(said["detail"]) == {older, guarded} and world.ledger.sent == []
+
+
+def tree(world, *rows):
+    listing = "".join(f"{mode} {kind} {name}\t{path}\0" for mode, kind, name, path in rows)
+    return subprocess.run(["git", "-C", world.origin, "mktree", "-z"], input=listing.encode(),
+                          capture_output=True, check=True).stdout.decode().strip()
+
+
+def crafted(world, root):
+    made = subprocess.run(
+        ["git", "-c", "user.name=x", "-c", "user.email=x@example.invalid", "-C", world.origin,
+         "commit-tree", "-p", world.base, "-m", "crafted", root],
+        capture_output=True, check=True, text=True).stdout.strip()
+    git(world.origin, "update-ref", "refs/heads/crafted", made)
+    world.ledger = Ledger(made)
+    world.start().tick()
+    return world.said()
+
+
+def test_a_second_way_to_write_a_path_is_held(world):
+    """Catches ./pytest.ini, which no pattern matches and which lands on pytest.ini."""
+    blob = git(world.origin, "hash-object", "-w", "app.py")
+    said = crafted(world, tree(world, ("040000", "tree", tree(
+        world, ("100644", "blob", blob, "pytest.ini")), ".")))
+    assert (said["state"], said["why"]) == ("held", "checkout-refused")
+
+
+def test_a_tree_that_unfolds_without_end_is_held(world):
+    """A dozen objects that name a trillion files. Nothing may try to list or write them all."""
+    inner = tree(world, *(("100644", "blob", git(world.origin, "hash-object", "-w", "app.py"),
+                           f"file-{number}") for number in range(10)))
+    for _ in range(12):
+        inner = tree(world, *(("040000", "tree", inner, f"d{number}") for number in range(10)))
+    said = crafted(world, inner)
+    assert (said["state"], said["why"]) == ("held", "checkout-refused")
+
+
+def test_a_commit_that_brings_the_program_down_gives_way_to_the_next(world):
+    """Nothing is kept of a try that was killed, except that there was one."""
+    world.ledger = Ledger(world.commit(NEW))
+
+    def killed(*words):
+        raise MemoryError
+
+    for _ in range(3):
+        world.start().judge = killed
+        assert not world.validator.tick()
+    assert world.start().tick()
+    assert (world.said()["state"], world.said()["why"]) == ("held", "never-finished")
+    assert world.judged == [] and world.ledger.sent == []
+
+
+@pytest.mark.parametrize("left", ["refs/heads/base.lock", "HEAD"])
+def test_what_a_cut_off_fetch_left_behind_is_cleared_away(world, left):
+    world.ledger = Ledger(world.commit(NEW))
+    [store] = [world.home / "repos" / commit_validator_judge.digest(world.repo.remote)]
+    (store / left).parent.mkdir(parents=True)
+    (store / left).touch()
+    for _ in range(2):
+        world.start().tick()
+    assert world.said()["state"] == "validated"
 
 
 def test_a_commit_that_cannot_be_fetched_yet_is_asked_for_again(world):
@@ -343,6 +436,21 @@ def test_a_draft_that_moves_during_the_checks_gets_no_receipt(world):
     assert "the-task-moved-on" in world.said()["why"] and world.ledger.sent == []
 
 
+def test_what_one_commit_brings_about_does_not_end_the_program(world):
+    """Catches a commit that git can't handle taking the Validator down for every other task."""
+    world.ledger = Ledger(world.commit(NEW))
+    judge = world.start().judge
+
+    def broken(*words):
+        raise RuntimeError("git diff-tree failed")
+
+    world.validator.judge = broken
+    assert not world.validator.tick()
+    assert "diff-tree failed" in world.said()["why"] and world.ledger.sent == []
+    world.validator.judge = judge
+    assert world.validator.tick() and world.said()["state"] == "validated"
+
+
 @pytest.mark.parametrize("by, looked", [("somebody", 0), ("Builder-1 ", 1)])
 def test_what_somebody_independent_validated_is_left_alone(world, by, looked):
     commit = world.commit(NEW)
@@ -406,8 +514,14 @@ def huge(path):
         file.truncate(commit_validator_judge.MAX_REPORT + 1)
 
 
-@pytest.mark.parametrize("left", [linked, parent_linked, pipe, entities, other_encoding, huge,
-                                  Path.mkdir, lambda path: None])
+def endless_names(path):
+    name = "n" * 20_000
+    path.write_text(f"<testsuite name='{name}'>" * 500 + "</testsuite>" * 500)
+
+
+@pytest.mark.parametrize("left", [
+    endless_names, linked, parent_linked, pipe, entities, other_encoding, huge, Path.mkdir,
+    lambda path: None])
 def test_a_report_that_is_no_plain_file_is_no_report(tmp_path, left):
     folder = Folder.make(tmp_path, "job")
     left(folder.report)
@@ -458,7 +572,8 @@ def test_settings_are_read_as_given(tmp_path):
 
 
 @pytest.mark.parametrize("where, value", [
-    (["url"], "http://ledger.example"), (["name"], " "), (["builders"], {}), (["repos"], {}),
+    (["url"], "http://ledger.example"), (["url"], "http://127.0.0.1:1"), (["name"], " "),
+    (["builders"], {}), (["repos"], {}),
     (["builders"], {"builder-1": None}), (["extra"], 1), (["repos", "shop", "protected"], []),
     (["repos", "shop", "protected"], "conftest.py"), (["repos", "shop", "jobs"], []),
     (["repos", "shop", "jobs"], [{"name": "u", "command": ["no-report"], "seconds": 9}]),

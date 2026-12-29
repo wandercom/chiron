@@ -149,3 +149,12 @@ def test_a_platform_without_a_sandbox_runs_nothing(place, monkeypatch):
     monkeypatch.setattr(sandboxes.sys, "platform", "plan9")
     with pytest.raises(SandboxRefused, match="no-sandbox-for-plan9"):
         Sandbox().run(["true"], folder(place), 1)
+
+
+def test_a_job_that_never_stops_talking_still_runs_out_of_time(place):
+    job = folder(place)
+    job.checkout.mkdir()
+    started = time.monotonic()
+    ran = Sandbox().run(["sh", "-c", "while :; do echo more; done"], job, 2)
+    assert ran.code != 0 and time.monotonic() - started < 30
+    assert len(ran.output) <= sandboxes.KEEP_OUTPUT + 100

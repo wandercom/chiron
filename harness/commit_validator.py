@@ -11,14 +11,13 @@ commit a second time."""
 
 import argparse
 import fcntl
+import http.client
 import json
 import os
 import re
 import signal
 import sys
 import time
-import urllib.error
-import urllib.request
 from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
@@ -37,10 +36,10 @@ from harness.commit_validator_judge import FetchFailed, Job, Repo, Verdict
 from harness.commit_validator_sandbox import Sandbox, SandboxRefused, program
 from harness.commit_validator_separation import NotSeparate
 from harness.keeper_source import locked, now, save, stamp
-from harness.keeper_synedrion import _NoRedirect
 
 DEFAULT_HOME = Path("~/.local/state/factory/commit-validator")
 EVERY = 60
+TRIES = 3
 MAX_ANSWER = 64 * 1024 * 1024
 COMMIT = re.compile(r"[0-9a-f]{40}|[0-9a-f]{64}")
 Ask = Callable[[str, dict[str, str] | None], tuple[int, dict[str, Any]]]
@@ -63,6 +62,7 @@ class Settings:
     name: str
     builders: Mapping[str, str]  # A builder's name in the ledger, and its account here.
     repos: Mapping[str, Repo]
+    ledger_account: str | None = None  # Who runs the ledger here. Only an http address needs it.
 
     @property
     def door(self) -> tuple[str, int]:
@@ -87,6 +87,8 @@ def load(path: Path) -> Settings:
             raise ValueError("url, name, builders and repos must all be given")
         if settings.plain and settings.door[0] not in defaults.LOOPBACK:
             raise ValueError("the ledger's address needs https unless it is on this machine")
+        if settings.plain and not _word(settings.ledger_account):
+            raise ValueError("an http address needs ledger_account, the account that serves it")
         return settings
     except (KeyError, TypeError, AttributeError, ValueError) as error:
         raise ValueError(f"the settings in {path.name} are not usable: {error}") from error
@@ -126,26 +128,36 @@ def _words(value: object) -> tuple[str, ...]:
 
 
 def service(settings: Settings, by: separation.Builders) -> Ask:
-    """One request, with the token read for it and sent only to who is known to serve there."""
-    opener = urllib.request.build_opener(_NoRedirect)
+    """One request, with the token read for it and sent only to who is known to serve there.
+
+    No proxy and no redirect is followed. Either would hand the token to another address."""
+    host, port = settings.door
+    prefix = urlsplit(settings.url).path.rstrip("/")
+    owner = settings.plain and separation.ledger_account(settings.ledger_account or "", by)
+
+    def serving() -> None:
+        if settings.plain and not separation.listening(port, owner):
+            raise Unanswered(f"no account is seen to serve port {port}")
 
     def ask(path: str, body: dict[str, str] | None = None) -> tuple[int, dict[str, Any]]:
-        if settings.plain and not separation.listening(settings.door[1], by):
-            raise Unanswered(f"no account is seen to serve port {settings.door[1]}")
-        request = urllib.request.Request(
-            f"{settings.url.rstrip('/')}/v1/{path}",
-            data=None if body is None else json.dumps(body).encode(),
-            headers={"Authorization": "Bearer " + settings.token_file.read_text().strip(),
-                     "Content-Type": "application/json"})
+        kind = http.client.HTTPConnection if settings.plain else http.client.HTTPSConnection
+        connection = kind(host, port, timeout=defaults.SOCKET_TIMEOUT)
         try:
-            try:
-                answered = opener.open(request, timeout=defaults.SOCKET_TIMEOUT)
-            except urllib.error.HTTPError as error:
-                answered = error
-            with answered:
-                status, answer = answered.status, json.loads(answered.read(MAX_ANSWER))
-        except (OSError, ValueError) as error:
+            # Before and after, so that nobody can have stepped in between.
+            serving()
+            connection.connect()
+            serving()
+            connection.request(
+                "GET" if body is None else "POST", f"{prefix}/v1/{path}",
+                None if body is None else json.dumps(body).encode(),
+                {"Authorization": "Bearer " + settings.token_file.read_text().strip(),
+                 "Content-Type": "application/json"})
+            answered = connection.getresponse()
+            status, answer = answered.status, json.loads(answered.read(MAX_ANSWER))
+        except (OSError, ValueError, RecursionError, http.client.HTTPException) as error:
             raise Unanswered(type(error).__name__) from error
+        finally:
+            connection.close()
         if not isinstance(answer, dict):
             raise Unanswered("the answer is no JSON object")
         return status, answer
@@ -205,7 +217,9 @@ class Validator:
             try:
                 rows = self._ask(f"views/repo/{quote(name, safe='')}")["order"]
                 tasks = [row["task"] for row in rows]
-            except (Refused, Unanswered, KeyError, TypeError) as error:
+            except NotSeparate:
+                raise
+            except Exception as error:
                 settled = self.tell(f"every task of {name}", {
                     "state": "not-recorded", "why": _why(error)})
                 continue
@@ -238,8 +252,10 @@ class Validator:
                 told["state"] = "validated"
             self.tell(task, told)
             return True
-        except (Refused, Unanswered, FetchFailed, KeyError, TypeError, ValueError,
-                OSError) as error:
+        except (NotSeparate, SandboxRefused):
+            raise
+        except Exception as error:
+            # Whatever one commit brings about here, the next task still gets its turn.
             return self.tell(task, {"state": "not-recorded", "why": _why(error)})
 
     def _verdict(self, found: Work, repo: Repo) -> tuple[Verdict, Path]:
@@ -253,9 +269,27 @@ class Validator:
                            tuple(row["detail"]), row["base"]), folder
         self.separate()
         folder.mkdir(mode=0o700, exist_ok=True)
-        verdict = self.judge(repo, found.commit, self.home, folder)
+        verdict = self._tried(found, repo, folder)
         save(file, dict(work=asdict(found), verdict=asdict(verdict), at=stamp(self.clock())))
         return verdict, folder
+
+    def _tried(self, found: Work, repo: Repo, folder: Path) -> Verdict:
+        """Judge it, unless it has already brought this program down as often as that is allowed.
+
+        A commit can be made to exhaust whatever looks at it. Without a count it would be the
+        first thing again after every restart, and nothing after it would get a turn."""
+        file = folder / "tries.json"
+        tries = json.loads(file.read_bytes())["tries"] if file.exists() else 0
+        if tries >= TRIES:
+            return Verdict("held", "never-finished", detail=(f"{tries} tries",))
+        save(file, {"tries": tries + 1})
+        try:
+            verdict = self.judge(repo, found.commit, self.home, folder)
+        except (FetchFailed, SandboxRefused, SystemExit, KeyboardInterrupt):
+            save(file, {"tries": tries})  # The commit had no part in that.
+            raise
+        file.unlink()
+        return verdict
 
     def _record(self, found: Work, verdict: Verdict) -> None:
         """Give the receipt if the ledger still asks for what was judged, and see that it is in."""
@@ -300,7 +334,11 @@ def separate(settings: Settings, path: Path, home: Path) -> None:
     by = separation.builders(settings.builders.values())
     separation.keepers_are_known(by)
     separation.private(settings.token_file)
-    separation.own_program(by, settings.token_file, path, home, program())
+    repos = settings.repos.values()
+    separation.own_program(
+        by, [settings.token_file, path, home, program(),
+             *(word for repo in repos for word in repo.programs)],
+        {folder for repo in repos for folder in repo.folders})
     separation.identity(service(settings, by), settings.name, settings.builders)
     for name, repo in settings.repos.items():
         with judging.scratch(home) as folder:
@@ -341,6 +379,8 @@ def _run(args: argparse.Namespace) -> int:
     by = separation.builders(settings.builders.values())
     prepare(home)
     with locked(home / defaults.RUN_LOCK, fcntl.LOCK_EX | fcntl.LOCK_NB):
+        for left in (home / "work").iterdir():
+            judging.clear(left)
         separate(settings, path, home)
         print(json.dumps({"at": stamp(now()), "separate": True, "name": settings.name,
                           "builders": sorted(settings.builders)}), flush=True)

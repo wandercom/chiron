@@ -88,11 +88,15 @@ class Sandbox:
     readable: tuple[Path, ...] = ()
     environment: Mapping[str, str] = field(default_factory=dict)
 
+    @property
+    def path(self) -> str:
+        return self.environment.get("PATH", "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin")
+
     def run(self, command: Sequence[str], folder: Folder, seconds: int) -> Ran:
         environment = {
-            "PATH": "/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
             "LANG": "C.UTF-8",
             **self.environment,
+            "PATH": self.path,
             "HOME": str(folder.home),
             "TMPDIR": str(folder.temporary),
         }
@@ -211,12 +215,12 @@ def _supervise(command: Sequence[str], seconds: int) -> Ran:
     kept, timed_out = b"", False
     with subprocess.Popen(
         command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-        env={}, cwd="/", start_new_session=True,
+        env={}, cwd="/", start_new_session=True, preexec_fn=_first_to_go,
     ) as child, selectors.DefaultSelector() as ready:
         assert child.stdout is not None
         ready.register(child.stdout, selectors.EVENT_READ)
         try:
-            while ready.select(max(0.0, deadline - time.monotonic())):
+            while (left := deadline - time.monotonic()) > 0 and ready.select(left):
                 chunk = os.read(child.stdout.fileno(), 65536)
                 if not chunk:
                     break
@@ -227,6 +231,11 @@ def _supervise(command: Sequence[str], seconds: int) -> Ran:
         finally:
             child.kill()
     return Ran(code, kept.decode("utf-8", "replace"), timed_out)
+
+
+def _first_to_go() -> None:
+    """If the machine runs out of memory, the job ends and not whoever else is at work here."""
+    Path("/proc/self/oom_score_adj").write_text("1000")
 
 
 def _seatbelt(command: Sequence[str], folder: Folder, seconds: int,
