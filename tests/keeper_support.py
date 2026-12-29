@@ -101,6 +101,8 @@ class RunScript:
     question: str | None = None
     usage_limit: bool = False
     completed: str | None = None
+    completed_commit: str | None = None
+    completion_issue: str | None = None
 
 
 class ScriptedFault(Exception):
@@ -185,7 +187,8 @@ class ScriptedDriver:
         return Observation(
             alive=script.alive, final=script.final, progress=script.progress,
             question=script.question, usage_limit=script.usage_limit,
-            completed=script.completed,
+            completed=script.completed, completed_commit=script.completed_commit,
+            completion_issue=script.completion_issue,
         )
 
     def pull_request(self, name: str) -> PullRequest | None:
@@ -284,9 +287,9 @@ class SwitchableSource:
         self.inner.release(task_id, worker, note=note, branch=branch, stopped=stopped)
 
     def done(self, task_id: str, worker: str, *, evidence: str,
-             stopped: str | None = None) -> None:
+             stopped: str | None = None, commit: str | None = None) -> None:
         self._gate()
-        self.inner.done(task_id, worker, evidence=evidence, stopped=stopped)
+        self.inner.done(task_id, worker, evidence=evidence, stopped=stopped, commit=commit)
 
     def holder(self, task_id: str) -> str | None:
         self._gate()
@@ -350,9 +353,9 @@ class DroppedReplies(SwitchableSource):
             task_id, worker, note=note, branch=branch, stopped=stopped), task_id)
 
     def done(self, task_id: str, worker: str, *, evidence: str,
-             stopped: str | None = None) -> None:
+             stopped: str | None = None, commit: str | None = None) -> None:
         self._drop("done", lambda: super(DroppedReplies, self).done(
-            task_id, worker, evidence=evidence, stopped=stopped), task_id)
+            task_id, worker, evidence=evidence, stopped=stopped, commit=commit), task_id)
 
 
 class OvertakenSource(SwitchableSource):

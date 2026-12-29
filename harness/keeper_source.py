@@ -138,7 +138,8 @@ class WorkSource(Protocol):
         ...
 
     def done(
-        self, task_id: str, worker: str, *, evidence: str, stopped: str | None = None
+        self, task_id: str, worker: str, *, evidence: str, stopped: str | None = None,
+        commit: str | None = None,
     ) -> None: ...
 
 
@@ -407,7 +408,10 @@ class FileSource:
             record.clear()
             record.update(note=note, branch=branch, stopped=stopped, break_glass=glass)
 
-    def done(self, task_id: str, worker: str, *, evidence: str, stopped: str | None = None) -> None:
+    def done(
+        self, task_id: str, worker: str, *, evidence: str, stopped: str | None = None,
+        commit: str | None = None,
+    ) -> None:
         with self._owned(task_id, worker) as (record, _):
             self._verified(record, stopped)
             record.update(evidence=evidence)

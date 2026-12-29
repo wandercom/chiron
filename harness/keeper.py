@@ -649,8 +649,13 @@ class Keeper:
             self._restart(r, "no-answer")
 
     def _finish(self, r, obs):
-        if obs.completed:
-            self._complete(r, obs.completed)
+        if obs.completion_issue:
+            self._rest(
+                r, "undecided", reason=obs.completion_issue,
+                pull_request=r.get("pull_request"),
+            )
+        elif obs.completed:
+            self._complete(r, obs.completed, obs.completed_commit)
         else:
             # Closing a run is not finishing its task. Nothing that depends on it may start.
             self._settle(r, "closed without completion evidence")
@@ -668,7 +673,7 @@ class Keeper:
             r["note"] = ended if pull is None else f"its pull request {pull.url} was closed"
             self._fail(r)
         elif pull.completed:
-            self._complete(r, pull.completed)
+            self._complete(r, pull.completed, pull.completed_commit)
         else:
             self._rest(r, "review", pull_request=pull.url, head=pull.head)
 
@@ -706,13 +711,25 @@ class Keeper:
         r["note"] = state
         self._beat(r, True)
 
-    def _complete(self, r, completed):
+    def _complete(self, r, completed, commit=None):
         self._own(r)
         r["evidence"] = f"Run {r['workstream']}: {completed}"
         # Finishing also gives up the paths, so nothing of the run may still touch them.
         self._stop(r)
         save(self.path, self.data)
-        self.source.done(r["task"], self.worker, evidence=r["evidence"], stopped=self._verified(r))
+        try:
+            self.source.done(
+                r["task"], self.worker, evidence=r["evidence"],
+                stopped=self._verified(r), commit=commit,
+            )
+        except Refused as exc:
+            if exc.reason not in {"commit-needed", "no-draft", "wrong-commit", "not-validated"}:
+                raise
+            # The source has NOT accepted completion. Keep the claim and its
+            # paths, and report the missing receipt instead of releasing work.
+            r.pop("evidence", None)
+            self._rest(r, "undecided", reason=exc.reason, pull_request=r.get("pull_request"))
+            return
         self._finished(r)
 
     def _finished(self, r):

@@ -142,7 +142,7 @@ def test_only_a_verified_stop_on_its_own_machine_moves_the_task_on(left_alone, l
     for refused in (
         lambda: home.release("alpha", "mac-1", **word),
         lambda: home.release("alpha", "mac-1", **word, stopped="alpha-0"),
-        lambda: home.done("alpha", "mac-1", evidence="it is over"),
+        lambda: home.done("alpha", "mac-1", evidence="it is over", commit="0" * 40),
         lambda: source.release("alpha", "mac-2", **word, stopped=waits["run"]),
         lambda: ada.break_glass("alpha", run="alpha-0", by="ada", why="guess"),
         lambda: rival.break_glass("alpha", run=waits["run"], by="mac-2", why="no approver"),
