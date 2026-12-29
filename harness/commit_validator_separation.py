@@ -32,7 +32,7 @@ PROGRAM = ("harness", "factory_runtime", "factory_core")
 ADMINISTRATORS = {
     "wheel", "sudo", "admin", "disk", "docker", "lxd", "incus-admin", "libvirt",
 }
-KEEPER = "keeper_cli.py"
+KEEPER = "keeper_cli.py run"
 # An address in /proc/net/tcp, its port in hex, any peer, the state LISTEN, and the owner.
 LINUX_LISTENER = re.compile(r"\s*\d+: [0-9A-F]+:([0-9A-F]{4}) \S+ 0A \S+ \S+ \S+\s+(\d+) ")
 MACOS_LISTENER = re.compile(
@@ -92,7 +92,8 @@ def keepers_are_known(by: Builders) -> None:
         user, _, command = line.strip().partition(" ")
         if KEEPER in command and int(user) == os.geteuid():
             raise NotSeparate("same-account", "a keeper runs on this account")
-        if KEEPER in command and int(user) not in by.users:
+        # Root's own line is the sudo or service manager that started one for somebody.
+        if KEEPER in command and int(user) not in {0, *by.users}:
             raise NotSeparate("unknown-account", f"a keeper runs on account number {user}, which "
                               "the settings don't name")
 

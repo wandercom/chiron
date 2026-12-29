@@ -91,7 +91,7 @@ def test_the_account_that_serves_a_port_is_known():
 def test_a_keeper_on_an_account_the_settings_do_not_name_is_refused(tmp_path):
     script = tmp_path / "keeper_cli.py"
     script.write_text("print('up', flush=True); input()")
-    with subprocess.Popen([sys.executable, str(script)], stdin=subprocess.PIPE,
+    with subprocess.Popen([sys.executable, str(script), "run"], stdin=subprocess.PIPE,
                           stdout=subprocess.PIPE) as keeper:
         assert keeper.stdout.readline() == b"up\n"
         with refused("same-account"):

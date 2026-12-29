@@ -513,8 +513,8 @@ def a_builder_who_is_an_administrator(host):
 
 def a_keeper_on_the_validators_account(host):
     script = host.give(VALIDATOR, "keeper_cli.py", "import time; time.sleep(60)")
-    host.as_account(VALIDATOR, sys.executable, script, start=lambda *w, **o: subprocess.Popen(
-        [str(word) for word in w], **o))
+    host.as_account(VALIDATOR, sys.executable, script, "run", start=lambda *w, **o: (
+        subprocess.Popen([str(word) for word in w], **o)))
     time.sleep(1)
 
 
