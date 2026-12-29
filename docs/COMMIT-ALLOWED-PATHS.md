@@ -1,0 +1,27 @@
+# Commit allowed paths
+
+Run the helper from the root of the coder's checkout after the coder stops.
+Use a trusted copy of the script outside that checkout. The caller needs Git
+write access. Keep Git metadata, configuration, filters and hooks under trusted
+control and use a checkout with no other writers.
+
+```sh
+python3 -I /tools/harness/commit_allowed_paths.py -m "Update parser" -- src/parser.py tests/test_parser.py
+```
+
+List exact repository-relative file names after `--`. A directory or wildcard
+does not authorize its children or matches. Unchanged entries are fine.
+
+The helper checks staged, unstaged and non-ignored untracked changes across
+the checkout before staging anything. It reports offending paths and refuses
+the entire commit for extra files, deletions, moves, type changes, conflicts
+or changed symlinks. Git represents moves as a deletion and an addition when
+rename detection is off. Ignored untracked files stay outside the commit.
+
+For allowed files the **whole working copy** wins over partial staging.
+The helper stages those files, checks again and runs one local
+`git commit --only` with normal hooks. It never amends or pushes.
+Exit zero means Git created a commit. A clean tree reports
+`nothing to commit` and exits nonzero. Other failures also exit nonzero.
+If staging has already run, for example when a hook rejects the commit,
+inspect `git status` and `git diff --cached` before retrying.
