@@ -33,7 +33,7 @@ func mcpServersOf(t *testing.T, env *Env, id AgentID) (file, key string, servers
 	return "", "", nil
 }
 
-// Every agent, set up fresh, gets kindex and signet and none of the retired
+// Every agent, set up fresh, gets kindex and none of the retired
 // servers. One an earlier release registered goes on the next run. One the
 // user changed or wrote stays as it is, even when it runs the same command.
 func TestRetiredServersAreNeitherRegisteredNorLeftBehind(t *testing.T) {
@@ -45,7 +45,7 @@ func TestRetiredServersAreNeitherRegisteredNorLeftBehind(t *testing.T) {
 			step := &agentConfigureStep{agent: a}
 			must(t, step.Apply(context.Background(), env))
 			file, key, servers := mcpServersOf(t, env, a.ID)
-			if len(servers) != 2 || servers["kindex"] == nil || servers["signet"] == nil {
+			if len(servers) != 1 || servers["kindex"] == nil {
 				t.Fatalf("a fresh setup registers %v", servers)
 			}
 
@@ -97,7 +97,7 @@ func TestRetiredServersAreNeitherRegisteredNorLeftBehind(t *testing.T) {
 			}
 			must(t, step.Apply(context.Background(), env))
 			_, _, servers = mcpServersOf(t, env, a.ID)
-			if len(servers) != 3 || servers["constrain"] != nil || servers["transmogrifier"] != nil {
+			if len(servers) != 2 || servers["constrain"] != nil || servers["transmogrifier"] != nil {
 				t.Fatalf("after a re-run: %v", servers)
 			}
 			if !reflect.DeepEqual(servers["pact"], mine) {
@@ -150,7 +150,7 @@ func TestRetiredCodexTablesLeaveTheRestOfTheFile(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			_, config, _ := codexPaths(env.Opts)
+			_, config := codexPaths(env.Opts)
 			must(t, os.MkdirAll(filepath.Dir(config), 0o700))
 			must(t, os.WriteFile(config, []byte(c.src), 0o600))
 			must(t, configureCodex(context.Background(), env, nil))
@@ -168,5 +168,73 @@ func TestRetiredCodexTablesLeaveTheRestOfTheFile(t *testing.T) {
 				t.Error("not configured after a run, so setup would repeat forever")
 			}
 		})
+	}
+}
+
+// signet-eval was the tool-call guard. A fresh setup leaves no trace of it. On
+// a machine an earlier release gave it to, it goes on working: its hooks, its
+// server and its rules stay to the byte, or the agent would run unguarded.
+func TestSignetEvalIsNeitherInstalledNorTakenAway(t *testing.T) {
+	for _, a := range Agents() {
+		t.Run(string(a.ID), func(t *testing.T) {
+			o := allComponents()
+			o.Agents = []AgentID{a.ID}
+			env := testEnv(t, o)
+			step := &agentConfigureStep{agent: a}
+			must(t, step.Apply(context.Background(), env))
+			if s := snapshot(t, env.Opts.Home); strings.Contains(s, "signet") {
+				t.Fatalf("a fresh setup names signet:\n%s", s)
+			}
+
+			home := env.Opts.Home
+			guard := env.Opts.DevshellBin("signet-eval")
+			hook := `{"hooks":{"PreToolUse":[{"matcher":"","hooks":[{"type":"command","command":"` + guard + `"}]}]}}`
+			kept := map[string]string{
+				filepath.Join(home, ".signet", "rules.yaml"):                               "# wander-rules-v1\n",
+				filepath.Join(home, ".codex", "hooks.json"):                                hook,
+				filepath.Join(home, ".gemini", "config", "hooks.json"):                     hook,
+				filepath.Join(home, ".config", "opencode", "plugins", "factory-policy.js"): "// " + guard + "\n",
+				filepath.Join(home, ".pi", "agent", "extensions", "factory-policy.ts"):     "// " + guard + "\n",
+				filepath.Join(primeRoot(env.Opts), "extensions", "factory-policy.ts"):      "// " + guard + "\n",
+			}
+			for file, body := range kept {
+				must(t, os.MkdirAll(filepath.Dir(file), 0o755))
+				must(t, os.WriteFile(file, []byte(body), 0o600))
+			}
+			_, settings, _ := claudePaths(env.Opts)
+			must(t, env.mergeJSON(settings, func(m map[string]any) {
+				m["hooks"] = map[string]any{"PreToolUse": []any{guard}}
+			}))
+			file, key, _ := mcpServersOf(t, env, a.ID)
+			if key == "mcp_servers" {
+				must(t, os.WriteFile(file, []byte(mustRead(t, file)+"\n[mcp_servers.signet]\ncommand = \""+guard+"\"\nargs = [\"serve\"]\n\n[features]\nhooks = true\n"), 0o600))
+			} else {
+				must(t, env.mergeJSON(file, func(m map[string]any) {
+					subMap(m, key)["signet"] = map[string]any{"command": guard, "args": []any{"serve"}}
+				}))
+			}
+			kept[settings], kept[file] = mustRead(t, settings), mustRead(t, file)
+
+			if st, detail, _ := step.Check(context.Background(), env); st != StatusDone {
+				t.Fatalf("an agent that still has the old guard reads as %v %q", st, detail)
+			}
+			must(t, step.Apply(context.Background(), env))
+			for file, body := range kept {
+				if mustRead(t, file) != body {
+					t.Errorf("setup changed %s", file)
+				}
+			}
+		})
+	}
+}
+
+// A script that still asks for the guard is told that it gets none.
+func TestThePolicyComponentIsRefused(t *testing.T) {
+	o := allComponents()
+	o.Agents = []AgentID{AgentClaude}
+	o.Home = t.TempDir()
+	o.Components = append(o.Components, "policy")
+	if _, err := BuildPlan(o); err == nil || !strings.Contains(err.Error(), "signet-eval") {
+		t.Fatalf("got %v", err)
 	}
 }

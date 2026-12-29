@@ -7,7 +7,6 @@ import (
 	"io"
 	"net/url"
 	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 )
@@ -15,9 +14,11 @@ import (
 // CompanySettings is operator-provided setup data, not a grant. It contains
 // no credential values, and is never loaded from an implicit repository path.
 type CompanySettings struct {
-	SchemaVersion int                  `json:"schema_version"`
-	Kinbase       *KinbaseSettings     `json:"kinbase,omitempty"`
-	Policy        *AgentPolicySettings `json:"agent_policy,omitempty"`
+	SchemaVersion int              `json:"schema_version"`
+	Kinbase       *KinbaseSettings `json:"kinbase,omitempty"`
+	// Policy named the files of a guard that setup no longer installs. It has
+	// no effect, and is read so that a settings file which still has it loads.
+	Policy *AgentPolicySettings `json:"agent_policy,omitempty"`
 }
 
 type KinbaseSettings struct {
@@ -77,7 +78,6 @@ var (
 	settingIdentifier = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,253}$`)
 	secretIdentifier  = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,127}$`)
 	rootPublicKey     = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
-	policyFilename    = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_-]{0,63}\.(js|ts)$`)
 )
 
 func (s CompanySettings) Validate() error {
@@ -87,16 +87,6 @@ func (s CompanySettings) Validate() error {
 	if s.Kinbase != nil {
 		if err := s.Kinbase.validate(); err != nil {
 			return err
-		}
-	}
-	if s.Policy != nil {
-		for _, v := range []struct{ name, field, ext string }{
-			{"opencode_filename", s.Policy.OpenCodeFilename, ".js"},
-			{"pi_filename", s.Policy.PiFilename, ".ts"},
-		} {
-			if !policyFilename.MatchString(v.field) || !strings.HasSuffix(v.field, v.ext) || filepath.Base(v.field) != v.field {
-				return fmt.Errorf("agent_policy.%s must be a simple %s filename", v.name, v.ext)
-			}
 		}
 	}
 	return nil
@@ -124,70 +114,6 @@ func (k KinbaseSettings) validate() error {
 	}
 	if k.FactsTokenName == k.OIDCSecretName {
 		return fmt.Errorf("kinbase token and client-secret references must be distinct")
-	}
-	return nil
-}
-
-func (o Options) openCodePolicyFilename() string {
-	if o.CompanySettings.Policy != nil {
-		return o.CompanySettings.Policy.OpenCodeFilename
-	}
-	return "factory-policy.js"
-}
-
-func (o Options) piPolicyFilename() string {
-	if o.CompanySettings.Policy != nil {
-		return o.CompanySettings.Policy.PiFilename
-	}
-	return "factory-policy.ts"
-}
-
-// No implicit config migration: an existing installer-owned hook with another
-// name remains installed. The owner must select that filename (or explicitly
-// retire it) rather than creating two active hooks or overwriting other code.
-func guardPolicyDestination(path string) error {
-	if !policyFilename.MatchString(filepath.Base(path)) {
-		return fmt.Errorf("invalid policy hook filename")
-	}
-	dir := filepath.Dir(path)
-	entries, err := os.ReadDir(dir)
-	if os.IsNotExist(err) {
-		return nil
-	}
-	if err != nil {
-		return err
-	}
-	const marker = "// Installed by factory-setup. Routes every tool call through signet-eval."
-	for _, entry := range entries {
-		if filepath.Ext(entry.Name()) != filepath.Ext(path) {
-			continue
-		}
-		info, err := entry.Info()
-		if err != nil {
-			return err
-		}
-		if !info.Mode().IsRegular() {
-			if entry.Name() == filepath.Base(path) {
-				return fmt.Errorf("policy hook destination is not a regular file")
-			}
-			continue
-		}
-		f, err := os.Open(filepath.Join(dir, entry.Name()))
-		if err != nil {
-			return err
-		}
-		prefix, err := io.ReadAll(io.LimitReader(f, int64(len(marker)+1)))
-		f.Close()
-		if err != nil {
-			return err
-		}
-		managed := strings.HasPrefix(string(prefix), marker+"\n")
-		if entry.Name() == filepath.Base(path) && !managed {
-			return fmt.Errorf("policy hook destination already contains another file; refusing replacement")
-		}
-		if entry.Name() != filepath.Base(path) && managed {
-			return fmt.Errorf("an installer-owned policy hook already exists at %s; select that filename in company settings before configuring this agent", entry.Name())
-		}
 	}
 	return nil
 }

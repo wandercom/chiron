@@ -30,6 +30,11 @@ public API is still pre-1.0.
 
 ### Removed
 
+- Setup no longer installs signet-eval: the `policy` component is gone, no agent gets its
+  hooks or its MCP server, and the devshell need not carry it. **A machine set up from now
+  on has no tool-call guard until one is registered**; nessus takes its place and its README
+  says how. Running setup again leaves an installed signet-eval, its hooks and `~/.signet`
+  as they are. `agent_policy` in the company settings is read and has no effect.
 - Setup no longer requires or registers Constrain, Pact and Transmogrifier. Running
   `factory-setup` again removes the MCP entries it wrote for them; an entry you changed or
   wrote yourself stays. A devshell that still ships the three commands keeps working.

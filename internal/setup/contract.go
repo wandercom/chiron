@@ -42,7 +42,7 @@ func devshellContract() repoContract {
 		requiredSubstrings: map[string][]string{
 			// The build step targets .#default and agent config points at
 			// these package binaries by name.
-			"flake.nix": {"default = pkgs.buildEnv", "signet-eval", "kindex"},
+			"flake.nix": {"default = pkgs.buildEnv", "kindex"},
 			// nix-bootstrap.sh installs direnv and nix-direnv and marks the
 			// direnvrc loader devshellBootstrapStep checks for.
 			"nix-bootstrap.sh": {"nixpkgs#nix-direnv", nixDirenvMarker},

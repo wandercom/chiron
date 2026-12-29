@@ -20,10 +20,6 @@ profile must replace them with administrator-approved nonsecret coordinates.
     "doppler_config": "example-config",
     "facts_token_name": "EXAMPLE_FACTS_TOKEN",
     "oidc_client_secret_name": "EXAMPLE_CLIENT_SECRET"
-  },
-  "agent_policy": {
-    "opencode_filename": "example-policy.js",
-    "pi_filename": "example-policy.ts"
   }
 }
 ```
@@ -44,20 +40,16 @@ reading or writing provider secrets. Ask the administrator to migrate that
 profile deliberately; this installer no longer implicitly replaces staging
 or another company connection.
 
-The optional `agent_policy` section selects the OpenCode plugin filename and
-the pi/prime-agent extension filename, not their directories or the policy
-rules. They must be simple `.js` and `.ts` basenames respectively; no traversal
-or absolute paths. Without settings their default names are
-`factory-policy.js` and `factory-policy.ts`. To upgrade an existing install,
-supply its existing installer-managed filenames in this section. The
-installer will not create a second managed hook under a different name, nor
-replace an unmanaged file. The signet rule definitions, evaluation order,
-adapter and signet permissions themselves are unchanged by this setting.
+An `agent_policy` section, which named the files of the signet-eval guard that
+setup used to install, is still read and has no effect. Setup no longer
+installs a tool-call guard. It leaves one that an earlier release installed as
+it is, so a machine keeps its protection until its owner moves it to another
+guard, such as nessus.
 
 Inspect the intended paths with:
 
 ```bash
-factory-setup --company-config /absolute/path/settings.json --components agents --agents opencode,pi,prime-agent --print-paths
+factory-setup --company-config /absolute/path/settings.json --components agents --agents claude-code,codex --print-paths
 ```
 
 Then use the normal installer with the same explicit profile. The profile is
