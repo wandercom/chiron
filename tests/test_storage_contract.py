@@ -7,6 +7,7 @@ They never clean a user's actual runs. No prose assertions or implementation moc
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -445,3 +446,111 @@ def test_compaction_reclaims_opted_in_candidate_only(run, tmp_path):
     assert (trial / "output.log").read_bytes() == results
     assert json.loads(cli("cleanup", "--runs", str(runs)).stdout)["runs"]
     assert json.loads(cli(*base, "--apply").stdout)["apparent_bytes"] == 0
+
+
+def validated(run, files: dict[str, str], check: str = "pass"):
+    """Commit ``files``, validate that commit disposably, and return its trial directory."""
+    runs, root, repo = run
+    for name, text in files.items():
+        (repo / name).parent.mkdir(parents=True, exist_ok=True)
+        (repo / name).write_text(text)
+    git(repo, "add", "-f", ".")
+    git(repo, "commit", "-qm", "tracked state")
+    tested = subprocess.run(
+        [sys.executable, str(ROOT / "harness/validate_candidate.py"), root.name,
+         git(repo, "rev-parse", "HEAD"), "--runs", str(runs), "--repo", str(repo),
+         "--disposable-candidate", "--", sys.executable, "-c",
+         f"import os, pathlib; P = pathlib.Path; {check}"],
+        cwd=ROOT, text=True, capture_output=True, timeout=30)
+    assert tested.returncode == 0, tested.stdout + tested.stderr
+    trial, = (root / "validation").iterdir()
+    return trial
+
+
+def compact(run) -> dict:
+    runs, root, _ = run
+    applied = cli("cleanup", "--runs", str(runs), "--run", root.name, "--compact", "--completed",
+                  "--apply")
+    assert applied.returncode == 0, applied.stderr
+    row, = json.loads(applied.stdout)["validation_workspaces"]
+    return row
+
+
+TRACKED = {".kin/config": "team\n", ".factory/projection.conf": "a=b\n",
+           "nested/.kin/deep/knowledge.jsonl": "{}\n"}
+
+
+def test_compaction_removes_tracked_state_that_matches_the_validated_commit(run):
+    _, _, repo = run
+    (repo / ".kin").mkdir()
+    (repo / ".kin/link").symlink_to("config")
+    trial = validated(run, TRACKED, "P('generated').write_text('x')")
+    # Later work in the repository is not what this copy is compared with.
+    (repo / ".kin/config").write_text("newer\n")
+    git(repo, "commit", "-qam", "newer")
+    assert compact(run)["status"] == "removed"
+    assert not (trial / "candidate").exists()
+
+
+def test_compaction_resumes_a_removal_interrupted_inside_tracked_state(run):
+    trial = validated(run, TRACKED)
+    (trial / "candidate").rename(trial / ".candidate-compacting")
+    (trial / ".candidate-compacting/.kin/config").unlink()
+    assert compact(run)["status"] == "removed"
+
+
+def test_compaction_removes_hydrated_lfs_content_under_tracked_state(run):
+    _, _, repo = run
+    content = "large\n" * 100
+    oid = hashlib.sha256(content.encode()).hexdigest()
+    stored = repo / ".git/lfs/objects" / oid[:2] / oid[2:4] / oid
+    stored.parent.mkdir(parents=True)
+    stored.write_text(content)
+    trial = validated(run, {
+        ".gitattributes": "*.bin filter=lfs\n",
+        ".kin/graph.bin": "version https://git-lfs.github.com/spec/v1\n"
+                          f"oid sha256:{oid}\nsize {len(content)}\n"})
+    assert (trial / "candidate/.kin/graph.bin").read_text() == content
+    assert compact(run)["status"] == "removed"
+
+
+@pytest.mark.parametrize(("check", "named"), [
+    ("P('.kin/added').write_text('new')", ".kin/added"),
+    ("P('.kin/empty').mkdir()", ".kin/empty"),
+    ("P('.kin/config').write_text('TEAM\\n')", ".kin/config"),
+    ("P('.kin/config').chmod(0o755)", ".kin/config"),
+    ("P('.kin/config').unlink(); P('.kin/config').symlink_to('/dev/null')", ".kin/config"),
+    ("P('.factory/runs').mkdir(); P('.factory/runs/log').write_text('new')", ".factory/runs"),
+    ("P('nested/.kin/deep/knowledge.jsonl').write_text('[]\\n')",
+     "nested/.kin/deep/knowledge.jsonl"),
+    ("P('other/.kin').mkdir(parents=True)", "other/.kin"),
+    ("P('.git').mkdir()", ".git"),
+    ("P('.kin/.git').mkdir()", ".kin/.git"),
+    ("P('.kindex').mkdir()", ".kindex"),
+    ("P('preserved-kindex').mkdir()", "preserved-kindex"),
+])
+def test_compaction_retains_state_a_check_added_or_changed_and_names_it(run, check, named):
+    trial = validated(run, TRACKED, check)
+    before = snapshot(trial / "candidate")
+    row = compact(run)
+    assert row["status"] == "retained"
+    assert row["reason"].endswith(f": {trial / 'candidate' / named}")
+    assert snapshot(trial / "candidate") == before
+
+
+@pytest.mark.parametrize("tracked", [".kindex/graph", "preserved-kindex/graph"])
+def test_compaction_retains_protected_state_even_when_committed(run, tracked):
+    trial = validated(run, {tracked: "graph\n"})
+    row = compact(run)
+    assert row["status"] == "retained"
+    assert row["reason"].endswith(str(trial / "candidate" / Path(tracked).parent))
+
+
+def test_compaction_retains_tracked_state_git_can_no_longer_reproduce(run):
+    _, _, repo = run
+    trial = validated(run, TRACKED)
+    repo.rename(repo.with_name("moved"))
+    row = compact(run)
+    assert row["status"] == "retained"
+    assert "cannot compare" in row["reason"]
+    assert (trial / "candidate/.kin/config").is_file()

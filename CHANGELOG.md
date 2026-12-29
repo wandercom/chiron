@@ -30,6 +30,10 @@ public API is still pre-1.0.
 
 ### Fixed
 
+- `factory cleanup --compact` removes a disposable validation copy whose `.kin/` and
+  `.factory/` files match the validated commit. It refused every copy of a target that
+  tracks either folder. State a check added or changed there is still retained, and the
+  refusal names the path (#255).
 - Codex lanes now report their turns, so the watchdog no longer stops a lane that finished
   its turn and waits at its prompt as hung. Codex skipped the lane's report hooks unless
   someone trusted them with `/hooks` or `FACTORY_SEAT_TRUST=1`; each Codex lane is now
