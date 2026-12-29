@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from harness import keeper_settings as defaults
 
@@ -71,6 +71,8 @@ class Task:
     full_name: str | None = field(default=None, repr=False)
     # Which revision of a ticket this is, where the source revises tickets.
     request: int | None = field(default=None, repr=False)
+    # The receipt of that revision: the commit and the document that were approved.
+    prepared: Mapping[str, Any] | None = field(default=None, repr=False)
 
     def named(self) -> "Task":
         """The same task under a name that every tool behind a run can carry."""

@@ -137,6 +137,7 @@ class SynedrionSource:
             completion=self._completion(row),
             revision=row["offer"],
             request=revision,
+            prepared=prepared,
         )
 
     @staticmethod

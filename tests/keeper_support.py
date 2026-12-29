@@ -29,6 +29,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 
+from factory_runtime.prepared_request import prepare_queue_handoff
 from harness.keeper import (
     FileSource,
     Keeper,
@@ -420,6 +421,41 @@ def make_repository(path: Path) -> Path:
     git(path, "add", "README.md", "app.py")
     git(path, "commit", "--quiet", "-m", "first commit")
     return path
+
+
+def make_remote(repo: Path, path: Path) -> Path:
+    """The repository that a checkout was cloned from: what others see, and only what was pushed."""
+    git(repo, "clone", "--quiet", "--bare", str(repo), str(path))
+    if "origin" not in git(repo, "remote").split():
+        git(repo, "remote", "add", "origin", str(path))
+    return path
+
+
+def prepared_request(repo: Path, ticket: str, revision: int, *, push: bool = True,
+                     **words: str) -> dict[str, Any]:
+    """The producer's own output for one revision, planned for the commit the checkout is at.
+
+    Its task document is committed after that commit, and pushed with it."""
+    path = f"requests/{ticket}-{revision}.json"
+    core = dict(
+        request=dict(id=ticket, revision=revision, source_ref="thread-7",
+                     source_state="verified", evidence_sha256="a" * 64),
+        target=dict(repository_id="shop", commit=git(repo, "rev-parse", "HEAD"),
+                    tree=git(repo, "rev-parse", "HEAD^{tree}")),
+        plan={**dict(capability=f"Show the fee, take {revision}.", architecture="Only the app.",
+                     testing="With and without a fee."), **words},
+        spec_identity=dict(goal="See the fee.", contract="Same total.", risk="None known."))
+    (repo / "requests").mkdir(exist_ok=True)
+    (repo / path).write_text(json.dumps(dict(core, schema="factory-prepared-task-document/1")))
+    git(repo, "add", path)
+    git(repo, "commit", "--quiet", "-m", f"Request revision {revision}")
+    if push:
+        git(repo, "push", "--quiet", "origin", "HEAD:main")
+    document = dict(repository_id="shop", commit=git(repo, "rev-parse", "HEAD"), path=path,
+                    sha256=sha256_file(repo / path))
+    return prepare_queue_handoff(
+        dict(core, schema="factory-prepared-request/3", task_document_ref=document),
+        repository=repo, repository_id="shop")
 
 
 def handover_files(label: str) -> dict[str, str]:

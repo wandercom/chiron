@@ -8,7 +8,8 @@ Invariant: nothing here decides an outcome. It stands in for what the tests may 
   itself. A test acts for it through the harness's own commands.
 
 Real: the keeper, its work file, ``FactoryDriver``, the run record and its ``pr`` command,
-process identity and teardown, and git.
+process identity and teardown, and git. The repository "on GitHub" is a bare one in the test's
+own folder, which holds only what was pushed to it.
 """
 
 from __future__ import annotations
@@ -22,7 +23,7 @@ from typing import Any
 
 from harness import keeper_driver, lane_dialogue, lane_watchdog, run_record
 from harness.keeper import FactoryDriver, Keeper, StartBlocked
-from tests.keeper_support import REPO_ROOT, World, git
+from tests.keeper_support import REPO_ROOT, World, git, make_remote
 
 GITHUB_REPO = "fixture-owner/product"
 
@@ -129,7 +130,14 @@ class RealRuns(World):
 
     def __init__(self, root: Path, monkeypatch: Any) -> None:
         super().__init__(root)
-        git(self.repo, "remote", "add", "origin", f"https://github.com/{GITHUB_REPO}.git")
+        address = f"https://github.com/{GITHUB_REPO}.git"
+        git(self.repo, "remote", "add", "origin", address)
+        self.remote = make_remote(self.repo, root / "remote.git")
+        # The operator's own Git configuration is what leads to the repository on GitHub.
+        config = root / "operator-gitconfig"
+        config.write_text(f'[include]\n\tpath = {os.environ.get("GIT_CONFIG_GLOBAL", "")}\n'
+                          f'[url "{self.remote}"]\n\tinsteadOf = {address}\n')
+        monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(config))
         self.github = GitHub(root / "github")
         monkeypatch.setenv("PATH", str(root / "github") + os.pathsep + os.environ["PATH"])
         monkeypatch.setattr(keeper_driver, "_require_validator", lambda: None)
