@@ -10,6 +10,7 @@ from __future__ import annotations
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
@@ -358,12 +359,31 @@ def test_a_home_planned_by_the_ledger_never_turns_to_a_tasks_file(world, source)
     """The claims beside a tasks file are a second ledger that the first one can't see."""
     keeper = world.keeper(source=source)
     keeper.use(tasks=None, synedrion="settings.json")
+    keeper.tick()
     before = (world.home / defaults.STATE).read_text()
     local = world.keeper()
     with pytest.raises(Refused, match="planned-by-synedrion"):
         local.use(tasks=str(world.tasks_path), synedrion=None)
     assert json.loads((world.home / defaults.STATE).read_text()) == json.loads(before)
     keeper.use(tasks=None, synedrion="settings.json")
+
+
+def test_a_ledger_that_never_answered_does_not_hold_a_home(world, service, source):
+    """A move that fails at the first call must leave the machine a way back."""
+    world.add_task("t1", "alpha")
+    local = world.keeper()
+    local.use(tasks=str(world.tasks_path), synedrion=None)
+    local.tick()
+    local.stop("alpha")
+    said = local.list()["copied_at"]
+    service.override = 503, {"ok": False}
+    keeper = world.keeper(source=source)
+    keeper.use(tasks=None, synedrion="settings.json")
+    keeper.tick()
+    shown = keeper.list()
+    assert (said is not None, shown["copied_at"]) == (True, None)
+    assert {run["planned_by"] for run in shown["runs"]} == {local.source.identity}
+    local.use(tasks=str(world.tasks_path), synedrion=None)
 
 
 def test_a_machine_that_names_its_planner_uses_it_and_refuses_a_tasks_file(
@@ -375,4 +395,11 @@ def test_a_machine_that_names_its_planner_uses_it_and_refuses_a_tasks_file(
     assert not world.home.exists()
     # A full disk keeps this pass from starting a real build.
     assert keeper_cli.main([*run, "--min-free-gb", "1e9"]) == 0
-    assert json.loads((world.home / defaults.STATE).read_text())["source"] == source.identity
+    state = json.loads((world.home / defaults.STATE).read_text())
+    assert (state["planner"], bool(state["copied_at"])) == (source.identity, True)
+
+
+def test_the_planner_can_be_named_from_the_home_folder(monkeypatch):
+    monkeypatch.setenv(defaults.PLANNER, "~/synedrion.json")
+    named = keeper_cli.parser().parse_args(["run"]).synedrion
+    assert named == Path("~/synedrion.json").expanduser()

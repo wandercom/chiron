@@ -48,7 +48,8 @@ def parser() -> Parser:
         if action == "list":
             cmd.add_argument("--json", action="store_true")
         if action == "run":
-            planner = os.getenv(defaults.PLANNER) or None
+            named = os.getenv(defaults.PLANNER)
+            planner = Path(named).expanduser() if named else None
             work = cmd.add_mutually_exclusive_group(required=not planner)
             work.add_argument("--tasks", type=Path)
             work.add_argument("--synedrion", type=Path, default=planner)

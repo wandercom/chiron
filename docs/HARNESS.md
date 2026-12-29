@@ -1481,8 +1481,12 @@ nothing is finished.
 Set `FACTORY_KEEPER_SYNEDRION` to the settings file on a machine whose work is planned in
 Synedrion. `factory keeper run` then needs no source, and `--tasks` is refused with
 `planned-by-synedrion`, because the claims beside a tasks file are a second ledger that
-Synedrion can't see. A home that has taken work from Synedrion refuses a tasks file for the
-same reason, with or without that setting.
+Synedrion can't see. Once Synedrion has answered a home, that home refuses a tasks file for
+the same reason, with or without that setting.
+
+The setting reaches only keepers started after it. To move a machine that works from a tasks
+file, pause its keeper, let its runs finish or stop them, and stop the keeper. Then set the
+variable and start the keeper again. Runs from before keep their old source in `planned_by`.
 
 Synedrion finishes a task by receipts for one exact commit. The keeper asks GitHub for the
 pull request again, and records a `draft` receipt with its head and link once GitHub shows

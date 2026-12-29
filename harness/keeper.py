@@ -152,6 +152,11 @@ class Keeper:
         known = self.data.get("source")
         if known and name != known and self._open():
             raise Refused("another-source", {"source": known})
+        if known and name != known:
+            # What the last source said is not this one's word, nor are the runs it planned.
+            self.data.pop("copied_at", None)
+            for run in self.runs.values():
+                run.setdefault("planned_by", known)
         self.data["source"] = name
 
     def _open(self) -> bool:
@@ -160,15 +165,15 @@ class Keeper:
     def use(self, **chosen: str | None) -> None:
         """Record which work source this home reads, for the commands that do not name it."""
         with self._session():
+            if chosen.get("tasks") and self.data.get("planner"):
+                # Two places would then say who has a task. Another home can use a file.
+                raise Refused("planned-by-synedrion", {"source": self.data["planner"]})
             before = {key: self.data.get(key) for key in chosen}
             # A home from before sources had names shows only which file it was started with.
             if "source" not in self.data and any(before.values()):
                 if before != chosen and self._open():
                     raise Refused("another-source", {"source": next(filter(None, before.values()))})
             self._same_source()
-            if before.get("synedrion") and chosen.get("tasks"):
-                # Two places would then say who has a task. Another home can use a file.
-                raise Refused("planned-by-synedrion", {"source": before["synedrion"]})
             for key, path in chosen.items():
                 self.data.pop(key, None)
                 if path:
@@ -291,7 +296,11 @@ class Keeper:
                 copy_of=self.data.get("source"),
                 copied_at=self.data.get("copied_at"),
                 silent=self.data.get("silent", []),
-                runs=[{k: r.get(k) for k in fields} for r in self.runs.values()],
+                runs=[
+                    {k: r.get(k) for k in fields}
+                    | {"planned_by": r.get("planned_by", self.data.get("source"))}
+                    for r in self.runs.values()
+                ],
             )
 
     def _pause(self, value):
@@ -442,6 +451,9 @@ class Keeper:
             ready = self.source.ready()
             self._report_silent()
             self.data["copied_at"] = stamp(self.clock())
+            if self.data.get("synedrion"):
+                # It answered, so from here on only it plans this home's work.
+                self.data["planner"] = self.data["source"]
             if space >= self.floor and not self.data["paused"] and not self.blocked:
                 self._fill(ready)
             for key in list(self.pending):
