@@ -30,6 +30,9 @@ public API is still pre-1.0.
 
 ### Fixed
 
+- Connecting Kinbase no longer writes into Kinbase's private store. `factory-setup` used to
+  open that database and insert a clock; it now asks Kinbase whether it has one, which it does
+  once it has verified a signed snapshot. A Kinbase without one stops the step with what to do.
 - Codex lanes now report their turns, so the watchdog no longer stops a lane that finished
   its turn and waits at its prompt as hung. Codex skipped the lane's report hooks unless
   someone trusted them with `/hooks` or `FACTORY_SEAT_TRUST=1`; each Codex lane is now
