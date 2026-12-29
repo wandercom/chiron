@@ -1578,7 +1578,9 @@ fetch brings the whole history, and has 15 minutes for it. For a repository that
 `git -C FOLDER fetch -u origin main:main` there once by hand, with the name of its default branch.
 The folders can be deleted while no keeper runs. A receipt without
 a task document pins the commit only. Tasks that are not prepared requests start from the checkout
-as before.
+as before, and nothing updates it. A task that waited for a merge therefore doesn't have that work
+until somebody pulls it. Run `factory keeper pause` before the merge, then `git pull` in the
+checkout, then `factory keeper unpause`.
 
 [`factory receipts --synedrion SETTINGS`](CI-RECEIPTS.md) can be the caller that vouches for a
 build where GitHub runs its tests. It is a program of its own, on an account of its own, with its
@@ -1673,6 +1675,11 @@ up its slot and has no process left. Each minute the keeper asks GitHub again. T
 when the pull request is no draft and its required checks are green, and it fails when somebody
 closes the pull request.
 
+Where the target branch has no required checks, GitHub names none, and the build would wait in
+`review` for ever. There the run has to name its checks when it publishes, with one
+`--shutdown-check WORKFLOW/CHECK` for each. Say so in the specification of the work, with the
+names, because the keeper can't tell.
+
 Where GitHub does not settle that, the state is `undecided` and `factory keeper list` gives the
 reason: `github-unreachable`, `pull-request-head-changed` when its head is not the commit the
 run recorded, or `merged-without-green-checks`. The first ends once `gh` can read the pull
@@ -1698,8 +1705,10 @@ The default is `~/.local/state/factory/keeper`. Set `FACTORY_KEEPER_HOME` or pas
 `--home DIR` on each command to change it. Use `--once` for one pass.
 
 Each run gets an independent branch and private handover copy. The configured
-Validator must support automatic inbox wake and session resume. If either is
-unavailable, the keeper releases the claim and records `validator-unsupported`.
+Validator must support automatic inbox wake and session resume. Of the shipped agents only
+Claude Code does, and the default is Codex. So on the keeper's account set `agent = "claude"` under
+`[roles.validator]` in `~/.config/factory/config.toml`, or `FACTORY_VALIDATOR_AGENT=claude`. If
+either is unavailable, the keeper releases the claim and records `validator-unsupported`.
 
 Unattended startup of each fresh clone depends on the operator's existing
 seat-trust setting (`FACTORY_SEAT_TRUST`) for the configured agents. The keeper
