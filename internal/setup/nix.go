@@ -197,7 +197,7 @@ func (c *cloneStep) Check(ctx context.Context, env *Env) (Status, string, error)
 		}
 		return StatusMissing, fmt.Sprintf("at %s, pinned %s; will fetch and check out the pin", shortRef(head), shortRef(c.ref)), nil
 	}
-	target, err := c.originCommit(ctx, env)
+	target, _, err := c.resolveOrigin(ctx, env)
 	if err != nil {
 		return StatusBlocked, err.Error(), nil
 	}
@@ -219,11 +219,11 @@ func (c *cloneStep) requireClean(ctx context.Context, env *Env) error {
 }
 
 // Check must see upstream changes without fetching into the checkout.
-func (c *cloneStep) originCommit(ctx context.Context, env *Env) (string, error) {
+func (c *cloneStep) resolveOrigin(ctx context.Context, env *Env) (commit, ref string, err error) {
 	branch, tag := "refs/heads/"+c.ref, "refs/tags/"+c.ref
 	out, err := env.Output(ctx, "git", "-C", c.dest, "ls-remote", "origin", branch, tag, tag+"^{}")
 	if err != nil {
-		return "", fmt.Errorf("cannot query origin for %q: %w", c.ref, err)
+		return "", "", fmt.Errorf("cannot query origin for %q: %w", c.ref, err)
 	}
 	refs := make(map[string]string)
 	for _, line := range strings.Split(out, "\n") {
@@ -234,32 +234,40 @@ func (c *cloneStep) originCommit(ctx context.Context, env *Env) (string, error) 
 	// Prefer branches, then peeled annotated tags, then lightweight tags.
 	for _, name := range []string{branch, tag + "^{}", tag} {
 		if id := refs[name]; id != "" {
-			return id, nil
+			return id, strings.TrimSuffix(name, "^{}"), nil
 		}
 	}
-	return "", fmt.Errorf("cannot resolve origin branch or tag %q", c.ref)
+	return "", "", fmt.Errorf("cannot resolve origin branch or tag %q", c.ref)
 }
 
 func (c *cloneStep) Apply(ctx context.Context, env *Env) error {
-	if !IsDir(filepath.Join(c.dest, ".git")) {
+	existing := IsDir(filepath.Join(c.dest, ".git"))
+	if !existing {
 		if err := os.MkdirAll(filepath.Dir(c.dest), 0o755); err != nil && !env.DryRun {
 			return err
 		}
 		if err := env.Run(ctx, "", "git", "clone", c.repo, c.dest); err != nil {
 			return err
 		}
-	} else if err := env.Run(ctx, c.dest, "git", "fetch", "--quiet", "origin"); err != nil {
-		return err
 	}
+
 	target := c.ref
-	if !env.DryRun {
-		if !shaRE.MatchString(c.ref) {
-			commit, err := c.originCommit(ctx, env)
-			if err != nil {
-				return err
-			}
-			target = commit
+	fetch := []string{"fetch", "--quiet", "origin"}
+	if !env.DryRun && !shaRE.MatchString(c.ref) {
+		commit, ref, err := c.resolveOrigin(ctx, env)
+		if err != nil {
+			return err
 		}
+		target = commit
+		// A single-branch clone's default fetch may exclude this ref.
+		fetch = append(fetch, ref)
+	}
+	if existing {
+		if err := env.Run(ctx, c.dest, "git", fetch...); err != nil {
+			return err
+		}
+	}
+	if !env.DryRun {
 		if err := c.requireClean(ctx, env); err != nil {
 			return err
 		}

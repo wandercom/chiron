@@ -109,6 +109,17 @@ func TestCloneStepNamedRefs(t *testing.T) {
 			if err := step.Apply(ctx, env); err == nil || git(step.dest, "rev-parse", "HEAD") != before {
 				t.Fatal("expected dirty checkout to remain blocked and unmoved")
 			}
+			if ref == "topic" {
+				// Create the commit after cloning so even a local clone lacks it.
+				step.dest = t.TempDir() + "/single"
+				git(repo, "clone", "-q", "--single-branch", "-b", "main", repo, step.dest)
+				git(repo, "checkout", "-q", "topic")
+				git(repo, "commit", "-q", "--allow-empty", "-m", "topic only")
+				want = git(repo, "rev-parse", "HEAD")
+				git(repo, "checkout", "-q", "main")
+				check(StatusMissing)
+				apply()
+			}
 		})
 	}
 }
