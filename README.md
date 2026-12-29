@@ -3,6 +3,7 @@
 Factory coordinates an ordinary repository task with a Validator, a resident strategic Orchestrator, and independent Coder and Tester conversations. Start with `factory run NAME TASK --repo /path/to/repository`. No catalog, approved-model list, signatures or human ratification are required.
 
 The current workflow is [docs/SOFTWARE-FACTORY.md](docs/SOFTWARE-FACTORY.md).
+For a new operator, see the [first-draft setup and qualification guide](docs/FIRST-DRAFT.md).
 
 ## Install
 
