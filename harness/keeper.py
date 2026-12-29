@@ -64,6 +64,7 @@ FINAL = {"stopped", "lost", "failed", "finished"}
 # Over, with nothing left running, but its pull request still has to be settled by somebody.
 RESTING = {"review", "undecided"}
 WAIT = {"waiting", "parked", "limit", *RESTING}
+UNSUPPORTED = "validator-unsupported"
 # What the source may still lack before it takes a finished build. None of it loses the claim.
 LACKS = {
     "commit-needed", "no-draft", "wrong-commit", "not-validated", "receipts-unsupported",
@@ -72,6 +73,10 @@ LACKS = {
 
 
 class RunDriver(Protocol):
+    def check(self) -> None:
+        """Raise `StartBlocked` if this machine's settings can start no run at all."""
+        ...
+
     def start(self, name: str, *, task_file: Path, repo: Path) -> None: ...
     def resume(self, name: str) -> None: ...
     def observe(self, name: str) -> Observation: ...
@@ -222,7 +227,10 @@ class Keeper:
             stream.write(json.dumps(entry) + "\n")
 
     def _once(self, kind, run=None, /, **detail):
-        about_one = kind in {"start-refused", "not-confirmed-stopped"}
+        about_one = (
+            kind in {"start-refused", "not-confirmed-stopped"}
+            and detail.get("reason") != UNSUPPORTED  # Whichever task is next, it is the same news.
+        )
         task = (run or {}).get("task") if about_one else None
         key = [kind, task, detail.get("reason") or detail.get("cause")]
         if key not in self.data["episodes"] and key not in self.conditions:
@@ -496,8 +504,8 @@ class Keeper:
             self._once("source-unreachable", cause=exc.cause)
         elif isinstance(exc, StartBlocked):
             self.blocked = True
-            if exc.kind == "validator-unsupported":
-                self._once("start-refused", run, reason=exc.kind)
+            if exc.kind == UNSUPPORTED:
+                self._once("start-refused", run, reason=exc.kind, **exc.detail)
             else:
                 self._once("sign-in-needed", run)
         else:
@@ -891,6 +899,7 @@ class Keeper:
             task = task.named()
             row = dict(task=task.id, workstream=task.workstream, full_name=task.full_name)
             try:
+                self.driver.check()  # Before the claim, which every pass would only hand back.
                 contents = checked(task, self.runs)
                 root = self.home / defaults.RUNS / task.workstream
                 clone = self.home / defaults.REPOS / task.workstream
@@ -917,6 +926,9 @@ class Keeper:
                     if defaults.DOCUMENT in contents:
                         raise Refused("handover-incomplete", {"reserved": defaults.DOCUMENT})
                     contents[defaults.DOCUMENT] = approved.document
+            except StartBlocked as exc:
+                self._error(row, exc)
+                break
             except Undecided as exc:
                 self._once("start-refused", row, reason=exc.reason)
                 continue

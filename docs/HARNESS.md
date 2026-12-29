@@ -1712,8 +1712,10 @@ The default is `~/.local/state/factory/keeper`. Set `FACTORY_KEEPER_HOME` or pas
 Each run gets an independent branch and private handover copy. The configured
 Validator must support automatic inbox wake and session resume. Of the shipped agents only
 Claude Code does, and the default is Codex. So on the keeper's account set `agent = "claude"` under
-`[roles.validator]` in `~/.config/factory/config.toml`, or `FACTORY_VALIDATOR_AGENT=claude`. If
-either is unavailable, the keeper releases the claim and records `validator-unsupported`.
+`[roles.validator]` in `~/.config/factory/config.toml`, or `FACTORY_VALIDATOR_AGENT=claude`. With an
+agent that lacks either, the keeper claims nothing new, and builds that are going go on. It says so
+once, in a `start-refused` event with `validator-unsupported` and the agent's name. Work starts at
+the next pass after the setting in the file is right.
 
 Unattended startup of each fresh clone depends on the operator's existing
 seat-trust setting (`FACTORY_SEAT_TRUST`) for the configured agents. The keeper

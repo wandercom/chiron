@@ -161,11 +161,14 @@ class ScriptedDriver:
             raise ScriptedFault(f"{FAULT_MARKER}: {name} broke after it had begun")
 
     # -- the declared seam ------------------------------------------------------------------
+    def check(self) -> None:
+        if self.validator_unsupported:
+            raise StartBlocked("validator-unsupported")
+
     def start(self, name: str, *, task_file: Path, repo: Path) -> None:
         self.start_attempts.append(name)
         self._fault("start", name)
-        if self.validator_unsupported:
-            raise StartBlocked("validator-unsupported")
+        self.check()
         if self.sign_in_needed:
             raise StartBlocked("sign-in")
         text = Path(task_file).read_text(encoding="utf-8")

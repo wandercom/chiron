@@ -83,6 +83,9 @@ public API is still pre-1.0.
   `.factory/` files match the validated commit. It refused every copy of a target that
   tracks either folder. State a check added or changed there is still retained, and the
   refusal names the path (#255).
+- `factory keeper` looks whether the configured Validator can be woken and resumed before it claims
+  a task. With one that can't, it claimed the next task and gave it back on every pass. Now it
+  claims nothing and says `validator-unsupported` once, with the agent's name.
 - Codex lanes now report their turns, so the watchdog no longer stops a lane that finished
   its turn and waits at its prompt as hung. Codex skipped the lane's report hooks unless
   someone trusted them with `/hooks` or `FACTORY_SEAT_TRUST=1`; each Codex lane is now
