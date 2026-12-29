@@ -1,0 +1,398 @@
+"""Say what this machine's Factory runs show, so that no other tool opens their folders.
+
+One line of JSON per pass, on standard output. Each line is a whole message: what it is, who
+says it, when, and an ID for exactly that content. A reader needs nothing else, and gets it
+again by asking again. Reading never writes to a run or a clone.
+
+A message says what a run's own files say. It grants nothing: a passing `check` here is the
+builder's word about its own work, never a validation.
+"""
+
+import argparse
+import hashlib
+import importlib
+import json
+import os
+import pwd
+import re
+import stat
+import subprocess
+import sys
+import threading
+from collections.abc import Callable, Iterator
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any
+
+# Direct CLI invocation must use the package beside this script, even outside the checkout.
+if not __package__:
+    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
+from factory_core import __version__  # noqa: E402
+
+ASKING = importlib.import_module("harness.native_session").ASKING
+SCHEMA = "factory-runs/1"
+EVERY = 60
+LONGEST = 24 * 60 * 60
+LANES = ("coder", "tester")
+SEAT = re.compile(r"(?:coder|tester)[A-Za-z0-9._-]*")
+FULL_COMMIT = re.compile(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?")
+TIME = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-5][0-9])"
+)
+BAD = (ValueError, TypeError, KeyError, OverflowError, RecursionError)
+
+Row = dict[str, Any]
+
+
+class Unreported(Exception):
+    """The run's files don't say enough. The message names the file and says no more."""
+
+
+def need(condition: object) -> None:
+    if not condition:
+        raise ValueError
+
+
+def text(value: object) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise ValueError
+    value.encode("utf-8")
+    return value
+
+
+def commit(value: object) -> str:
+    need(FULL_COMMIT.fullmatch(text(value)))
+    return str(value).lower()
+
+
+def stamp(when: datetime) -> str:
+    return when.astimezone(UTC).isoformat().replace("+00:00", "Z")
+
+
+def moment(value: object) -> datetime:
+    need(TIME.fullmatch(text(value)))
+    return datetime.fromisoformat(str(value)).astimezone(UTC)
+
+
+def _constant(value: str) -> None:
+    raise ValueError(value)
+
+
+def _object(line: str) -> Row:
+    value = json.loads(line, parse_constant=_constant)
+    if not isinstance(value, dict):
+        raise ValueError
+    return value
+
+
+def _contents(root: Path, name: str) -> str | None:
+    """One regular file of the run, or None. A link anywhere below the run isn't followed."""
+
+    try:
+        for part in Path(name).parts:
+            root = root / part
+            if root.is_symlink():
+                raise OSError
+        if not stat.S_ISREG(root.stat().st_mode):
+            raise OSError
+        return root.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+    except OSError:
+        raise Unreported("unreadable: " + name) from None
+    except ValueError:
+        raise Unreported("invalid: " + name) from None
+
+
+def _required(root: Path, name: str) -> str:
+    found = _contents(root, name)
+    if found is None:
+        raise Unreported("missing: " + name)
+    return found
+
+
+def _parse[T](name: str, content: str, parse: Callable[[Row], T]) -> T:
+    try:
+        return parse(_object(content))
+    except BAD:
+        raise Unreported("invalid: " + name) from None
+
+
+def _rows[T](name: str, content: str, parse: Callable[[Row, int], T]) -> list[T]:
+    """Every nonblank line. One bad line makes the file say nothing."""
+
+    try:
+        return [parse(_object(line), number)
+                for number, line in enumerate(content.split("\n"), 1) if line.strip()]
+    except BAD:
+        raise Unreported("invalid: " + name) from None
+
+
+def _folders(root: Path, name: str) -> list[Path]:
+    path = root / name
+    try:
+        if path.is_symlink():
+            raise OSError
+        return [entry for entry in sorted(path.iterdir()) if entry.is_symlink() or entry.is_dir()]
+    except FileNotFoundError:
+        return []
+    except OSError:
+        raise Unreported("unreadable: " + name) from None
+
+
+def _history(slot: str, repository: str, base: str) -> tuple[dict[str, str], set[str]]:
+    """The lane's own commits with their times, and every path one of them changed."""
+
+    # Plumbing only. Isolate from inherited Git overrides and disable helpers.
+    # Resolve relative PATH entries before changing to the clone directory.
+    path = os.pathsep.join(map(os.path.abspath, os.get_exec_path()))
+
+    def git(*args: str) -> bytes:
+        return subprocess.run(
+            ["git", "--no-pager", "--no-optional-locks", "--no-replace-objects",
+             "-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false",
+             "-c", "protocol.allow=never", "-c", "diff.external=", *args],
+            cwd=repository, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL, check=True, timeout=30,
+            env={"PATH": path, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull,
+                 "GIT_TERMINAL_PROMPT": "0", "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": ""},
+        ).stdout
+
+    try:
+        need(git("rev-parse", "--show-prefix", "--is-inside-work-tree") == b"\ntrue\n")
+        head = commit(git("rev-parse", "--verify", "HEAD^{commit}").decode().strip())
+        git("merge-base", "--is-ancestor", base, head)
+        commits: dict[str, str] = {}
+        paths: set[str] = set()
+        listed = git("rev-list", "--timestamp", "--parents", f"{base}..{head}")
+        for line in listed.decode().splitlines():
+            date, sha, *parents = line.split()
+            commits[sha] = stamp(datetime.fromtimestamp(int(date), UTC))
+            changed = git("diff-tree", "--root", "--no-commit-id", "-r", "--name-only", "-z",
+                          "--no-renames", "--no-ext-diff", "--no-textconv", *parents[:1], sha)
+            paths.update(filter(None, changed.decode().split("\0")))
+        return commits, paths
+    except (ValueError, OverflowError, OSError, subprocess.SubprocessError):
+        raise Unreported("git: " + slot) from None
+
+
+def _lanes(root: Path, run: str) -> tuple[dict[str, dict[str, str]], set[str]]:
+    commits: dict[str, dict[str, str]] = {}
+    paths: set[str] = set()
+    for slot in LANES:
+        def active(row: Row, _number: int, slot: str = slot) -> bool:
+            need(row["run_id"] == run and row["slot"] == slot)
+            return "status" in row and text(row["status"]) == "active"
+
+        def inputs(row: Row) -> tuple[str, str]:
+            repository = text(row["repository"])
+            need(os.path.isabs(repository))
+            return repository, commit(row["initial_commit"])
+
+        name = f"tmux-lanes/{slot}-launch.jsonl"
+        if any(_rows(name, _contents(root, name) or "", active)):
+            name = f"inputs/{slot}.json"
+            repository, base = _parse(name, _required(root, name), inputs)
+            commits[slot], changed = _history(slot, repository, base)
+            paths |= changed
+    return commits, paths
+
+
+def _check(root: Path, run: str) -> Row | None:
+    """The run's latest finished test result, in the builder's own words."""
+
+    latest: tuple[datetime, str, Row] | None = None
+    for folder in _folders(root, "validation"):
+        if folder.is_symlink():
+            raise Unreported(f"unreadable: validation/{folder.name}")
+        name = f"validation/{folder.name}/result.json"
+
+        def result(row: Row, name: str = name) -> tuple[datetime, str, Row] | None:
+            need(row["run"] == run)
+            status = text(row["status"])
+            if row.get("finished_at") is None:
+                return None
+            need(type(row["exit_code"]) is int)
+            requested, built = text(row["requested_commit"]), row.get("candidate")
+            tested = built.get("commit", requested) if isinstance(built, dict) else requested
+            exact = isinstance(tested, str) and FULL_COMMIT.fullmatch(tested)
+            finished = moment(row["finished_at"])
+            return finished, name, {
+                "result": name, "finished_at": stamp(finished), "requested": requested,
+                "commit": tested.lower() if exact else None,
+                "passed": status == "tests-passed" and row["exit_code"] == 0}
+
+        content = _contents(root, name)
+        found = None if content is None else _parse(name, content, result)
+        if found and (latest is None or found[:2] > latest[:2]):
+            latest = found
+    return latest[2] if latest else None
+
+
+def _said(rows: list[tuple[datetime, int, str, str]], detailed: bool = True) -> Row | None:
+    """The newest of these rows. A later line wins a tie."""
+
+    if not rows:
+        return None
+    at, line, _kind, detail = max(rows)
+    return {"at": stamp(at), "line": line, **({"detail": detail} if detailed else {})}
+
+
+def inspect(root: Path) -> Row:
+    """What one run's files say, or Unreported naming the first that doesn't."""
+
+    run = root.name
+    try:
+        uid = root.stat().st_uid
+    except OSError:
+        raise Unreported("unreadable directory") from None
+    try:
+        engineer = pwd.getpwuid(uid).pw_name
+    except (KeyError, OverflowError):
+        engineer = str(uid)
+
+    def harness(row: Row) -> None:
+        need(row["schema_version"] == "factory-harness/3" and row["run_id"] == run)
+
+    def event(row: Row, number: int) -> tuple[datetime, int, str, str]:
+        return moment(row["ts"]), number, text(row["class"]), text(row["detail"])
+
+    _parse("harness.json", _required(root, "harness.json"), harness)
+    title = re.search(r"^#{1,6}[ \t]+(\S.*)", _required(root, "TASK.md"), re.M)
+    if not title:
+        raise Unreported("no heading: TASK.md")
+    events = _rows("events.jsonl", _required(root, "events.jsonl"), event)
+    commits, paths = _lanes(root, run)
+    # The stop signal follows the result it stops on, so it is read first.
+    stop: Row | Unreported
+    try:
+        content = _contents(root, "inbox-wake/stop.json")
+        stop = {} if content is None else _parse("inbox-wake/stop.json", content, dict)
+    except Unreported as error:
+        stop = error
+    check = _check(root, run)
+    if isinstance(stop, Unreported):
+        raise stop
+    return {
+        "engineer": engineer, "title": title[1].strip(),
+        "last_event": _said(events, detailed=False),
+        # A refused start waits for a person just as a question does.
+        "attention": _said([row for row in events if row[2] in ("attention", "refusal")]),
+        "lanes": {slot: {"commits": found,
+                         "said": _said([row for row in events if row[2] == "lane"
+                                        and row[3].startswith(slot + ":")])}
+                  for slot, found in commits.items()},
+        "paths": sorted(paths), "stopped": stop.get("stopped") is True, "check": check}
+
+
+def _sessions(run: str, seat: str, content: str) -> tuple[dict[str, Row], bool]:
+    """Each session's newest report and its questions, and whether every row could be read."""
+
+    sessions: dict[str, Row] = {}
+    whole = True
+    # A last line without its newline is still being written.
+    for number, line in enumerate(content.split("\n")[:-1], 1):
+        try:
+            row = _object(line)
+            session, at = text(row["session_id"]), stamp(moment(row["ts"]))
+            event, kind = text(row["event"]), row.get("notification_type")
+        except BAD:
+            whole = False
+            continue
+        found = sessions.setdefault(session, {"session": session, "heard_at": at, "asks": []})
+        found["heard_at"] = max(found["heard_at"], at, key=datetime.fromisoformat)
+        if event == "Notification" and kind in ASKING:
+            # The journal is only ever added to, so the line number tells two alike apart for good.
+            what = json.dumps([run, seat, session, number, at, kind])
+            found["asks"].append({"id": hashlib.sha256(what.encode()).hexdigest(),
+                                  "at": at, "type": kind})
+    return sessions, whole
+
+
+def seats(root: Path) -> list[Row]:
+    """What each seat's sessions reported, from the journals the Factory's own hooks write.
+
+    No message, prompt or path leaves here, and an unreadable journal is named by its seat only.
+    """
+
+    journals = {seat: f"{seat}-native-events.jsonl" for seat in ("validator", "orchestrator")
+                if os.path.lexists(root / f"{seat}-native-events.jsonl")}
+    try:
+        homes = [entry.name for entry in _folders(root, "tmux-lanes")]
+    except Unreported:
+        homes = []
+    for home in homes:
+        seat = home.removesuffix("-agent-home")
+        name = f"tmux-lanes/{home}/{seat}-native-events.jsonl"
+        if seat != home and SEAT.fullmatch(seat) and os.path.lexists(root / name):
+            journals[seat] = name
+    found = []
+    for seat, name in sorted(journals.items()):
+        sessions: dict[str, Row] = {}
+        why = None
+        try:
+            sessions, whole = _sessions(root.name, seat, _contents(root, name) or "")
+            why = None if whole else "invalid"
+        except Unreported as error:
+            why = str(error).partition(":")[0]
+        found.append({"seat": seat, "why": why, "sessions": list(sessions.values())})
+    return found
+
+
+def scan(folders: list[str]) -> Iterator[Row]:
+    """Every run below these folders, each with what it says or why that can't be told."""
+
+    for folder in folders:
+        path = Path(os.path.abspath(folder))
+        try:
+            children = sorted(path.iterdir())
+        except OSError:
+            yield {"run": str(path), "why": "unreadable directory"}
+            continue
+        for root in children:
+            about: Row = {"run": root.name}
+            try:
+                if not stat.S_ISDIR(root.lstat().st_mode):
+                    continue
+                about |= {"repo": path.parent.parent.name, "seats": seats(root)}
+                yield about | inspect(root)
+            except Unreported as error:
+                yield about | {"why": str(error)}
+            except OSError:
+                yield about | {"why": "unreadable directory"}
+
+
+def message(folders: list[str], now: Callable[[], datetime] = lambda: datetime.now(UTC)) -> Row:
+    """One pass. It is dated when reading began, so nothing it says is older than its date."""
+
+    body = {"schema": SCHEMA, "from": {"tool": "factory", "version": __version__},
+            "said_at": stamp(now()), "runs": list(scan(folders))}
+    return {"id": hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest(), **body}
+
+
+def main(argv: list[str]) -> int:
+    parser = argparse.ArgumentParser(prog="factory report", description=__doc__.split("\n")[0])
+    parser.add_argument("--runs", required=True, action="append",
+                        help="a repository's .factory/runs folder; repeat for more")
+    parser.add_argument("--every", type=float, default=EVERY)
+    parser.add_argument("--once", action="store_true")
+    args = parser.parse_args(argv)
+    if not 0 < args.every <= LONGEST:  # Not a number fails this too.
+        parser.error(f"--every must be more than 0 and at most {LONGEST} seconds")
+    pause = threading.Event()
+    try:
+        while True:
+            print(json.dumps(message(args.runs)), flush=True)
+            if args.once or pause.wait(args.every):
+                return 0
+    except KeyboardInterrupt:
+        return 0
+    except BrokenPipeError:
+        # Whoever listened is gone. Leave nothing for the interpreter to flush at exit.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main(sys.argv[1:]))

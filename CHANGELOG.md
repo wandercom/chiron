@@ -7,6 +7,10 @@ public API is still pre-1.0.
 
 ### Added
 
+- `factory report --runs DIR` prints one line of JSON per pass that says what a repository's runs
+  show: what happened, who asks, each lane's commits and paths, and the latest test result. Each
+  line is a whole message with its ID, its sender's version and its time. Other tools read this
+  instead of opening run folders. See [Telling other tools](docs/HARNESS.md#telling-other-tools).
 - The Validator reports run progress on one Dash task. The Orchestrator checks delivery
   from local status. Authors share progress and evidence internally through commits and
   the lane protocol. Run status retains local observations for all four seats.

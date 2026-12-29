@@ -913,8 +913,9 @@ def main(argv: list[str] | None = None) -> int:
     """Run one command; all refused controls exit non-zero with no traceback laundering."""
 
     raw = sys.argv[1:] if argv is None else argv
-    if raw[:1] in (["keeper"], ["receipts"]):
-        name = {"keeper": "keeper_cli.py", "receipts": "ci_receipts.py"}[raw[0]]
+    if raw[:1] in (["keeper"], ["receipts"], ["report"]):
+        name = {"keeper": "keeper_cli.py", "receipts": "ci_receipts.py",
+                "report": "run_report.py"}[raw[0]]
         script = Path(__file__).resolve().parents[1] / "harness" / name
         os.execv(sys.executable, [sys.executable, str(script), *raw[1:]])
     if raw[:1] == ["review-scan"]:
