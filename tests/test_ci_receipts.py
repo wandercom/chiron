@@ -252,6 +252,19 @@ def test_a_merge_is_recorded_only_where_a_task_waits_for_it(world, why):
     assert world.look() == []
 
 
+def test_without_jobs_it_validates_nothing_and_still_records_the_merge(world):
+    """Somebody else validated this build, so only its merge is left to record."""
+    only_merges = replace(SHOP, jobs={})
+    assert world.look(only_merges) == []
+    assert world.github.asked == world.book.sent == []
+    world.book.receipts.append({"kind": "validated", "commit": HEAD, "by": "validator"})
+    world.book.evidence = HEAD
+    world.book.waiting = [{"task": "beta", "repo": "shop", "why": "needs-merged",
+                           "on": [{"kind": "task", "name": "alpha"}]}]
+    world.github.pull.update(merged=True, state="closed", merge_commit_sha=MERGED)
+    assert [row["receipt"] for row in world.look(only_merges)] == ["merged"]
+
+
 def test_what_the_ledger_refuses_is_said_and_the_rest_goes_on(world):
     real = world.book
 
@@ -305,6 +318,18 @@ def test_settings_that_would_check_nothing_are_refused(tmp_path, change):
         ci_receipts.load(path)
 
 
+def test_only_an_explicit_null_leaves_the_validating_to_somebody_else(tmp_path):
+    path = tmp_path / "ci.json"
+    row = {**SETTINGS, "jobs": None}
+    settings = {"url": "http://127.0.0.1:1", "token_file": "token", "repos": {"shop": row}}
+    path.write_text(json.dumps(settings))
+    assert ci_receipts.load(path).repos["shop"].jobs == {}
+    del row["jobs"]
+    path.write_text(json.dumps(settings))
+    with pytest.raises(ValueError, match="incomplete"):
+        ci_receipts.load(path)
+
+
 @pytest.mark.parametrize("every", ["0", "-1", "nan", "inf", "1e9"])
 def test_a_wait_that_is_no_wait_is_refused(tmp_path, every):
     with pytest.raises(SystemExit) as refused:
@@ -323,9 +348,13 @@ def test_from_a_drafted_build_to_the_task_that_waited_for_its_merge(
     settings(World, "mac-2")  # A token of its own, which the builder never held.
     shared = json.loads((tmp_path / "settings-mac-2/synedrion.json").read_text())
     mine = tmp_path / "ci.json"
-    mine.write_text(json.dumps({
-        "url": shared["url"], "token_file": shared["token_file"],
-        "repos": {"shop": SETTINGS}}))
+
+    def checks(jobs):
+        mine.write_text(json.dumps({
+            "url": shared["url"], "token_file": shared["token_file"],
+            "repos": {"shop": {**SETTINGS, "jobs": jobs}}}))
+
+    checks(SETTINGS["jobs"])
     synedrion("task", "add", "beta", "--repo", "shop", "--title", "Totals", "--paths", "src",
               "--contribution", "c", "--item", "1", "--after", "alpha")
     builder = ("alpha", "--worker", "mac-1")
@@ -356,6 +385,9 @@ def test_from_a_drafted_build_to_the_task_that_waited_for_its_merge(
         return [json.loads(line) for line in done.stdout.splitlines()]
 
     shows()
+    checks(None)  # Somebody else validates, so this build stays as it is.
+    assert factory() == []
+    checks(SETTINGS["jobs"])
     [row] = factory()
     assert (row["receipt"], row["by"]) == ("validated", "mac-2")
 
@@ -377,6 +409,7 @@ def test_from_a_drafted_build_to_the_task_that_waited_for_its_merge(
     assert finished["ok"], finished
     assert [offer["task"]["id"] for offer in synedrion("view", "offers")["offers"]] == []
 
+    checks(None)
     assert [row["reason"] for row in factory()] == ["not-merged"]
     shows(merged=True, state="closed", merge_commit_sha=MERGED)
     assert [row["receipt"] for row in factory()] == ["merged"]
