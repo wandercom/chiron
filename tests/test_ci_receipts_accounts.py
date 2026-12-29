@@ -12,6 +12,7 @@ set to a Synedrion checkout. The refusals run against a stand-in that knows one 
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import http.server
 import json
@@ -56,20 +57,33 @@ def call(*command, check=True, **options):
 
 
 @pytest.fixture(scope="module")
-def accounts():
-    """Two ordinary accounts, and a copy of Factory that belongs to neither."""
+def copy():
+    """A copy of Factory that belongs to neither account."""
     base = Path(tempfile.mkdtemp(prefix="factory-receipts-", dir="/var/lib"))
     base.chmod(0o755)
-    for name in (RECEIPTS, BUILDER):
-        call("useradd", "--no-create-home", "--shell", "/bin/sh", name)
     shutil.copytree(REPO_ROOT, base / "factory", symlinks=True, ignore=shutil.ignore_patterns(
         ".git", ".venv", ".tools", ".factory", "__pycache__", "*.egg-info", "tessera"))
     call("chmod", "-R", "u=rwX,go=rX", base / "factory")
     yield base
-    for name in (RECEIPTS, BUILDER):
-        call("pkill", "-KILL", "-u", name, check=False)
-        call("userdel", name)
     shutil.rmtree(base)
+
+
+@pytest.fixture
+def accounts(copy):
+    """Two ordinary accounts. One test at a time has them, also where several workers run the
+    suite, because the program looks at every keeper on the machine."""
+    with (Path(tempfile.gettempdir()) / "factory-receipts-accounts.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            for name in (RECEIPTS, BUILDER):
+                call("useradd", "--no-create-home", "--shell", "/bin/sh", name)
+            yield copy
+        finally:
+            for name in (RECEIPTS, BUILDER):
+                call("pkill", "-KILL", "-u", name, check=False)
+                while call("pgrep", "-u", name, check=False).stdout:
+                    time.sleep(0.05)
+                call("userdel", name, check=False)
 
 
 class Named(http.server.BaseHTTPRequestHandler):
