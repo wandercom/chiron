@@ -107,9 +107,8 @@ func kinbaseSteps(o setup.Options, outcomes []setup.Outcome) []setup.NextStep {
 	var steps []setup.NextStep
 	if setup.Exists(filepath.Join(o.Home, "bin", "kb")) || setup.Exists(filepath.Join(o.Home, ".kube", "kinbase-staging")) {
 		steps = append(steps, setup.NextStep{
-			Title: "Move kb from staging to production",
-			Text:  "You used Kinbase on staging. This replaces kb and its Claude Code and Codex instructions with the production ones, and the first kb question afterwards removes the old staging setup. Your own CLAUDE.md and AGENTS.md are kept.",
-			Cmds:  []string{"~/bin/kb install"},
+			Title: "Reconcile the existing kb/staging setup",
+			Text:  "An earlier kb or staging setup exists. Ask your company store administrator which profile to keep; this installer does not migrate another company identity.",
 		})
 	}
 	if p, err := exec.LookPath("kinbase"); err == nil && p != o.LocalBin("kinbase") &&
@@ -125,9 +124,9 @@ func kinbaseSteps(o setup.Options, outcomes []setup.Outcome) []setup.NextStep {
 		if oc.Step != nil && oc.Step.ID() == "kinbase.connect" && (oc.Applied || oc.Status == setup.StatusDone) {
 			steps = append(steps, setup.NextStep{
 				Title: "Ask Kinbase",
-				Text: "Inside a Wander repo, ask Claude Code or Codex: \"check Kinbase before we plan this\", \"who owns the pricing fee code?\". " +
+				Text: "Inside an authorized company repo, ask Claude Code or Codex: \"check Kinbase before we plan this\", \"who owns the pricing fee code?\". " +
 					"Use short nouns, a ticket ID plus two or three words. RULINGS govern (raise any plan that contradicts one), OWNERSHIP says where code lives, " +
-					"PAST WORK shows what was raised or shipped. If it asks you to sign in, run kinbase auth login from a Wander repo; anything that looks wrong goes to #team-software-factory.",
+					"PAST WORK shows what was raised or shipped. If it asks you to sign in, run kinbase auth login from an authorized company repo; report anything that looks wrong to the company store administrator.",
 			})
 		}
 	}

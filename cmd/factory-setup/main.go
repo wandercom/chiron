@@ -78,12 +78,13 @@ func run() error {
 	o := setup.DefaultOptions()
 
 	var (
-		yes        = flag.Bool("yes", false, "skip the menu; install every component for the detected agents and the seats' agents")
-		dryRun     = flag.Bool("dry-run", false, "print the plan and what each step would do; change nothing")
-		components = flag.String("components", "", "comma-separated components: nix,devshell,factory,policy,agents (default all); kindex installs Kindex and Kinbase without Nix, in place of the devshell")
-		agentsFlag = flag.String("agents", "", "comma-separated agents: claude-code,codex,opencode,prime-agent,pi,antigravity (default: those detected, plus with the Factory every one its seats run)")
-		global     = flag.Bool("global-profile", false, "also add the devshell to your nix profile so tools are on PATH everywhere")
-		printPaths = flag.Bool("print-paths", false, "list the files the installer would touch for the selected agents, then exit")
+		yes           = flag.Bool("yes", false, "skip the menu; install every component for the detected agents and the seats' agents")
+		dryRun        = flag.Bool("dry-run", false, "print the plan and what each step would do; change nothing")
+		components    = flag.String("components", "", "comma-separated components: nix,devshell,factory,policy,agents (default all); kindex installs Kindex and Kinbase without Nix, in place of the devshell")
+		agentsFlag    = flag.String("agents", "", "comma-separated agents: claude-code,codex,opencode,prime-agent,pi,antigravity (default: those detected, plus with the Factory every one its seats run)")
+		global        = flag.Bool("global-profile", false, "also add the devshell to your nix profile so tools are on PATH everywhere")
+		companyConfig = flag.String("company-config", "", "path to an explicitly selected local company settings JSON (no credential values)")
+		printPaths    = flag.Bool("print-paths", false, "list the files the installer would touch for the selected agents, then exit")
 	)
 	flag.StringVar(&o.CodeDir, "code-dir", o.CodeDir, "where repositories are cloned")
 	flag.StringVar(&o.DevshellRef, "tooling-devshell-ref", o.DevshellRef, "tooling-devshell commit, branch or tag (default: the pinned, verified commit)")
@@ -106,6 +107,17 @@ func run() error {
 		})
 	}
 	flag.Parse()
+	if *companyConfig != "" {
+		settings, err := setup.LoadCompanySettings(*companyConfig)
+		if err != nil {
+			return err
+		}
+		o.CompanySettings = settings
+		o.CompanyConfigPath, err = filepath.Abs(*companyConfig)
+		if err != nil {
+			return err
+		}
+	}
 	if !*printPaths {
 		showBanner()
 	}
@@ -345,7 +357,11 @@ func summary(env *setup.Env, outcomes []setup.Outcome, runErr error) string {
 	if o.Has(setup.ComponentKindex) {
 		b.WriteString("\nKindex and Kinbase: " + filepath.Dir(o.LocalBin("kin")) + "\n")
 		b.WriteString(styleDim.Render("  kin, kin-mcp and kinbase, at the commits the devshell pins; kindex lives in "+o.KindexVenv()) + "\n")
-		b.WriteString(styleDim.Render("  kinbase reads the production Company store at kinbase.wander.com, signed in with your Wander Google account") + "\n")
+		if o.CompanySettings.Kinbase == nil {
+			b.WriteString(styleDim.Render("  no company connection selected; provide --company-config to connect") + "\n")
+		} else {
+			b.WriteString(styleDim.Render("  company connection selected in the supplied settings; browser sign-in is still required") + "\n")
+		}
 	}
 	if len(o.Agents) > 0 {
 		b.WriteString("\nConfigured agents:\n")

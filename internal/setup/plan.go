@@ -42,8 +42,10 @@ var AllComponents = []Component{
 
 // Options is everything the user chose, from the TUI or from flags.
 type Options struct {
-	Components []Component
-	Agents     []AgentID
+	CompanySettings   CompanySettings
+	CompanyConfigPath string
+	Components        []Component
+	Agents            []AgentID
 
 	// CodeDir is where repositories are cloned.
 	CodeDir string
@@ -146,6 +148,11 @@ func (o Options) DevshellBin(name string) string {
 
 // Validate rejects option combinations that cannot work.
 func (o Options) Validate() error {
+	if o.CompanySettings.SchemaVersion != 0 || o.CompanySettings.Kinbase != nil || o.CompanySettings.Policy != nil {
+		if err := o.CompanySettings.Validate(); err != nil {
+			return err
+		}
+	}
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		return fmt.Errorf("factory-setup supports macOS and Linux; running on %s", runtime.GOOS)
 	}

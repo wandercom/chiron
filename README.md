@@ -25,7 +25,9 @@ requires Go. It provisions the pinned Factory checkout from `wandercom/chiron` a
 writes machine-specific agent commands. Run `factory-setup --dry-run` to inspect its
 plan, or build locally with `go build ./cmd/factory-setup`. The Go installer lives in
 `cmd/factory-setup` and `internal/setup`; the Python runtime and its `make install`
-workflow remain available below.
+workflow remain available below. Choose organization-specific Kinbase and agent-policy
+filenames using [the explicit company settings file](docs/COMPANY-SETTINGS.md);
+without it no company connection is attempted.
 
 For an existing checkout from the old repository, update its origin before
 running the provisioning installer:
