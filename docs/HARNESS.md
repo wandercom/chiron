@@ -1763,12 +1763,15 @@ A line is a whole message, and a reader that missed one loses nothing by reading
 
 - `id` is a hash of everything else in the message, so the same content has the same ID.
 - `said_at` is when the pass began to read. Of two messages, the later one is the newer account.
-- `repo` is the name of the folder that holds `.factory/runs`.
+- `repo` is the folder name of the checkout that the run was started for, wherever its run folder is
+  kept. For a keeper's run that is the checkout it cloned.
 - `last_event` and the rows below it carry the line of `events.jsonl` they came from, because two
   events can share a moment. `attention` is the newest row that waits for a person: an `attention`
   or a `refusal`.
-- `lanes` has each author lane that was launched, with its own commits. `paths` is every path that
-  one of those commits changed.
+- `title` is the first heading of the task, or its first line when it has no heading.
+- `lanes` has each author role that was launched, with its own commits. A role's later rounds count
+  under the same name, and a probe doesn't count. `paths` is every path that one of those commits
+  changed.
 - `check` is the latest finished test result, or null. `commit` is null when the result doesn't
   name the full commit that was tested. This is the builder's word about its own work. It isn't a
   validation, and nothing should be marked finished on it alone.
@@ -1777,6 +1780,11 @@ A line is a whole message, and a reader that missed one loses nothing by reading
   is `invalid` when a row of its journal couldn't be read, and `unreadable` when none could.
 
 A run whose files don't say enough has a `why` in place of all but its name, `repo` and `seats`. It
-names the first file at fault, as in `missing: TASK.md` or `git: coder`. The other runs of the pass
-are still told. A field that a reader doesn't know can appear at any time. A changed meaning gets a
+names the first file at fault, as in `missing: TASK.md` or `git: coder`. When `repo` or `seats` is
+null, it couldn't be told, which isn't the same as none. The other runs of the pass are still told.
+
+A line is never longer than 16 MiB. In a pass that would be, the largest runs are only named, with
+`too large` as their `why`. Fewer `--runs` in one command leaves more room.
+
+A field that a reader doesn't know can appear at any time. A changed meaning gets a
 new `schema`.

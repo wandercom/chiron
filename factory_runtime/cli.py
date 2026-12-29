@@ -224,6 +224,7 @@ def _parser(
     ordinary.add_argument("--budget", type=float)
     commands.add_parser("keeper", help="maintain a pool of local Factory runs")
     commands.add_parser("receipts", help="tell a Synedrion ledger which builds passed and merged")
+    commands.add_parser("report", help="say what this machine's Factory runs show")
     resume = commands.add_parser("resume", help="restart an incomplete Factory run")
     resume.add_argument("run")
     resume.add_argument("--runs", help="runs directory")

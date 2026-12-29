@@ -5,6 +5,7 @@ import os
 import stat
 import subprocess
 import sys
+import threading
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -48,7 +49,8 @@ class Run:
         self.name, self.clones, self.base = name, {}, {}
         self.runs = home / repo / ".factory" / "runs"
         self.dir = self.runs / name
-        self.write("harness.json", line(schema_version="factory-harness/3", run_id=name))
+        self.write("harness.json", line(
+            schema_version="factory-harness/3", run_id=name, repository=str(home / repo)))
         self.write("TASK.md", "intro\n# Print fruit labels\n")
         self.write("events.jsonl", event("2031-04-03T08:00:00Z", "status", "boot"))
         for lane in launched:
@@ -173,10 +175,14 @@ def test_the_command_prints_a_line_per_pass_and_writes_nowhere(tmp_path):
 
     with subprocess.Popen([*args, "--every", "0.01"], stdout=subprocess.PIPE, text=True) as going:
         assert going.stdout
+        # A command that says nothing is stopped, and the read below then fails.
+        late = threading.Timer(60, going.kill)
+        late.start()
         passes = [json.loads(going.stdout.readline())["said_at"] for _ in range(2)]
         going.stdout.close()
         # The listener left. That ends the command without an error.
-        assert going.wait(timeout=60) == 0
+        assert going.wait() == 0
+        late.cancel()
     assert passes[0] < passes[1]
     assert contents(run.dir, clone) == before
 
@@ -203,12 +209,20 @@ SKIPS = [
      edit("harness.json", line(schema_version="factory-harness/2", run_id="labels"))),
     ("unreadable: harness.json", lambda run: run.link("harness.json")),
     ("missing: TASK.md", drop("TASK.md")),
-    ("no heading: TASK.md", edit("TASK.md", "plain words\n#nospace\n")),
+    ("empty: TASK.md", edit("TASK.md", " \n\n")),
     ("missing: events.jsonl", drop("events.jsonl")),
     ("invalid: events.jsonl", lambda run: run.add("events.jsonl", "{broken\n")),
     ("invalid: events.jsonl", edit("events.jsonl", b"\xff\xfe\n")),
     ("invalid: events.jsonl", edit("events.jsonl", event("2031-04-03T08:00:00", "lane", "x"))),
     ("invalid: events.jsonl", edit("events.jsonl", event("2031-04-03T08:00:00Z", 7, "x"))),
+    # Bookkeeping has a kind. A row with neither says too little to be passed over.
+    ("invalid: events.jsonl", edit("events.jsonl", line(ts="2031-04-03T08:00:00Z", detail="x"))),
+    ("invalid: events.jsonl",
+     edit("events.jsonl", line(**{"ts": "2031-04-03T08:00:00Z", "class": "attention"}))),
+    ("invalid: tmux-lanes/coder-launch.jsonl",
+     edit("tmux-lanes/coder-launch.jsonl", line(slot="coder", run_id="labels"))),
+    ("invalid: tmux-lanes/coder.r2-launch.jsonl",
+     edit("tmux-lanes/coder.r2-launch.jsonl", "{broken\n")),
     ("invalid: tmux-lanes/coder-launch.jsonl",
      edit("tmux-lanes/coder-launch.jsonl", line(slot="coder", run_id="other", status="active"))),
     ("missing: inputs/coder.json", drop("inputs/coder.json")),
@@ -219,8 +233,10 @@ SKIPS = [
     ("git: coder", lambda run: run.inputs("coder", initial_commit="9" * 40)),
     ("invalid: validation/round-1/result.json", edit("validation/round-1/result.json", "[]")),
     ("invalid: validation/round-1/result.json", lambda run: run.result(run="other")),
-    ("unreadable: validation/round-1", lambda run: run.link("validation/round-1")),
+    ("unreadable: validation/round-1/result.json", lambda run: run.link("validation/round-1")),
     ("invalid: inbox-wake/stop.json", edit("inbox-wake/stop.json", "[]")),
+    ("invalid: inbox-wake/stop.json", edit("inbox-wake/stop.json", "{}")),
+    ("invalid: inbox-wake/stop.json", edit("inbox-wake/stop.json", line(stopped="true"))),
 ]
 
 
@@ -230,7 +246,8 @@ def test_a_run_that_cannot_be_told_names_the_first_file_at_fault(tmp_path, why, 
     run = Run(tmp_path)
     change(run)
     told = said(run.runs)["runs"]
-    assert told[0] == {"run": "labels", "repo": "orchard", "seats": [], "why": why}
+    repo = None if why.endswith("harness.json") else "orchard"
+    assert told[0] == {"run": "labels", "repo": repo, "seats": [], "why": why}
     assert told[1]["run"] == good.name and "why" not in told[1]
 
 
@@ -352,3 +369,91 @@ def test_a_journal_still_being_written_or_damaged_is_told_apart(tmp_path):
     assert (seat["why"], len(seat["sessions"])) == ("invalid", 1)
     run.link(journal)
     assert run.told()["seats"] == [{"seat": "orchestrator", "why": "unreadable", "sessions": []}]
+
+
+def test_a_missing_list_of_seats_is_not_an_empty_one(tmp_path):
+    run = Run(tmp_path, launched=())
+    run.link("tmux-lanes")
+    assert run.told() == {
+        "run": "labels", "repo": None, "seats": None, "why": "unreadable: tmux-lanes"}
+
+
+def test_a_seat_whose_journal_cannot_be_opened_is_still_named(tmp_path):
+    run = Run(tmp_path, launched=())
+    run.link("tmux-lanes/coder-agent-home")
+    assert run.told()["seats"] == [{"seat": "coder", "why": "unreadable", "sessions": []}]
+
+
+def test_a_task_of_plain_words_is_titled_by_its_first_line(tmp_path):
+    run = Run(tmp_path, launched=())
+    run.write("TASK.md", "\n  Print fruit labels  \nand #nospace is no heading\n")
+    assert run.told()["title"] == "Print fruit labels"
+    run.write("TASK.md", "x" * 5000)
+    assert run.told()["title"] == "x" * 200
+
+
+def test_the_factorys_own_bookkeeping_does_not_hide_a_run(tmp_path):
+    run = Run(tmp_path, launched=())
+    at = "2031-04-03T08:01:00Z"
+    run.add("events.jsonl", line(ts=at, kind="blocking_written", lane="coder", event={}))
+    told = run.told()
+    assert (told["last_event"], told["attention"]) == ({"at": at, "line": 2}, None)
+
+
+def test_a_later_round_counts_for_its_role(tmp_path):
+    run = Run(tmp_path)
+    drop("tmux-lanes/coder-launch.jsonl")(run)
+    run.write("tmux-lanes/coder.r2-launch.jsonl", "".join((
+        line(slot="coder.r2", run_id="labels", status="planned"),
+        line(slot="coder.r2", run_id="labels", status="active", mode="launch"),
+        line(slot="coder.r2", run_id="labels", schema_version="factory-tmux-lane-freeze/1"),
+        line(slot="coder.r2", run_id="labels", schema_version="factory-tmux-lane-reopen/1"))))
+    # A probe has no work of its own, so nothing it lacks can hide the run.
+    run.write("tmux-lanes/tester.probe-launch.jsonl",
+              line(slot="tester.probe", run_id="labels", status="active", mode="qualify"))
+    built = run.commit("coder", "labels.py")
+    run.add("events.jsonl", event("2031-04-03T08:01:00Z", "lane", "coder.r2: drew the layout"))
+    told = run.told()
+    assert list(told["lanes"]) == ["coder"]
+    assert list(told["lanes"]["coder"]["commits"]) == [built]
+    assert told["lanes"]["coder"]["said"]["detail"] == "coder.r2: drew the layout"
+    assert told["paths"] == ["labels.py"]
+
+
+def test_the_repo_is_the_checkout_and_not_where_the_run_is_kept(tmp_path):
+    run = Run(tmp_path, launched=())
+    elsewhere = tmp_path / "kept" / "runs"
+    elsewhere.parent.mkdir()
+    os.rename(run.runs, elsewhere)
+    assert said(elsewhere)["runs"][0]["repo"] == "orchard"
+
+
+def test_a_keepers_run_names_the_checkout_that_was_cloned(tmp_path):
+    run = Run(tmp_path, launched=())
+    home = tmp_path / "keeper"
+    run.write("harness.json", line(schema_version="factory-harness/3", run_id="labels",
+                                   repository=str(home / "repos" / "labels")))
+    assert run.told()["repo"] == "labels"
+    (home / "clones").mkdir(parents=True)
+    (home / "clones" / "labels.json").write_text(line(source=str(tmp_path / "orchard")))
+    assert run.told()["repo"] == "orchard"
+
+
+def test_a_message_has_a_most_it_can_hold_and_names_what_it_leaves_out(tmp_path, monkeypatch):
+    small = Run(tmp_path, "small", launched=())
+    big = Run(tmp_path, "zz-big", launched=())
+    big.add("events.jsonl", event("2031-04-03T08:01:00Z", "attention", "x" * 5000))
+    assert "why" not in big.told()
+    monkeypatch.setattr(run_report, "LARGEST", 3000)
+    message = said(small.runs)
+    assert len(json.dumps(message)) < 3000
+    first, second = message["runs"]
+    assert first["run"] == "small" and "why" not in first
+    assert second == {"run": "zz-big", "repo": "orchard", "seats": None, "why": "too large"}
+
+
+def test_the_factory_command_lists_the_report():
+    shown = subprocess.run([sys.executable, "-m", "factory_runtime.cli", "--help"],
+                           cwd=SCRIPT.parent.parent, capture_output=True, text=True, check=True,
+                           timeout=60)
+    assert "say what this machine's Factory runs show" in " ".join(shown.stdout.split())

@@ -20,6 +20,7 @@ import subprocess
 import sys
 import threading
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -31,11 +32,16 @@ if not __package__:
 from factory_core import __version__  # noqa: E402
 
 ASKING = importlib.import_module("harness.native_session").ASKING
+KEEPER = importlib.import_module("harness.keeper_settings")
 SCHEMA = "factory-runs/1"
 EVERY = 60
 LONGEST = 24 * 60 * 60
-LANES = ("coder", "tester")
-SEAT = re.compile(r"(?:coder|tester)[A-Za-z0-9._-]*")
+LARGEST = 16 * 1024 * 1024  # The most bytes one message may be. Readers may refuse more.
+LONGEST_TITLE = 200
+# A lane's first round is named for its role, and a later one adds to that: coder.r2.
+SLOT = re.compile(r"(coder|tester)[A-Za-z0-9._-]*")
+# What a launch journal also holds, beside each launch and what became of it.
+NO_STATUS = ("factory-tmux-lane-freeze/1", "factory-tmux-lane-reopen/1")
 FULL_COMMIT = re.compile(r"[0-9a-fA-F]{40}(?:[0-9a-fA-F]{24})?")
 TIME = re.compile(
     r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-5][0-9])"
@@ -86,17 +92,37 @@ def _object(line: str) -> Row:
     return value
 
 
+@contextmanager
+def _opened(root: Path, name: str, folder: bool = False) -> Iterator[int]:
+    """One file or folder of the run, held open. No link on the way is followed.
+
+    Each step opens from the folder already held, so a name that is swapped for a link
+    between two looks can't lead anywhere else.
+    """
+
+    look = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC
+    parts = Path(name).parts
+    held = os.open(root, look | os.O_DIRECTORY)
+    try:
+        for number, part in enumerate(parts, 1):
+            inside = os.O_DIRECTORY if folder or number < len(parts) else 0
+            found = os.open(part, look | inside, dir_fd=held)
+            os.close(held)
+            held = found
+        yield held
+    finally:
+        os.close(held)
+
+
 def _contents(root: Path, name: str) -> str | None:
-    """One regular file of the run, or None. A link anywhere below the run isn't followed."""
+    """One regular file of the run, or None if there is none."""
 
     try:
-        for part in Path(name).parts:
-            root = root / part
-            if root.is_symlink():
+        with _opened(root, name) as found:
+            if not stat.S_ISREG(os.fstat(found).st_mode):
                 raise OSError
-        if not stat.S_ISREG(root.stat().st_mode):
-            raise OSError
-        return root.read_text(encoding="utf-8")
+            with open(found, "rb", closefd=False) as stream:
+                return stream.read().decode("utf-8")
     except FileNotFoundError:
         return None
     except OSError:
@@ -129,12 +155,13 @@ def _rows[T](name: str, content: str, parse: Callable[[Row, int], T]) -> list[T]
         raise Unreported("invalid: " + name) from None
 
 
-def _folders(root: Path, name: str) -> list[Path]:
-    path = root / name
+def _names(root: Path, name: str, folders: bool = False) -> list[str]:
+    """What a folder of the run holds. A link counts as a folder, so that opening it fails."""
+
     try:
-        if path.is_symlink():
-            raise OSError
-        return [entry for entry in sorted(path.iterdir()) if entry.is_symlink() or entry.is_dir()]
+        with _opened(root, name, folder=True) as found, os.scandir(found) as entries:
+            return sorted(entry.name for entry in entries if not folders
+                          or entry.is_symlink() or entry.is_dir(follow_symlinks=False))
     except FileNotFoundError:
         return []
     except OSError:
@@ -177,36 +204,51 @@ def _history(slot: str, repository: str, base: str) -> tuple[dict[str, str], set
         raise Unreported("git: " + slot) from None
 
 
-def _lanes(root: Path, run: str) -> tuple[dict[str, dict[str, str]], set[str]]:
-    commits: dict[str, dict[str, str]] = {}
-    paths: set[str] = set()
-    for slot in LANES:
+def _lanes(root: Path, run: str) -> tuple[dict[str, tuple[set[str], dict[str, str]]], set[str]]:
+    """Each launched role's slots and commits, and every path the run changed."""
+
+    launched: dict[str, set[str]] = {}
+    for journal in _names(root, "tmux-lanes"):
+        slot = journal.removesuffix("-launch.jsonl")
+        named = SLOT.fullmatch(slot)
+        if slot == journal or not named:
+            continue
+
         def active(row: Row, _number: int, slot: str = slot) -> bool:
             need(row["run_id"] == run and row["slot"] == slot)
-            return "status" in row and text(row["status"]) == "active"
+            if "status" not in row:
+                need(row["schema_version"] in NO_STATUS)
+                return False
+            # A probe tries a model out. It does none of the run's work.
+            return text(row["status"]) == "active" and row.get("mode") != "qualify"
 
-        def inputs(row: Row) -> tuple[str, str]:
-            repository = text(row["repository"])
-            need(os.path.isabs(repository))
-            return repository, commit(row["initial_commit"])
+        name = f"tmux-lanes/{journal}"
+        if any(_rows(name, _required(root, name), active)):
+            launched.setdefault(named[1], set()).add(slot)
 
-        name = f"tmux-lanes/{slot}-launch.jsonl"
-        if any(_rows(name, _contents(root, name) or "", active)):
-            name = f"inputs/{slot}.json"
-            repository, base = _parse(name, _required(root, name), inputs)
-            commits[slot], changed = _history(slot, repository, base)
-            paths |= changed
-    return commits, paths
+    def inputs(row: Row) -> tuple[str, str]:
+        repository = text(row["repository"])
+        need(os.path.isabs(repository))
+        return repository, commit(row["initial_commit"])
+
+    lanes: dict[str, tuple[set[str], dict[str, str]]] = {}
+    paths: set[str] = set()
+    for role, slots in sorted(launched.items()):
+        # Every round of a role works in the one clone prepared for it.
+        name = f"inputs/{role}.json"
+        repository, base = _parse(name, _required(root, name), inputs)
+        commits, changed = _history(role, repository, base)
+        lanes[role] = slots, commits
+        paths |= changed
+    return lanes, paths
 
 
 def _check(root: Path, run: str) -> Row | None:
     """The run's latest finished test result, in the builder's own words."""
 
     latest: tuple[datetime, str, Row] | None = None
-    for folder in _folders(root, "validation"):
-        if folder.is_symlink():
-            raise Unreported(f"unreadable: validation/{folder.name}")
-        name = f"validation/{folder.name}/result.json"
+    for folder in _names(root, "validation", folders=True):
+        name = f"validation/{folder}/result.json"
 
         def result(row: Row, name: str = name) -> tuple[datetime, str, Row] | None:
             need(row["run"] == run)
@@ -239,6 +281,37 @@ def _said(rows: list[tuple[datetime, int, str, str]], detailed: bool = True) -> 
     return {"at": stamp(at), "line": line, **({"detail": detail} if detailed else {})}
 
 
+def _title(task: str) -> str:
+    """The task's first heading. A task given as plain words has none, so then its first line."""
+
+    first = re.search(r"^#{1,6}[ \t]+(\S.*)", task, re.M) or re.search(r"(\S.*)", task)
+    if not first:
+        raise Unreported("empty: TASK.md")
+    return first[1].strip()[:LONGEST_TITLE]
+
+
+def repository(root: Path) -> str:
+    """The name of the checkout this run was started for, wherever its folder is kept."""
+
+    def checkout(row: Row) -> Path:
+        need(row["schema_version"] == "factory-harness/3" and row["run_id"] == root.name)
+        return Path(text(row["repository"]))
+
+    def source(row: Row) -> str:
+        return text(Path(text(row["source"])).name)
+
+    path = _parse("harness.json", _required(root, "harness.json"), checkout)
+    if path.parent.name == KEEPER.REPOS:
+        # The keeper clones each checkout under the workstream's name, and notes which it was.
+        name = f"{KEEPER.CLONES}/{path.name}.json"
+        noted = _contents(path.parent.parent, name)
+        if noted is not None:
+            return _parse(name, noted, source)
+    if not path.is_absolute() or not path.name:
+        raise Unreported("invalid: harness.json")
+    return path.name
+
+
 def inspect(root: Path) -> Row:
     """What one run's files say, or Unreported naming the first that doesn't."""
 
@@ -252,38 +325,40 @@ def inspect(root: Path) -> Row:
     except (KeyError, OverflowError):
         engineer = str(uid)
 
-    def harness(row: Row) -> None:
-        need(row["schema_version"] == "factory-harness/3" and row["run_id"] == run)
-
     def event(row: Row, number: int) -> tuple[datetime, int, str, str]:
+        # Some rows are only the Factory's own bookkeeping. They have a kind and no class.
+        if "class" not in row:
+            text(row["kind"])
+            return moment(row["ts"]), number, "", ""
         return moment(row["ts"]), number, text(row["class"]), text(row["detail"])
 
-    _parse("harness.json", _required(root, "harness.json"), harness)
-    title = re.search(r"^#{1,6}[ \t]+(\S.*)", _required(root, "TASK.md"), re.M)
-    if not title:
-        raise Unreported("no heading: TASK.md")
+    def stop(row: Row) -> bool:
+        need(type(row["stopped"]) is bool)
+        return bool(row["stopped"])
+
+    title = _title(_required(root, "TASK.md"))
     events = _rows("events.jsonl", _required(root, "events.jsonl"), event)
-    commits, paths = _lanes(root, run)
+    lanes, paths = _lanes(root, run)
     # The stop signal follows the result it stops on, so it is read first.
-    stop: Row | Unreported
+    stopped: bool | Unreported
     try:
         content = _contents(root, "inbox-wake/stop.json")
-        stop = {} if content is None else _parse("inbox-wake/stop.json", content, dict)
+        stopped = content is not None and _parse("inbox-wake/stop.json", content, stop)
     except Unreported as error:
-        stop = error
+        stopped = error
     check = _check(root, run)
-    if isinstance(stop, Unreported):
-        raise stop
+    if isinstance(stopped, Unreported):
+        raise stopped
     return {
-        "engineer": engineer, "title": title[1].strip(),
+        "engineer": engineer, "title": title,
         "last_event": _said(events, detailed=False),
         # A refused start waits for a person just as a question does.
         "attention": _said([row for row in events if row[2] in ("attention", "refusal")]),
-        "lanes": {slot: {"commits": found,
+        "lanes": {role: {"commits": commits,
                          "said": _said([row for row in events if row[2] == "lane"
-                                        and row[3].startswith(slot + ":")])}
-                  for slot, found in commits.items()},
-        "paths": sorted(paths), "stopped": stop.get("stopped") is True, "check": check}
+                                        and row[3].partition(":")[0] in slots])}
+                  for role, (slots, commits) in lanes.items()},
+        "paths": sorted(paths), "stopped": stopped, "check": check}
 
 
 def _sessions(run: str, seat: str, content: str) -> tuple[dict[str, Row], bool]:
@@ -316,23 +391,19 @@ def seats(root: Path) -> list[Row]:
     No message, prompt or path leaves here, and an unreadable journal is named by its seat only.
     """
 
-    journals = {seat: f"{seat}-native-events.jsonl" for seat in ("validator", "orchestrator")
-                if os.path.lexists(root / f"{seat}-native-events.jsonl")}
-    try:
-        homes = [entry.name for entry in _folders(root, "tmux-lanes")]
-    except Unreported:
-        homes = []
-    for home in homes:
+    journals = {seat: f"{seat}-native-events.jsonl" for seat in ("validator", "orchestrator")}
+    for home in _names(root, "tmux-lanes"):
         seat = home.removesuffix("-agent-home")
-        name = f"tmux-lanes/{home}/{seat}-native-events.jsonl"
-        if seat != home and SEAT.fullmatch(seat) and os.path.lexists(root / name):
-            journals[seat] = name
+        if seat != home and SLOT.fullmatch(seat):
+            journals[seat] = f"tmux-lanes/{home}/{seat}-native-events.jsonl"
     found = []
     for seat, name in sorted(journals.items()):
         sessions: dict[str, Row] = {}
-        why = None
         try:
-            sessions, whole = _sessions(root.name, seat, _contents(root, name) or "")
+            content = _contents(root, name)
+            if content is None:
+                continue
+            sessions, whole = _sessions(root.name, seat, content)
             why = None if whole else "invalid"
         except Unreported as error:
             why = str(error).partition(":")[0]
@@ -351,11 +422,13 @@ def scan(folders: list[str]) -> Iterator[Row]:
             yield {"run": str(path), "why": "unreadable directory"}
             continue
         for root in children:
-            about: Row = {"run": root.name}
+            # Null is what couldn't be told. It never means there is none.
+            about: Row = {"run": root.name, "repo": None, "seats": None}
             try:
                 if not stat.S_ISDIR(root.lstat().st_mode):
                     continue
-                about |= {"repo": path.parent.parent.name, "seats": seats(root)}
+                about["seats"] = seats(root)
+                about["repo"] = repository(root)
                 yield about | inspect(root)
             except Unreported as error:
                 yield about | {"why": str(error)}
@@ -363,11 +436,27 @@ def scan(folders: list[str]) -> Iterator[Row]:
                 yield about | {"why": "unreadable directory"}
 
 
+def _fitted(runs: list[Row], room: int) -> list[Row]:
+    """The same runs in no more than this many bytes. The largest are only named, and say so."""
+
+    sizes = [len(json.dumps(row)) + 2 for row in runs]
+    total = sum(sizes)
+    for number in sorted(range(len(runs)), key=lambda number: -sizes[number]):
+        if total <= room:
+            break
+        named: Row = {key: runs[number][key] for key in ("run", "repo") if key in runs[number]}
+        runs[number] = {**named, "seats": None, "why": "too large"}
+        total += len(json.dumps(runs[number])) + 2 - sizes[number]
+    return runs
+
+
 def message(folders: list[str], now: Callable[[], datetime] = lambda: datetime.now(UTC)) -> Row:
     """One pass. It is dated when reading began, so nothing it says is older than its date."""
 
-    body = {"schema": SCHEMA, "from": {"tool": "factory", "version": __version__},
-            "said_at": stamp(now()), "runs": list(scan(folders))}
+    body: Row = {"schema": SCHEMA, "from": {"tool": "factory", "version": __version__},
+            "said_at": stamp(now()), "runs": []}
+    # What is left over holds the ID and the line's own end.
+    body["runs"] = _fitted(list(scan(folders)), LARGEST - len(json.dumps(body)) - 100)
     return {"id": hashlib.sha256(json.dumps(body, sort_keys=True).encode()).hexdigest(), **body}
 
 
