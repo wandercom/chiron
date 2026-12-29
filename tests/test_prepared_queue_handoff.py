@@ -160,3 +160,93 @@ def test_run_admission_requires_exact_prepared_run_and_checkout(fixture):
     assert outcome.returncode != 0
     assert "checked-out target" in outcome.stderr
     assert not runs.exists()
+
+
+def documented_request(fixture):
+    document, _, _, git, repo, _ = fixture
+    original_commit = document["target"]["commit"]
+    descriptive = {"goal": "A fabricated goal.", "contract": "Exact fixture bytes.",
+                   "risk": "No real effects."}
+    source = {**copy.deepcopy(document), "schema": "factory-prepared-task-document/1",
+              "spec_identity": descriptive}
+    raw = json.dumps(source, sort_keys=True).encode()
+    (repo / "requests").mkdir()
+    (repo / "requests" / "task.json").write_bytes(raw)
+    (repo / "requests" / "link.json").symlink_to("task.json")
+    git("add", "requests")
+    git("commit", "-qm", "synthetic task document")
+    reference = {"repository_id": "fixture-repo", "commit": git("rev-parse", "HEAD"),
+                 "path": "requests/task.json", "sha256": hashlib.sha256(raw).hexdigest()}
+    git("checkout", "--detach", original_commit)
+    return {**document, "schema": "factory-prepared-request/3",
+            "task_document_ref": reference, "spec_identity": descriptive}
+
+
+def test_document_and_descriptive_identity_roundtrip(fixture):
+    _, prepare, create, git, _, runs = fixture
+    document = documented_request(fixture)
+    output = prepare(document)
+    assert output.returncode == 0, output.stderr
+    assert output.stdout == prepare(document).stdout
+    handoff = json.loads(output.stdout)
+    receipt = handoff["queue_receipt"]
+    assert receipt["schema"] == "factory-prepared-queue-receipt/2"
+    assert receipt["task_document_ref"] == document["task_document_ref"]
+    assert receipt["source_ref"] == document["request"]["source_ref"]
+    assert receipt["source_evidence_sha256"] == document["request"]["evidence_sha256"]
+    spec = json.dumps(document["spec_identity"], sort_keys=True, separators=(",", ":")).encode()
+    assert receipt["spec_identity_sha256"] == hashlib.sha256(spec).hexdigest()
+    ref = receipt["task_document_ref"]
+    raw = subprocess.check_output(
+        ["git", "-C", str(fixture[4]), "cat-file", "blob", ref["commit"] + ":" + ref["path"]],
+    )
+    assert hashlib.sha256(raw).hexdigest() == ref["sha256"]
+    assert json.loads(raw)["spec_identity"] == document["spec_identity"]
+    assert git("rev-parse", "HEAD") == document["target"]["commit"]
+    assert receipt["dispatch"] is False and receipt["authority"] == "none"
+    assert receipt["acceptance"] == "not-evaluated"
+    assert "approved_spec" not in receipt and "approved_spec" not in handoff
+    assert not runs.exists()
+    run = receipt["run_id"]
+    outcome = create(document, run)
+    assert outcome.returncode == 0, outcome.stderr
+    assert json.loads((runs / run / "harness.json").read_text())["prepared_work"] == receipt
+
+
+@pytest.mark.parametrize("field,reason", [
+    ("task_document_ref", "task-document-missing"),
+    ("spec_identity", "spec-identity-missing"),
+])
+def test_missing_document_or_spec_holds_without_run(fixture, field, reason):
+    _, prepare, create, _, _, runs = fixture
+    document = documented_request(fixture)
+    document[field] = None
+    result = prepare(document)
+    assert result.returncode == 0, result.stderr
+    handoff = json.loads(result.stdout)
+    assert handoff["reason"] == reason and handoff["queue_receipt"] is None
+    assert handoff["run_id"] is None and handoff["task_markdown"] is None
+    assert create(document, "fixture-run").returncode != 0
+    assert not runs.exists()
+
+
+@pytest.mark.parametrize("change", ["digest", "spec", "source", "path", "link", "approval"])
+def test_mismatched_or_unrecognized_document_metadata_refuses(fixture, change):
+    _, prepare, create, _, _, runs = fixture
+    document = documented_request(fixture)
+    if change == "digest":
+        document["task_document_ref"]["sha256"] = "e" * 64
+    elif change == "spec":
+        document["spec_identity"]["risk"] = "A changed descriptive risk."
+    elif change == "source":
+        document["request"]["source_ref"] = "changed"
+    elif change == "path":
+        document["task_document_ref"]["path"] = "requests/../task.json"
+    elif change == "link":
+        document["task_document_ref"]["path"] = "requests/link.json"
+    else:
+        document["approved_spec"] = {"ref": "invented"}
+    result = prepare(document)
+    assert result.returncode == 2 and not result.stdout
+    assert create(document, "fixture-run").returncode != 0
+    assert not runs.exists()
