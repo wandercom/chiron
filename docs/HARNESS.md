@@ -1508,10 +1508,61 @@ contradictory check evidence holds either source under `completion-evidence-inva
 `contract-not-landed` and `coding-waits` mean that the ledger still wants the contract that the
 task changes or builds to. To give a held task up, use `factory keeper stop NAME`.
 
-One refusal hands the build back. `decision-changed` means that a question the task rests on was
-asked again after the run began, and Synedrion takes that work only from a later claim. The
-keeper releases the task and says `claim-lost`. The handover names the drafted commit and its
-pull request, and no keeper builds it again while that pull request is open or merged.
+Any other refusal to finish hands the build back, because the claim has become useless. The keeper
+releases the task and says `claim-lost` with the ledger's reason. Two are part of normal work:
+
+- `decision-changed` means that a question the task rests on was asked again after the run began,
+  and Synedrion takes that work only from a later claim. The handover names the drafted commit and
+  its pull request, and no keeper builds it again while that pull request is open or merged.
+- `revision-superseded` means that the task is a ticket with a newer revision, so this one can no
+  longer be finished. The keeper also gives a build up for this reason while its pull request only
+  waits, for a review or in `undecided`, because the newer revision waits for that claim to end. A
+  build that is still going is left to end first. `factory keeper stop NAME` ends it sooner.
+
+Each revision of a ticket is built once, by a run of its own. Revision 2 of `ticket-01` is the run
+`ticket-01-r2` on the branch `keeper/ticket-01-r2`, and its receipts name only that branch's commit.
+Synedrion alone decides when a revision may start, and the keeper builds only what it offers. The
+run's task text names the revision and its task document. The pull request of an earlier revision
+stays as it is, open or not, and somebody has to close it by hand. Merging it finishes nothing in
+the ledger for the newer revision. Keepers from before this used one branch, `keeper/ticket-01`,
+for all revisions. A pull request there still refuses the ticket with `pull-request-exists`,
+because nothing shows which revision it is. Upgrade all keepers of a ledger together: an older one
+would not see the new branches, and would start from its local checkout.
+
+A run of a prepared request is built from what was approved. Its branch starts at the exact commit
+that the request names, because the plan was made and approved for that commit. The keeper fetches
+the commit from the checkout's `origin`, with the operator's own Git sign-in. It also fetches the
+commit with the task document, and checks that the file at the named path has the named digest and
+describes this very request. The run gets those bytes in its task text and as
+`approved-request.json`, last in its handover. The local checkout is not used and not changed.
+
+Work that landed on the default branch since then is not in the base, and is not lost: merging the
+pull request keeps it. The run finds it at `origin/HEAD`, is told never to undo it, and asks the
+operator if its change conflicts with it or needs it. The `start` event has the `base` and, as
+`newer_on_default_branch`, how many commits it lacks. To build on newer work, prepare a new
+revision for a newer commit.
+
+If any of this fails the keeper claims nothing, and tries again on its next pass. The
+`start-refused` event says why:
+
+| Reason | What is wrong |
+| --- | --- |
+| `no-remote` | The checkout has no `origin` |
+| `remote-unreachable` | `git` can't list or fetch from it. Try `git ls-remote ADDRESS`, outside the checkout |
+| `no-default-branch` | The remote's `HEAD` names no branch |
+| `commit-not-on-remote` | The remote didn't give one of the two commits. A checkout that has it doesn't count |
+| `document-missing` | The commit has no ordinary file at that path. A link doesn't count |
+| `document-mismatched` | The path leaves the repository, the digest differs, or the file describes another request |
+
+Of the checkout's own Git settings the keeper takes only the address of `origin`, which has to be
+absolute. Whatever is needed to sign in belongs in the operator's global settings.
+
+What was fetched stays under `origins` in the keeper's home, one folder for each remote. The first
+fetch brings the whole history, and has 15 minutes for it. For a repository that needs longer, run
+`git -C FOLDER fetch -u origin main:main` there once by hand, with the name of its default branch.
+The folders can be deleted while no keeper runs. A receipt without
+a task document pins the commit only. Tasks that are not prepared requests start from the checkout
+as before.
 
 `factory receipts --synedrion SETTINGS` can be the caller that vouches for a build where GitHub
 runs its tests. It is a program of its own, with its own name and token at the service:
@@ -1540,7 +1591,10 @@ jobs run. A pull request into another branch is held as `another-target-branch`.
 Its receipt says that GitHub ran those jobs for that commit and they passed. It doesn't say that the
 tests are good, or that anybody read the change. On a pull request GitHub usually tests the commit
 merged with its target branch, and not the commit alone. Where the commit alone has to pass, run
-the jobs on `push` and add `"event": "push"`. Run the program where the keeper's account can't read
+the jobs on `push` and add `"event": "push"`. Where something else validates a
+repository's builds, such as a Validator with an account of its own, set `"jobs": null` on that
+repository. For it the program then sends only `merged`, so that tasks waiting for a merge can
+start. Run the program where the keeper's account can't read
 its token, or the keeper could vouch for itself.
 
 Keep the tasks file beside its writable claim records. Once a claim has been written, a

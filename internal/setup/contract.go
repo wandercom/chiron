@@ -42,7 +42,7 @@ func devshellContract() repoContract {
 		requiredSubstrings: map[string][]string{
 			// The build step targets .#default and agent config points at
 			// these package binaries by name.
-			"flake.nix": {"default = pkgs.buildEnv", "signet-eval", "kindex", "constrain", "pact-agents", "transmogrifier"},
+			"flake.nix": {"default = pkgs.buildEnv", "signet-eval", "kindex"},
 			// nix-bootstrap.sh installs direnv and nix-direnv and marks the
 			// direnvrc loader devshellBootstrapStep checks for.
 			"nix-bootstrap.sh": {"nixpkgs#nix-direnv", nixDirenvMarker},
@@ -189,7 +189,7 @@ func (devshellBinariesStep) Check(_ context.Context, env *Env) (Status, string, 
 			missing = append(missing, filepath.Base(s.Command))
 		}
 	}
-	for _, extra := range []string{"kin", "constrain", "pact", "advocate", "transmogrify", "sim", "meditate", "gum", "doppler"} {
+	for _, extra := range []string{"kin", "advocate", "sim", "meditate", "gum", "doppler"} {
 		if !Exists(o.DevshellBin(extra)) {
 			missing = append(missing, extra)
 		}

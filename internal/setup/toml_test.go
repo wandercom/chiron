@@ -69,7 +69,7 @@ func TestCodexConfigMergesIntoExistingFeaturesTable(t *testing.T) {
 		}
 	}
 	servers := m["mcp_servers"].(map[string]any)
-	for _, want := range []string{"exa", "kindex", "constrain", "pact", "transmogrifier", "signet"} {
+	for _, want := range []string{"exa", "kindex", "signet"} {
 		if servers[want] == nil {
 			t.Errorf("mcp server %q missing", want)
 		}
@@ -98,15 +98,15 @@ func TestCodexConfigLeavesUserServerOfSameName(t *testing.T) {
 	env := testEnv(t, o)
 	_, config, _ := codexPaths(env.Opts)
 	must(t, os.MkdirAll(filepath.Dir(config), 0o700))
-	must(t, os.WriteFile(config, []byte("[mcp_servers.constrain]\ncommand = \"/opt/my/constrain-mcp\"\n"), 0o600))
+	must(t, os.WriteFile(config, []byte("[mcp_servers.signet]\ncommand = \"/opt/my/signet\"\n"), 0o600))
 	must(t, configureCodex(context.Background(), env, nil))
 	m := decodeTOML(t, config)
-	constrain := m["mcp_servers"].(map[string]any)["constrain"].(map[string]any)
-	if constrain["command"] != "/opt/my/constrain-mcp" {
-		t.Fatalf("user-defined server overwritten: %v", constrain)
+	signet := m["mcp_servers"].(map[string]any)["signet"].(map[string]any)
+	if signet["command"] != "/opt/my/signet" {
+		t.Fatalf("user-defined server overwritten: %v", signet)
 	}
-	if n := strings.Count(mustRead(t, config), "[mcp_servers.constrain]"); n != 1 {
-		t.Fatalf("duplicate constrain table: %d", n)
+	if n := strings.Count(mustRead(t, config), "[mcp_servers.signet]"); n != 1 {
+		t.Fatalf("duplicate signet table: %d", n)
 	}
 }
 

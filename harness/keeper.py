@@ -28,6 +28,7 @@ from harness.keeper_prepare import (
     set_stop_at,
 )
 from harness.keeper_pull import UNREACHABLE, PullRequest, Undecided
+from harness.keeper_request import NO_ANSWER, Approved, obtain
 from harness.keeper_source import (
     FileSource,
     Refused,
@@ -538,7 +539,9 @@ class Keeper:
     def _renew(self, r, waiting=False):
         time = self.clock().timestamp()
         # Kept, because from here on the run can outlive its keeper, its watcher and its lease.
-        self.source.beat(r["task"], self.worker, note=r["note"], waiting=waiting, keep=r["run"])
+        r["newer"] = self.source.beat(
+            r["task"], self.worker, note=r["note"], waiting=waiting, keep=r["run"]
+        )
         self._held_from(r, time)
 
     def _due(self, r):
@@ -596,9 +599,11 @@ class Keeper:
                 self._restart(r, r["restart"])
             else:
                 self._settle(r, r["ended"])
+            self._make_way(r)
             return
         if obs.final:
             self._finish(r, obs)
+            self._make_way(r)
             return
         if r.get("launching"):
             # That launch never finished, so nothing may be watching what it left running.
@@ -654,6 +659,15 @@ class Keeper:
             self._stop(r)
             self._state(r, "dead")
             self._restart(r, "no-answer")
+
+    @staticmethod
+    def _make_way(r):
+        """Give up a build that waits for somebody once its ticket has a newer revision.
+
+        The source can never finish it now, and lets the newer one start only after this claim.
+        Its pull request stays as it is."""
+        if r["state"] in RESTING and r.get("newer") and r["reason"] != UNREACHABLE:
+            raise Refused("revision-superseded")
 
     def _finish(self, r, obs):
         if obs.completion_issue:
@@ -840,10 +854,12 @@ class Keeper:
         foreign = self.driver.foreign()
         # A claim whose answer was lost comes first: nobody offers its task again.
         asked = [Task.unpacked(p["task"]) for p in self.pending.values() if not p["note"]]
+        # A remote that hangs is not asked again for every task, or live runs lose their claims.
+        silent = set()
         for task in [*asked, *ready]:
             if self.blocked or self.offline or self._someone_waits():
                 break
-            if any(r["task"] == task.id for r in self.runs.values()):
+            if any(self._built_here(r, task) for r in self.runs.values()):
                 continue
             park = None
             if self._occupied(foreign) >= self.slots:
@@ -868,13 +884,26 @@ class Keeper:
                 ):
                     raise Refused("name-in-use")
                 branch = defaults.BRANCH_PREFIX + task.workstream
-                url = self.driver.built(task.repo, branch)
-                if url:
-                    raise Refused("pull-request-exists", {"pull_request": url})
+                branches = [branch]
+                if task.request:
+                    # An older keeper put every revision here, so this can be a build of this one.
+                    branches.append(defaults.BRANCH_PREFIX + run_name(task.id))
+                for built in branches:
+                    if url := self.driver.built(task.repo, built):
+                        raise Refused("pull-request-exists", {"pull_request": url})
+                if task.request and task.repo in silent:
+                    raise Refused(NO_ANSWER)
+                approved = obtain(self.home, task)
+                if approved and approved.document is not None:
+                    if defaults.DOCUMENT in contents:
+                        raise Refused("handover-incomplete", {"reserved": defaults.DOCUMENT})
+                    contents[defaults.DOCUMENT] = approved.document
             except Undecided as exc:
                 self._once("start-refused", row, reason=exc.reason)
                 continue
             except Refused as exc:
+                if exc.reason == NO_ANSWER:
+                    silent.add(task.repo)
                 self._once("start-refused", row, reason=exc.reason, **exc.detail)
                 continue
             except Exception as exc:
@@ -884,7 +913,7 @@ class Keeper:
             if not self._claim(task, branch):
                 continue
             try:
-                self._start(task, row, branch, contents)
+                self._start(task, row, branch, contents, approved)
                 if park and row["state"] in {"held", "waiting"}:
                     self._state(park, "parked")
                     self.event("parked", park)
@@ -895,6 +924,11 @@ class Keeper:
                 self._error(row, exc)
                 if task.workstream not in self.runs:
                     self._give_back(task.id, "start failed")
+
+    def _built_here(self, r, task):
+        """Whether this home had its one run of the task, or of this revision of a ticket."""
+        going = r["state"] not in FINAL or self._owes(r)
+        return r["task"] == task.id and (going or r.get("request") == task.request)
 
     def _claim(self, task, branch):
         """Claim one task, first noting it down in case the answer never comes."""
@@ -937,7 +971,7 @@ class Keeper:
         del self.pending[key]
         save(self.path, self.data)
 
-    def _start(self, task, r, branch, contents):
+    def _start(self, task, r, branch, contents, approved: Approved | None):
         name = task.workstream
         r.update(
             run=self.pending[task.id]["run"],
@@ -950,11 +984,12 @@ class Keeper:
             changed=self.seconds,
             note="held",
             progress="",
-            order=task.handover_order,
+            order=list(contents),
             revision=task.revision,
+            request=task.request,
         )
         with self._step(r, "prepare"):
-            file, repo = prepare(self.home, task, contents, branch)
+            file, repo = prepare(self.home, task, contents, branch, approved)
         r["handover"] = digests(file.parent.parent / defaults.HANDOVER / name, r["order"])
         # During a slow clone the claim can end, and the approval can be withdrawn.
         self._confirm(r)
@@ -981,6 +1016,8 @@ class Keeper:
             raise
         Path(r["run_root"]).mkdir(parents=True, mode=0o700, exist_ok=True)
         named = {"full_name": task.full_name} if task.full_name else {}
+        if approved:
+            named.update(base=approved.commit, newer_on_default_branch=approved.newer)
         self.event("start", r, branch=branch, run_root=r["run_root"], **named)
         if r["state"] == "held":
             obs = self._observe(r)

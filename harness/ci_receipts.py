@@ -3,8 +3,9 @@
 The ledger finishes a task, and starts what comes after it, only on receipts. A keeper cannot
 vouch for its own builds. This is a separate caller with its own token. It records `validated`
 once every test job named in its settings passed on the drafted commit, and `merged` once that
-commit's pull request is merged. It keeps no state, starts no agent, runs nothing from the
-commit and changes nothing on GitHub.
+commit's pull request is merged. With no test jobs it records only merges, and another caller
+validates. It keeps no state, starts no agent, runs nothing from the commit and changes nothing
+on GitHub.
 """
 
 import argparse
@@ -51,7 +52,9 @@ class Held(Exception):
 
 @dataclass(frozen=True)
 class Repository:
-    """Where the ledger's repository lives, and which jobs of which workflow run its tests."""
+    """Where the ledger's repository lives, and which jobs of which workflow run its tests.
+
+    With no jobs, somebody else validates its builds."""
 
     github: str
     branch: str
@@ -100,9 +103,10 @@ class Receipts:
         built, landed = set(), set()
         stopped = self._ledger("views/stopped")
         for row in stopped["waiting"]:
-            if "worker" in row and row["repo"] in self.repos:
-                built.add(row["task"])
-            elif "worker" not in row:
+            if "worker" in row:
+                if (repo := self.repos.get(row["repo"])) and repo.jobs:
+                    built.add(row["task"])
+            else:
                 landed.update(on["name"] for on in row["on"] if on["kind"] == "task")
         for kind, tasks in (("validated", built), ("merged", landed)):
             for task in sorted(tasks):
@@ -220,11 +224,12 @@ def _names(value: object) -> tuple[str, ...]:
 
 
 def _repository(row: Mapping[str, Any]) -> Repository:
-    jobs = {path: _names(names) for path, names in row["jobs"].items()}
+    named = row["jobs"]  # `null` says that somebody else validates. Leaving it out is a mistake.
+    jobs = {} if named is None else {path: _names(names) for path, names in named.items()}
     texts = (row["github"], row["branch"], row.get("event", EVENT))
     if not all(isinstance(text, str) and text for text in texts):
         raise TypeError
-    if not jobs or not all(jobs.values()) or not all(p.startswith(WORKFLOWS) for p in jobs):
+    if named == {} or not all(jobs.values()) or not all(p.startswith(WORKFLOWS) for p in jobs):
         raise TypeError
     return Repository(texts[0], texts[1], jobs, texts[2],
                       (*PROTECTED, *_names(row.get("protected", []))))

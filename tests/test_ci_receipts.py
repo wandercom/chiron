@@ -252,6 +252,19 @@ def test_a_merge_is_recorded_only_where_a_task_waits_for_it(world, why):
     assert world.look() == []
 
 
+def test_without_jobs_it_validates_nothing_and_still_records_the_merge(world):
+    """Somebody else validated this build, so only its merge is left to record."""
+    only_merges = replace(SHOP, jobs={})
+    assert world.look(only_merges) == []
+    assert world.github.asked == world.book.sent == []
+    world.book.receipts.append({"kind": "validated", "commit": HEAD, "by": "validator"})
+    world.book.evidence = HEAD
+    world.book.waiting = [{"task": "beta", "repo": "shop", "why": "needs-merged",
+                           "on": [{"kind": "task", "name": "alpha"}]}]
+    world.github.pull.update(merged=True, state="closed", merge_commit_sha=MERGED)
+    assert [row["receipt"] for row in world.look(only_merges)] == ["merged"]
+
+
 def test_what_the_ledger_refuses_is_said_and_the_rest_goes_on(world):
     real = world.book
 
@@ -305,6 +318,18 @@ def test_settings_that_would_check_nothing_are_refused(tmp_path, change):
         ci_receipts.load(path)
 
 
+def test_only_an_explicit_null_leaves_the_validating_to_somebody_else(tmp_path):
+    path = tmp_path / "ci.json"
+    row = {**SETTINGS, "jobs": None}
+    settings = {"url": "http://127.0.0.1:1", "token_file": "token", "repos": {"shop": row}}
+    path.write_text(json.dumps(settings))
+    assert ci_receipts.load(path).repos["shop"].jobs == {}
+    del row["jobs"]
+    path.write_text(json.dumps(settings))
+    with pytest.raises(ValueError, match="incomplete"):
+        ci_receipts.load(path)
+
+
 @pytest.mark.parametrize("every", ["0", "-1", "nan", "inf", "1e9"])
 def test_a_wait_that_is_no_wait_is_refused(tmp_path, every):
     with pytest.raises(SystemExit) as refused:
@@ -312,9 +337,9 @@ def test_a_wait_that_is_no_wait_is_refused(tmp_path, every):
     assert refused.value.code == 2
 
 
-def test_from_a_drafted_build_to_the_task_that_waited_for_its_merge(
-        ledger, tmp_path, monkeypatch):  # noqa: F811
-    """The real ledger refuses to finish, takes this caller's word, and then offers beta."""
+@pytest.fixture
+def program(ledger, tmp_path, monkeypatch):  # noqa: F811
+    """The real command and service. Alpha is drafted by mac-1, and beta waits for its merge."""
     synedrion, settings, _ = ledger
 
     class World:
@@ -322,40 +347,54 @@ def test_from_a_drafted_build_to_the_task_that_waited_for_its_merge(
 
     settings(World, "mac-2")  # A token of its own, which the builder never held.
     shared = json.loads((tmp_path / "settings-mac-2/synedrion.json").read_text())
-    mine = tmp_path / "ci.json"
-    mine.write_text(json.dumps({
-        "url": shared["url"], "token_file": shared["token_file"],
-        "repos": {"shop": SETTINGS}}))
-    synedrion("task", "add", "beta", "--repo", "shop", "--title", "Totals", "--paths", "src",
-              "--contribution", "c", "--item", "1", "--after", "alpha")
-    builder = ("alpha", "--worker", "mac-1")
-    assert synedrion("claim", *builder, "--engineer", "ada")["ok"]
-    assert synedrion("receipt", "draft", *builder, "--commit", HEAD, "--link", LINK)["ok"]
-    assert synedrion("beat", *builder, "--waits-on", "ada", "--why", "validation")["ok"]
-    assert synedrion("done", *builder, "--commit", HEAD)["reason"] == "not-validated"
-
-    state = tmp_path / "github.json"
-    binary = tmp_path / "bin"
+    mine, state, binary = tmp_path / "ci.json", tmp_path / "github.json", tmp_path / "bin"
     binary.mkdir()
     (binary / "gh").write_text(
         f"#!{sys.executable}\nimport json, sys\n"
         f"print(json.dumps(json.load(open({str(state)!r}))[sys.argv[2].split('?')[0]]))\n")
     (binary / "gh").chmod(0o755)
     monkeypatch.setenv("PATH", f"{binary}{os.pathsep}{os.environ['PATH']}")
+    assert synedrion("task", "add", "beta", "--repo", "shop", "--title", "Totals", "--paths",
+                     "src", "--contribution", "c", "--item", "1", "--after", "alpha")["ok"]
 
-    def shows(**pull):
-        github = GitHub()
-        github.pull.update(pull)
-        state.write_text(json.dumps(github.answers()))
+    class Program:
+        jobs = SETTINGS["jobs"]
 
-    def factory():
-        done = subprocess.run(
-            [sys.executable, "-m", "factory_runtime.cli", "receipts", "--synedrion", str(mine),
-             "--once"], cwd=ROOT, capture_output=True, text=True, timeout=60)
-        assert done.returncode == 0, done.stderr
-        return [json.loads(line) for line in done.stdout.splitlines()]
+        def drafted_by(self, worker):
+            builder = ("alpha", "--worker", worker)
+            assert synedrion("claim", *builder, "--engineer", "ada")["ok"]
+            assert synedrion("receipt", "draft", *builder, "--commit", HEAD, "--link", LINK)["ok"]
+            assert synedrion("beat", *builder, "--waits-on", "ada", "--why", "validation")["ok"]
+            assert synedrion("done", *builder, "--commit", HEAD)["reason"] == "not-validated"
+            return builder
 
-    shows()
+        def shows(self, **pull):
+            github = GitHub()
+            github.pull.update(pull)
+            state.write_text(json.dumps(github.answers()))
+
+        def __call__(self):
+            mine.write_text(json.dumps({
+                "url": shared["url"], "token_file": shared["token_file"],
+                "repos": {"shop": {**SETTINGS, "jobs": self.jobs}}}))
+            done = subprocess.run(
+                [sys.executable, "-m", "factory_runtime.cli", "receipts", "--synedrion",
+                 str(mine), "--once"], cwd=ROOT, capture_output=True, text=True, timeout=60)
+            assert done.returncode == 0, done.stderr
+            return [json.loads(line) for line in done.stdout.splitlines()]
+
+        def offered(self):
+            return [offer["task"]["id"] for offer in synedrion("view", "offers")["offers"]]
+
+    factory = Program()
+    factory.shows()
+    return synedrion, factory
+
+
+def test_from_a_drafted_build_to_the_task_that_waited_for_its_merge(program):
+    """The real ledger refuses to finish, takes this caller's word, and then offers beta."""
+    synedrion, factory = program
+    builder = factory.drafted_by("mac-1")
     [row] = factory()
     assert (row["receipt"], row["by"]) == ("validated", "mac-2")
 
@@ -367,17 +406,30 @@ def test_from_a_drafted_build_to_the_task_that_waited_for_its_merge(
     assert synedrion("release", *builder)["ok"]
     assert synedrion("decision", "answer", "round", "--person", "ada", "--revision", "1",
                      "--answer", "yes", "--start", "yes")["ok"]
-    builder = ("alpha", "--worker", "mac-3")
-    assert synedrion("claim", *builder, "--engineer", "ada")["ok"]
-    assert synedrion("receipt", "draft", *builder, "--commit", HEAD, "--link", LINK)["ok"]
-    assert synedrion("beat", *builder, "--waits-on", "ada", "--why", "validation")["ok"]
-    assert synedrion("done", *builder, "--commit", HEAD)["reason"] == "not-validated"
+    builder = factory.drafted_by("mac-3")
     assert [row["receipt"] for row in factory()] == ["validated"]
     finished = synedrion("done", *builder, "--commit", HEAD)
     assert finished["ok"], finished
-    assert [offer["task"]["id"] for offer in synedrion("view", "offers")["offers"]] == []
+    assert factory.offered() == []
 
     assert [row["reason"] for row in factory()] == ["not-merged"]
-    shows(merged=True, state="closed", merge_commit_sha=MERGED)
+    factory.shows(merged=True, state="closed", merge_commit_sha=MERGED)
     assert [row["receipt"] for row in factory()] == ["merged"]
-    assert [offer["task"]["id"] for offer in synedrion("view", "offers")["offers"]] == ["beta"]
+    assert factory.offered() == ["beta"]
+
+
+def test_beside_a_validator_with_its_own_name_it_only_records_the_merge(program):
+    synedrion, factory = program
+    factory.jobs = None
+    builder = factory.drafted_by("mac-1")
+    assert factory() == []
+    assert synedrion("done", *builder, "--commit", HEAD)["reason"] == "not-validated"
+    given = synedrion("receipt", "validated", "alpha", "--by", "validator",
+                      "--commit", HEAD, "--link", LINK, "--jobs",
+                      json.dumps([{"name": "validator", "result": "passed"}]))
+    assert given["ok"], given
+    assert synedrion("done", *builder, "--commit", HEAD)["ok"]
+    factory.shows(merged=True, state="closed", merge_commit_sha=MERGED)
+    [row] = factory()
+    assert (row["receipt"], row["by"]) == ("merged", "mac-2")
+    assert factory.offered() == ["beta"]

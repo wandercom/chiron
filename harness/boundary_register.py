@@ -27,7 +27,7 @@ occur in it as a whole token. It then decides the entry's relation:
 
 A register is per run (``artifacts/boundary-register.json``). It is testing IR derived
 for the Architecture Specification's trust and integration boundaries, not a fourth
-intent authority. The format (``boundary-register/1``) is shared with Pact and Constrain;
+intent authority. The format is ``boundary-register/1``;
 this harness adds only an optional ``root`` per record (``target`` or ``run``), because a
 factory run holds evidence outside the target tree.
 
