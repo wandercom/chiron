@@ -1540,9 +1540,10 @@ jobs run. A pull request into another branch is held as `another-target-branch`.
 Its receipt says that GitHub ran those jobs for that commit and they passed. It doesn't say that the
 tests are good, or that anybody read the change. On a pull request GitHub usually tests the commit
 merged with its target branch, and not the commit alone. Where the commit alone has to pass, run
-the jobs on `push` and add `"event": "push"`. Where something else validates the builds, such as a
-Validator with an account of its own, set `"jobs": null`. The program then sends only `merged`, so
-that tasks waiting for a merge can start. Run the program where the keeper's account can't read
+the jobs on `push` and add `"event": "push"`. Where something else validates a
+repository's builds, such as a Validator with an account of its own, set `"jobs": null` on that
+repository. For it the program then sends only `merged`, so that tasks waiting for a merge can
+start. Run the program where the keeper's account can't read
 its token, or the keeper could vouch for itself.
 
 Keep the tasks file beside its writable claim records. Once a claim has been written, a
