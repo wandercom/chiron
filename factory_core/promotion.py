@@ -37,8 +37,8 @@ from __future__ import annotations
 
 import fnmatch
 import re
-from collections.abc import Callable, Iterable, Mapping, Sequence
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 from factory_core.checklist import (
@@ -62,7 +62,7 @@ from factory_core.criticality import (
     CriticalityResolution,
     ResolvedSurface,
     normalize_label,
-    resolve_criticality as _resolve_labels,
+    resolve_criticality,
 )
 from factory_core.evidence import EvidenceIntegrity
 from factory_core.independence import (
@@ -304,6 +304,28 @@ class NamedEvidence:
         )
 
 
+def _surface_identity(surface_id: str) -> str:
+    """Only plan labels are case-insensitive. A reserved ID embeds a literal filename."""
+    namespace, separator, filename = surface_id.lstrip().partition(":")
+    if separator and namespace.casefold() == "path":
+        return f"path:{filename}"
+    return normalize_label(surface_id)
+
+
+class _PathSurfaceId(str):
+    """Keep a host filename opaque to the resolver's label normalization.
+
+    The resolver strips and case-folds its string inputs. Return a plain string
+    after normalization so the special handling stays at the input boundary.
+    """
+
+    def strip(self, chars: str | None = None, /) -> str:
+        return self if chars is None else super().strip(chars)
+
+    def casefold(self) -> str:
+        return str(self)
+
+
 @dataclass(frozen=True)
 class Quarantine:
     """Time-bounded Standard flake debt."""
@@ -315,7 +337,7 @@ class Quarantine:
 
     def authority_body(self, surface_id: str) -> dict[str, Any]:
         return {
-            "surface_id": normalize_label(surface_id),
+            "surface_id": _surface_identity(surface_id),
             "owner": self.owner,
             "expires_at": self.expires_at,
             "rationale": self.rationale,
@@ -405,7 +427,7 @@ class SpecialistReview:
 
     def authority_body(self) -> dict[str, Any]:
         return {
-            "surface_id": normalize_label(self.surface_id),
+            "surface_id": _surface_identity(self.surface_id),
             "reviewer": self.reviewer,
             "candidate_digest": self.candidate_digest,
             "criticality_profile_digest": self.criticality_profile_digest,
@@ -443,9 +465,9 @@ class RiskAcceptance:
             "owner": self.owner,
             "surface_ids": sorted(
                 {
-                    normalize_label(surface_id)
+                    _surface_identity(surface_id)
                     for surface_id in self.surface_ids
-                    if normalize_label(surface_id)
+                    if _surface_identity(surface_id)
                 }
             ),
             "candidate_digest": self.candidate_digest,
@@ -666,7 +688,7 @@ def promotion_attestation_subject(
     observations = sorted(
         (
             {
-                "surface_id": normalize_label(observation.surface_id),
+                "surface_id": _surface_identity(observation.surface_id),
                 "oracle_adequate": observation.oracle_adequate,
                 "live_result": normalize_label(observation.live_result) or "missing",
                 "live_evidence_digest": _integrity_digest(observation.live_evidence),
@@ -867,45 +889,6 @@ def _validate_authority_evidence(
     return True, None, False
 
 
-def _resolve_path_criticality(
-    profile: CriticalityProfile,
-    disturbed_surface_ids: Iterable[str],
-    policy: SegregationPolicy,
-    evaluated_at: int = 0,
-) -> CriticalityResolution:
-    """Keep reserved path identities separate even when they share a normalized label."""
-    roots = tuple(disturbed_surface_ids)
-    resolution = _resolve_labels(profile, roots, policy, evaluated_at)
-    paths: dict[str, list[str]] = {}
-    for surface_id in roots:
-        if surface_id.startswith("path:"):
-            paths.setdefault(normalize_label(surface_id), []).append(surface_id)
-    if all(names == [label] for label, names in paths.items()):
-        return resolution
-
-    surfaces = {
-        exact: replace(surface, surface_id=exact)
-        for surface in resolution.surfaces
-        for exact in paths.get(surface.surface_id, [surface.surface_id])
-    }
-    reports = []
-    for report in resolution.reports:
-        code, _, label = report.partition(":")
-        if label in paths:
-            reports.extend(f"{code}:{exact}" for exact in paths[label])
-        else:
-            reports.append(report)
-    return replace(
-        resolution,
-        surfaces=tuple(surfaces[key] for key in sorted(surfaces)),
-        reports=tuple(dict.fromkeys(reports)),
-    )
-
-
-# Preserve the existing module binding and call signature for promotion callers.
-resolve_criticality = _resolve_path_criticality
-
-
 def decide_promotion(
     request: PromotionRequest,
     policy: SegregationPolicy,
@@ -926,7 +909,7 @@ def decide_promotion(
     # ids to Critical, so the fail-closed tier default is inherited, never re-implemented.
     derivation = _derive_disturbed_surfaces(request.changed_paths, request.surface_map)
     derived_surface_ids = derivation.surface_ids + tuple(
-        f"path:{path}" for path in derivation.unmapped_paths
+        _PathSurfaceId(f"path:{path}") for path in derivation.unmapped_paths
     )
     resolution = resolve_criticality(profile, derived_surface_ids, policy, request.evaluated_at)
     # The ``path:`` namespace is RESERVED for unmapped-path pseudo-surfaces. A profile
@@ -1116,7 +1099,7 @@ def decide_promotion(
 
     observations: dict[str, SurfaceObservation] = {}
     for captured_observation in request.observations:
-        surface_id = normalize_label(captured_observation.surface_id)
+        surface_id = _surface_identity(captured_observation.surface_id)
         if not surface_id:
             hard_reasons.append("observation-surface-id-missing")
             continue
@@ -1303,7 +1286,7 @@ def decide_promotion(
     # because a review was unnecessary on that class.
     reviews: dict[str, SpecialistReview] = {}
     for review in request.specialist_reviews:
-        surface_id = normalize_label(review.surface_id)
+        surface_id = _surface_identity(review.surface_id)
         if not surface_id:
             hard_reasons.append("specialist-review-surface-id-missing")
             continue
@@ -1646,9 +1629,9 @@ def _validate_risk_acceptance(
     reports: list[str],
 ) -> bool:
     covered = {
-        normalize_label(surface_id)
+        _surface_identity(surface_id)
         for surface_id in risk.surface_ids
-        if normalize_label(surface_id)
+        if _surface_identity(surface_id)
     }
     prohibited = covered & critical_surface_ids
     if prohibited:
