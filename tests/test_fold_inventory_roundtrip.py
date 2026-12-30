@@ -1,6 +1,8 @@
 """Inventory round trips preserve opaque case IDs and count every occurrence."""
 
+import json
 from collections import Counter
+from enum import Enum
 from random import Random
 
 import pytest
@@ -22,6 +24,29 @@ def test_distinct_gap_ids_do_not_collapse() -> None:
     cases = [("tip", "pond/fold", "GAP"), ("tip ", "pond/fold", "GAP")]
     inventory = Inventory.from_dicts([InventoryRow(*case).to_dict() for case in cases])
     assert_inventory(inventory, cases)
+
+
+@pytest.mark.parametrize("via_json", [False, True], ids=["dict", "json"])
+def test_enum_id_remains_distinct_from_its_display_name(via_json: bool) -> None:
+    class Case(str, Enum):
+        TIP = "tip "
+
+    raws = [
+        {"id": case_id, "dimension": "pond/fold", "status": " gap "}
+        for case_id in (Case.TIP, "Case.TIP")
+    ]
+    if via_json:
+        raws = json.loads(json.dumps(raws))
+    inventory = Inventory.from_dicts(raws)
+    blockers = launch_ready(inventory).to_dict()["blocking"]
+    assert [row["id"] for row in blockers] == ["tip ", "Case.TIP"]
+    assert_inventory(inventory, [("tip ", "pond/fold", "GAP"), ("Case.TIP", "pond/fold", "GAP")])
+
+
+@pytest.mark.parametrize(("raw_id", "expected"), [(0, "0"), (False, "False"), (None, "None")])
+def test_non_string_ids_keep_their_text_conversion(raw_id: object, expected: str) -> None:
+    inventory = Inventory.from_dicts([{"id": raw_id, "dimension": "pond/fold", "status": "GAP"}])
+    assert_inventory(inventory, [(expected, "pond/fold", "GAP")])
 
 
 @pytest.mark.parametrize("case_id", ["tip", " tip "])
