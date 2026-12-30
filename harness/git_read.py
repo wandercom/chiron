@@ -29,7 +29,8 @@ def command(argv: list[str]) -> list[str]:
         raise ValueError(f"`{subcommand}` is not one of: {', '.join(sorted(READS))}")
     if subcommand == "branch" and "--list" not in args:
         raise ValueError("branch is read only with --list")
-    if any(arg.startswith(("--output", "--ext-diff", "--textconv")) for arg in args):
+    options = args[:args.index("--")] if subcommand == "diff" and "--" in args else args
+    if any(arg.startswith(("--output", "--ext-diff", "--textconv")) for arg in options):
         raise ValueError("options that write a file or run a diff program are refused")
     extra = ["--no-ext-diff", "--no-textconv"] if subcommand in DIFFS else []
     return ["git", *SAFE, "-C", path, subcommand, *extra, *args]
