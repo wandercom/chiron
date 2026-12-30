@@ -28,7 +28,7 @@ def arrange(root: Path, files: dict[str, bytes]) -> list[str]:
     return ["snapshot", "--workdir", str(work), "--artifacts", str(root / "artifacts")]
 
 
-def check_inventory(root: Path, files: dict[str, bytes]) -> None:
+def check_inventory(root: Path, files: dict[str, bytes], *, rule_id: str = "08") -> None:
     paths = sorted(files)
     assert rule_paths(root / "work") == paths
     output = root / "artifacts" / "repo-rules"
@@ -38,11 +38,26 @@ def check_inventory(root: Path, files: dict[str, bytes]) -> None:
     for entry in manifest["files"]:
         path = entry["path"]
         if path == FERN:
-            assert (entry["id"], entry["title"]) == ("08", "Fern")
+            assert (entry["id"], entry["title"]) == (rule_id, "Fern")
         else:
             assert "id" not in entry and "title" not in entry
         assert entry["sha256"] == hashlib.sha256(files[path]).hexdigest()
         assert (output / path).read_bytes() == files[path]
+
+
+def run_snapshot(
+    args: list[str], encoding: str | None = None
+) -> subprocess.CompletedProcess[bytes]:
+    env = {"PATH": os.defpath}
+    if encoding:
+        env["PYTHONIOENCODING"] = encoding
+    return subprocess.run(
+        [sys.executable, str(SCRIPT), *args],
+        env=env,
+        capture_output=True,
+        check=False,
+        timeout=5,
+    )
 
 
 @pytest.mark.parametrize(
@@ -61,19 +76,28 @@ def test_unlabelled_paths_keep_spaces_without_a_separator(
     """Catch trimming, stray tabs and encoding failures even when trimming hides the EM SPACE."""
     files = dict.fromkeys(names, b"# Bud")
     args = arrange(tmp_path, files)
-    env = {"PATH": os.defpath}
-    if encoding:
-        env["PYTHONIOENCODING"] = encoding
-    result = subprocess.run(
-        [sys.executable, str(SCRIPT), *args],
-        env=env,
-        capture_output=True,
-        check=False,
-        timeout=5,
-    )
+    result = run_snapshot(args, encoding)
     assert result.returncode == 0, result.stderr
     check_inventory(tmp_path, files)
     assert result.stdout == "".join(name + "\n" for name in sorted(names)).encode("utf-8")
+
+
+@pytest.mark.parametrize(
+    ("second", "expected_encoding"),
+    [(BUD, "latin1"), (BUD + "£", "latin1"), (BUD + "☃", "utf-8")],
+)
+def test_encoding_applies_to_the_whole_inventory(
+    tmp_path: Path, second: str, expected_encoding: str
+) -> None:
+    """Catch forced UTF-8 for café or a late encoding switch after printing the first row."""
+    files = {
+        FERN: "---\nid: café\ntitle: Fern\n---\n# Fern\n".encode("utf-8"),
+        second: b"# Bud",
+    }
+    result = run_snapshot(arrange(tmp_path, files), "latin1")
+    assert result.returncode == 0, result.stderr
+    check_inventory(tmp_path, files, rule_id="café")
+    assert result.stdout == f"{FERN}\tcafé\n{second}\n".encode(expected_encoding)
 
 
 @pytest.mark.parametrize("seed", range(10))
@@ -118,6 +142,10 @@ def test_frozen_snapshot_rejects_removing_a_final_space(tmp_path: Path) -> None:
     (work / (BUD + " ")).rename(work / BUD)
     with pytest.raises(RepoRulesError, match="frozen"):
         snapshot(work, artifacts)
+    result = run_snapshot(args)
+    assert result.returncode == 1, result.stderr
+    assert b"frozen" in result.stderr.lower()
+    assert b"Traceback" not in result.stderr
     assert (output / "manifest.json").read_bytes() == original
     assert (output / (BUD + " ")).read_bytes() == b"# Bud"
     assert not (output / BUD).exists()
