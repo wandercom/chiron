@@ -7,7 +7,7 @@ import os
 import stat
 import subprocess
 import sys
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable
 from pathlib import Path
 
 
@@ -52,7 +52,9 @@ def is_git_metadata(entry: os.DirEntry[str]) -> bool:
     return result.returncode == 0 and bool(result.stdout.strip())
 
 
-def special_paths(root: Path) -> Iterator[str]:
+def scan_worktree(root: Path) -> tuple[set[str], list[str]]:
+    names: set[str] = set()
+    special: list[str] = []
     # Match the names Git can hide from status in this checkout.
     setting = git("config", "--bool", "--default", "false", "--get", "core.ignorecase")
     ignore_case = setting.strip() == b"true"
@@ -61,18 +63,21 @@ def special_paths(root: Path) -> Iterator[str]:
     while pending:
         with os.scandir(pending.pop()) as entries:
             for entry in entries:
+                path = str(Path(entry.path))
+                names.add(path)
                 name = entry.name.lower() if ignore_case else entry.name
                 if name == ".git":
                     if is_git_metadata(entry):
                         continue
                     # Status also hides ordinary files and directories with this name.
-                    yield str(Path(entry.path))
+                    special.append(path)
                     if not entry.is_dir(follow_symlinks=False):
                         continue
                 if entry.is_dir(follow_symlinks=False):
                     pending.append(Path(entry.path))
                 elif not entry.is_symlink() and not entry.is_file(follow_symlinks=False):
-                    yield str(Path(entry.path))
+                    special.append(path)
+    return names, special
 
 
 def ignore_status(name: str) -> tuple[str, int]:
@@ -93,19 +98,35 @@ def git_records(data: bytes, source: str) -> list[bytes]:
     return records
 
 
-def parse_index(data: bytes) -> tuple[set[str], list[tuple[str, bytes, bytes]]]:
+def refuse_case_moves(index: set[str], disk: set[str]) -> None:
+    # On a case-insensitive disk even lstat of the old spelling can succeed.
+    missing = index - disk
+    if not missing:
+        return
+    folded = {name.casefold() for name in missing}
+    moved = {name for name in disk if name.casefold() in folded}
+    if moved:
+        originals = {name.casefold() for name in moved}
+        moved.update(name for name in missing if name.casefold() in originals)
+        raise ValueError("refused paths " + ", ".join(map(repr, sorted(moved))))
+
+
+def parse_index(data: bytes, disk: set[str]) -> tuple[set[str], list[tuple[str, bytes, bytes]]]:
     # With core.symlinks=false, a Git symlink looks regular on disk.
+    tracked = set()
     nonregular = set()
     hidden = []
     for entry in git_records(data, "index"):
         metadata, raw_name = entry.split(b"\t", 1)
         flag, mode, blob, _ = metadata.split()
         name = os.fsdecode(raw_name)
+        tracked.add(name)
         if mode not in {b"100644", b"100755"}:
             nonregular.add(name)
         # Status can hide changes to assume-unchanged and skip-worktree files.
         if flag.islower() or flag == b"S":
             hidden.append((name, mode, blob))
+    refuse_case_moves(tracked, disk)
     return nonregular, hidden
 
 
@@ -187,11 +208,12 @@ def authorize(
 
 
 def changes(allowed: set[str]) -> list[str]:
-    require_ignored(map(ignore_status, special_paths(Path("."))))
+    disk, special = scan_worktree(Path("."))
+    require_ignored(map(ignore_status, special))
     return authorize(
         allowed,
         inspect_paths(parse_status(checked_status())),
-        inspect_index(*parse_index(git("ls-files", "-v", "--stage", "-z"))),
+        inspect_index(*parse_index(git("ls-files", "-v", "--stage", "-z"), disk)),
     )
 
 

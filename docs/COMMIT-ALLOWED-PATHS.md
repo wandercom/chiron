@@ -22,6 +22,12 @@ the entire commit for extra files, deletions, moves, type changes, conflicts
 or changed symlinks. Git represents moves as a deletion and an addition when
 rename detection is off. Ignored untracked files stay outside the commit.
 
+Git status can hide a case-only move on a case-insensitive filesystem.
+Before and after staging, the helper compares exact index paths with names
+on disk. Renaming `README.md` to `Readme.md` produces
+`refused paths 'README.md', 'Readme.md'` on stderr and exits 1 even when
+both names are listed. A move present at the initial check prevents staging.
+
 If you stage a deletion and recreate the same file, Git can report both a
 deletion and an untracked file at that path. The helper refuses any repeated
 path in a single status report, even when listed. It names the path on stderr,
