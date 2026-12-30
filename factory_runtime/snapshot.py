@@ -31,8 +31,6 @@ from factory_runtime.durability import (
 )
 from factory_runtime.retained_tree import RetainedTreeError, retained_regular_files
 
-_LEGACY_TREE_SCHEMA = "factory-tree-snapshot/1"
-_TREE_SCHEMA = "factory-tree-snapshot/2"
 _LABEL = re.compile(r"^[a-z][a-z0-9-]{0,63}$")
 _DIGEST = re.compile(r"^sha256:[0-9a-f]{64}$")
 
@@ -459,7 +457,7 @@ def _preflight_recoverable_tree(descriptor: int, *, expected_digest: str) -> Non
             os.close(files_descriptor)
     rows = manifest.get("files")
     if (
-        manifest.get("schema_version") not in (_LEGACY_TREE_SCHEMA, _TREE_SCHEMA)
+        manifest.get("schema_version") != "factory-tree-snapshot/1"
         or manifest.get("tree_digest") != expected_digest
         or not isinstance(rows, list)
     ):
@@ -499,7 +497,7 @@ def _preflight_recoverable_tree(descriptor: int, *, expected_digest: str) -> Non
         if retained is None or retained[1] != frozen_mode or digest_bytes(retained[0]) != digest:
             raise SnapshotError(f"recoverable tree retained bytes mismatch: {relative}")
         verified_rows.append({"path": relative, "mode": mode, "digest": digest})
-    _require_path_order(verified_rows, manifest.get("schema_version"))
+    _require_path_order(verified_rows)
     if set(captured) != expected_paths or _digest_rows(verified_rows) != expected_digest:
         raise SnapshotError("recoverable tree retained set or address mismatch")
     after = os.fstat(descriptor)
@@ -571,18 +569,12 @@ def _capture_tree(
     return rows, content
 
 
-def _require_path_order(verified_rows: list[dict[str, Any]], schema: object) -> None:
-    """Require one writer's order across the entire manifest."""
+def _require_path_order(verified_rows: list[dict[str, Any]]) -> None:
+    """Only the writer's relative-path order may establish a tree address."""
 
-    paths = [row["path"] for row in verified_rows]
-    if all(left < right for left, right in pairwise(paths)):
-        return
-    # v0.6.0 snapshot.py:549 sorted Path components before schema 1 switched to strings.
-    if schema == _LEGACY_TREE_SCHEMA and all(
-        left < right for left, right in pairwise(map(Path, paths))
-    ):
-        return
-    raise SnapshotError("tree snapshot manifest paths out of order")
+    for left, right in pairwise(verified_rows):
+        if left["path"] >= right["path"]:
+            raise SnapshotError("tree snapshot manifest paths out of order")
 
 
 def _digest_rows(rows: list[dict[str, Any]]) -> str:
@@ -826,7 +818,7 @@ def freeze_tree(
             temporary / "manifest.json",
             _canonical_json(
                 {
-                    "schema_version": _TREE_SCHEMA,
+                    "schema_version": "factory-tree-snapshot/1",
                     "tree_digest": digest,
                     "files": rows,
                 }
@@ -945,9 +937,9 @@ def _verify_frozen_tree(
             raise SnapshotError(f"tree snapshot contains a special file: {path}")
     if actual_paths != expected_paths:
         raise SnapshotError(f"tree snapshot retained bytes do not match its manifest: {root}")
-    _require_path_order(verified_rows, manifest.get("schema_version"))
+    _require_path_order(verified_rows)
     actual_digest = digest_obj({"files": verified_rows})
-    if manifest.get("schema_version") not in (_LEGACY_TREE_SCHEMA, _TREE_SCHEMA):
+    if manifest.get("schema_version") != "factory-tree-snapshot/1":
         raise SnapshotError(f"tree snapshot schema version mismatch: {root}")
     if manifest.get("tree_digest") != expected_digest:
         raise SnapshotError(f"tree snapshot manifest address mismatch: {root}")
