@@ -22,6 +22,11 @@ the entire commit for extra files, deletions, moves, type changes, conflicts
 or changed symlinks. Git represents moves as a deletion and an addition when
 rename detection is off. Ignored untracked files stay outside the commit.
 
+If you stage a deletion and recreate the same file, Git can report both a
+deletion and an untracked file at that path. The helper refuses any repeated
+path in a single status report, even when listed. It names the path on stderr,
+exits 1 and leaves the staged deletion and replacement intact.
+
 Before and after staging, changed files must be regular files on disk and
 in the Git index if already tracked. With `core.symlinks=false`, Git can
 store a symlink as a regular file on disk. The helper still refuses the

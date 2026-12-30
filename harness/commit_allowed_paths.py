@@ -7,6 +7,7 @@ import os
 import stat
 import subprocess
 import sys
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 
 
@@ -39,29 +40,36 @@ def regular_mode(name: str) -> bytes | None:
     return b"100755" if mode & stat.S_IXUSR else b"100644"
 
 
-def check_tree(root: Path = Path(".")) -> None:
+def special_paths(root: Path) -> Iterator[str]:
     # Git silently omits FIFOs, sockets and devices. Never open these files.
-    with os.scandir(root) as entries:
-        for entry in entries:
-            if entry.name == ".git":
-                continue
-            if entry.is_dir(follow_symlinks=False):
-                check_tree(Path(entry.path))
-            elif not entry.is_symlink() and not entry.is_file(follow_symlinks=False):
-                name = str(Path(entry.path))
-                ignored = subprocess.run(
-                    ["git", "check-ignore", "-q", "--", "./" + name], env=git_env()
-                )
-                if ignored.returncode != 0:
-                    raise ValueError(f"refused path {name!r}")
+    pending = [root]
+    while pending:
+        with os.scandir(pending.pop()) as entries:
+            for entry in entries:
+                if entry.name == ".git":
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    pending.append(Path(entry.path))
+                elif not entry.is_symlink() and not entry.is_file(follow_symlinks=False):
+                    yield str(Path(entry.path))
 
 
-def check_index() -> tuple[set[str], list[str]]:
-    """Return nonregular paths and flag-hidden mismatches for a single refusal report."""
+def ignore_status(name: str) -> tuple[str, int]:
+    result = subprocess.run(["git", "check-ignore", "-q", "--", "./" + name], env=git_env())
+    return name, result.returncode
+
+
+def require_ignored(results: Iterable[tuple[str, int]]) -> None:
+    for name, returncode in results:
+        if returncode != 0:
+            raise ValueError(f"refused path {name!r}")
+
+
+def parse_index(data: bytes) -> tuple[set[str], list[tuple[str, bytes, bytes]]]:
     # With core.symlinks=false, a Git symlink looks regular on disk.
     nonregular = set()
-    refused = []
-    for entry in git("ls-files", "-v", "--stage", "-z").split(b"\0"):
+    hidden = []
+    for entry in data.split(b"\0"):
         if not entry:
             continue
         metadata, raw_name = entry.split(b"\t", 1)
@@ -71,9 +79,36 @@ def check_index() -> tuple[set[str], list[str]]:
             nonregular.add(name)
         # Status can hide changes to assume-unchanged and skip-worktree files.
         if flag.islower() or flag == b"S":
-            if regular_mode(name) != mode or git("hash-object", "--", name).strip() != blob:
-                refused.append(name)
+            hidden.append((name, mode, blob))
+    return nonregular, hidden
+
+
+def worktree_entry(name: str) -> tuple[bytes, bytes] | None:
+    mode = regular_mode(name)
+    if mode is None:
+        return None
+    return mode, git("hash-object", "--", name).strip()
+
+
+def compare_index(
+    nonregular: set[str],
+    hidden: list[tuple[str, bytes, bytes]],
+    observed: dict[str, tuple[bytes, bytes] | None],
+) -> tuple[set[str], list[str]]:
+    refused = [name for name, mode, blob in hidden if observed[name] != (mode, blob)]
     return nonregular, refused
+
+
+def read_hidden_files(
+    hidden: list[tuple[str, bytes, bytes]],
+) -> dict[str, tuple[bytes, bytes] | None]:
+    return {name: worktree_entry(name) for name, _, _ in hidden}
+
+
+def inspect_index(
+    nonregular: set[str], hidden: list[tuple[str, bytes, bytes]],
+) -> tuple[set[str], list[str]]:
+    return compare_index(nonregular, hidden, read_hidden_files(hidden))
 
 
 def checked_status() -> bytes:
@@ -96,7 +131,11 @@ def parse_status(status: bytes) -> dict[str, bytes]:
             continue
         if len(record) < 4 or record[2:3] != b" ":
             raise ValueError("cannot verify malformed Git status")
-        records[os.fsdecode(record[3:])] = record[:2]
+        name = os.fsdecode(record[3:])
+        # A staged deletion and an untracked replacement share a name.
+        if name in records:
+            raise ValueError(f"refused path {name!r}: multiple Git status records")
+        records[name] = record[:2]
     return records
 
 
@@ -124,8 +163,12 @@ def authorize(
 
 
 def changes(allowed: set[str]) -> list[str]:
-    check_tree()
-    return authorize(allowed, inspect_paths(parse_status(checked_status())), check_index())
+    require_ignored(map(ignore_status, special_paths(Path("."))))
+    return authorize(
+        allowed,
+        inspect_paths(parse_status(checked_status())),
+        inspect_index(*parse_index(git("ls-files", "-v", "--stage", "-z"))),
+    )
 
 
 def parse_args(argv: list[str]) -> tuple[str, set[str]]:
