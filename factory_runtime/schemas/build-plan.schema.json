@@ -37,7 +37,9 @@
           "pattern_digest": {"$ref": "#/$defs/digest"},
           "configuration": {"type": "object", "minProperties": 1},
           "intent_backreferences": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/backreference"}},
-          "depends_on": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}}
+          "depends_on": {"type": "array", "uniqueItems": true, "items": {"type": "string", "minLength": 1}},
+          "delivers_verbs": {"type": "array", "items": {"type": "string"}},
+          "promises_probes": {"type": "array", "items": {"type": "string"}}
         }
       }
     },
