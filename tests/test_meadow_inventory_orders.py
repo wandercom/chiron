@@ -12,7 +12,7 @@ from pathlib import Path
 
 import pytest
 
-from harness.repo_rules import DIRNAME, MANIFEST, SCHEMA, RepoRulesError, main, rule_paths, snapshot
+from harness.repo_rules import SCHEMA, RepoRulesError, main, rule_paths, snapshot
 
 BUD = ".rule-review/rules/bud.md"
 FERN = ".claude/rules/fern.md"
@@ -31,8 +31,8 @@ def arrange(root: Path, files: dict[str, bytes]) -> list[str]:
 def check_inventory(root: Path, files: dict[str, bytes]) -> None:
     paths = sorted(files)
     assert rule_paths(root / "work") == paths
-    output = root / "artifacts" / DIRNAME
-    manifest = json.loads((output / MANIFEST).read_bytes())
+    output = root / "artifacts" / "repo-rules"
+    manifest = json.loads((output / "manifest.json").read_bytes())
     assert manifest["schema"] == SCHEMA
     assert [entry["path"] for entry in manifest["files"]] == paths
     for entry in manifest["files"]:
@@ -46,24 +46,34 @@ def check_inventory(root: Path, files: dict[str, bytes]) -> None:
 
 
 @pytest.mark.parametrize(
-    "names", [(BUD + " ",), (BUD,), (BUD + " ", BUD)], ids=["space", "ordinary", "both"]
+    ("names", "encoding"),
+    [
+        pytest.param((BUD + " ",), None, id="space"),
+        pytest.param((BUD,), None, id="ordinary"),
+        pytest.param((BUD + " ", BUD), None, id="both"),
+        pytest.param((BUD + "\u2003",), "ascii", id="em-space-ascii"),
+        pytest.param((BUD + "\u2603",), "ascii", id="unicode-ascii"),
+    ],
 )
 def test_unlabelled_paths_keep_spaces_without_a_separator(
-    tmp_path: Path, names: tuple[str, ...]
+    tmp_path: Path, names: tuple[str, ...], encoding: str | None
 ) -> None:
-    """Trimming collapses the pair, while an unconditional tab breaks even the ordinary name."""
+    """Catch trimming, stray tabs and encoding failures even when trimming hides the EM SPACE."""
     files = dict.fromkeys(names, b"# Bud")
     args = arrange(tmp_path, files)
+    env = {"PATH": os.defpath}
+    if encoding:
+        env["PYTHONIOENCODING"] = encoding
     result = subprocess.run(
         [sys.executable, str(SCRIPT), *args],
-        env={"PATH": os.defpath},
+        env=env,
         capture_output=True,
         check=False,
         timeout=5,
     )
     assert result.returncode == 0, result.stderr
     check_inventory(tmp_path, files)
-    assert result.stdout == "".join(name + "\n" for name in sorted(names)).encode()
+    assert result.stdout == "".join(name + "\n" for name in sorted(names)).encode("utf-8")
 
 
 @pytest.mark.parametrize("seed", range(10))
@@ -103,11 +113,11 @@ def test_frozen_snapshot_rejects_removing_a_final_space(tmp_path: Path) -> None:
     artifacts = tmp_path / "artifacts"
     assert main(args) == 0
     check_inventory(tmp_path, files)
-    output = artifacts / DIRNAME
-    original = (output / MANIFEST).read_bytes()
+    output = artifacts / "repo-rules"
+    original = (output / "manifest.json").read_bytes()
     (work / (BUD + " ")).rename(work / BUD)
     with pytest.raises(RepoRulesError, match="frozen"):
         snapshot(work, artifacts)
-    assert (output / MANIFEST).read_bytes() == original
+    assert (output / "manifest.json").read_bytes() == original
     assert (output / (BUD + " ")).read_bytes() == b"# Bud"
     assert not (output / BUD).exists()
