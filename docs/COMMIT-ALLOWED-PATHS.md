@@ -27,6 +27,10 @@ Before and after staging, the helper compares exact index paths with names
 on disk. Renaming `README.md` to `Readme.md` produces
 `refused paths 'README.md', 'Readme.md'` on stderr and exits 1 even when
 both names are listed. A move present at the initial check prevents staging.
+With `core.precomposeunicode=true`, the comparison uses Unicode NFC so an
+unchanged accent stored in decomposed form on disk is accepted. A change
+in capitalization still fails, even in a parent directory. The diagnostic
+uses the original index and disk spellings.
 
 If you stage a deletion and recreate the same file, Git can report both a
 deletion and an untracked file at that path. The helper refuses any repeated

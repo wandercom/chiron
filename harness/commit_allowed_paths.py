@@ -7,6 +7,7 @@ import os
 import stat
 import subprocess
 import sys
+import unicodedata
 from collections.abc import Iterable
 from pathlib import Path
 
@@ -98,17 +99,33 @@ def git_records(data: bytes, source: str) -> list[bytes]:
     return records
 
 
+def missing_after_precomposition(missing: set[str], disk: set[str]) -> set[str]:
+    # Git can compose accents while the filesystem lists decomposed names.
+    composed = {unicodedata.normalize("NFC", name) for name in disk}
+    return {name for name in missing if unicodedata.normalize("NFC", name) not in composed}
+
+
 def refuse_case_moves(index: set[str], disk: set[str]) -> None:
-    # On a case-insensitive disk even lstat of the old spelling can succeed.
     missing = index - disk
     if not missing:
         return
-    folded = {name.casefold() for name in missing}
-    moved = {name for name in disk if name.casefold() in folded}
-    if moved:
-        originals = {name.casefold() for name in moved}
-        moved.update(name for name in missing if name.casefold() in originals)
-        raise ValueError("refused paths " + ", ".join(map(repr, sorted(moved))))
+    setting = git("config", "--bool", "--default", "false", "--get", "core.precomposeunicode")
+    if setting.strip() == b"true":
+        missing = missing_after_precomposition(missing, disk)
+    # Git status handles deletions. Only the filesystem knows its spelling aliases.
+    moved = {name for name in missing if os.path.lexists(name)}
+    if not moved:
+        return
+    # Scan once even when a parent directory changed case.
+    originals: dict[int, list[os.stat_result]] = {}
+    for name in moved:
+        original = os.lstat(name)
+        originals.setdefault(original.st_ino, []).append(original)
+    for path in disk:
+        entry = os.lstat(path)
+        if any(os.path.samestat(entry, old) for old in originals.get(entry.st_ino, ())):
+            moved.add(path)
+    raise ValueError("refused paths " + ", ".join(map(repr, sorted(moved))))
 
 
 def parse_index(data: bytes, disk: set[str]) -> tuple[set[str], list[tuple[str, bytes, bytes]]]:
