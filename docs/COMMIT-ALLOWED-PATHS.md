@@ -9,7 +9,11 @@ control and use a checkout with no other writers.
 python3 -I /tools/harness/commit_allowed_paths.py -m "Update parser" -- src/parser.py tests/test_parser.py
 ```
 
-List exact repository-relative file names after `--`. A directory or wildcard
+Supply a message with `-m` or `--message`, then a mandatory `--` and at least
+one exact repository-relative file name. Missing arguments, a missing separator
+or a path before the separator produce a usage error on stderr and exit 2
+before Git runs. Names after the separator are literal, even if they start
+with a dash. A directory or wildcard
 does not authorize its children or matches. Unchanged entries are fine.
 
 The helper checks staged, unstaged and non-ignored untracked changes across
@@ -30,7 +34,9 @@ All directories, including ignored ones, must be readable. A scan error
 names the inaccessible path, and any Git status diagnostic stops the run
 even if Git exits zero. When `GIT_TRACE` sends traces to stderr (`1`, `2`,
 `true` or `yes`), the helper omits that trace only for `git status`.
-Other Git commands keep the caller's tracing, including the commit.
+Other Git commands keep the caller's tracing, including the commit. The helper
+passes `yes` as `1` for Git versions that reject `yes`. An absolute trace file
+path still records all commands, including status.
 
 Use a full checkout. For entries marked `assume-unchanged` or `skip-worktree`,
 the helper requires a regular file with no symlink in its path and compares
@@ -41,7 +47,8 @@ files intentionally absent from a sparse checkout.
 For allowed files the **whole working copy** wins over partial staging.
 The helper stages those files, checks again and runs one local
 `git commit --only` with normal hooks. It never amends or pushes.
-Exit zero means Git created a commit. A clean tree reports
-`nothing to commit` and exits nonzero. Other failures also exit nonzero.
+On success Git prints the commit summary to stdout and the helper exits 0.
+A clean tree reports `nothing to commit` on stderr and exits 1.
+Validation, filesystem, Git and hook failures also report on stderr and exit 1.
 If staging has already run, for example when a hook rejects the commit,
 inspect `git status` and `git diff --cached` before retrying.

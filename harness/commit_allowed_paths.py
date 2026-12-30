@@ -10,8 +10,20 @@ import sys
 from pathlib import Path
 
 
+def git_env(*, status: bool = False) -> dict[str, str]:
+    env = os.environ.copy()
+    trace = env.get("GIT_TRACE", "").lower()
+    if status and trace in {"1", "2", "true", "yes"}:
+        # Reserve status stderr for diagnostics, including warnings on success.
+        del env["GIT_TRACE"]
+    elif trace == "yes":
+        # Some Git versions only accept 1 or true for stderr tracing.
+        env["GIT_TRACE"] = "1"
+    return env
+
+
 def git(*args: str) -> bytes:
-    return subprocess.check_output(["git", "--literal-pathspecs", *args])
+    return subprocess.check_output(["git", "--literal-pathspecs", *args], env=git_env())
 
 
 def regular_mode(name: str) -> bytes | None:
@@ -37,7 +49,9 @@ def check_tree(root: Path = Path(".")) -> None:
                 check_tree(Path(entry.path))
             elif not entry.is_symlink() and not entry.is_file(follow_symlinks=False):
                 name = str(Path(entry.path))
-                ignored = subprocess.run(["git", "check-ignore", "-q", "--", "./" + name])
+                ignored = subprocess.run(
+                    ["git", "check-ignore", "-q", "--", "./" + name], env=git_env()
+                )
                 if ignored.returncode != 0:
                     raise ValueError(f"refused path {name!r}")
 
@@ -58,63 +72,88 @@ def check_index() -> tuple[set[str], list[str]]:
         # Status can hide changes to assume-unchanged and skip-worktree files.
         if flag.islower() or flag == b"S":
             if regular_mode(name) != mode or git("hash-object", "--", name).strip() != blob:
-                refused.append(repr(name))
+                refused.append(name)
     return nonregular, refused
 
 
 def checked_status() -> bytes:
-    # Keep stderr reserved for diagnostics without guessing which lines are warnings.
-    env = os.environ.copy()
-    if env.get("GIT_TRACE", "").lower() in {"1", "2", "true", "yes"}:
-        del env["GIT_TRACE"]
     # Splitting renames into deletion + addition catches even an allowlisted move.
     result = subprocess.run(
         ["git", "status", "--porcelain=v1", "-z", "--no-renames", "-uall",
          "--ignore-submodules=none"],
         capture_output=True,
-        env=env,
+        env=git_env(status=True),
     )
     if result.returncode or result.stderr:
         raise ValueError("cannot verify status " + os.fsdecode(result.stderr).rstrip())
     return result.stdout
 
 
-def changes(allowed: set[str]) -> list[str]:
-    check_tree()
-    status = checked_status()
-    names = []
-    nonregular, refused = check_index()
+def parse_status(status: bytes) -> dict[str, bytes]:
+    records = {}
     for record in status.split(b"\0"):
         if not record:
             continue
-        code, name = record[:2], os.fsdecode(record[3:])
-        if (name not in allowed or code not in {b"??", b" M", b"M ", b"MM", b"A ", b"AM", b" A"}
-                or name in nonregular or regular_mode(name) is None):
-            refused.append(repr(name))
-        else:
-            names.append(name)
+        if len(record) < 4 or record[2:3] != b" ":
+            raise ValueError("cannot verify malformed Git status")
+        records[os.fsdecode(record[3:])] = record[:2]
+    return records
+
+
+def inspect_paths(records: dict[str, bytes]) -> dict[str, tuple[bytes, bool]]:
+    return {name: (code, regular_mode(name) is not None) for name, code in records.items()}
+
+
+def authorize(
+    allowed: set[str], records: dict[str, tuple[bytes, bool]],
+    index: tuple[set[str], list[str]],
+) -> list[str]:
+    """Only additions and edits to listed regular files may proceed."""
+    nonregular, hidden = index
+    eligible = allowed - nonregular
+    accepted_codes = {b"??", b" M", b"M ", b"MM", b"A ", b"AM", b" A"}
+    refused = hidden + [
+        name for name, (code, regular) in records.items()
+        if name not in eligible or not regular or code not in accepted_codes
+    ]
     if refused:
-        raise ValueError("refused paths " + ", ".join(refused))
-    if not names:
+        raise ValueError("refused paths " + ", ".join(map(repr, refused)))
+    if not records:
         raise ValueError("nothing to commit")
-    return names
+    return list(records)
+
+
+def changes(allowed: set[str]) -> list[str]:
+    check_tree()
+    return authorize(allowed, inspect_paths(parse_status(checked_status())), check_index())
+
+
+def parse_args(argv: list[str]) -> tuple[str, set[str]]:
+    parser = argparse.ArgumentParser(
+        description=__doc__, usage="%(prog)s -m MESSAGE -- PATH [PATH ...]", allow_abbrev=False
+    )
+    parser.add_argument("-m", "--message", required=True)
+    # Parse options alone so a name before the separator is always an error.
+    separator = argv.index("--") if "--" in argv else len(argv)
+    args = parser.parse_args(argv[:separator])
+    paths = argv[separator + 1:]
+    if not paths:
+        parser.error("expected -- followed by at least one path")
+    return args.message, set(paths)
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("-m", "--message", required=True)
-    parser.add_argument("paths", nargs="+")
-    args = parser.parse_args()
+    message, allowed = parse_args(sys.argv[1:])
     try:
         if git("rev-parse", "--show-prefix") != b"\n":
             raise ValueError("run at the repository root")
-        allowed = set(args.paths)
         names = changes(allowed)
         git("add", "--", *names)
         # Recheck after staging, including staged edits reverted in the worktree.
         names = changes(allowed)
         subprocess.run(
-            ["git", "--literal-pathspecs", "commit", "--only", "-m", args.message, "--", *names],
+            ["git", "--literal-pathspecs", "commit", "--only", "-m", message, "--", *names],
+            env=git_env(),
             check=True,
         )
     except (ValueError, OSError, subprocess.CalledProcessError) as exc:
