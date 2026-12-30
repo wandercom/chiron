@@ -62,17 +62,26 @@ def check_index() -> tuple[set[str], list[str]]:
     return nonregular, refused
 
 
-def changes(allowed: set[str]) -> list[str]:
-    check_tree()
+def checked_status() -> bytes:
+    # Keep stderr reserved for diagnostics without guessing which lines are warnings.
+    env = os.environ.copy()
+    if env.get("GIT_TRACE", "").lower() in {"1", "2", "true", "yes"}:
+        del env["GIT_TRACE"]
     # Splitting renames into deletion + addition catches even an allowlisted move.
     result = subprocess.run(
         ["git", "status", "--porcelain=v1", "-z", "--no-renames", "-uall",
          "--ignore-submodules=none"],
         capture_output=True,
+        env=env,
     )
     if result.returncode or result.stderr:
         raise ValueError("cannot verify status " + os.fsdecode(result.stderr).rstrip())
-    status = result.stdout
+    return result.stdout
+
+
+def changes(allowed: set[str]) -> list[str]:
+    check_tree()
+    status = checked_status()
     names = []
     nonregular, refused = check_index()
     for record in status.split(b"\0"):

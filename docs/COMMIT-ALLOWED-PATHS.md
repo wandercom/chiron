@@ -28,7 +28,9 @@ symlinks or entering Git metadata. It refuses non-ignored special files
 such as named pipes, sockets and devices that Git status can omit.
 All directories, including ignored ones, must be readable. A scan error
 names the inaccessible path, and any Git status diagnostic stops the run
-even if Git exits zero.
+even if Git exits zero. When `GIT_TRACE` sends traces to stderr (`1`, `2`,
+`true` or `yes`), the helper omits that trace only for `git status`.
+Other Git commands keep the caller's tracing, including the commit.
 
 Use a full checkout. For entries marked `assume-unchanged` or `skip-worktree`,
 the helper requires a regular file with no symlink in its path and compares
