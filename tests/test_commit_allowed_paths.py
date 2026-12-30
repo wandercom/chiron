@@ -6,6 +6,7 @@ diagnostic, moved HEAD or premature staging falsifies the named refusal.
 
 import itertools
 import os
+import shlex
 import socket
 import subprocess
 import sys
@@ -23,6 +24,7 @@ class Checkout(unittest.TestCase):
         sandbox = tempfile.TemporaryDirectory(dir=self.temp_parent)
         self.addCleanup(sandbox.cleanup)
         self.home = Path(sandbox.name)
+        self.cli_path = os.environ["PATH"]
         self.root = self.home / "tree"
         self.root.mkdir()
         self.env = {
@@ -46,6 +48,7 @@ class Checkout(unittest.TestCase):
 
     def invoke(self, *args, trace=None, cwd=None):
         env = self.env.copy()
+        env["PATH"] = self.cli_path
         if trace:
             env["GIT_TRACE"] = trace
         return subprocess.run(
@@ -248,6 +251,79 @@ fi
         self.assertFalse((self.root / ".git/reached").exists())
 
 
+class ListingTests(Checkout):
+    """T13. Drop only the final NUL from real Git output at the CLI boundary."""
+
+    def truncate_listing(self, command, *, after_stage=False):
+        # Restore PATH before delegating so Git and its hooks see the real tools.
+        wrapper = self.home / "git"
+        wait_for_stage = 'test -f .git/staged || exec git "$@"\n' if after_stage else ""
+        wrapper.write_text(
+            "#!/bin/sh\n"
+            f"export PATH={shlex.quote(self.env['PATH'])}\n"
+            f"{wait_for_stage}"
+            f'case " $* " in *" {command} "*) ;; *) exec git "$@" ;; esac\n'
+            f'exec {shlex.quote(sys.executable)} -I - "$@" <<\'PY\'\n'
+            """import os
+import subprocess
+import sys
+
+listing = subprocess.run(
+    ["git", *sys.argv[1:]], stdout=subprocess.PIPE, check=True,
+    env={key: os.environ[key] for key in ("PATH", "HOME", "GIT_CONFIG_NOSYSTEM", "LC_ALL")},
+    timeout=10,
+).stdout
+if not listing.endswith(bytes([0])):
+    sys.exit("expected a complete nonempty Git listing")
+sys.stdout.buffer.write(listing[:-1])
+PY
+"""
+        )
+        wrapper.chmod(0o755)
+        self.cli_path = str(self.home) + os.pathsep + self.env["PATH"]
+
+    def assert_truncated_after_stage(self, command, source):
+        self.hook("post-index-change", """
+if test "$(git show :item)" = complete; then
+    touch .git/staged
+fi
+""")
+        self.truncate_listing(command, after_stage=True)
+        self.reject(f"cannot verify truncated Git {source}", before_stage=False)
+        self.assertEqual(self.git("show", ":item"), "complete\n")
+
+    def test_truncated_status_after_staging_leaves_item_staged(self):
+        self.assert_truncated_after_stage("status", "status")
+
+    def test_truncated_index_after_staging_leaves_item_staged(self):
+        self.assert_truncated_after_stage("ls-files", "index")
+
+    def test_truncated_status_refused_before_staging(self):
+        (self.root / "extra").write_text("second record")
+        self.truncate_listing("status")
+        self.reject("cannot verify truncated Git status", "extra")
+
+    def test_truncated_index_refused_before_staging(self):
+        (self.root / "stable").write_text("first record")
+        self.file.write_text("partial")
+        self.git("add", "stable", "item")
+        self.file.write_text("complete\n")
+        self.truncate_listing("ls-files")
+        self.reject("cannot verify truncated Git index", "stable")
+
+    def test_empty_index_then_complete_listings_and_empty_status(self):
+        self.assertEqual(self.git("ls-files", "-z"), "")
+        self.assertEqual(self.git("status", "--porcelain", "-z"), "?? item\0")
+        result = self.invoke("-m", "first", "--", "item")
+        self.assertEqual(result.returncode, 0, result)
+        self.assertIn("first", result.stdout)
+        self.assertEqual(self.git("show", "HEAD:item"), "complete\n")
+        self.assertEqual(self.git("ls-files", "-z"), "item\0")
+        self.assertEqual(self.git("status", "--porcelain", "-z"), "")
+        self.head = self.refs()
+        self.reject("nothing to commit")
+
+
 class HistoryTests(Checkout):
     def setUp(self):
         super().setUp()
@@ -258,6 +334,38 @@ class HistoryTests(Checkout):
         self.git("commit", "-qm", "seed")
         self.head = self.refs()
         self.file.write_text("complete\n")
+
+    def test_ignorecase_ordinary_uppercase_git_refused_before_staging(self):
+        self.git("config", "core.ignorecase", "true")
+        entry = self.root / "box/.GIT"
+        entry.parent.mkdir()
+        entry.write_text("ordinary\n")
+        self.hook("post-index-change", """
+if test "$(git show :item)" = complete; then
+    touch .git/staged
+fi
+""")
+        self.reject("refused path 'box/.GIT'")
+        self.assertFalse((self.root / ".git/staged").exists())
+        self.assertEqual(entry.read_text(), "ordinary\n")
+
+    def test_ignorecase_genuine_uppercase_git_file_is_allowed(self):
+        self.git("config", "core.ignorecase", "true")
+        metadata = self.home / "metadata"
+        self.git("init", "-q", "--bare", str(metadata))
+        entry = self.root / "box/.GIT"
+        entry.parent.mkdir()
+        # Keep box tracked so Git does not report an untracked nested repository.
+        (entry.parent / "keep").write_text("tracked")
+        self.git("add", "box/keep")
+        self.git("commit", "-qm", "track box", "--only", "box/keep")
+        self.head = self.refs()
+        entry.write_text(f"gitdir: {metadata}\n")
+        self.git("rev-parse", "--resolve-git-dir", "box/.GIT")
+        self.success("-m", "full update", "--", "item")
+        self.assertEqual(self.git("show", "HEAD:item"), "complete\n")
+        self.assertEqual(self.git("diff", "--name-only", self.head, "HEAD"), "item\n")
+        self.assertEqual(entry.read_text(), f"gitdir: {metadata}\n")
 
     def test_staged_deletion_and_listed_replacement(self):
         self.git("rm", "-q", "stable")
