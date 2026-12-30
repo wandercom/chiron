@@ -57,13 +57,22 @@ func TestCloneStepNamedRefs(t *testing.T) {
 	}
 	repo := t.TempDir()
 	git(repo, "init", "-q", "-b", "main")
+	if err := os.WriteFile(repo+"/empty", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	git(repo, "add", "empty")
+	// Both names uniquely identify the empty blob as well as a named ref.
+	blob := git(repo, "hash-object", "empty")
+	hexTag, hexBranch := blob[:7], blob[:8]
 	git(repo, "commit", "-q", "--allow-empty", "-m", "release")
+	git(repo, "tag", hexTag)
 	tag := git(repo, "rev-parse", "HEAD")
 	git(repo, "tag", "-a", "v1", "-m", "release")
 	git(repo, "commit", "-q", "--allow-empty", "-m", "topic")
 	branch := git(repo, "rev-parse", "HEAD")
 	git(repo, "branch", "topic")
 	git(repo, "branch", "deadbee")
+	git(repo, "branch", hexBranch)
 	git(repo, "tag", "20261229")
 	git(repo, "commit", "-q", "--allow-empty", "-m", "latest")
 
@@ -71,6 +80,7 @@ func TestCloneStepNamedRefs(t *testing.T) {
 	env := NewEnv(Options{Home: t.TempDir()})
 	for ref, want := range map[string]string{
 		"v1": tag, "topic": branch, "deadbee": branch, "20261229": branch,
+		hexTag: tag, hexBranch: branch,
 	} {
 		t.Run(ref, func(t *testing.T) {
 			step := &cloneStep{repo: repo, ref: ref, dest: t.TempDir() + "/checkout"}

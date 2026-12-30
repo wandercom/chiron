@@ -217,8 +217,8 @@ func (c *cloneStep) requireClean(ctx context.Context, env *Env) error {
 	return nil
 }
 
-// An empty fetch ref denotes a minimum pin. Recognize local object IDs
-// without contacting origin, but don't mistake a tag for an object ID.
+// An empty fetch ref denotes a minimum pin. Only a local commit can
+// take precedence over a hexadecimal branch or tag name.
 func (c *cloneStep) resolveTarget(ctx context.Context, env *Env) (commit, ref string, err error) {
 	hex := shaRE.MatchString(c.ref)
 	if hex {
@@ -227,7 +227,13 @@ func (c *cloneStep) resolveTarget(ctx context.Context, env *Env) (commit, ref st
 			return "", "", fmt.Errorf("cannot check object ID %q: %w", c.ref, err)
 		}
 		if matches := strings.Fields(ids); len(matches) == 1 {
-			return matches[0], "", nil
+			kind, err := env.Output(ctx, "git", "-C", c.dest, "cat-file", "-t", matches[0])
+			if err != nil {
+				return "", "", fmt.Errorf("cannot inspect object %q: %w", matches[0], err)
+			}
+			if kind == "commit" {
+				return matches[0], "", nil
+			}
 		}
 	}
 	// Check must see upstream changes without fetching into the checkout.
