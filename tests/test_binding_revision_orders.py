@@ -4,9 +4,14 @@ The falsifier is a two-cord citation resolving to three cords, even when
 a separate phase error already makes the overall verdict negative.
 """
 
+import os
+import subprocess
+import sys
 from collections import Counter
 from dataclasses import replace
+from pathlib import Path
 from random import Random
+from xml.etree import ElementTree
 
 import pytest
 
@@ -51,7 +56,7 @@ def _check_report(
     report: ProvenanceReport,
     current: PhaseArtifact,
     accepted: set[str],
-    rejected: set[str],
+    rejected: dict[str, PhaseArtifact],
     repeated: bool,
 ) -> None:
     item = current.items[0]
@@ -68,15 +73,18 @@ def _check_report(
         for name in sorted(accepted)
     ]
     assert sorted(report.resolved_claims, key=lambda claim: claim.claim_id) == expected
-    # Either digest can expose drift. Count each exact task independently of order.
+    # Undeclared older versions can fail at either digest check.
     issues = Counter(report.issues)
     if repeated:
         duplicate = f"phase-duplicate:{PHASE_ARCHITECTURE}:2"
         assert issues.pop(duplicate, 0) == 1
-    for name in rejected:
+    for name, source in rejected.items():
         artifact = f"backreference-artifact-digest-mismatch:{name}:binding"
         intent = f"intent-digest-mismatch:{name}:binding:fold"
-        assert issues.pop(artifact, 0) + issues.pop(intent, 0) == 1, report.issues
+        if source.backreference(source.items[0]) in item.supersedes:
+            assert issues.pop(intent, 0) == 1, report.issues
+        else:
+            assert issues.pop(artifact, 0) + issues.pop(intent, 0) == 1, report.issues
     assert not issues
     assert report.satisfied is (not rejected and not repeated)
 
@@ -106,7 +114,8 @@ def _check(
     failures = []
     for report, names in reports:
         try:
-            _check_report(report, current, names & accepted, names - accepted, repeated)
+            rejected = {name: citations[name] for name in names - accepted}
+            _check_report(report, current, names & accepted, rejected, repeated)
         except AssertionError as error:
             failures.append(f"{sorted(names)}: {error}")
     assert not failures, "\n".join(failures)
@@ -169,3 +178,48 @@ def test_revision_orders(seed: int) -> None:
         except AssertionError as error:
             failures.append(f"seed={seed} step={step} action={action}: {error}")
     assert not failures, failures[0]
+
+
+def test_standalone_regression_runs_every_case(tmp_path: Path) -> None:
+    """A missing entry point or a partial suite must not count as a successful run."""
+    root = Path(__file__).resolve().parents[1]
+    entry = root / "regressions" / "binding_revision_orders.py"
+    assert entry.is_file() and not entry.is_symlink(), entry
+    results = tmp_path / "results.xml"
+    run = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "pytest",
+            str(entry),
+            # Avoid recursion if the entry point collects this test too.
+            "-k",
+            "not test_standalone_regression_runs_every_case",
+            "-p",
+            "no:cacheprovider",
+            f"--junitxml={results}",
+        ],
+        cwd=root,
+        env={
+            "PATH": os.environ["PATH"],
+            "PYTHONPATH": str(root),
+            "PYTHONSAFEPATH": "1",
+            "PYTHONDONTWRITEBYTECODE": "1",
+        },
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert run.returncode == 0, run.stdout + run.stderr
+    expected = {
+        "test_changed_intent_rejects_declared_predecessor[minimal]",
+        "test_changed_intent_rejects_declared_predecessor[duplicate-phase]",
+        "test_unchanged_renewal_requires_declaration[declared]",
+        "test_unchanged_renewal_requires_declaration[undeclared]",
+        "test_refreshed_citation_authorizes_changed_intent",
+        "test_similar_task_ids_keep_independent_citations",
+        *(f"test_revision_orders[{seed}]" for seed in range(10)),
+    }
+    cases = ElementTree.parse(results).iter("testcase")
+    passed = {case.attrib["name"] for case in cases if case.find("skipped") is None}
+    assert expected <= passed
