@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
+from functools import partial
 from pathlib import Path
 
 
@@ -60,73 +61,105 @@ Result.stopTestRun = finish_run
 """
 
 
-def _extra_skips(lines: list[str], ran: int, skipped: int) -> int:
-    """Count skip events beyond one per skipped test method."""
-    extra = 0
+def _visible_count(lines: list[str], ran: int, skipped: int) -> int:
+    """Group verbose skip and failure events by their enclosing method."""
+    skipped_methods = []
+    failed_methods = set()
+    fixture_skips = 0
     completed = 0
-    seen_subtest_skip = False
     for line in reversed(lines):
         if line.startswith("Ran "):
             break
         if re.fullmatch(r"[.sEFxu]+", line):
-            # Diagnostics can obscure skip markers. Each visible non-skip
-            # marker still accounts for a method in the Ran total.
-            completed += len(line) - line.count("s")
-            if completed >= ran:
-                break
-        # Older verbose runners omit the header for fixture and repeat skips.
-        if line.startswith("skipped ") or re.match(r"setUp(?:Class|Module) \(.+\) \.\.\. skipped ", line):
-            extra += 1
-        if re.match(r"  .+ \.\.\. skipped ", line):
-            if seen_subtest_skip:
-                extra += 1
-            seen_subtest_skip = True
-        elif line and not line.startswith(" "):
-            # Verbose unittest indents subtests under each method header.
-            seen_subtest_skip = False
-    return max(extra, completed + skipped - ran)
+            # F and E may repeat for multiple subtests in one method.
+            completed += sum(line.count(marker) for marker in ".xu")
+        elif re.match(r"(?:setUp|tearDown)(?:Class|Module) \(.+\) \.\.\. skipped ", line):
+            fixture_skips += 1
+        elif line.startswith("skipped "):
+            fixture_skips += 1
+        elif match := re.match(r"  (\S+ \([^)]+\)).* \.\.\. skipped ", line):
+            skipped_methods.append(match[1])
+        elif match := re.match(r"(?:ERROR|FAIL): (\S+ \([^)]+\))", line):
+            if not match[1].startswith(("setUpClass ", "tearDownClass ", "setUpModule ", "tearDownModule ")):
+                failed_methods.add(match[1])
+
+    skip_only = set(skipped_methods) - failed_methods
+    unseen = max(0, skipped - fixture_skips - len(skipped_methods))
+    return min(ran, max(ran - unseen - len(skip_only), completed + len(failed_methods)))
 
 
-def _command_result(output: str, exit_code: int, counts: Path) -> tuple[int | None, int]:
+def _unittest_result(lines: list[str], ran: int, outcome: str, code: int,
+                     observed: str) -> tuple[int, int]:
+    # Python 3.12 can return the no-collection code for a broken fixture.
+    if ran == 0 and code == 5 and re.search(r"^FAILED \(.*\berrors=[1-9]", outcome):
+        return 0, 1
+    match = re.search(r"skipped=(\d+)", outcome)
+    if not match:
+        return ran, code
+    skipped = int(match[1])
+    if observed.startswith(f"{ran} {skipped} "):
+        return int(observed.split()[2]), code
+    count = _visible_count(lines, ran, skipped)
+    if ran and re.search(r"failures=[1-9]", outcome):
+        count = max(1, count)
+    return count, code
+
+
+def _pytest_count(summary: str, code: int) -> int | None:
+    if code == 5 and re.fullmatch(r"\d+ warnings? in [\d.]+s.*", summary):
+        return 0
+    if re.fullmatch(r"no tests ran(?: in .+)?", summary):
+        return 0
+    if re.fullmatch(r"\d+ \w+(?:, \d+ \w+)*(?: in [\d.]+s.*)?", summary):
+        outcomes = re.findall(r"(\d+) (?:passed|failed|xfailed|xpassed)\b", summary)
+        if outcomes or "skipped" in summary or "deselected" in summary:
+            return sum(map(int, outcomes))
+    return None
+
+
+def _command_result(output: str, exit_code: int, observed: str) -> tuple[int | None, int]:
     """Count executed cases from the last recognized summary."""
-    skipped = 0
-    has_failure = False
-    has_error = False
+    outcome = ""
     lines = output.splitlines()
     for index in reversed(range(len(lines))):
         line = lines[index]
         if match := re.fullmatch(r"Ran (\d+) tests? in .+", line):
-            ran = int(match[1])
-            # Python 3.12 checks testsRun before wasSuccessful(), so a
-            # broken fixture can share exit 5 with an empty suite.
-            if ran == 0 and has_error and exit_code == 5:
-                return 0, 1
-            if skipped and counts.is_file():
-                total, events, executed = map(int, counts.read_text().split())
-                if (total, events) == (ran, skipped):
-                    return executed, exit_code
-            if skipped:
-                skipped = max(0, skipped - _extra_skips(lines[:index], ran, skipped))
-            # Multiple failed subtests can belong to one method.
-            return max(int(has_failure and ran > 0), ran - skipped), exit_code
+            return _unittest_result(lines[:index], int(match[1]), outcome, exit_code, observed)
         if line.startswith(("OK (", "FAILED (")):
-            match = re.search(r"skipped=(\d+)", line)
-            skipped = int(match[1]) if match else 0
-            has_error = line.startswith("FAILED (") and bool(re.search(r"\berrors=[1-9]", line))
-            has_failure = bool(re.search(r"failures=[1-9]", line))
-        summary = line.strip("= ")
-        if exit_code == 5 and re.fullmatch(r"\d+ warnings? in [\d.]+s.*", summary):
-            return 0, exit_code
-        if re.fullmatch(r"no tests ran(?: in .+)?", summary):
-            return 0, exit_code
-        if re.fullmatch(r"\d+ \w+(?:, \d+ \w+)*(?: in [\d.]+s.*)?", summary):
-            outcomes = re.findall(r"(\d+) (?:passed|failed|xfailed|xpassed)\b", summary)
-            if outcomes or "skipped" in summary or "deselected" in summary:
-                return sum(map(int, outcomes)), exit_code
+            outcome = line
+        count = _pytest_count(line.strip("= "), exit_code)
+        if count is not None:
+            return count, exit_code
     return None, exit_code
 
 
-def main() -> int:
+def _outcome(count: int | None, code: int) -> tuple[str, int]:
+    if count == 0 and code in (0, 5):
+        return "zero_tests", 3
+    if code:
+        return "failed", 1
+    if count is None:
+        return "unknown_count", 4
+    return "passed", 0
+
+
+def _run_command(work: Path, command: list[str], env: dict[str, str]) -> tuple[str, int, str]:
+    observer = work.parent / "observer"
+    observer.mkdir()
+    (observer / "sitecustomize.py").write_text(_UNITTEST_OBSERVER)
+    search = env.get("PYTHONPATH")
+    env["PYTHONPATH"] = str(observer) + (os.pathsep + search if search else "")
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    result = subprocess.run(
+        command, cwd=work, env=env, stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT, text=True, errors="replace",
+    )
+    print(result.stdout, file=sys.stderr, end="")
+    counts = observer / "counts"
+    return result.stdout, result.returncode, counts.read_text() if counts.is_file() else ""
+
+
+def _arguments() -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("repo", type=Path)
     parser.add_argument("base")
@@ -135,68 +168,72 @@ def main() -> int:
     args = parser.parse_args()
     if not args.command:
         parser.error("provide a test command")
+    return args
+
+
+class MergeConflict(Exception):
+    """Git left unresolved index entries in the temporary clone."""
+
+
+def _merge(repo: Path, work: Path, base: str, head: str, env: dict[str, str]) -> str:
+    git = partial(_git, env)
+    work.mkdir()
+    git(work, "clone", "-q", "--no-local", "--no-checkout", str(repo), ".")
+    git(work, "fetch", "-q", "origin", base, head)
+    git(work, "remote", "remove", "origin")
+    git(work, "checkout", "-q", "--detach", base)
+    try:
+        git(work, "-c", "user.name=Check", "-c", "user.email=check@example.invalid",
+            "merge", "--no-commit", "--no-ff", head)
+    except subprocess.CalledProcessError as error:
+        if error.stdout:
+            print(error.stdout, file=sys.stderr, end="")
+        if git(work, "ls-files", "-u"):
+            raise MergeConflict from error
+        raise
+    return git(work, "write-tree")
+
+
+def _git(env: dict[str, str], directory: Path, *argv: str) -> str:
+    result = subprocess.run(
+        ["git", *argv], cwd=directory, env=env, text=True, stdout=subprocess.PIPE,
+        check=True,
+    )
+    return result.stdout.strip()
+
+
+def _command_report(output: str, raw_code: int, observed: str) -> tuple[dict[str, object], int]:
+    count, code = _command_result(output, raw_code, observed)
+    status, checker_code = _outcome(count, code)
+    fields: dict[str, object] = dict(count=count, exit_code=code, status=status)
+    if code != raw_code:
+        fields["raw_exit_code"] = raw_code
+    return fields, checker_code
+
+
+def main() -> int:
+    args = _arguments()
     env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_ALLOW_PROTOCOL="file")
 
-    def git(directory: Path, *argv: str) -> str:
-        result = subprocess.run(
-            ["git", *argv], cwd=directory, env=env, text=True, stdout=subprocess.PIPE,
-            check=True,
-        )
-        return result.stdout.strip()
-
-    report = dict(
-        base=args.base, head=args.head, merged_tree=None, command=args.command,
+    report: dict[str, object] = dict(
+        base=None, head=None, merged_tree=None, command=args.command,
         count=None, exit_code=None, status="error",
     )
     try:
         repo = args.repo.resolve(strict=True)
-        for key, ref in (("base", args.base), ("head", args.head)):
-            report[key] = git(repo, "rev-parse", "--verify", "--end-of-options",
-                              ref + "^{commit}")
+        resolve = partial(_git, env, repo, "rev-parse", "--verify", "--end-of-options")
+        report["base"] = base = resolve(args.base + "^{commit}")
+        report["head"] = head = resolve(args.head + "^{commit}")
         with tempfile.TemporaryDirectory(prefix="integrated-") as tmp:
             work = Path(tmp) / "clone"
-            work.mkdir()
-            git(work, "clone", "-q", "--no-local", "--no-checkout", str(repo), ".")
-            git(work, "fetch", "-q", "origin", report["base"], report["head"])
-            git(work, "remote", "remove", "origin")
-            git(work, "checkout", "-q", "--detach", report["base"])
-            try:
-                git(work, "-c", "user.name=Check", "-c", "user.email=check@example.invalid",
-                    "merge", "--no-commit", "--no-ff", report["head"])
-            except subprocess.CalledProcessError:
-                if git(work, "ls-files", "-u"):
-                    report["status"] = "conflict"
-                    return 2
-                raise
-            report["merged_tree"] = git(work, "write-tree")
-            observer = Path(tmp) / "observer"
-            observer.mkdir()
-            (observer / "sitecustomize.py").write_text(_UNITTEST_OBSERVER)
-            search = env.get("PYTHONPATH")
-            env["PYTHONPATH"] = str(observer) + (os.pathsep + search if search else "")
-            result = subprocess.run(
-                args.command, cwd=work, env=env, stdout=subprocess.PIPE,
-                stderr=subprocess.STDOUT, text=True, errors="replace",
-            )
-            print(result.stdout, file=sys.stderr, end="")
-            count, code = _command_result(
-                result.stdout, result.returncode, observer / "counts"
-            )
-            report.update(count=count, exit_code=code)
-            if code != result.returncode:
-                report["raw_exit_code"] = result.returncode
-            if count == 0 and code in (0, 5):
-                report["status"] = "zero_tests"
-                return 3
-            if code:
-                report["status"] = "failed"
-                return 1
-            if count is None:
-                report["status"] = "unknown_count"
-                return 4
-            report["status"] = "passed"
-            return 0
+            report["merged_tree"] = _merge(repo, work, base, head, env)
+            fields, checker_code = _command_report(*_run_command(work, args.command, env))
+        report.update(fields)
+        return checker_code
+    except MergeConflict:
+        report["status"] = "conflict"
+        return 2
     except (OSError, subprocess.CalledProcessError) as error:
         print(error, file=sys.stderr)
         return 5

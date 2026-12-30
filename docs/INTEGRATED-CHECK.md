@@ -15,9 +15,12 @@ It records the index tree before running the command in the clone. Uncommitted
 files stay behind. The checker never pushes and removes its temporary directory
 on exit. Use trusted commands and code only. A clone is no sandbox.
 
-Standard error carries diagnostics and command output. Standard output contains
+Standard error carries diagnostics, including Git's conflict messages, and
+command output. Standard output contains
 one JSON object with base and head commit IDs, merged_tree, command, count,
-exit_code and status. Missing results are null. exit_code reports the command outcome
+exit_code and status. Missing results are null. The checker resolves base
+first, then head. If resolution fails, only IDs already resolved appear as
+strings. The command does not run. exit_code reports the command outcome
 with the unittest exception below.
 The checker itself uses these codes.
 
@@ -46,11 +49,15 @@ Even verbose unittest output can omit successful subtests. The checker
 prepends a temporary directory to the command's PYTHONPATH. Its sitecustomize
 module observes standard unittest.TextTestResult callbacks and writes counts
 outside the clone. It forwards the callbacks to the original implementation.
+The checker sets PYTHONDONTWRITEBYTECODE=1 for the command to keep Python
+from writing bytecode caches outside the temporary directory.
 This can shadow an existing sitecustomize module. Use one runner per command.
 
 If Python ignores the observer (for example with -I or -S), the checker
 falls back to text. Keep default or verbose progress output for this case.
-Visible non-skip markers on progress-only lines give a lower bound. Avoid
+The fallback groups verbose subtest skips and named ERROR or FAIL reports
+by enclosing method. A method with both counts once. Progress markers for
+successful methods also give a lower bound. Avoid
 logging lines that look like progress markers. Text alone cannot reliably
 distinguish a passing subtest beside a skip from a fully skipped method.
 For exact counts in that situation, use a wrapper that reports executed
