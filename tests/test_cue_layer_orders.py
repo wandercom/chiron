@@ -46,22 +46,10 @@ def files(state):
     }
 
 
-def check_snapshot(snapshot, state, inventory):
-    suffix, left, right = state
-    unsupported = suffix == "js"
-    target = f"stage/bell.{suffix}"
-    members = sorted(path for path in inventory if path.endswith(".ts"))
-    counts = dict(zip(SOURCES, (left, right), strict=True))
-    coverage = snapshot["layer_coverage"]
-    scanner = snapshot["scanner_snapshot"]
-    assert coverage["declaration_sha256"] == PIN
-    assert sorted(row["path"] for row in coverage["files"]) == members
-    assert coverage["outside_typescript_files"] == int(unsupported)
+def check_findings(scanner, inventory, target, counts, member_count):
     assert scanner["scope"] == {
-        "status": "conclusive", "partial": [], "files_scanned": len(members),
+        "status": "conclusive", "partial": [], "files_scanned": member_count,
     }
-    assert coverage["commit"] == scanner["commit"]
-    assert coverage["tree"] == scanner["tree"]
     spans = {}
     assert sorted(f["identity"]["source_path"] for f in scanner["findings"]) == sorted(SOURCES)
     for finding in scanner["findings"]:
@@ -78,6 +66,23 @@ def check_snapshot(snapshot, state, inventory):
             assert occurrence["specifier"] == "../" + target
             assert occurrence["commit"] == scanner["commit"]
             assert occurrence["tree"] == scanner["tree"]
+    return spans
+
+
+def check_snapshot(snapshot, state, inventory):
+    suffix, left, right = state
+    unsupported = suffix == "js"
+    target = f"stage/bell.{suffix}"
+    members = sorted(path for path in inventory if path.endswith(".ts"))
+    counts = dict(zip(SOURCES, (left, right), strict=True))
+    coverage = snapshot["layer_coverage"]
+    scanner = snapshot["scanner_snapshot"]
+    assert coverage["declaration_sha256"] == PIN
+    assert sorted(row["path"] for row in coverage["files"]) == members
+    assert coverage["outside_typescript_files"] == int(unsupported)
+    assert coverage["commit"] == scanner["commit"]
+    assert coverage["tree"] == scanner["tree"]
+    spans = check_findings(scanner, inventory, target, counts, len(members))
 
     partial = set(SOURCES) if unsupported else set()
     assert coverage["status"] == ("partial" if partial else "static-only")
@@ -86,13 +91,18 @@ def check_snapshot(snapshot, state, inventory):
         "declared": len(members), "undeclared": 0, "partial": len(partial),
         "static_only": len(members) - len(partial),
     }
+    check_edges(coverage, inventory, target, counts, spans, unsupported)
+
+
+def check_edges(coverage, inventory, target, counts, spans, unsupported):
+    total = sum(counts.values())
     status = "unknown_target_role" if unsupported else "outward_exact_rule_match"
     observed = Counter()
     for row in coverage["files"]:
         path = row["path"]
         assert row["blob"] == inventory[path]
         assert row["layer"] == ("outer" if path == target else "inner")
-        assert row["status"] == ("partial" if path in partial else "static-only")
+        assert row["status"] == ("partial" if unsupported and path in counts else "static-only")
         assert len(row["edges"]) == counts.get(path, 0)
         assert sorted(e["span"]["line"] for e in row["edges"]) == sorted(
             span["line"] for span in spans.get(path, [])
@@ -107,11 +117,11 @@ def check_snapshot(snapshot, state, inventory):
             assert edge["target_blob"] == inventory[target]
             assert edge["source_layer"] == "inner"
             assert edge["target_layer"] == (None if unsupported else "outer")
-    assert observed == {status: left + right}
+    assert observed == {status: total}
     assert Counter(coverage["edge_counts"]) == observed
-    exact = 0 if unsupported else left + right
+    exact = 0 if unsupported else total
     assert coverage["edge_counts"]["outward_exact_rule_match"] == exact
-    assert coverage["edge_counts"]["unknown_target_role"] == (left + right if unsupported else 0)
+    assert coverage["edge_counts"]["unknown_target_role"] == (total if unsupported else 0)
 
 
 def check_report(report, state, inventories):
@@ -140,6 +150,7 @@ def check_review(report, state):
         (review,) = [r for r in report["layer_review"] if r["identity"] == identity]
         assert review["status"] == diff["status"]
         if not after:
+            assert diff["status"] == "resolved"
             assert review["classification"] != "new_exact_rule_match"
         elif suffix == "js":
             assert diff["status"] == "new"
@@ -226,6 +237,7 @@ def history(root):
     git("init", "-q")
     commits = []
     inventories = []
+    trees = []
     for state in (BASE, BASE, ("js", 1, 1)):
         if state[0] == "js":
             (repo / "stage/bell.ts").unlink()
@@ -235,11 +247,12 @@ def history(root):
         git("add", "-A")
         git("commit", "--allow-empty", "-qm", "fixture")
         commits.append(git("rev-parse", "HEAD"))
+        trees.append(git("rev-parse", "HEAD^{tree}"))
         listing = git("ls-tree", "-r", "HEAD").splitlines()
         inventories.append({
             line.split("\t")[1]: line.split()[2] for line in listing
         })
-    return commits, inventories
+    return commits, inventories, trees
 
 
 def disk(root):
@@ -264,17 +277,24 @@ def test_repeated_and_reopened_cli(tmp_path, index, state):
     """Reject lost scanner evidence, false exact matches and checkout-dependent results."""
     original = tmp_path / "original"
     original.mkdir()
-    commits, inventories = history(original)
+    commits, inventories, trees = history(original)
     fresh = shutil.copytree(original, tmp_path / "fresh")
     reports = []
     for root in (original, original, fresh):
         result = command(root, commits[0], commits[index], PIN)
         assert result.returncode == 0, result.stderr
         report = json.loads(result.stdout)
-        assert report["base"]["scanner_snapshot"]["commit"] == commits[0]
-        assert report["head"]["scanner_snapshot"]["commit"] == commits[index]
         reports.append(report)
     assert reports[0] == reports[1] == reports[2]
+    policy = compile_layer_policy(parse_layer_declaration(DECLARATION, PIN))
+    for side, revision, position in (("base", BASE, 0), ("head", state, index)):
+        inventory = inventories[position]
+        data = files(revision)
+        entries = {path: (blob, len(data[path])) for path, blob in inventory.items()}
+        blobs = {inventory[path]: body for path, body in data.items() if path.endswith(".ts")}
+        assert reports[0][side]["scanner_snapshot"] == scan(
+            commits[position], trees[position], entries, iter(blobs.items()), policy["policy"]
+        )
     check_report(reports[0], state, {"base": inventories[0], "head": inventories[index]})
 
 
@@ -288,8 +308,8 @@ def test_unsupported_review_preserves_new_scanner_findings():
 
 def test_wrong_pin_refuses_without_report(tmp_path):
     """A mismatched declaration must never yield a success or a partial JSON report."""
-    commits, _ = history(tmp_path)
+    commits, _, _ = history(tmp_path)
     result = command(tmp_path, commits[0], commits[2], "0" * 64)
     assert result.returncode == 2
     assert result.stdout == ""
-    assert result.stderr.strip()
+    assert any(word in result.stderr.lower() for word in ("pin", "sha256", "digest"))
