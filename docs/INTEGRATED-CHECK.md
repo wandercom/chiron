@@ -32,7 +32,8 @@ The checker itself uses these codes.
 Use one plain-text unittest or pytest summary. The last recognized summary
 wins. Skips and deselections do not count. A unittest method with one or
 more completed or failed subtests counts once, even if another subtest skips.
-A method containing only skipped subtests counts zero. Fixture skips do not
+A method that fails or raises an error after a skipped subtest also counts
+once. A method containing only skipped subtests counts zero. Fixture skips do not
 subtract from the number of executed methods. If a broken class fixture
 prevents any method from running, unittest exits 1 and the checker reports
 failed with count 0. Exit 5 with a zero count means no tests were collected.

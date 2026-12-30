@@ -24,8 +24,14 @@ subtest = Result.addSubTest
 stop = Result.stopTest
 finish = Result.stopTestRun
 
+def method_outcomes(result):
+    # A failure outside a skipped subtest never reaches addSubTest.
+    return sum(map(len, (result.failures, result.errors,
+                         result.expectedFailures, result.unexpectedSuccesses)))
+
 def start_test(self, test):
     self._integrated_skips = len(self.skipped)
+    self._integrated_outcomes = method_outcomes(self)
     self._integrated_executed = False
     return start(self, test)
 
@@ -34,7 +40,9 @@ def add_subtest(self, test, sub, err):
     return subtest(self, test, sub, err)
 
 def stop_test(self, test):
-    if not self._integrated_executed and len(self.skipped) > self._integrated_skips:
+    if (len(self.skipped) > self._integrated_skips
+            and not self._integrated_executed
+            and method_outcomes(self) == self._integrated_outcomes):
         self._integrated_empty = getattr(self, '_integrated_empty', 0) + 1
     return stop(self, test)
 
