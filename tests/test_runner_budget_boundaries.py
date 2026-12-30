@@ -26,7 +26,7 @@ class BudgetBackend(support.FakeBackend):
     def __init__(self) -> None:
         super().__init__()
         self.now = 500.0
-        self.durations = [20, 39, 0]
+        self.durations: list[float] = [20, 39, 0]
         self.input_tokens = [11, 17, 23]
         self.output_tokens = [3, 5, 7]
         self.peaks = [2, 4, 3]
@@ -70,9 +70,13 @@ def test_wall_time_decreases_and_idle_is_capped_at_one_second(tmp_path: Path) ->
     ]
 
 
-@pytest.mark.parametrize(("durations", "started"), [([60, 0, 0], 1), ([20, 40, 0], 2)])
+# Truncating each canary separately would leave a spurious second at 60.25.
+@pytest.mark.parametrize(
+    ("durations", "started"),
+    [([60, 0, 0], 1), ([20, 40, 0], 2), ([20.5, 39.75, 0], 2)],
+)
 def test_zero_wall_time_prevents_next_call(
-    tmp_path: Path, durations: list[int], started: int
+    tmp_path: Path, durations: list[float], started: int
 ) -> None:
     backend = BudgetBackend()
     backend.durations = durations
@@ -84,18 +88,23 @@ def test_zero_wall_time_prevents_next_call(
 
 
 @pytest.mark.parametrize("process_limit", [4, 6])
+@pytest.mark.parametrize("peaks", [[4, 2, 3], [2, 4, 3], [2, 3, 4]])
 def test_receipts_count_all_calls_at_exact_cost_and_report_actual_peak(
-    tmp_path: Path, process_limit: int
+    tmp_path: Path, process_limit: int, peaks: list[int]
 ) -> None:
     # At 0.10 per input and 0.15 per output the calls cost 1.55, 2.45 and
     # 3.35 microdollars. Rounding 7.35 once gives 8. Rounding each gives 9.
+    backend = BudgetBackend()
+    backend.peaks = peaks
     handoff, receipt = dispatch(
-        tmp_path, BudgetBackend(), max_cost_microusd=8, max_processes=process_limit
+        tmp_path, backend, max_cost_microusd=8, max_processes=process_limit
     )
     path = tmp_path / "runner-workspace" / "output" / "runner-receipt.json"
 
     assert handoff["kind"] == "handoff"
-    for document in (receipt.document, json.loads(path.read_text(encoding="utf-8"))):
+    persisted = json.loads(path.read_text(encoding="utf-8"))
+    assert persisted == receipt.document
+    for document in (receipt.document, persisted):
         assert document["canary_attempts"] == 2
         assert document["input_tokens"] == 51
         assert document["output_tokens"] == 15
@@ -104,7 +113,7 @@ def test_receipts_count_all_calls_at_exact_cost_and_report_actual_peak(
         assert document["process_peak"] == 4
 
 
-@pytest.mark.parametrize(("ceiling", "started"), [(3, 2), (7, 3)])
+@pytest.mark.parametrize(("ceiling", "started"), [(1, 1), (3, 2), (7, 3)])
 def test_cumulative_cost_one_microdollar_over_is_refused(
     tmp_path: Path, ceiling: int, started: int
 ) -> None:
@@ -131,8 +140,8 @@ def test_exactly_1024_combined_utf8_bytes_are_allowed(
     tmp_path: Path, stdout: str, stderr: str
 ) -> None:
     backend = BudgetBackend()
-    backend.stdout[2] = stdout
-    backend.stderr[2] = stderr
+    backend.stdout = [stdout] * 3
+    backend.stderr = [stderr] * 3
 
     handoff, _ = dispatch(tmp_path, backend)
 
