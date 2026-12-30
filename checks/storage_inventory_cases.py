@@ -29,6 +29,27 @@ class InventoryCases(unittest.TestCase):
     def test_publication(self):
         self.check_archives({self.published: 4096})
 
+    def check_late_publication(self, remove_stage):
+        self.published.unlink()
+        is_file = Path.is_file
+
+        def publish_after_check(path):
+            regular = is_file(path)
+            if path == self.stage:
+                os.link(path, self.published)
+                if remove_stage:
+                    path.unlink()
+            return regular
+
+        with patch.object(Path, "is_file", publish_after_check):
+            self.check_archives({self.published: 4096})
+
+    def test_publication_after_listing(self):
+        self.check_late_publication(remove_stage=False)
+
+    def test_publication_and_unlink_after_listing(self):
+        self.check_late_publication(remove_stage=True)
+
     def test_unlink_during_scan(self):
         is_file = Path.is_file
 

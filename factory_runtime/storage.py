@@ -277,7 +277,7 @@ def _external_resources(root: Path) -> list[dict[str, Any]]:
 def inventory(runs: Path) -> dict[str, Any]:
     runs = runs.expanduser().resolve(strict=True)
     records = []
-    archives: list[dict[str, Any]] = []
+    archive_sizes: dict[Path, int] = {}
     for path in sorted(runs.iterdir()):
         if not path.is_symlink() and path.is_file() and path.name.endswith(".tar.gz"):
             staging = re.fullmatch(
@@ -286,18 +286,25 @@ def inventory(runs: Path) -> dict[str, Any]:
             try:
                 info = path.stat()
             except FileNotFoundError:
-                if staging:
-                    continue
-                raise
+                if not staging:
+                    raise
+                info = None
             if staging:
-                # Publication briefly gives the same file two names. Keep unrelated files.
+                # The published name may have appeared after iterdir(). Record it
+                # immediately, keyed by path so a later listing entry counts once.
                 published = runs / f"{staging[1]}.tar.gz"
                 try:
-                    if os.path.samestat(info, published.lstat()):
-                        continue
+                    target = published.lstat()
                 except FileNotFoundError:
                     pass
-            archives.append({"path": str(path), "bytes": info.st_size})
+                else:
+                    if stat.S_ISREG(target.st_mode) and (
+                        info is None or os.path.samestat(info, target)
+                    ):
+                        archive_sizes[published] = target.st_size
+                        continue
+            if info is not None:
+                archive_sizes[path] = info.st_size
         if path.is_symlink() or not path.is_dir():
             continue
         record: dict[str, Any] = {"run": path.name, **_usage(path)}
@@ -307,7 +314,8 @@ def inventory(runs: Path) -> dict[str, Any]:
             record["external_resources_error"] = str(exc)
         records.append(record)
     run_bytes = sum(item["bytes"] for item in records)
-    archive_bytes = sum(item["bytes"] for item in archives)
+    archives = [{"path": str(path), "bytes": size} for path, size in sorted(archive_sizes.items())]
+    archive_bytes = sum(archive_sizes.values())
     return {"runs": records, "total_bytes": run_bytes,
             "archives": archives, "total_archive_bytes": archive_bytes,
             "total_storage_bytes": run_bytes + archive_bytes,
