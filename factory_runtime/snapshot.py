@@ -491,6 +491,7 @@ def _preflight_recoverable_tree(descriptor: int, *, expected_digest: str) -> Non
             or not _DIGEST.fullmatch(digest)
         ):
             raise SnapshotError("recoverable tree manifest has invalid path, mode, or digest data")
+        _require_path_order(verified_rows, relative)
         expected_paths.add(relative)
         retained = captured.get(relative)
         if retained is None or retained[1] != frozen_mode or digest_bytes(retained[0]) != digest:
@@ -565,6 +566,13 @@ def _capture_tree(
     if not rows and not allow_empty:
         raise SnapshotError(f"snapshot source tree is empty: {root}")
     return rows, content
+
+
+def _require_path_order(verified_rows: list[dict[str, Any]], relative: str) -> None:
+    """Require capture order so a permutation cannot give the same tree a second address."""
+
+    if verified_rows and relative < verified_rows[-1]["path"]:
+        raise SnapshotError(f"tree snapshot manifest path out of order: {relative}")
 
 
 def _digest_rows(rows: list[dict[str, Any]]) -> str:
@@ -908,6 +916,7 @@ def _verify_frozen_tree(
             raise SnapshotError(f"tree snapshot manifest has an unsafe path: {relative!r}")
         if relative in expected_paths:
             raise SnapshotError(f"tree snapshot manifest repeats a path: {relative}")
+        _require_path_order(verified_rows, relative)
         expected_paths.add(relative)
         data, actual_mode = _read_regular(files / relative)
         if digest_bytes(data) != row["digest"]:
