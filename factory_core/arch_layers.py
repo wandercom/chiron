@@ -400,30 +400,59 @@ def _validate_coverage(
 
 
 
-def _validate_findings(
-    s: dict[str, Any], cov: dict[str, Any], compiled: dict[str, Any],
-) -> None:
-    """Require each scanner occurrence to correspond to one observed forbidden edge."""
+def _scanner_rule_id(
+    source: str, edge: dict[str, Any], file_blobs: dict[str, str], compiled: dict[str, Any],
+) -> str | None:
+    """Scanner rules can match paths outside the supported layer file set."""
+    target = edge["target"]
+    if target and target.startswith("path:") and target[5:] not in file_blobs:
+        for rule in compiled["policy"]["rules"]:
+            if matches(source, rule["from"]) and forbids(rule, target):
+                return rule["id"]
+        return None
+    return edge["rule_id"]
+
+
+def _expected_findings(
+    cov: dict[str, Any], file_blobs: dict[str, str], compiled: dict[str, Any],
+) -> tuple[dict[Identity, Counter[bytes]], dict[Identity, set[bytes]]]:
+    """Count every forbidden edge and track which spans require exact path evidence."""
     expected: dict[Identity, Counter[bytes]] = {}
     exact_spans: dict[Identity, set[bytes]] = {}
-    file_blobs = {row["path"]: row["blob"] for row in cov["files"]}
     for row in cov["files"]:
         for edge in row["edges"]:
-            rule_id = edge["rule_id"]
-            target = edge["target"]
-            # Scanner rules match paths even outside the layer file set.
-            if target and target.startswith("path:") and target[5:] not in file_blobs:
-                rule_id = next((
-                    rule["id"] for rule in compiled["policy"]["rules"]
-                    if matches(row["path"], rule["from"]) and forbids(rule, target)
-                ), None)
+            rule_id = _scanner_rule_id(row["path"], edge, file_blobs, compiled)
             if rule_id is None:
                 continue
-            identity = Identity(rule_id, row["path"], target, edge["kind"])
+            identity = Identity(rule_id, row["path"], edge["target"], edge["kind"])
             span = _canonical(edge["span"])
             expected.setdefault(identity, Counter())[span] += 1
             if edge["resolution"] == _EXACT:
                 exact_spans.setdefault(identity, set()).add(span)
+    return expected, exact_spans
+
+
+def _validate_occurrence(
+    s: dict[str, Any], identity: Identity, occurrence: dict[str, Any], blob: str, exact: bool,
+) -> None:
+    """Bind the occurrence to its snapshot and check exact relative paths."""
+    specifier = occurrence["specifier"]
+    _require(occurrence["commit"] == s["commit"] and occurrence["tree"] == s["tree"]
+             and occurrence["blob"] == blob
+             and isinstance(specifier, str), "contradictory scanner occurrence")
+    if exact:
+        _require(specifier.startswith(("./", "../")) and
+                 "path:" + posixpath.normpath(posixpath.join(
+                     posixpath.dirname(identity.source_path), specifier
+                 )) == identity.target, "contradictory exact scanner specifier")
+
+
+def _validate_findings(
+    s: dict[str, Any], cov: dict[str, Any], compiled: dict[str, Any],
+) -> None:
+    """Require each scanner occurrence to correspond to one observed forbidden edge."""
+    file_blobs = {row["path"]: row["blob"] for row in cov["files"]}
+    expected, exact_spans = _expected_findings(cov, file_blobs, compiled)
     observed: dict[Identity, Counter[bytes]] = {}
     for group in s["findings"]:
         identity = Identity(**group["identity"])
@@ -434,15 +463,10 @@ def _validate_findings(
         counts: Counter[bytes] = Counter()
         for occurrence in occurrences:
             span = _canonical(occurrence["span"])
-            specifier = occurrence["specifier"]
-            _require(occurrence["commit"] == s["commit"] and occurrence["tree"] == s["tree"]
-                     and occurrence["blob"] == file_blobs[identity.source_path]
-                     and isinstance(specifier, str), "contradictory scanner occurrence")
-            if span in exact_spans.get(identity, set()):
-                _require(specifier.startswith(("./", "../")) and
-                         "path:" + posixpath.normpath(posixpath.join(
-                             posixpath.dirname(identity.source_path), specifier
-                         )) == identity.target, "contradictory exact scanner specifier")
+            _validate_occurrence(
+                s, identity, occurrence, file_blobs[identity.source_path],
+                span in exact_spans.get(identity, set()),
+            )
             counts[span] += 1
         observed[identity] = counts
     _require(observed == expected, "contradictory scanner findings and observed edges")
