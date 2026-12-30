@@ -92,7 +92,8 @@ def _display(status, as_json):
     runs, silent = status.pop("runs"), status.pop("silent")
     waiting = [dict(waits_for=row.pop("holder"), **row) for row in silent]
     for row in [status, *runs, *waiting]:
-        print(" ".join(f"{key}={value}" for key, value in row.items()).replace("\n", "\\n"))
+        line = " ".join(f"{key}={value}" for key, value in row.items())
+        print(line.replace("\r", "\\r").replace("\n", "\\n"))
 
 
 def _command(args):
