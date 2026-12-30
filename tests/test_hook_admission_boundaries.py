@@ -101,11 +101,13 @@ def test_inspection_strips_only_factory_telemetry(tmp_path):
         cwd=tmp_path,
         env={
             "PATH": os.defpath,
+            "HOME": str(tmp_path),
             "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
             "FACTORY_OTEL": "enabled",
             "FACTORY_OTEL_ENDPOINT": "synthetic",
             "FACTORY_OTELX": "suffix",
             "FACTORY_SENTINEL": "preserved",
+            "OTHER_FACTORY_OTEL": "embedded",
         },
         capture_output=True, text=True, timeout=10,
     )
@@ -114,3 +116,4 @@ def test_inspection_strips_only_factory_telemetry(tmp_path):
     child = json.loads((tmp_path / "environment.json").read_text())
     assert not [key for key in child if key.startswith("FACTORY_OTEL")]
     assert child["FACTORY_SENTINEL"] == "preserved"
+    assert child["OTHER_FACTORY_OTEL"] == "embedded"
