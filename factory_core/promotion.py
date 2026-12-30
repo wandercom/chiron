@@ -37,8 +37,8 @@ from __future__ import annotations
 
 import fnmatch
 import re
-from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Iterable, Mapping, Sequence
+from dataclasses import dataclass, replace
 from typing import Any
 
 from factory_core.checklist import (
@@ -62,7 +62,7 @@ from factory_core.criticality import (
     CriticalityResolution,
     ResolvedSurface,
     normalize_label,
-    resolve_criticality,
+    resolve_criticality as _resolve_labels,
 )
 from factory_core.evidence import EvidenceIntegrity
 from factory_core.independence import (
@@ -499,7 +499,8 @@ def _derive_disturbed_surfaces(
     its export by being called, not by intending to be).
     """
 
-    paths = sorted({str(path).strip() for path in changed_paths if str(path).strip()})
+    # Whitespace is filename data, including when it is the entire name.
+    paths = sorted({path for path in changed_paths if path})
     if surface_map is None:
         return _SurfaceDerivation(unmapped_paths=tuple(paths), map_missing=bool(paths))
     globs = sorted(surface_map.keys())
@@ -723,9 +724,7 @@ def promotion_attestation_subject(
         "candidate_digest": request.candidate_digest,
         "lane": normalize_label(request.lane),
         "criticality_profile_digest": profile.content_digest,
-        "changed_paths": sorted(
-            str(path).strip() for path in request.changed_paths if str(path).strip()
-        ),
+        "changed_paths": sorted(path for path in request.changed_paths if path),
         "surface_map": (
             {str(k): str(v) for k, v in sorted(request.surface_map.items())}
             if request.surface_map is not None
@@ -866,6 +865,45 @@ def _validate_authority_evidence(
     if not evidence.verifies_binding(expected_body):
         return False, invalid_code, True
     return True, None, False
+
+
+def _resolve_path_criticality(
+    profile: CriticalityProfile,
+    disturbed_surface_ids: Iterable[str],
+    policy: SegregationPolicy,
+    evaluated_at: int = 0,
+) -> CriticalityResolution:
+    """Keep reserved path identities separate even when they share a normalized label."""
+    roots = tuple(disturbed_surface_ids)
+    resolution = _resolve_labels(profile, roots, policy, evaluated_at)
+    paths: dict[str, list[str]] = {}
+    for surface_id in roots:
+        if surface_id.startswith("path:"):
+            paths.setdefault(normalize_label(surface_id), []).append(surface_id)
+    if all(names == [label] for label, names in paths.items()):
+        return resolution
+
+    surfaces = {
+        exact: replace(surface, surface_id=exact)
+        for surface in resolution.surfaces
+        for exact in paths.get(surface.surface_id, [surface.surface_id])
+    }
+    reports = []
+    for report in resolution.reports:
+        code, _, label = report.partition(":")
+        if label in paths:
+            reports.extend(f"{code}:{exact}" for exact in paths[label])
+        else:
+            reports.append(report)
+    return replace(
+        resolution,
+        surfaces=tuple(surfaces[key] for key in sorted(surfaces)),
+        reports=tuple(dict.fromkeys(reports)),
+    )
+
+
+# Preserve the existing module binding and call signature for promotion callers.
+resolve_criticality = _resolve_path_criticality
 
 
 def decide_promotion(
