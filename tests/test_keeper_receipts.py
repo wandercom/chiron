@@ -11,13 +11,12 @@ rules. ``test_keeper_receipts_ledger`` runs the same path against the real ledge
 
 from __future__ import annotations
 
-import json
 import subprocess
 import sys
 
 import pytest
 
-from harness import keeper_settings, keeper_synedrion
+from harness import keeper_settings, keeper_synedrion, receipts_account
 from harness.keeper import Refused, SourceUnavailable
 from tests.keeper_github import RealRuns
 from tests.keeper_support import ORDER, REPO_ROOT, git
@@ -295,15 +294,10 @@ def test_a_ledger_without_receipts_leaves_a_review_alone(world):
 
 def test_only_a_missing_receipt_command_reads_as_an_older_ledger(tmp_path, monkeypatch):
     """The service answers 404 for a command it does not know. Any other 404 is an outage."""
-    import urllib.error
-    import urllib.request
-
-    def absent(self, request, timeout):
-        raise urllib.error.HTTPError(request.full_url, 404, "not found", {}, None)
-
-    monkeypatch.setattr(urllib.request.OpenerDirector, "open", absent)
-    (tmp_path / "token").write_text(json.dumps("fixture"))
-    call = keeper_synedrion.service("http://127.0.0.1:1", tmp_path / "token")
+    account = receipts_account.Account("https://ledger.example", tmp_path / "token", tmp_path)
+    monkeypatch.setattr(
+        receipts_account.Account, "_ask", lambda *_: lambda path, body: (404, {"error": "no"}))
+    call = keeper_synedrion.service(account)
     with pytest.raises(Refused, match="receipts-unsupported"):
         call("receipt/draft", {"task": "one"})
     with pytest.raises(SourceUnavailable):

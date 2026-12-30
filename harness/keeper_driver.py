@@ -28,8 +28,8 @@ from harness.native_session import Journal
 
 
 class StartBlocked(Exception):
-    def __init__(self, kind: str) -> None:
-        self.kind = kind
+    def __init__(self, kind: str, **detail: str) -> None:
+        self.kind, self.detail = kind, detail
         super().__init__(kind)
 
 
@@ -213,12 +213,15 @@ def _start(runs: Path, name: str) -> None:
 def _require_validator() -> None:
     configured = model_settings.resolve("validator")
     if not agents.coordinator_wake_resume(configured["agent"]):
-        raise StartBlocked("validator-unsupported")
+        raise StartBlocked("validator-unsupported", agent=configured["agent"])
 
 
 class FactoryDriver:
     def __init__(self, home: Path) -> None:
         self.runs = home.resolve() / defaults.RUNS
+
+    def check(self) -> None:
+        _require_validator()
 
     def start(self, name: str, *, task_file: Path, repo: Path) -> None:
         _require_validator()

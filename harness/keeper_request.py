@@ -1,8 +1,11 @@
-"""Take an approved request from its repository's own remote, or hold it.
+"""Take what a run starts from out of its repository's own remote, or hold the task.
 
 A prepared request names the commit its work starts from, and a task document at an exact commit,
 path and digest. A person approved those, so nothing else may stand in for them: not the local
 checkout, not a branch that moved, and not a document that only has the right name.
+
+Any other task starts at the tip of the remote's default branch. It can have waited for a merge,
+which is there when the task is offered, and in the local checkout only once somebody pulls.
 
 What comes from the remote is kept in a repository of the keeper's own, apart from the checkout.
 An object that is in there was on the remote, which its presence in a checkout never shows.
@@ -18,7 +21,7 @@ from pathlib import Path
 from factory_runtime.host_git import OBJECT_ID, HostGitError, run_host_git
 from factory_runtime.prepared_request import TaskDocumentMissing, receipt_document
 from harness import keeper_settings as defaults
-from harness.keeper_prepare import Approved, origin_url
+from harness.keeper_prepare import Base, behind, origin_url
 from harness.keeper_source import Refused, Task
 
 DEFAULT_BRANCH = re.compile(r"ref: (refs/heads/[^\s:*?^~\[\\]+)\tHEAD")
@@ -26,16 +29,11 @@ WHOLE = "refs/approved/"
 NO_ANSWER = "remote-unreachable"
 
 
-def obtain(home: Path, task: Task) -> Approved | None:
-    """The commit and document a prepared request names, or `Refused`. None for other tasks."""
-    if task.request is None:
-        return None
+def obtain(home: Path, task: Task) -> Base:
+    """The commit and document a prepared request names, or the remote's newest, or `Refused`."""
     receipt = task.prepared
-    if receipt is None:
+    if task.request is not None and receipt is None:
         raise Refused("offer-changed")  # Noted by a version that kept no receipt with a claim.
-    document = receipt.get("task_document_ref")
-    base = receipt["commit"]
-    wanted = [base, *([document["commit"]] if document else [])]
     url = origin_url(task.repo)
     if not url:
         raise Refused("no-remote")
@@ -59,7 +57,12 @@ def obtain(home: Path, task: Task) -> Approved | None:
     if not _fetch(kept, branch, branch):
         raise Refused(NO_ANSWER)
     run_host_git(kept, ["symbolic-ref", "HEAD", branch])
-    for commit in wanted:
+    tip = run_host_git(kept, ["rev-parse", "--verify", f"{branch}^{{commit}}"]).decode().strip()
+    if receipt is None:
+        return Base(kept, tip, 0)
+    document = receipt.get("task_document_ref")
+    base = receipt["commit"]
+    for commit in (base, *([document["commit"]] if document else [])):
         if not OBJECT_ID.fullmatch(commit) or not (
             _has(kept, commit) or (_fetch(kept, commit, WHOLE + commit) and _has(kept, commit))
         ):
@@ -70,8 +73,7 @@ def obtain(home: Path, task: Task) -> Approved | None:
         raise Refused("document-missing") from exc
     except ValueError as exc:
         raise Refused("document-mismatched") from exc
-    newer = int(run_host_git(kept, ["rev-list", "--count", f"{base}..{branch}"]))
-    return Approved(kept, base, newer, text)
+    return Base(kept, base, behind(kept, base, tip), text)
 
 
 def _has(repository: Path, commit: str) -> bool:

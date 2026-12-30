@@ -7,6 +7,9 @@ public API is still pre-1.0.
 
 ### Added
 
+- Grok runs through `cursor-agent` again, and setup's default Tester is `grok-4.7-high` on
+  it, so a plain setup no longer needs `--tester`. Every other hosted model family still
+  runs only on its own vendor's CLI, and the `grok` agent is still refused.
 - `factory report --runs DIR` prints one line of JSON per pass that says what a repository's runs
   show: what happened, who asks, each lane's commits and paths, and the latest test result. Each
   line is a whole message with its ID, its sender's version and its time. Other tools read this
@@ -55,6 +58,21 @@ public API is still pre-1.0.
 
 ### Changed
 
+- The setup of the account for `factory receipts` proves the separation on a file without a secret.
+  It tried to read the real token, which would have shown it where the separation failed. Making the
+  token no longer writes over one that is there.
+- `factory-setup` installs the devshell of 2026-12-30, with Kindex 0.56.0 and the Kinbase that asks
+  Kindex for its notes instead of opening its database, and without the Constrain, Pact and
+  Transmogrifier commands. That devshell has no Intel Mac build, so setup stops on an Intel Mac
+  before moving its checkout and says what to run instead. Kindex and Kinbase from an earlier
+  `--components kindex` give way to that devshell unless they are at its pins.
+- `factory-setup` clones the Factory of 2026-12-30 instead of the one of 2026-11-16. Its roles write
+  and challenge the contract themselves.
+- `factory receipts` also needs the names of the steps that run the tests, because a job is green
+  when it skipped them. **`jobs` maps each job to its steps now**, such as
+  `{"unit": ["Run the tests"]}`, and a list of jobs is refused. A step that was skipped, failed or
+  isn't there holds the build with `step-not-passed`. The receipt says which run, attempt and job
+  page it rests on.
 - `/build` reviews with the code passes and challenge lenses in `docs/standards/REVIEW.md`. It no
   longer calls the `advocate` command.
 - `factory receipts` validates a build only if it can show that it runs on another account than the
@@ -62,13 +80,44 @@ public API is still pre-1.0.
   `ledger_account` in its settings, and `--check` says whether they hold. It now also leaves builds
   to somebody else that change existing tests or how they are tested. See
   [Validating from GitHub's jobs](docs/CI-RECEIPTS.md).
+- `factory keeper` sends its Synedrion token to an `http` ledger on the same machine only while the
+  account in `ledger_account` holds the port, as `factory receipts` already did. **Add
+  `ledger_account` to the keeper's settings if their address starts with `http://`.** Without it
+  every keeper command refuses to load them. Requests to the ledger no longer go through a proxy.
+
+- `factory keeper` builds every task from its repository's remote. A task that is no prepared
+  request starts at the newest commit of the remote's default branch, fetched for that start,
+  instead of at whatever the checkout on the machine held. A task that waited for a merge now has
+  that merge without anyone pausing the keeper and pulling. **A checkout needs an `origin` that the
+  keeper's account can fetch from**: without one its tasks are held with `no-remote`, and without
+  an answer with `remote-unreachable`. Commits that nobody pushed are no longer in a build. The
+  `start` event names the `base` of every run.
 
 ### Fixed
 
+- `factory resume RUN --seat orchestrator` works from the `factory` command. Only
+  `harness/run_record.py` took `--seat`.
+- When an Orchestrator ends or a run's session is gone, the restart command that the Validator is
+  given reaches the Factory that holds the run. It always said `factory`, which on a machine that
+  `factory-setup` prepared is the devshell's, and that one can't read a run a checkout started.
+- `/build` and the Validator's prompt call Factory's own Python. They called `python`, which a Mac
+  doesn't have by default.
+- `factory receipts` works with Python and a copy of Factory alone, as its setup says. It passed
+  `--check` and then ended at its first question to GitHub, for want of the `jsonschema` package.
+- A copy of Factory that another account owns, such as one that root installed, knows its own
+  commit again. `factory version` said `revision unknown` there, and each run's `factory_version`
+  had no revision, so nobody could tell which Factory built a pull request.
+- Connecting Kinbase no longer writes into Kinbase's private store. `factory-setup` used to
+  open that database and insert a clock; it now asks Kinbase whether it has one, which it does
+  once it has verified a signed snapshot. A Kinbase without one stops the step with what to do.
+  A dry run does not ask, and a Kinbase that does not answer is no longer called too old.
 - `factory cleanup --compact` removes a disposable validation copy whose `.kin/` and
   `.factory/` files match the validated commit. It refused every copy of a target that
   tracks either folder. State a check added or changed there is still retained, and the
   refusal names the path (#255).
+- `factory keeper` looks whether the configured Validator can be woken and resumed before it claims
+  a task. With one that can't, it claimed the next task and gave it back on every pass. Now it
+  claims nothing and says `validator-unsupported` once, with the agent's name.
 - Codex lanes now report their turns, so the watchdog no longer stops a lane that finished
   its turn and waits at its prompt as hung. Codex skipped the lane's report hooks unless
   someone trusted them with `/hooks` or `FACTORY_SEAT_TRUST=1`; each Codex lane is now

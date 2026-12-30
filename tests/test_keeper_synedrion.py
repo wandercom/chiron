@@ -8,6 +8,8 @@ programs are run against each other outside this suite, because they live in two
 from __future__ import annotations
 
 import json
+import os
+import pwd
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -21,6 +23,7 @@ from harness.keeper_source import stamp
 from tests.keeper_support import ORDER, SPECIFICATION, World, make_handover, sha256_file
 
 TOKEN = "fixture-token"  # noqa: S105
+ME = pwd.getpwuid(os.geteuid()).pw_name
 
 
 class Service:
@@ -149,6 +152,7 @@ def source(world, service, tmp_path):
             {
                 "url": service.url,
                 "token_file": str(tmp_path / "token"),
+                "ledger_account": ME,
                 "worker": "mac-1",
                 "engineer": "ada",
                 "model": "model-a",
@@ -336,9 +340,56 @@ def test_an_unusable_answer_is_an_outage_and_stops_no_run(world, service, source
     assert TOKEN not in world.event_log_text()
 
 
+def settings_with(tmp_path, **changed):
+    """The settings of ``source``, with one of them changed. None leaves it out."""
+    path = tmp_path / "synedrion.json"
+    row = json.loads(path.read_text()) | changed
+    path.write_text(json.dumps({key: value for key, value in row.items() if value is not None}))
+    return path
+
+
+@pytest.mark.usefixtures("source")
 def test_a_token_never_goes_over_plain_http_to_another_machine(tmp_path):
     with pytest.raises(ValueError, match="https"):
-        keeper_synedrion.service("http://ledger.example", tmp_path / "token")
+        keeper_synedrion.load(settings_with(tmp_path, url="http://ledger.example"))
+
+
+@pytest.mark.usefixtures("source")
+def test_plain_http_needs_the_account_that_runs_the_ledger(service, tmp_path):
+    """Without it nothing says who should answer, and any account can take the port."""
+    with pytest.raises(ValueError, match="ledger_account"):
+        keeper_synedrion.load(settings_with(tmp_path, ledger_account=None))
+    assert service.calls == []
+
+
+def test_who_else_takes_the_port_of_the_ledger_gets_no_token(world, service, source, tmp_path):
+    """The run goes on as in any outage, and the event says that somebody else is there."""
+    offer(world, service, "one")
+    keeper = world.keeper(source=source)
+    world.start_working(keeper, "one")
+    service.calls.clear()
+    other = next(row.pw_name for row in pwd.getpwall() if row.pw_uid != os.geteuid())
+    taken, _ = keeper_synedrion.load(settings_with(tmp_path, ledger_account=other))
+    keeper = world.keeper(source=taken)
+    keeper.tick()
+    keeper.tick()
+    assert service.calls == []
+    assert world.driver.stopped == []
+    [said] = world.events("source-unreachable")
+    assert said["detail"] == {"cause": "another-serves-ledger"}
+
+
+def test_a_taken_port_is_told_also_when_the_ledger_was_down_before(world, service, source,
+                                                                   tmp_path):
+    """Catches a report that an ordinary outage has already used up."""
+    down, _ = keeper_synedrion.load(settings_with(tmp_path, url="http://127.0.0.1:1"))
+    world.keeper(source=down).tick()
+    other = next(row.pw_name for row in pwd.getpwall() if row.pw_uid != os.geteuid())
+    taken, _ = keeper_synedrion.load(
+        settings_with(tmp_path, url=service.url, ledger_account=other))
+    world.keeper(source=taken).tick()
+    assert [row["detail"]["cause"] for row in world.events("source-unreachable")] == [
+        "service-unreachable", "another-serves-ledger"]
 
 
 # -- only the ledger plans ------------------------------------------------------------------

@@ -108,6 +108,7 @@ class NativeRoutingTests(unittest.TestCase):
             ("codex-interactive", "gpt-fixture-high"),
             ("claude", "claude-fixture-medium"),
             ("agy", "gemini-4-carbon-high"),
+            ("cursor-agent", "grok-4.7-high"),
         ):
             with self.subTest(adapter=adapter, model=model):
                 # This pure selection does not attest availability in a provider catalog.
@@ -131,7 +132,8 @@ class NativeRoutingTests(unittest.TestCase):
             ("agy", "gpt-fixture", "codex"),
             ("codex", "claude-fixture", "claude"),
             ("claude", "gemini-fixture", "agy"),
-            ("cursor-agent", "grok-fixture", "grok"),
+            ("agy", "grok-fixture", "cursor-agent"),
+            ("codex", "grok-fixture", "cursor-agent"),
         ):
             with self.subTest(adapter=adapter, model=model):
                 with self.assertRaises(ValueError) as raised:
@@ -222,7 +224,7 @@ class NativeRoutingTests(unittest.TestCase):
                 "cursor-agent", "gemini-4-carbon-high", "high", "synthetic fixture", self.root
             )
         with self.assertRaises(ValueError):
-            harness("cursor-agent").turn(model="grok-fixture", effort="", cwd=self.root)
+            harness("cursor-agent").turn(model="claude-fixture", effort="", cwd=self.root)
         self.assertEqual(record.read_bytes(), before)
         self.assertEqual(
             sorted(p.name for p in self.root.iterdir()),

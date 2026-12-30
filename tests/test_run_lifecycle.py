@@ -724,7 +724,7 @@ def test_a_kickoff_run_whose_tmux_server_dies_tells_its_validator(tmp_path, monk
         time.sleep(0.5)
         rows = [json.loads(line) for line in inbox.read_text().splitlines()]
         assert [row["text"].split(" ", 1)[0] for row in rows] == ["FACTORY_RUN_STOPPED"]
-        assert "factory resume crashed" in rows[0]["text"]
+        assert run_record.operator_command("resume", "crashed", root.parent) in rows[0]["text"]
     finally:
         run_lifecycle._tmux(doc, "kill-server")
         if stray.exists():
@@ -786,7 +786,9 @@ def test_a_validator_hears_once_of_an_orchestrator_at_a_dialog_or_ended(tmp_path
             "FACTORY_SEAT_DIALOG_POSSIBLE", "FACTORY_SEAT_EXITED",
         ]
         assert "(exit 0)" in told[1]
-        assert f"factory resume seatwatch --runs {root.parent} --seat orchestrator" in told[1]
+        restart = run_record.operator_command(
+            "resume", "seatwatch", root.parent, "--seat", "orchestrator")
+        assert f"`{restart}`" in told[1]
         # Once the Validator stops its inbox, an Orchestrator leaving is the run ending.
         importlib.import_module("harness.inbox_wake").stop(root)
         with exits.open("a") as stream:

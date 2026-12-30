@@ -33,6 +33,7 @@ class Builder:
         self.world.worker = "builder-1"
         self.write(self.world.repo, begin)
         git(self.world.repo, "commit", "--quiet", "-m", "tests")
+        git(self.world.repo, "push", "--quiet", "origin", "HEAD:main")  # A run starts from there.
         self.keeper = None
         self.root = root
 

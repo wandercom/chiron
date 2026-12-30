@@ -16,8 +16,9 @@ from __future__ import annotations
 
 import pytest
 
-from harness.keeper import hold_state
-from tests.keeper_support import BROKEN_TASK_FILES, GIB, SwitchableSource, World
+from harness import keeper_driver
+from harness.keeper import FactoryDriver, hold_state
+from tests.keeper_support import BROKEN_TASK_FILES, GIB, DroppedReplies, SwitchableSource, World
 
 FLOOR = 5 * GIB
 
@@ -331,6 +332,31 @@ def test_a_validator_seat_that_cannot_be_woken_and_resumed_refuses_the_start(wor
 
     assert sorted(world.driver.started_names()[2:]) == ["delta", "gamma"]
     assert len(world.events("start-refused")) == 1
+
+
+def test_with_an_unsupported_validator_nothing_is_claimed_and_it_is_said_once(
+        world, monkeypatch):
+    """Catches a keeper that takes the next task and hands it back on every pass, which fills
+    the ledger with claims and keeps the task from a machine that could build it. The setting is
+    the machine's, so another task at the front is no news. The real driver reads it."""
+    monkeypatch.setenv("FACTORY_VALIDATOR_AGENT", "codex")
+    three_tasks(world)
+    world.driver = FactoryDriver(world.home)
+    source = DroppedReplies(world.source())
+    keeper = world.keeper(source=source)
+    keeper.tick()
+    world.source().claim("t1", "host-b:keeper", branch="keeper/alpha", lease_seconds=10**6)
+    world.pass_time(keeper, 1000)
+
+    assert source.calls == []
+    assert [e["kind"] for e in world.events()] == ["start-refused"]
+    assert world.events()[0]["detail"] == {"reason": "validator-unsupported", "agent": "codex"}
+    assert not (world.home / "repos").exists()
+
+    monkeypatch.setenv("FACTORY_VALIDATOR_AGENT", "claude")
+    monkeypatch.setattr(keeper_driver, "_start", lambda *_: None)  # No seat opens in a test.
+    keeper.tick()
+    assert ("claim", "t2") in source.calls, "it goes on without a restart once that is fixed"
 
 
 def test_a_run_waiting_on_an_answer_keeps_its_slot_while_no_other_work_is_ready(world):

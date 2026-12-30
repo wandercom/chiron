@@ -8,9 +8,12 @@ between two accounts, are in ``test_ci_receipts_accounts``.
 
 from __future__ import annotations
 
+import http.client
 import json
 import os
 import pwd
+import signal
+import socket
 import subprocess
 import sys
 from dataclasses import replace
@@ -29,15 +32,20 @@ HEAD, OTHER, MERGED, BASE = "a" * 40, "b" * 40, "c" * 40, "d" * 40
 LINK = "https://github.com/acme/shop/pull/7"
 CI = ".github/workflows/ci.yml"
 WEB = ".github/workflows/web.yml"
-SHOP = Repository("acme/shop", "main", {CI: ("unit",), WEB: ("browser",)})
-SETTINGS = {"github": "acme/shop", "branch": "main", "jobs": {CI: ["unit"], WEB: ["browser"]}}
+STEP = "Run the tests"
+SHOP = Repository("acme/shop", "main", {CI: {"unit": (STEP,)}, WEB: {"browser": (STEP,)}})
+SETTINGS = {"github": "acme/shop", "branch": "main",
+            "jobs": {CI: {"unit": [STEP]}, WEB: {"browser": [STEP]}}}
 REPOS = "repos/acme/shop"
 BRANCH = "keeper/alpha"
 ME = pwd.getpwuid(os.geteuid()).pw_name
 
 
-def job(name, conclusion="success"):
-    return {"name": name, "conclusion": conclusion}
+def job(name, conclusion="success", *steps):
+    """A job as GitHub lists it. Without ``steps`` its test step ended as the job did."""
+    steps = steps or (("Set up job", "success"), (STEP, conclusion))
+    return {"name": name, "conclusion": conclusion,
+            "steps": [{"name": step, "conclusion": ended} for step, ended in steps]}
 
 
 class GitHub:
@@ -58,7 +66,10 @@ class GitHub:
         self.runs[number] = {"id": number, "path": path, "head_branch": branch,
                              "head_repository": {"full_name": fork},
                              "pull_requests": [{"number": pull} for pull in pulls]}
-        self.jobs[number] = list(jobs)
+        self.jobs[number] = [
+            {"run_id": number, "run_attempt": 1,
+             "html_url": f"https://github.com/acme/shop/actions/runs/{number}/job/{number}{at}",
+             **row} for at, row in enumerate(jobs)]
 
     def answers(self):
         """Every route this change can be asked for, without its pages."""
@@ -142,8 +153,11 @@ def test_every_named_job_passing_on_the_drafted_commit_validates_it_once(world):
     [(path, body)] = world.book.sent
     assert path == "receipt/validated"
     assert (body["task"], body["commit"], body["link"]) == ("alpha", HEAD, LINK)
-    assert json.loads(body["jobs"]) == [{"name": "ci.yml: unit", "result": "passed"},
-                                        {"name": "web.yml: browser", "result": "passed"}]
+    runs = "https://github.com/acme/shop/actions/runs"
+    assert json.loads(body["jobs"]) == [
+        {"name": f"ci.yml: unit [{STEP}] run 1 attempt 1 {runs}/1/job/10", "result": "passed"},
+        {"name": f"web.yml: browser [{STEP}] run 2 attempt 1 {runs}/2/job/20",
+         "result": "passed"}]
     world.github.asked.clear()
     assert world.look() == []
     assert len(world.book.sent) == 1 and not world.github.asked
@@ -176,6 +190,40 @@ def test_a_job_that_did_not_pass_validates_nothing(world, jobs, reason, named):
     [row] = world.look()
     assert (row["held"], row["reason"], row["jobs"]) == ("validated", reason, named)
     assert not world.book.sent
+
+
+@pytest.mark.parametrize(("steps", "named"), [
+    ([(STEP, "skipped")], ["web.yml: browser: Run the tests: skipped"]),
+    ([("Build", "success")], ["web.yml: browser: Run the tests: not there"]),
+    ([(STEP, "success"), (STEP, "skipped")], ["web.yml: browser: Run the tests: skipped"]),
+    ([(STEP, "failure")], ["web.yml: browser: Run the tests: failure"]),
+    ([(STEP, "cancelled")], ["web.yml: browser: Run the tests: cancelled"]),
+    ([(STEP, None)], ["web.yml: browser: Run the tests: None"]),
+    ([(STEP.lower(), "success")], ["web.yml: browser: Run the tests: not there"]),
+])
+def test_a_green_job_whose_test_step_did_not_pass_validates_nothing(world, steps, named):
+    """A step can be skipped by its condition, or go on after an error, and the job is green."""
+    world.github.ran(2, WEB, job("browser", "success", *steps))
+    [row] = world.look()
+    assert (row["held"], row["reason"], row["steps"]) == ("validated", "step-not-passed", named)
+    assert not world.book.sent
+
+
+@pytest.mark.parametrize("unclear", [
+    {"steps": None}, {"run_attempt": None}, {"html_url": None}, {"run_id": "2"}])
+def test_a_job_that_github_does_not_describe_validates_nothing(world, unclear):
+    world.github.ran(2, WEB, {**job("browser"), **unclear})
+    [row] = world.look()
+    assert (row["held"], row["reason"]) == ("validated", "github-unclear")
+    assert not world.book.sent
+
+
+def test_a_later_attempt_is_the_one_that_the_receipt_names(world):
+    world.github.ran(2, WEB, {**job("browser"), "run_attempt": 3})
+    [row] = world.look()
+    assert row["receipt"] == "validated"
+    [(_, body)] = world.book.sent
+    assert " run 2 attempt 3 https://" in json.loads(body["jobs"])[1]["name"]
 
 
 def test_a_job_of_that_name_somewhere_else_does_not_count(world):
@@ -439,13 +487,67 @@ def test_silence_on_either_side_is_named_and_not_guessed(world, capsys):
     assert row["reason"] == "github-unreachable"
 
 
+def test_it_asks_github_with_nothing_but_python_and_a_copy_of_factory(tmp_path):
+    """The setup asks for no packages, and `--check` never asks GitHub, so it can't tell."""
+    gh = tmp_path / "gh"
+    gh.write_text("#!/bin/sh\nls -A | tr -d '\\n' | sed 's/.*/{\"found\": \"&\"}/'\n")
+    gh.chmod(0o755)
+    # With -S Python finds no installed package, whatever this suite runs with.
+    done = subprocess.run(
+        [sys.executable, "-S", "-c", "import json; from harness import ci_receipts; "
+         "print(json.dumps(ci_receipts.github('user')))"], cwd=ROOT, text=True,
+        capture_output=True, env={"PATH": f"{tmp_path}:/usr/bin:/bin"}, timeout=60)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout) == {"found": ".kindex-no-index"}
+
+
 # An http address is on this machine, so the settings say whose port it is.
 LEDGER = {"url": "http://127.0.0.1:1", "token_file": "token", "ledger_account": ME}
+
+
+@pytest.mark.parametrize("flags, interrupt, expected", [
+    pytest.param(["--once"], True, 130, id="once-interrupted"),
+    pytest.param(["--once"], False, 0, id="once-completed"),
+    pytest.param([], True, 0, id="continuous-interrupted"),
+])
+def test_receipts_exit_with_no_test_jobs(tmp_path, flags, interrupt, expected):
+    token = tmp_path / "token"
+    token.write_text("test-token")
+    path = tmp_path / "ci.json"
+    with socket.create_server(("127.0.0.1", 0)) as ledger_server:
+        ledger_server.settimeout(30)
+        path.write_text(json.dumps({
+            "url": f"http://127.0.0.1:{ledger_server.getsockname()[1]}",
+            "token_file": str(token), "ledger_account": ME,
+            "repos": {"shop": {**SETTINGS, "jobs": None}}}))
+        command = [sys.executable, "-m", "factory_runtime.cli", "receipts",
+                   "--synedrion", str(path), *flags]
+        with subprocess.Popen(command, cwd=ROOT) as process:
+            try:
+                connection, _ = ledger_server.accept()
+                with connection, connection.makefile("rb") as request:
+                    connection.settimeout(10)
+                    assert request.readline().split()[:2] == [b"GET", b"/v1/views/stopped"]
+                    http.client.parse_headers(request)
+                    if interrupt:
+                        # Keep the read pending until the CLI handles Ctrl-C.
+                        process.send_signal(signal.SIGINT)
+                    else:
+                        connection.sendall(b'HTTP/1.0 200 OK\r\nContent-Length: 27\r\n\r\n'
+                                           b'{"ok": true, "waiting": []}')
+                    assert process.wait(timeout=10) == expected
+            finally:
+                if process.poll() is None:
+                    process.kill()
 
 
 @pytest.mark.parametrize("change", [
     {"jobs": {}}, {"jobs": {CI: []}}, {"jobs": {CI: "unit"}}, {"jobs": {CI: [""]}},
     {"jobs": {CI: ["unit", "unit"]}}, {"jobs": {"CI": ["unit"]}}, {"jobs": ["unit"]},
+    {"jobs": {CI: ["unit"]}}, {"jobs": {CI: {}}}, {"jobs": {"CI": {"unit": [STEP]}}},
+    {"jobs": {CI: {"unit": []}}}, {"jobs": {CI: {"unit": None}}}, {"jobs": {CI: {"": [STEP]}}},
+    {"jobs": {CI: {"unit": [""]}}}, {"jobs": {CI: {"unit": [STEP, STEP]}}},
+    {"jobs": {CI: {"unit": STEP}}},
     {"github": None}, {"branch": ""}, {"protected": "ci/"}, {"tests": "checks/"}])
 def test_settings_that_would_check_nothing_are_refused(tmp_path, change):
     path = tmp_path / "ci.json"

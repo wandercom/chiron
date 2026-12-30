@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -24,6 +25,7 @@ type repoContract struct {
 	requiredMakeTargets []string
 	// requiredSubstrings maps a relative file to text it must contain; used
 	// where the installer depends on an interface (a flag, a path, a key).
+	// "a|b" is met by either.
 	requiredSubstrings map[string][]string
 	// warnSubstrings maps a relative file to text the installer expects but
 	// can live without; absence is reported as a warning, not a block.
@@ -41,8 +43,9 @@ func devshellContract() repoContract {
 		},
 		requiredSubstrings: map[string][]string{
 			// The build step targets .#default and agent config points at
-			// these package binaries by name.
-			"flake.nix": {"default = pkgs.buildEnv", "kindex"},
+			// these package binaries by name. Devshells before 2026-11-19 define
+			// the default in place; --tooling-devshell-ref can name one.
+			"flake.nix": {"default = devshellEnv|default = pkgs.buildEnv", "pkgs.buildEnv", "kindex"},
 			// nix-bootstrap.sh installs direnv and nix-direnv and marks the
 			// direnvrc loader devshellBootstrapStep checks for.
 			"nix-bootstrap.sh": {"nixpkgs#nix-direnv", nixDirenvMarker},
@@ -114,7 +117,7 @@ func (c repoContract) verify(o Options) (problems, warnings []string) {
 	}
 	for f, needles := range c.requiredSubstrings {
 		for _, n := range needles {
-			if !FileContains(filepath.Join(dir, f), n) {
+			if !slices.ContainsFunc(strings.Split(n, "|"), func(s string) bool { return FileContains(filepath.Join(dir, f), s) }) {
 				problems = append(problems, fmt.Sprintf("%s no longer contains %q", f, n))
 			}
 		}

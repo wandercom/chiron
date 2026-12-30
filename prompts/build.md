@@ -242,7 +242,8 @@ Break the problem into implementable components:
 - Write each contract as CONTRACTS.md K5–K11 describe: what is done when, what each component
   owns, and for every operation what it takes, what it returns and how it fails. For more than one
   component or a new interface, write it as a contract file and run
-  `python $FACTORY_HOME/harness/work_contract.py check FILE`
+  `"$FACTORY_HOME/.venv/bin/python" "$FACTORY_HOME/harness/work_contract.py" check FILE`, with
+  `python3` instead where that checkout has no `.venv`
 - Challenge the design with the lenses in REVIEW.md that fit its risk, and fix what they find now,
   while a fix is still a sentence
 

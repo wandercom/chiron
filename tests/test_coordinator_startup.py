@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from factory_runtime import cli
 from harness import run_record
 
 _RUN = subprocess.run  # tests below replace subprocess.run; reading a launcher is not a seat
@@ -949,6 +950,38 @@ def test_a_restarted_orchestrator_that_fails_closes_only_its_window(launch, monk
     notice = json.loads((root / "validator/inbox.jsonl").read_text().splitlines()[-1])["text"]
     assert "the run's session and lanes are untouched" in notice
     assert notice.endswith("--seat orchestrator")
+
+
+def test_a_notice_names_the_factory_that_holds_the_run(tmp_path, monkeypatch):
+    """The `factory` on PATH can be another installation, which cannot read this run."""
+    runs = tmp_path / "with space"
+    root = runs / "task"
+    root.mkdir(parents=True)
+    monkeypatch.delenv("FACTORY_ATTACH_VIA_CLI", raising=False)
+    command = run_record.operator_command("resume", "task", runs, "--seat", "orchestrator")
+    # No `factory` anywhere on PATH, and the command still reaches this checkout's launcher.
+    ran = _RUN(["/bin/sh", "-c", command], capture_output=True, text=True, cwd=tmp_path,
+               env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)})
+    assert ran.returncode != 0 and "unrecognized" not in ran.stderr
+    assert str(root) in ran.stderr, ran.stderr
+    monkeypatch.setenv("FACTORY_ATTACH_VIA_CLI", "1")
+    assert shlex.split(run_record.operator_command("resume", "task", runs)) == [
+        "factory", "resume", "task", "--runs", str(runs)]
+
+
+@pytest.mark.parametrize("seat", [[], ["--seat", "orchestrator"]])
+def test_factory_resume_passes_the_seat_to_restart(tmp_path, monkeypatch, seat):
+    """The host's notices tell the Validator to run `factory resume RUN --seat orchestrator`."""
+    class Started(Exception):
+        pass
+
+    def execv(program, argv):
+        raise Started(argv[2:])
+
+    monkeypatch.setattr(cli.os, "execv", execv)
+    with pytest.raises(Started) as started:
+        cli.main(["resume", "task", "--runs", str(tmp_path), *seat])
+    assert started.value.args[0] == ["resume", "--runs", str(tmp_path), "--run", "task", *seat]
 
 
 def test_a_long_operator_path_still_starts_every_seat(launch, monkeypatch):

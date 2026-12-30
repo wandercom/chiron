@@ -48,6 +48,12 @@ func direnvRC(home string) string {
 }
 
 func (devshellBootstrapStep) Check(ctx context.Context, env *Env) (Status, string, error) {
+	// detectNix also reports NixAbsent when an installed binary fails --version.
+	if env.DryRun && env.Opts.Has(ComponentNix) {
+		if _, found := env.Have("nix"); !found {
+			return StatusMissing, "run once Determinate Nix is installed", nil
+		}
+	}
 	if flavor, _ := detectNix(ctx, env); flavor != NixDeterminate {
 		return StatusBlocked, "Determinate Nix is required by nix-bootstrap.sh", nil
 	}
@@ -109,6 +115,9 @@ func (devshellBuildStep) Title() string { return "Build the tooling-devshell env
 
 func (devshellBuildStep) Check(_ context.Context, env *Env) (Status, string, error) {
 	if _, ok := env.Have("nix"); !ok {
+		if env.DryRun && env.Opts.Has(ComponentNix) {
+			return StatusMissing, "built once Determinate Nix is installed", nil
+		}
 		return StatusBlocked, "nix not found", nil
 	}
 	link := env.Opts.DevshellLink()
