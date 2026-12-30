@@ -179,9 +179,6 @@ func (c *cloneStep) Check(ctx context.Context, env *Env) (Status, string, error)
 	if normalizeRepo(origin) != normalizeRepo(c.repo) {
 		return StatusBlocked, fmt.Sprintf("%s tracks %s, expected %s", c.dest, origin, c.repo), nil
 	}
-	if err := c.requireClean(ctx, env); err != nil {
-		return StatusBlocked, err.Error(), nil
-	}
 	head, err := env.Output(ctx, "git", "-C", c.dest, "rev-parse", "HEAD")
 	if err != nil {
 		return StatusBlocked, "cannot read HEAD of " + c.dest, nil
@@ -190,24 +187,47 @@ func (c *cloneStep) Check(ctx context.Context, env *Env) (Status, string, error)
 	if err != nil {
 		return StatusBlocked, err.Error(), nil
 	}
+	status := StatusDone
+	detail := shortRef(head) + " (" + c.ref + ")"
 	if ref == "" {
-		if strings.HasPrefix(head, c.ref) {
-			return StatusDone, shortRef(head), nil
-		}
 		// A pin is a minimum. Leave descendants where they are.
-		if _, err := env.Output(ctx, "git", "-C", c.dest, "merge-base", "--is-ancestor", target, "HEAD"); err == nil {
-			return StatusDone, shortRef(head) + ", includes the pin " + shortRef(c.ref), nil
+		if strings.HasPrefix(head, c.ref) {
+			detail = shortRef(head)
+		} else if _, err := env.Output(ctx, "git", "-C", c.dest, "merge-base", "--is-ancestor", target, "HEAD"); err == nil {
+			detail = shortRef(head) + ", includes the pin " + shortRef(c.ref)
+		} else {
+			status = StatusMissing
+			detail = fmt.Sprintf("at %s, pinned %s; will fetch and check out the pin", shortRef(head), shortRef(c.ref))
 		}
-		return StatusMissing, fmt.Sprintf("at %s, pinned %s; will fetch and check out the pin", shortRef(head), shortRef(c.ref)), nil
+	} else if head != target {
+		status = StatusMissing
+		detail = fmt.Sprintf("at %s; will fetch and check out %s", shortRef(head), c.ref)
 	}
-	if head != target {
-		return StatusMissing, fmt.Sprintf("at %s; will fetch and check out %s", shortRef(head), c.ref), nil
+	if err := c.requireClean(ctx, env, status == StatusMissing); err != nil {
+		return StatusBlocked, err.Error(), nil
 	}
-	return StatusDone, shortRef(head) + " (" + c.ref + ")", nil
+	return status, detail, nil
 }
 
-func (c *cloneStep) requireClean(ctx context.Context, env *Env) error {
-	dirty, err := env.Output(ctx, "git", "-C", c.dest, "status", "--porcelain", "--untracked-files=normal", "--ignored")
+func (c *cloneStep) requireClean(ctx context.Context, env *Env, moving bool) error {
+	args := []string{"-C", c.dest, "status", "--porcelain", "--untracked-files=normal"}
+	if moving {
+		// Installed checkouts contain ignored build outputs. Only a move
+		// needs to guard against overwriting ignored files.
+		args = append(args, "--ignored")
+		// Status can hide edits under assume-unchanged or skip-worktree.
+		// Refuse to move if we cannot verify cleanliness without changing the index.
+		files, err := env.Output(ctx, "git", "-C", c.dest, "ls-files", "-v", "-z")
+		if err != nil {
+			return fmt.Errorf("cannot inspect index of %s: %w", c.dest, err)
+		}
+		for _, entry := range strings.Split(files, "\x00") {
+			if len(entry) > 0 && (entry[0] == 'S' || (entry[0] >= 'a' && entry[0] <= 'z')) {
+				return fmt.Errorf("cannot verify %s is clean: index hides working tree changes", c.dest)
+			}
+		}
+	}
+	dirty, err := env.Output(ctx, "git", args...)
 	if err != nil {
 		return fmt.Errorf("cannot check working tree of %s: %w", c.dest, err)
 	}
@@ -221,7 +241,8 @@ func (c *cloneStep) requireClean(ctx context.Context, env *Env) error {
 // offline, but check origin for named refs before treating a prefix as a pin.
 func (c *cloneStep) resolveTarget(ctx context.Context, env *Env) (commit, ref string, err error) {
 	hex := shaRE.MatchString(c.ref)
-	if hex && len(c.ref) == 40 {
+	var localPin string
+	if hex {
 		ids, err := env.Output(ctx, "git", "-C", c.dest, "rev-parse", "--disambiguate="+c.ref)
 		if err != nil {
 			return "", "", fmt.Errorf("cannot check object ID %q: %w", c.ref, err)
@@ -232,7 +253,10 @@ func (c *cloneStep) resolveTarget(ctx context.Context, env *Env) (commit, ref st
 				return "", "", fmt.Errorf("cannot inspect object %q: %w", matches[0], err)
 			}
 			if kind == "commit" {
-				return matches[0], "", nil
+				localPin = matches[0]
+				if len(c.ref) == 40 {
+					return localPin, "", nil
+				}
 			}
 		}
 	}
@@ -240,6 +264,14 @@ func (c *cloneStep) resolveTarget(ctx context.Context, env *Env) (commit, ref st
 	branch, tag := "refs/heads/"+c.ref, "refs/tags/"+c.ref
 	out, err := env.Output(ctx, "git", "-C", c.dest, "ls-remote", "origin", branch, tag, tag+"^{}")
 	if err != nil {
+		// Offline, only accept a unique local commit without a conflicting
+		// tag or branch already known to this checkout.
+		if localPin != "" {
+			names, listErr := env.Output(ctx, "git", "-C", c.dest, "for-each-ref", "--format=%(refname)", branch, tag, "refs/remotes/origin/"+c.ref)
+			if listErr == nil && names == "" {
+				return localPin, "", nil
+			}
+		}
 		return "", "", fmt.Errorf("cannot query origin for %q: %w", c.ref, err)
 	}
 	refs := make(map[string]string)
@@ -253,6 +285,9 @@ func (c *cloneStep) resolveTarget(ctx context.Context, env *Env) (commit, ref st
 		if id := refs[name]; id != "" {
 			return id, strings.TrimSuffix(name, "^{}"), nil
 		}
+	}
+	if localPin != "" {
+		return localPin, "", nil
 	}
 	if hex {
 		// The pinned commit may only become available after fetching.
@@ -291,7 +326,7 @@ func (c *cloneStep) Apply(ctx context.Context, env *Env) error {
 		}
 	}
 	if !env.DryRun {
-		if err := c.requireClean(ctx, env); err != nil {
+		if err := c.requireClean(ctx, env, true); err != nil {
 			return err
 		}
 	}

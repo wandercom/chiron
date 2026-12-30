@@ -35,12 +35,34 @@ func TestCloneStepTreatsThePinAsAMinimum(t *testing.T) {
 		t.Fatalf("checkout past the pin: status %v (%s), want done", status, detail)
 	}
 
+	offline := t.TempDir() + "/missing"
+	git("remote", "set-url", "origin", offline)
+	step.repo, step.ref = offline, pin[:12]
+	if status, detail, _ := step.Check(context.Background(), env); status != StatusDone {
+		t.Errorf("offline abbreviated pin: status %v (%s), want done", status, detail)
+	}
+	git("remote", "set-url", "origin", "https://github.com/example/repo")
 	git("checkout", "-q", "--detach", pin)
 	git("commit", "-q", "--allow-empty", "-m", "elsewhere")
 	other := &cloneStep{id: "x.clone", repo: "https://github.com/example/repo", ref: git("rev-parse", "HEAD"), dest: dir}
 	git("checkout", "-q", "--detach", pin)
 	if status, _, _ := other.Check(context.Background(), env); status != StatusMissing {
 		t.Fatalf("checkout behind the pin: status %v, want missing", status)
+	}
+
+	step.repo = other.repo
+	step.ref = pin
+	if err := os.WriteFile(dir+"/.git/info/exclude", []byte("/.venv/\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(dir+"/.venv", 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dir+"/.venv/generated", nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if status, detail, _ := step.Check(context.Background(), env); status != StatusDone {
+		t.Errorf("installed checkout: status %v (%s), want done", status, detail)
 	}
 }
 
@@ -81,6 +103,26 @@ func TestCloneStepNamedRefs(t *testing.T) {
 
 	ctx := context.Background()
 	env := NewEnv(Options{Home: t.TempDir()})
+	for _, flag := range []string{"--assume-unchanged", "--skip-worktree"} {
+		t.Run(flag, func(t *testing.T) {
+			step := &cloneStep{repo: repo, ref: "v1", dest: t.TempDir() + "/checkout"}
+			git(repo, "clone", "-q", "-b", "topic", repo, step.dest)
+			git(step.dest, "update-index", flag, "empty")
+			path := step.dest + "/empty"
+			if err := os.WriteFile(path, []byte("draft"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if got, _, err := step.Check(ctx, env); err != nil || got != StatusBlocked {
+				t.Errorf("Check = %v, %v, want blocked", got, err)
+			}
+			if err := step.Apply(ctx, env); err == nil || git(step.dest, "rev-parse", "HEAD") != branch {
+				t.Fatal("expected hidden edit to block checkout")
+			}
+			if data, err := os.ReadFile(path); err != nil || string(data) != "draft" {
+				t.Fatalf("draft after Apply = %q, %v", data, err)
+			}
+		})
+	}
 	t.Run("ignored draft", func(t *testing.T) {
 		step := &cloneStep{repo: repo, ref: "v1", dest: t.TempDir() + "/checkout"}
 		git(repo, "clone", "-q", repo, step.dest)
