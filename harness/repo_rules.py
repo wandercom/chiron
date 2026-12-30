@@ -137,4 +137,6 @@ def main(argv: Sequence[str] | None = None) -> int:
 
 
 if __name__ == "__main__":
+    # Keep inventory paths lossless even when the inherited stdout encoding is ASCII.
+    sys.stdout.reconfigure(encoding="utf-8", errors="surrogateescape")
     raise SystemExit(main())
