@@ -63,11 +63,15 @@ func TestCloneStepNamedRefs(t *testing.T) {
 	git(repo, "commit", "-q", "--allow-empty", "-m", "topic")
 	branch := git(repo, "rev-parse", "HEAD")
 	git(repo, "branch", "topic")
+	git(repo, "branch", "deadbee")
+	git(repo, "tag", "20261229")
 	git(repo, "commit", "-q", "--allow-empty", "-m", "latest")
 
 	ctx := context.Background()
 	env := NewEnv(Options{Home: t.TempDir()})
-	for ref, want := range map[string]string{"v1": tag, "topic": branch} {
+	for ref, want := range map[string]string{
+		"v1": tag, "topic": branch, "deadbee": branch, "20261229": branch,
+	} {
 		t.Run(ref, func(t *testing.T) {
 			step := &cloneStep{repo: repo, ref: ref, dest: t.TempDir() + "/checkout"}
 			check := func(want Status) {
@@ -108,6 +112,11 @@ func TestCloneStepNamedRefs(t *testing.T) {
 			check(StatusBlocked)
 			if err := step.Apply(ctx, env); err == nil || git(step.dest, "rev-parse", "HEAD") != before {
 				t.Fatal("expected dirty checkout to remain blocked and unmoved")
+			}
+			git(step.dest, "config", "status.showUntrackedFiles", "no")
+			check(StatusBlocked)
+			if err := step.Apply(ctx, env); err == nil || git(step.dest, "rev-parse", "HEAD") != before {
+				t.Fatal("expected hidden untracked work to block checkout")
 			}
 			if ref == "topic" {
 				// Create the commit after cloning so even a local clone lacks it.
