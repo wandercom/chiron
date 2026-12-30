@@ -280,7 +280,24 @@ def inventory(runs: Path) -> dict[str, Any]:
     archives: list[dict[str, Any]] = []
     for path in sorted(runs.iterdir()):
         if not path.is_symlink() and path.is_file() and path.name.endswith(".tar.gz"):
-            archives.append({"path": str(path), "bytes": path.stat().st_size})
+            staging = re.fullmatch(
+                r"\.([A-Za-z0-9][A-Za-z0-9._-]{0,127})-[a-z0-9_]{8}\.tar\.gz", path.name
+            )
+            try:
+                info = path.stat()
+            except FileNotFoundError:
+                if staging:
+                    continue
+                raise
+            if staging:
+                # Publication briefly gives the same file two names. Keep unrelated files.
+                published = runs / f"{staging[1]}.tar.gz"
+                try:
+                    if os.path.samestat(info, published.lstat()):
+                        continue
+                except FileNotFoundError:
+                    pass
+            archives.append({"path": str(path), "bytes": info.st_size})
         if path.is_symlink() or not path.is_dir():
             continue
         record: dict[str, Any] = {"run": path.name, **_usage(path)}
