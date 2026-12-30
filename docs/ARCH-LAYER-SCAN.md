@@ -27,6 +27,12 @@ concrete adapter. Type-only imports are lexical dependencies too.
 Selectors are exact relative paths or trailing-slash directory prefixes, and
 must not overlap. Unmapped and unsupported code remains unknown.
 
+For example, two mapped TypeScript files can import the same JavaScript
+file by its exact relative path. The scanner retains both occurrences and
+any matching path rules. Layer coverage excludes the JavaScript file,
+reports `unknown_target_role` for both imports, and marks both importers
+partial. Neither import qualifies as a new exact layer match.
+
 The scanner compiles this declaration into existing forbidden-dependency
 rules, runs the existing lexical scanner on each exact revision once, and
 retains its original reports. Layer coverage separately describes observed

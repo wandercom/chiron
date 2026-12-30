@@ -16,7 +16,7 @@ from copy import deepcopy
 from typing import Any
 
 from factory_core.arch_diff import compare
-from factory_core.arch_policy import matches, parse_policy
+from factory_core.arch_policy import forbids, matches, parse_policy
 from factory_core.arch_scan import CONFIG, SUFFIXES, Edge, Identity, scan
 
 _MAX_DECLARATION = 65_536
@@ -288,12 +288,12 @@ def scan_layers(
     wanted = _wanted(entries)
     inventory = {p: entry[0] for p, entry in entries.items()}
     inv_pin = _inventory_pin(inventory)
-    roles = {p: _role(p, c) for p in entries}
+    roles = {p: _role(p, c) for p in entries if p.endswith(SUFFIXES)}
     ranks = {v["id"]: i for i, v in enumerate(c["declaration"]["layers"])}
     rows: dict[str, dict[str, Any]] = {
         p: dict(path=p, blob=entries[p][0], layer=roles[p],
                 status="partial" if roles[p] is None else "static-only", edges=[])
-        for p in sorted(entries) if p.endswith(SUFFIXES)
+        for p in sorted(roles)
     }
     gaps: list[dict[str, Any]] = [
         dict(path=p, blob=r["blob"], reason="layer-unknown_source_role", span=None)
@@ -400,16 +400,26 @@ def _validate_coverage(
 
 
 
-def _validate_findings(s: dict[str, Any], cov: dict[str, Any]) -> None:
+def _validate_findings(
+    s: dict[str, Any], cov: dict[str, Any], compiled: dict[str, Any],
+) -> None:
     """Require each scanner occurrence to correspond to one observed forbidden edge."""
     expected: dict[Identity, Counter[bytes]] = {}
     exact_spans: dict[Identity, set[bytes]] = {}
     file_blobs = {row["path"]: row["blob"] for row in cov["files"]}
     for row in cov["files"]:
         for edge in row["edges"]:
-            if edge["rule_id"] is None:
+            rule_id = edge["rule_id"]
+            target = edge["target"]
+            # Scanner rules match paths even outside the layer file set.
+            if target and target.startswith("path:") and target[5:] not in file_blobs:
+                rule_id = next((
+                    rule["id"] for rule in compiled["policy"]["rules"]
+                    if matches(row["path"], rule["from"]) and forbids(rule, target)
+                ), None)
+            if rule_id is None:
                 continue
-            identity = Identity(edge["rule_id"], row["path"], edge["target"], edge["kind"])
+            identity = Identity(rule_id, row["path"], target, edge["kind"])
             span = _canonical(edge["span"])
             expected.setdefault(identity, Counter())[span] += 1
             if edge["resolution"] == _EXACT:
@@ -463,13 +473,14 @@ def _validate_snapshot(
         for edge in row["edges"]:
             if edge["target"] and edge["target"].startswith("path:"):
                 target = edge["target"][5:]
+                role = _role(target, compiled) if target.endswith(SUFFIXES) else None
                 _require(target in inventory and edge["target_blob"] == inventory[target]
-                         and edge["target_layer"] == _role(target, compiled),
+                         and edge["target_layer"] == role,
                          "target evidence mismatch")
             _require(edge["source_layer"] == row["layer"], "source evidence mismatch")
     _require(seen == {p for p in inventory if p.endswith(SUFFIXES)}, "incomplete layer evidence")
     _validate_coverage(s, cov, inventory, compiled)
-    _validate_findings(s, cov)
+    _validate_findings(s, cov, compiled)
     return s, cov
 
 
