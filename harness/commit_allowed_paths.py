@@ -42,6 +42,26 @@ def check_tree(root: Path = Path(".")) -> None:
                     raise ValueError(f"refused path {name!r}")
 
 
+def check_index() -> tuple[set[str], list[str]]:
+    """Return nonregular paths and flag-hidden mismatches for a single refusal report."""
+    # With core.symlinks=false, a Git symlink looks regular on disk.
+    nonregular = set()
+    refused = []
+    for entry in git("ls-files", "-v", "--stage", "-z").split(b"\0"):
+        if not entry:
+            continue
+        metadata, raw_name = entry.split(b"\t", 1)
+        flag, mode, blob, _ = metadata.split()
+        name = os.fsdecode(raw_name)
+        if mode not in {b"100644", b"100755"}:
+            nonregular.add(name)
+        # Status can hide changes to assume-unchanged and skip-worktree files.
+        if flag.islower() or flag == b"S":
+            if regular_mode(name) != mode or git("hash-object", "--", name).strip() != blob:
+                refused.append(repr(name))
+    return nonregular, refused
+
+
 def changes(allowed: set[str]) -> list[str]:
     check_tree()
     # Splitting renames into deletion + addition catches even an allowlisted move.
@@ -54,22 +74,13 @@ def changes(allowed: set[str]) -> list[str]:
         raise ValueError("cannot verify status " + os.fsdecode(result.stderr).rstrip())
     status = result.stdout
     names = []
-    refused = []
-    # Status trusts assume-unchanged (lowercase) and skip-worktree (S).
-    # Compare these entries directly without clearing either index flag.
-    for entry in git("ls-files", "-v", "--stage", "-z").split(b"\0"):
-        if entry[:1].islower() or entry.startswith(b"S "):
-            metadata, raw_name = entry.split(b"\t", 1)
-            _, mode, blob, _ = metadata.split()
-            name = os.fsdecode(raw_name)
-            if regular_mode(name) != mode or git("hash-object", "--", name).strip() != blob:
-                refused.append(repr(name))
+    nonregular, refused = check_index()
     for record in status.split(b"\0"):
         if not record:
             continue
         code, name = record[:2], os.fsdecode(record[3:])
         if (name not in allowed or code not in {b"??", b" M", b"M ", b"MM", b"A ", b"AM", b" A"}
-                or regular_mode(name) is None):
+                or name in nonregular or regular_mode(name) is None):
             refused.append(repr(name))
         else:
             names.append(name)
