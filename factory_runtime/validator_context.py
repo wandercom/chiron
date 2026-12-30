@@ -264,15 +264,33 @@ def _attempt(raw: bytes, run: str, candidate: str, result_path: str) -> dict[str
         "command-not-found", "command-not-executable",
     } or type(code) is not int or (status == "tests-passed") != (code == 0):
         raise ValueError("invalid retained validation outcome")
-    finished = record.get("finished_at")
-    try:
-        stamp = dt.datetime.fromisoformat(finished) if isinstance(finished, str) else None
-    except ValueError:
-        stamp = None
-    if stamp is None or stamp.tzinfo is None:
-        raise ValueError("retained validation has no completion time")
     return {"materialized": bool(materialized), "status": status, "exit_code": code,
-            "finished_at": stamp.astimezone(dt.UTC).isoformat()}
+            "finished_at": _completion_time(record.get("finished_at"))}
+
+
+def _completion_time(finished: object) -> str:
+    """Keep UTC timestamps sortable even when receipts distinguish submicrosecond finishes."""
+    if not isinstance(finished, str):
+        raise ValueError("retained validation has no completion time")
+    try:
+        stamp = dt.datetime.fromisoformat(finished)
+    except ValueError as exc:
+        raise ValueError("retained validation has no completion time") from exc
+    if stamp.tzinfo is None:
+        raise ValueError("retained validation has no completion time")
+    # datetime truncates after six digits and treats offsets below one second
+    # as zero. Only restore the time's remainder when the offset was exact.
+    offset = re.search(r"[.,]([0-9]+)\Z", finished)
+    digits = offset[1].rstrip("0") if offset else ""
+    if len(digits) > 6 or (digits and stamp.utcoffset() == dt.timedelta(0)):
+        raise ValueError("unsupported fractional UTC offset in retained validation")
+    utc = stamp.astimezone(dt.UTC)
+    fraction = re.search(r"[.,][0-9]{6}([0-9]+)(?=Z|[+-])", finished)
+    tail = fraction[1].rstrip("0") if fraction else ""
+    if not tail:
+        return utc.isoformat()
+    prefix = utc.replace(tzinfo=None).isoformat(timespec="microseconds")
+    return f"{prefix}{tail}+00:00"
 
 
 def _attempts(
