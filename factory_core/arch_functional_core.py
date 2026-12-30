@@ -67,7 +67,7 @@ class CoreEvidence:
         else:
             status = "undeclared_target"
         row["edges"].append(dict(
-            kind=kind, specifier=specifier, target=target, span=span, status=status,
+            kind=kind, specifier=specifier, target=target, span=span.copy(), status=status,
         ))
         self._counts[status] += 1
         if status in ("ambiguous_source", "unresolved", "undeclared_target"):
