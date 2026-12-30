@@ -271,10 +271,16 @@ def frequency_table(
     by_digest: dict[str, dict[str, set[str]]] = {}
     runs_by_digest: dict[str, set[str]] = {}
     for row in rows:
-        digest = str(row.get("vocab_digest", ""))
+        digest = row.get("vocab_digest")
         code = str(row.get("code", ""))
         run = row.get("run_id")
-        if not digest or code not in AUDIT_CODES or not isinstance(run, str) or not run.strip():
+        if (
+            not isinstance(digest, str)
+            or not digest
+            or code not in AUDIT_CODES
+            or not isinstance(run, str)
+            or not run.strip()
+        ):
             raise AuditError(f"refusing to count a malformed row: {dict(row)!r}")
         by_digest.setdefault(digest, {}).setdefault(code, set()).add(run)
         runs_by_digest.setdefault(digest, set()).add(run)
