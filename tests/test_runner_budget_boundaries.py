@@ -17,8 +17,10 @@ from factory_runtime.runner import (
     HardenedModelRunner,
     NamedSecretStore,
     RunnerError,
+    RunnerLimits,
     RunnerProcessResult,
 )
+from factory_runtime.runner_isolation import MacOSNetworkedRunner
 from tests import test_runtime_runner as support
 
 
@@ -27,15 +29,36 @@ class BudgetBackend(support.FakeBackend):
         super().__init__()
         self.now = 500.0
         self.durations: list[float] = [20, 39, 0]
-        self.input_tokens = [11, 17, 23]
-        self.output_tokens = [3, 5, 7]
+        # Neither total can be reproduced by repeating any one call three times.
+        self.input_tokens = [11, 14, 20]
+        self.output_tokens = [3, 7, 9]
         self.peaks = [2, 4, 3]
 
     def run(self, *args: Any, **kwargs: Any) -> RunnerProcessResult:
+        if not hasattr(self, "qualification_call"):
+            raise RunnerError("backend has not been qualified")
         index = len(self.calls)
         result = super().run(*args, **kwargs)
         self.now += self.durations[index]
         return replace(result, process_peak=self.peaks[index])
+
+
+@pytest.mark.parametrize("backend_type", [BudgetBackend, MacOSNetworkedRunner])
+def test_backend_refuses_execution_before_qualification(
+    tmp_path: Path, backend_type: type[BudgetBackend] | type[MacOSNetworkedRunner]
+) -> None:
+    # This contract precedes sandbox startup and is portable to offline hosts.
+    backend = backend_type()
+    with pytest.raises(RunnerError, match="qualif"):
+        backend.run(
+            (str(tmp_path / "unqualified"),),
+            cwd=tmp_path,
+            readable_paths=(),
+            writable_paths=(),
+            environment={"PATH": "/usr/bin:/bin"},
+            stdin=b"",
+            limits=RunnerLimits(60, 10, 4, 3, 1024, 100, 8),
+        )
 
 
 def dispatch(tmp_path: Path, backend: BudgetBackend, **limits: int) -> Any:
@@ -106,8 +129,8 @@ def test_receipts_count_all_calls_at_exact_cost_and_report_actual_peak(
     assert persisted == receipt.document
     for document in (receipt.document, persisted):
         assert document["canary_attempts"] == 2
-        assert document["input_tokens"] == 51
-        assert document["output_tokens"] == 15
+        assert document["input_tokens"] == 45
+        assert document["output_tokens"] == 19
         assert document["cost_known"] is True
         assert document["cost_microusd"] == 8
         assert document["process_peak"] == 4
