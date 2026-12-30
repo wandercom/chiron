@@ -17,7 +17,8 @@ on exit. Use trusted commands and code only. A clone is no sandbox.
 
 Standard error carries diagnostics and command output. Standard output contains
 one JSON object with base and head commit IDs, merged_tree, command, count,
-exit_code and status. Missing results are null. exit_code belongs to the command.
+exit_code and status. Missing results are null. exit_code reports the command outcome
+with the unittest exception below.
 The checker itself uses these codes.
 
 | Code | Status | Meaning |
@@ -35,8 +36,11 @@ more completed or failed subtests counts once, even if another subtest skips.
 A method that fails or raises an error after a skipped subtest also counts
 once. A method containing only skipped subtests counts zero. Fixture skips do not
 subtract from the number of executed methods. If a broken class fixture
-prevents any method from running, unittest exits 1 and the checker reports
-failed with count 0. Exit 5 with a zero count means no tests were collected.
+prevents any method from running, the checker reports failed with count 0
+and exit_code 1. Python 3.12 can exit 5 in this case. When unittest reports
+zero tests and FAILED with errors, the checker normalizes that 5 to 1 and
+includes raw_exit_code 5 to preserve the process result. Otherwise exit 5
+with a zero count means no tests were collected.
 
 Even verbose unittest output can omit successful subtests. The checker
 prepends a temporary directory to the command's PYTHONPATH. Its sitecustomize

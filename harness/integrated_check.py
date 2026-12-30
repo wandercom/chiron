@@ -87,36 +87,43 @@ def _extra_skips(lines: list[str], ran: int, skipped: int) -> int:
     return max(extra, completed + skipped - ran)
 
 
-def test_count(output: str, exit_code: int = 0, counts: Path | None = None) -> int | None:
+def _command_result(output: str, exit_code: int, counts: Path) -> tuple[int | None, int]:
     """Count executed cases from the last recognized summary."""
     skipped = 0
     has_failure = False
+    has_error = False
     lines = output.splitlines()
     for index in reversed(range(len(lines))):
         line = lines[index]
         if match := re.fullmatch(r"Ran (\d+) tests? in .+", line):
             ran = int(match[1])
-            if skipped and counts is not None and counts.is_file():
+            # Python 3.12 checks testsRun before wasSuccessful(), so a
+            # broken fixture can share exit 5 with an empty suite.
+            if ran == 0 and has_error and exit_code == 5:
+                return 0, 1
+            if skipped and counts.is_file():
                 total, events, executed = map(int, counts.read_text().split())
                 if (total, events) == (ran, skipped):
-                    return executed
+                    return executed, exit_code
             if skipped:
                 skipped = max(0, skipped - _extra_skips(lines[:index], ran, skipped))
             # Multiple failed subtests can belong to one method.
-            return max(int(has_failure and ran > 0), ran - skipped)
-        if line.startswith(("OK (", "FAILED (")) and (match := re.search(r"skipped=(\d+)", line)):
-            skipped = int(match[1])
+            return max(int(has_failure and ran > 0), ran - skipped), exit_code
+        if line.startswith(("OK (", "FAILED (")):
+            match = re.search(r"skipped=(\d+)", line)
+            skipped = int(match[1]) if match else 0
+            has_error = line.startswith("FAILED (") and bool(re.search(r"\berrors=[1-9]", line))
             has_failure = bool(re.search(r"failures=[1-9]", line))
         summary = line.strip("= ")
         if exit_code == 5 and re.fullmatch(r"\d+ warnings? in [\d.]+s.*", summary):
-            return 0
+            return 0, exit_code
         if re.fullmatch(r"no tests ran(?: in .+)?", summary):
-            return 0
+            return 0, exit_code
         if re.fullmatch(r"\d+ \w+(?:, \d+ \w+)*(?: in [\d.]+s.*)?", summary):
             outcomes = re.findall(r"(\d+) (?:passed|failed|xfailed|xpassed)\b", summary)
             if outcomes or "skipped" in summary or "deselected" in summary:
-                return sum(map(int, outcomes))
-    return None
+                return sum(map(int, outcomes)), exit_code
+    return None, exit_code
 
 
 def main() -> int:
@@ -173,16 +180,16 @@ def main() -> int:
                 stderr=subprocess.STDOUT, text=True, errors="replace",
             )
             print(result.stdout, file=sys.stderr, end="")
-            report["exit_code"] = result.returncode
-            count = report["count"] = test_count(
+            count, code = _command_result(
                 result.stdout, result.returncode, observer / "counts"
             )
-            # pytest and recent unittest versions use 5 for no tests collected.
-            # A fixture error can also report zero but exits with failure.
-            if count == 0 and result.returncode in (0, 5):
+            report.update(count=count, exit_code=code)
+            if code != result.returncode:
+                report["raw_exit_code"] = result.returncode
+            if count == 0 and code in (0, 5):
                 report["status"] = "zero_tests"
                 return 3
-            if result.returncode:
+            if code:
                 report["status"] = "failed"
                 return 1
             if count is None:
