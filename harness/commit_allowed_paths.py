@@ -40,6 +40,18 @@ def regular_mode(name: str) -> bytes | None:
     return b"100755" if mode & stat.S_IXUSR else b"100644"
 
 
+def is_git_metadata(entry: os.DirEntry[str]) -> bool:
+    """Only let Git inspect directories and regular gitfiles, never pipes or links."""
+    if not (entry.is_dir(follow_symlinks=False) or entry.is_file(follow_symlinks=False)):
+        return False
+    result = subprocess.run(
+        ["git", "rev-parse", "--resolve-git-dir", entry.path],
+        capture_output=True,
+        env=git_env(),
+    )
+    return result.returncode == 0 and bool(result.stdout.strip())
+
+
 def special_paths(root: Path) -> Iterator[str]:
     # Git silently omits FIFOs, sockets and devices. Never open these files.
     pending = [root]
@@ -47,7 +59,12 @@ def special_paths(root: Path) -> Iterator[str]:
         with os.scandir(pending.pop()) as entries:
             for entry in entries:
                 if entry.name == ".git":
-                    continue
+                    if is_git_metadata(entry):
+                        continue
+                    # Status also hides ordinary files and directories with this name.
+                    yield str(Path(entry.path))
+                    if not entry.is_dir(follow_symlinks=False):
+                        continue
                 if entry.is_dir(follow_symlinks=False):
                     pending.append(Path(entry.path))
                 elif not entry.is_symlink() and not entry.is_file(follow_symlinks=False):
@@ -185,20 +202,29 @@ def parse_args(argv: list[str]) -> tuple[str, set[str]]:
     return args.message, set(paths)
 
 
+def require_root(prefix: bytes) -> None:
+    if prefix != b"\n":
+        raise ValueError("run at the repository root")
+
+
+def commit_files(message: str, names: list[str]) -> None:
+    subprocess.run(
+        ["git", "--literal-pathspecs", "commit", "--only", "-m", message, "--", *names],
+        env=git_env(),
+        check=True,
+    )
+
+
+def commit_allowed_paths(message: str, allowed: set[str]) -> None:
+    require_root(git("rev-parse", "--show-prefix"))
+    git("add", "--", *changes(allowed))
+    # Recheck after staging, including staged edits reverted in the worktree.
+    commit_files(message, changes(allowed))
+
+
 def main() -> int:
-    message, allowed = parse_args(sys.argv[1:])
     try:
-        if git("rev-parse", "--show-prefix") != b"\n":
-            raise ValueError("run at the repository root")
-        names = changes(allowed)
-        git("add", "--", *names)
-        # Recheck after staging, including staged edits reverted in the worktree.
-        names = changes(allowed)
-        subprocess.run(
-            ["git", "--literal-pathspecs", "commit", "--only", "-m", message, "--", *names],
-            env=git_env(),
-            check=True,
-        )
+        commit_allowed_paths(*parse_args(sys.argv[1:]))
     except (ValueError, OSError, subprocess.CalledProcessError) as exc:
         print(exc, file=sys.stderr)
         return 1

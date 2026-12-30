@@ -35,6 +35,13 @@ changed path and names it on stderr if its index mode is `120000`.
 Before and after staging, the helper walks directories without following
 symlinks or entering Git metadata. It refuses non-ignored special files
 such as named pipes, sockets and devices that Git status can omit.
+The name `.git` alone does not exempt an entry. The helper skips a
+directory or regular file only when `git rev-parse --resolve-git-dir`
+recognizes it as Git metadata. A non-ignored `box/.git` that is a pipe,
+link, ordinary file or invalid repository directory causes exit 1 with
+`refused path 'box/.git'` on stderr. The initial scan stops before staging.
+Ignored directories that fail this metadata check are still traversed.
+
 All directories, including ignored ones, must be readable. A scan error
 names the inaccessible path, and any Git status diagnostic stops the run
 even if Git exits zero. When `GIT_TRACE` sends traces to stderr (`1`, `2`,
