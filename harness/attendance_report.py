@@ -34,15 +34,18 @@ def _fraction(value: str) -> str:
 def _instant(parsed: datetime, value: str) -> tuple[datetime, str]:
     """Keep digits beyond datetime's microsecond limit in UTC order."""
     clock, sign, zone = re.split(r"([Z+-])", value)[-3:]
-    fraction = _fraction(clock)
+    # A dot or comma can also separate the date from a compact HHMMSS.
+    # Only digits beyond those six are unambiguously extra precision.
+    tail = _fraction(clock)[6:].rstrip("0")
     offset_fraction = _fraction(zone)
     if not offset_fraction:
-        return parsed.astimezone(UTC), fraction[6:].rstrip("0")
+        return parsed.astimezone(UTC), tail
 
     # Apply both fractions at the same scale before normalizing to UTC.
     # datetime can discard even the first six digits of a subsecond offset.
     whole_zone = zone[: -len(offset_fraction) - 1]
     whole = datetime.fromisoformat(value[: -len(zone)] + whole_zone).replace(microsecond=0)
+    fraction = f"{parsed.microsecond:06d}{tail}"
     width = max(len(fraction), len(offset_fraction))
     local = int(fraction.ljust(width, "0"))
     offset = int(offset_fraction.ljust(width, "0"))
