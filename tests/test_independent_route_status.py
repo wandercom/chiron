@@ -201,7 +201,7 @@ class RouteStatus(unittest.TestCase):
         self.no_calls()
 
     def test_known_mismatch_no_fallback(self):
-        for model in ("gemini-fixture", "grok-fixture"):
+        for model in ("gemini-fixture", "claude-fixture"):
             self.cfg.write_text(
                 f'[roles.coder]\nagent="cursor-agent"\nmodel="{model}"\n'
             )

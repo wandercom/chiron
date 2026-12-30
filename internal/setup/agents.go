@@ -6,9 +6,11 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/BurntSushi/toml"
 )
@@ -26,17 +28,17 @@ const (
 )
 
 // Agent describes how one coding agent is detected, installed, and wired to
-// the devshell MCP servers, the Factory prompts, and the policy hook.
+// the devshell MCP servers and the Factory prompts.
 //
 // Paths follow each agent's documentation and source as of October 2026:
-//   - Claude Code: ~/.claude/commands/*.md, ~/.claude.json mcpServers, ~/.claude/settings.json hooks
+//   - Claude Code: ~/.claude/commands/*.md, ~/.claude.json mcpServers, ~/.claude/settings.json permissions
 //     (under $CLAUDE_CONFIG_DIR when set)
-//   - Codex:       ~/.codex/skills/<name>/SKILL.md, ~/.codex/config.toml [mcp_servers.*], ~/.codex/hooks.json
+//   - Codex:       ~/.codex/skills/<name>/SKILL.md, ~/.codex/config.toml [mcp_servers.*]
 //     (under $CODEX_HOME when set)
-//   - OpenCode:    ~/.config/opencode/commands/*.md, opencode.json "mcp", plugins/*.js
-//   - prime-agent: ~/.prime/agent/prompts/*.md, settings.json mcpServers, extensions/*.ts
-//   - pi:          ~/.pi/agent/prompts/*.md, mcp.json mcpServers, extensions/*.ts
-//   - Antigravity: ~/.gemini/antigravity-cli/skills/<name>/SKILL.md, ~/.gemini/config/mcp_config.json and hooks.json
+//   - OpenCode:    ~/.config/opencode/commands/*.md, opencode.json "mcp"
+//   - prime-agent: ~/.prime/agent/prompts/*.md, settings.json mcpServers
+//   - pi:          ~/.pi/agent/prompts/*.md, mcp.json mcpServers
+//   - Antigravity: ~/.gemini/antigravity-cli/skills/<name>/SKILL.md, ~/.gemini/config/mcp_config.json
 //
 // A re-run removes the Factory workflow section an earlier release wrote into
 // each agent's global memory file (memoryPath): CLAUDE.md, Codex's AGENTS.md,
@@ -163,8 +165,7 @@ func (s *agentInstallStep) Apply(ctx context.Context, env *Env) error {
 	return env.Shell(ctx, env.Opts.Home, s.agent.Install)
 }
 
-// agentConfigureStep writes MCP servers, Factory slash commands, and the
-// policy hook for one agent.
+// agentConfigureStep writes MCP servers and Factory slash commands for one agent.
 type agentConfigureStep struct{ agent *Agent }
 
 func (s *agentConfigureStep) ID() string    { return "agent." + string(s.agent.ID) + ".configure" }
@@ -190,16 +191,95 @@ type MCPServer struct {
 	Args    []string
 }
 
-// devshellMCPServers lists the MCP servers the devshell provides. Commands are
-// absolute paths under the stable devshell link so they survive rebuilds.
+// devshellMCPServers lists the MCP servers setup registers from the devshell.
+// Commands are absolute paths under the stable devshell link so they survive
+// rebuilds. signet-eval, which earlier releases installed as the tool-call
+// guard, is not among them. What they wrote for it, the hooks and this server,
+// is a protection still in use, so a re-run leaves it alone: whoever moves the
+// machine to another guard takes it out.
 func devshellMCPServers(o Options) []MCPServer {
 	return []MCPServer{
 		{"kindex", o.DevshellBin("kin-mcp"), nil},
+	}
+}
+
+// retiredMCPServers are the devshell servers earlier releases registered and
+// this one does not. Left in place, their entries would point at nothing once
+// the devshell drops the tools, so a re-run removes them.
+func retiredMCPServers(o Options) []MCPServer {
+	return []MCPServer{
 		{"constrain", o.DevshellBin("constrain-mcp"), nil},
 		{"pact", o.DevshellBin("pact-mcp"), nil},
 		{"transmogrifier", o.DevshellBin("transmog-mcp"), nil},
-		{"signet", o.DevshellBin("signet-eval"), []string{"serve"}},
 	}
+}
+
+// mcpEntry renders a server the way one agent's JSON config spells it.
+type mcpEntry func(MCPServer) map[string]any
+
+// plainMCPEntry is Antigravity's: a command and its arguments.
+func plainMCPEntry(s MCPServer) map[string]any {
+	entry := map[string]any{"command": s.Command}
+	if len(s.Args) > 0 {
+		entry["args"] = s.Args
+	}
+	return entry
+}
+
+// stdioMCPEntry is Claude Code's, pi's and prime-agent's.
+func stdioMCPEntry(s MCPServer) map[string]any {
+	entry := plainMCPEntry(s)
+	entry["type"] = "stdio"
+	return entry
+}
+
+// openCodeMCPEntry holds the command and its arguments in one list.
+func openCodeMCPEntry(s MCPServer) map[string]any {
+	return map[string]any{
+		"type":    "local",
+		"command": append([]string{s.Command}, s.Args...),
+		"enabled": true,
+	}
+}
+
+// retiredWired names the retired servers an agent still holds exactly as setup
+// wrote them. An entry that differs in any way, by an argument or a setting,
+// is the user's now and stays.
+func retiredWired(servers map[string]any, o Options, entry mcpEntry) []string {
+	var names []string
+	for _, s := range retiredMCPServers(o) {
+		have, _ := json.Marshal(servers[s.Name])
+		wrote, _ := json.Marshal(entry(s))
+		if string(have) == string(wrote) {
+			names = append(names, s.Name)
+		}
+	}
+	return names
+}
+
+// registerMCP writes setup's servers into an agent's MCP servers and removes
+// the retired ones.
+func registerMCP(servers map[string]any, o Options, entry mcpEntry) {
+	for _, name := range retiredWired(servers, o, entry) {
+		delete(servers, name)
+	}
+	for _, s := range mcpServers(o) {
+		servers[s.Name] = entry(s)
+	}
+}
+
+// serverCommand is the command an agent's MCP server entry runs, or "".
+func serverCommand(entry map[string]any) string {
+	switch cmd := entry["command"].(type) {
+	case string:
+		return cmd
+	case []any: // OpenCode's: the command and its arguments in one list
+		if len(cmd) > 0 {
+			s, _ := cmd[0].(string)
+			return s
+		}
+	}
+	return ""
 }
 
 // mcpServers are the MCP servers to register with an agent: the devshell's
@@ -211,9 +291,8 @@ func mcpServers(o Options) []MCPServer {
 		servers = devshellMCPServers(o)
 	}
 	if kindexReady(o) {
-		// The kindex component's kindex is at the devshell's newest pin, the
-		// one with the Kinbase tools, so it takes the kindex server even
-		// beside a devshell whose own kindex is older.
+		// The kindex component's kindex takes the kindex server beside a
+		// devshell whose own kindex is no newer.
 		lean := MCPServer{"kindex", o.LocalBin("kin-mcp"), nil}
 		if i := slices.IndexFunc(servers, func(s MCPServer) bool { return s.Name == "kindex" }); i >= 0 {
 			servers[i] = lean
@@ -235,27 +314,11 @@ func kindexCommand(o Options) string {
 	return ""
 }
 
-// kindexWired reports whether an agent's MCP servers run this kindex: an
-// entry for an older kindex, from an earlier install or another one, is not.
-func kindexWired(servers map[string]any, o Options) bool {
-	entry := subMap(servers, "kindex")
-	switch cmd := entry["command"].(type) {
-	case string:
-		return cmd == kindexCommand(o)
-	case []any: // OpenCode's: the command and its arguments in one list
-		return len(cmd) > 0 && cmd[0] == kindexCommand(o)
-	}
-	return false
-}
-
-// policyHookCommand is the PreToolUse command for agents that speak the
-// Claude-style hook protocol (Claude Code, Codex, Antigravity).
-func policyHookCommand(o Options, adapter string) string {
-	cmd := o.DevshellBin("signet-eval")
-	if adapter != "" {
-		cmd += " --adapter " + adapter
-	}
-	return cmd
+// mcpWired reports whether an agent's MCP servers are the ones setup would
+// leave: they run this kindex, not an older one from an earlier install or
+// another one, and hold no retired server.
+func mcpWired(servers map[string]any, o Options, entry mcpEntry) bool {
+	return serverCommand(subMap(servers, "kindex")) == kindexCommand(o) && len(retiredWired(servers, o, entry)) == 0
 }
 
 // readJSON loads a JSON object file, returning an empty map when absent.
@@ -301,47 +364,6 @@ func subMap(m map[string]any, key string) map[string]any {
 	return v
 }
 
-// addHook appends a Claude-style hook entry to hooks.<event> unless a hook
-// with the same command is already present.
-func addHook(m map[string]any, event, matcher, command string, timeout int) {
-	hooks := subMap(m, "hooks")
-	list, _ := hooks[event].([]any)
-	for _, item := range list {
-		if entry, ok := item.(map[string]any); ok {
-			if inner, ok := entry["hooks"].([]any); ok {
-				for _, h := range inner {
-					if hm, ok := h.(map[string]any); ok && hm["command"] == command {
-						return
-					}
-				}
-			}
-		}
-	}
-	hook := map[string]any{"type": "command", "command": command}
-	if timeout > 0 {
-		hook["timeout"] = timeout
-	}
-	hooks[event] = append(list, map[string]any{
-		"matcher": matcher,
-		"hooks":   []any{hook},
-	})
-}
-
-func hasHook(m map[string]any, event, command string) bool {
-	hooks, _ := m["hooks"].(map[string]any)
-	list, _ := hooks[event].([]any)
-	for _, item := range list {
-		entry, _ := item.(map[string]any)
-		inner, _ := entry["hooks"].([]any)
-		for _, h := range inner {
-			if hm, ok := h.(map[string]any); ok && hm["command"] == command {
-				return true
-			}
-		}
-	}
-	return false
-}
-
 // yamlString renders s as a double-quoted YAML scalar. Descriptions contain
 // ": ", which a plain scalar cannot hold, so a strict YAML parser rejects the
 // whole frontmatter. A JSON string is a valid YAML one.
@@ -380,9 +402,76 @@ func writePromptFiles(env *Env, dir, argToken, host string) error {
 	return nil
 }
 
-func promptsPresent(dir string) bool {
+// Role loaders name the checkout twice. The generated /factory skill lives
+// outside it and has no FACTORY_HOME line.
+func loaderPresent(path string, p FactoryPrompt, o Options) bool {
+	if p.Path != nil {
+		return Exists(path)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	body := string(data)
+	const homePrefix = "$FACTORY_HOME on this machine is "
+	// A path can contain newlines. Find the instruction boundary after the
+	// path and consume each complete instruction before scanning comments.
+	generated := promptLoader(p, o, "", "")
+	rolePath := p.resolve(o)
+	prefix, tail, found := strings.Cut(generated, rolePath)
+	if !found {
+		return false
+	}
+	suffix, _, _ := strings.Cut(tail, "\n")
+	// Match path bytes exactly before scanning any trailing notes.
+	wantRead := prefix + rolePath + suffix
+	wantHome := homePrefix + o.FactoryDir() + "."
+	consume := func(want string) bool {
+		rest, ok := strings.CutPrefix(body, want)
+		if !ok {
+			return false
+		}
+		if rest != "" && !strings.HasPrefix(rest, "<!--") && strings.TrimLeftFunc(rest, unicode.IsSpace) == rest {
+			return false
+		}
+		body = rest
+		return true
+	}
+	var read, home, pendingRead bool
+	for len(body) > 0 {
+		body = strings.TrimLeftFunc(body, unicode.IsSpace)
+		switch {
+		case consume(wantRead):
+			read = true
+			pendingRead = false
+			continue
+		case consume(wantHome):
+			home = true
+			pendingRead = false
+			continue
+		}
+		line, rest, _ := strings.Cut(body, "\n")
+		// An unmatched Read may be unrelated prose or a stale path spanning
+		// several lines. Only the role sentence ending confirms a conflict.
+		visible, _, comment := strings.Cut(line, "<!--")
+		if strings.HasPrefix(visible, prefix) {
+			pendingRead = true
+		}
+		if strings.HasPrefix(visible, homePrefix) || pendingRead && strings.Contains(visible, suffix) {
+			return false
+		}
+		// Resume immediately after the comment, even on the same line.
+		if comment {
+			_, rest, _ = strings.Cut(body[len(visible)+len("<!--"):], "-->")
+		}
+		body = rest
+	}
+	return read && home
+}
+
+func promptsPresent(dir string, o Options) bool {
 	for _, p := range FactoryPrompts {
-		if !Exists(filepath.Join(dir, p.Name+".md")) {
+		if !loaderPresent(filepath.Join(dir, p.Name+".md"), p, o) {
 			return false
 		}
 	}
@@ -403,9 +492,9 @@ func writeSkillDirs(env *Env, dir, host string) error {
 	return nil
 }
 
-func skillDirsPresent(dir string) bool {
+func skillDirsPresent(dir string, o Options) bool {
 	for _, p := range FactoryPrompts {
-		if !Exists(filepath.Join(dir, p.Name, "SKILL.md")) {
+		if !loaderPresent(filepath.Join(dir, p.Name, "SKILL.md"), p, o) {
 			return false
 		}
 	}
@@ -442,22 +531,10 @@ func configureClaude(_ context.Context, env *Env, a *Agent) error {
 	}
 	if len(mcpServers(o)) > 0 {
 		if err := env.mergeJSON(mcp, func(m map[string]any) {
-			servers := subMap(m, "mcpServers")
-			for _, s := range mcpServers(o) {
-				entry := map[string]any{"type": "stdio", "command": s.Command}
-				if len(s.Args) > 0 {
-					entry["args"] = s.Args
-				}
-				servers[s.Name] = entry
-			}
+			registerMCP(subMap(m, "mcpServers"), o, stdioMCPEntry)
 		}); err != nil {
 			return err
 		}
-	}
-	if policyReady(o) {
-		return env.mergeJSON(settings, func(m map[string]any) {
-			addHook(m, "PreToolUse", "", policyHookCommand(o, ""), 10)
-		})
 	}
 	return nil
 }
@@ -465,18 +542,12 @@ func configureClaude(_ context.Context, env *Env, a *Agent) error {
 func configuredClaude(env *Env, a *Agent) bool {
 	o := env.Opts
 	commands, settings, mcp := claudePaths(o)
-	if factoryReady(o) && (!promptsPresent(commands) || !loaderNamesHost(o, a) || !hasAllowRules(settings, claudeAllowRules(o))) {
+	if factoryReady(o) && (!promptsPresent(commands, o) || !loaderNamesHost(o, a) || !hasAllowRules(settings, claudeAllowRules(o))) {
 		return false
 	}
 	if len(mcpServers(o)) > 0 {
 		m, err := readJSON(mcp)
-		if err != nil || !kindexWired(subMap(m, "mcpServers"), o) {
-			return false
-		}
-	}
-	if policyReady(o) {
-		m, err := readJSON(settings)
-		if err != nil || !hasHook(m, "PreToolUse", policyHookCommand(o, "")) {
+		if err != nil || !mcpWired(subMap(m, "mcpServers"), o, stdioMCPEntry) {
 			return false
 		}
 	}
@@ -490,11 +561,10 @@ func configuredClaude(env *Env, a *Agent) bool {
 // ~/.codex/skills deprecated in favour of ~/.agents/skills but still loads
 // it; the installer uses it because OpenCode and pi also read
 // ~/.agents/skills, and OpenCode could load the Factory lanes unasked.
-func codexPaths(o Options) (skills, config, hooks string) {
+func codexPaths(o Options) (skills, config string) {
 	home := codexHome(o)
 	return filepath.Join(home, "skills"),
-		filepath.Join(home, "config.toml"),
-		filepath.Join(home, "hooks.json")
+		filepath.Join(home, "config.toml")
 }
 
 // codexHome honours CODEX_HOME, as claudePaths honours CLAUDE_CONFIG_DIR: a
@@ -541,7 +611,7 @@ const codexExplicitOnly = "policy:\n  allow_implicit_invocation: false\n"
 // before it is written.
 func configureCodex(_ context.Context, env *Env, a *Agent) error {
 	o := env.Opts
-	skills, config, hooks := codexPaths(o)
+	skills, config := codexPaths(o)
 	if factoryReady(o) {
 		if err := writeSkillDirs(env, skills, seatHost(a)); err != nil {
 			return err
@@ -555,40 +625,53 @@ func configureCodex(_ context.Context, env *Env, a *Agent) error {
 			}
 		}
 	}
-	if len(mcpServers(o)) > 0 || policyReady(o) {
-		if err := env.editTOML(config, func(d *tomlDoc) bool {
+	if len(mcpServers(o)) > 0 {
+		return env.editTOML(config, func(d *tomlDoc) bool {
 			changed := false
-			if len(mcpServers(o)) > 0 {
-				for _, s := range mcpServers(o) {
-					// A user-defined server of the same name wins; only add
-					// what is absent. kindex's is the installer's: it follows
-					// the kindex installed, so an older one is not left wired.
-					if s.Name == "kindex" && d.replaceTable("mcp_servers."+s.Name, codexMCPTableBody(s)) {
-						changed = true
-					} else if d.ensureTable("mcp_servers."+s.Name, codexMCPTableBody(s)) {
-						changed = true
-					}
-				}
+			for _, table := range retiredCodexTables(d, o) {
+				d.dropTable(table)
+				changed = true
 			}
-			if policyReady(o) {
-				// Hooks are feature-gated; the current key is hooks (the
-				// deprecated alias was codex_hooks).
-				if d.setKey("features", "hooks", "true") {
+			for _, s := range mcpServers(o) {
+				// A user-defined server of the same name wins; only add
+				// what is absent. kindex's is the installer's: it follows
+				// the kindex installed, so an older one is not left wired.
+				if s.Name == "kindex" && d.replaceTable("mcp_servers."+s.Name, codexMCPTableBody(s)) {
+					changed = true
+				} else if d.ensureTable("mcp_servers."+s.Name, codexMCPTableBody(s)) {
 					changed = true
 				}
 			}
 			return changed
-		}); err != nil {
-			return err
-		}
-	}
-	if policyReady(o) {
-		return env.mergeJSON(hooks, func(m map[string]any) {
-			addHook(m, "PreToolUse", "*", policyHookCommand(o, "codex"), 30)
-			addHook(m, "PermissionRequest", "*", policyHookCommand(o, "codex-permission"), 30)
 		})
 	}
 	return nil
+}
+
+// retiredCodexTables names the tables in config.toml that hold a retired
+// server exactly as setup wrote it. The whole file is decoded as well as the
+// table's own lines, so a server with settings elsewhere (an env subtable), or
+// a table whose lines run into a header this line-based view missed, stays.
+func retiredCodexTables(d *tomlDoc, o Options) []string {
+	var doc struct {
+		Servers map[string]map[string]any `toml:"mcp_servers"`
+	}
+	if _, err := toml.Decode(d.String(), &doc); err != nil {
+		return nil
+	}
+	var names []string
+	for _, s := range retiredMCPServers(o) {
+		wrote := map[string]any{"command": s.Command}
+		t := d.table("mcp_servers." + s.Name)
+		if t == nil || !reflect.DeepEqual(doc.Servers[s.Name], wrote) {
+			continue
+		}
+		var own map[string]any
+		if _, err := toml.Decode(strings.Join(t.lines, "\n"), &own); err == nil && reflect.DeepEqual(own, wrote) {
+			names = append(names, "mcp_servers."+s.Name)
+		}
+	}
+	return names
 }
 
 // codexConfigHas reports whether config.toml parses and contains the table
@@ -628,19 +711,19 @@ func codexConfigHas(config, table, key string, want ...string) bool {
 
 func configuredCodex(env *Env, a *Agent) bool {
 	o := env.Opts
-	skills, config, hooks := codexPaths(o)
-	if factoryReady(o) && (!skillDirsPresent(skills) || !loaderNamesHost(o, a)) {
+	skills, config := codexPaths(o)
+	if factoryReady(o) && (!skillDirsPresent(skills, o) || !loaderNamesHost(o, a)) {
 		return false
 	}
-	if len(mcpServers(o)) > 0 && !codexConfigHas(config, "mcp_servers.kindex", "command", kindexCommand(o)) {
-		return false
-	}
-	if policyReady(o) && !codexConfigHas(config, "features", "hooks") {
-		return false
-	}
-	if policyReady(o) {
-		m, err := readJSON(hooks)
-		if err != nil || !hasHook(m, "PreToolUse", policyHookCommand(o, "codex")) {
+	if len(mcpServers(o)) > 0 {
+		if !codexConfigHas(config, "mcp_servers.kindex", "command", kindexCommand(o)) {
+			return false
+		}
+		src, err := os.ReadFile(config)
+		if err != nil {
+			return false
+		}
+		if d := parseTOMLDoc(string(src)); len(retiredCodexTables(&d, o)) > 0 {
 			return false
 		}
 	}
@@ -649,48 +732,15 @@ func configuredCodex(env *Env, a *Agent) bool {
 
 // ---- OpenCode ------------------------------------------------------------
 
-func opencodePaths(o Options) (commands, config, plugin string) {
+func opencodePaths(o Options) (commands, config string) {
 	base := filepath.Join(o.Home, ".config", "opencode")
 	return filepath.Join(base, "commands"),
-		filepath.Join(base, "opencode.json"),
-		filepath.Join(base, "plugins", "wander-policy.js")
+		filepath.Join(base, "opencode.json")
 }
-
-// opencodePolicyPlugin blocks a tool call when signet-eval denies it. OpenCode
-// plugins hook tool.execute.before and abort by throwing.
-const opencodePolicyPlugin = `// Installed by factory-setup. Routes every tool call through signet-eval.
-import { spawnSync } from "node:child_process";
-
-const SIGNET = %q;
-
-// The policy's --adapter opencode passes names through, but its rules use
-// Claude Code's tool names and file_path. Unlisted tools keep their own id.
-const TOOLS = new Map([["bash", "Bash"], ["read", "Read"], ["edit", "Edit"], ["write", "Write"],
-  ["glob", "Glob"], ["grep", "Grep"], ["webfetch", "WebFetch"], ["websearch", "WebSearch"]]);
-
-export const WanderPolicy = async () => ({
-  "tool.execute.before": async (input, output) => {
-    const tool_name = TOOLS.get(input.tool) ?? input.tool;
-    const args = output.args ?? {};
-    const tool_input = /^(Read|Edit|Write)$/.test(tool_name) ? { ...args, file_path: args.filePath } : args;
-    const payload = JSON.stringify({ tool_name, tool_input });
-    const res = spawnSync(SIGNET, ["--adapter", "opencode"], { input: payload, encoding: "utf8", timeout: 10000 });
-    if (res.status !== 0 || !res.stdout) return;
-    let decision;
-    try { decision = JSON.parse(res.stdout); } catch { return; }
-    const d = decision.hookSpecificOutput?.permissionDecision ?? decision.permissionDecision;
-    // Nothing here can prompt, so an ask blocks too, with the policy's reason.
-    if (d === "deny" || d === "ask") {
-      const why = decision.hookSpecificOutput?.permissionDecisionReason ?? decision.reason ?? "denied by policy";
-      throw new Error("wander policy: " + why);
-    }
-  },
-});
-`
 
 func configureOpenCode(_ context.Context, env *Env, a *Agent) error {
 	o := env.Opts
-	commands, config, plugin := opencodePaths(o)
+	commands, config := opencodePaths(o)
 	if factoryReady(o) {
 		if err := writePromptFiles(env, commands, "$ARGUMENTS", seatHost(a)); err != nil {
 			return err
@@ -701,81 +751,37 @@ func configureOpenCode(_ context.Context, env *Env, a *Agent) error {
 			if _, ok := m["$schema"]; !ok {
 				m["$schema"] = "https://opencode.ai/config.json"
 			}
-			mcp := subMap(m, "mcp")
-			for _, s := range mcpServers(o) {
-				mcp[s.Name] = map[string]any{
-					"type":    "local",
-					"command": append([]string{s.Command}, s.Args...),
-					"enabled": true,
-				}
-			}
+			registerMCP(subMap(m, "mcp"), o, openCodeMCPEntry)
 		}); err != nil {
 			return err
 		}
-	}
-	if policyReady(o) {
-		body := fmt.Sprintf(opencodePolicyPlugin, o.DevshellBin("signet-eval"))
-		return env.WriteFile(plugin, []byte(body), 0o644)
 	}
 	return nil
 }
 
 func configuredOpenCode(env *Env, _ *Agent) bool {
 	o := env.Opts
-	commands, config, plugin := opencodePaths(o)
-	if factoryReady(o) && !promptsPresent(commands) {
+	commands, config := opencodePaths(o)
+	if factoryReady(o) && !promptsPresent(commands, o) {
 		return false
 	}
 	if len(mcpServers(o)) > 0 {
 		m, err := readJSON(config)
-		if err != nil || !kindexWired(subMap(m, "mcp"), o) {
+		if err != nil || !mcpWired(subMap(m, "mcp"), o, openCodeMCPEntry) {
 			return false
 		}
 	}
-	// An older plugin sends OpenCode's own tool ids or lets an ask through; rewrite it.
-	return !policyReady(o) || FileContains(plugin, `d === "ask"`)
+	return true
 }
 
 // ---- prime-agent and pi (shared pi-mono layout) ---------------------------
 
-// piPolicyExtension blocks denied tool calls. Both pi and prime-agent expose
-// pi.on("tool_call") returning { block, reason }.
-const piPolicyExtension = `// Installed by factory-setup. Routes every tool call through signet-eval.
-import { spawnSync } from "node:child_process";
-
-const SIGNET = %q;
-
-// The policy's rules use Claude Code's tool names and file_path; pi's are
-// lowercase with path. Unlisted tools keep their own name.
-const TOOLS = new Map([["bash", "Bash"], ["powershell", "Bash"], ["read", "Read"], ["edit", "Edit"],
-  ["write", "Write"], ["grep", "Grep"], ["find", "Glob"]]);
-
-export default function (pi) {
-  pi.on("tool_call", async (event) => {
-    const tool_name = TOOLS.get(event.toolName) ?? event.toolName;
-    const args = event.input ?? {};
-    const tool_input = /^(Read|Edit|Write)$/.test(tool_name) ? { ...args, file_path: args.path } : args;
-    const payload = JSON.stringify({ tool_name, tool_input });
-    const res = spawnSync(SIGNET, ["--adapter", "claude"], { input: payload, encoding: "utf8", timeout: 10000 });
-    if (res.status !== 0 || !res.stdout) return;
-    let decision;
-    try { decision = JSON.parse(res.stdout); } catch { return; }
-    const d = decision.hookSpecificOutput?.permissionDecision;
-    // Nothing here can prompt, so an ask blocks too, with the policy's reason.
-    if (d === "deny" || d === "ask") {
-      return { block: true, reason: decision.hookSpecificOutput?.permissionDecisionReason ?? "denied by policy" };
-    }
-  });
-}
-`
-
-// piLayout returns the prompt directory, the file holding MCP servers and the
-// policy extension under an agent root. prime-agent keeps MCP servers in
-// settings.json; pi (0.99 and later) in mcp.json. Both use mcpServers.
-func piLayout(root, mcpFile string) (prompts, mcp, extension string) {
+// piLayout returns the prompt directory and the file holding MCP servers under
+// an agent root. prime-agent keeps MCP servers in settings.json; pi (0.99 and
+// later) in mcp.json. Both use mcpServers.
+func piLayout(o Options, root, mcpFile string) (prompts, mcp string) {
 	return filepath.Join(root, "prompts"),
-		filepath.Join(root, mcpFile),
-		filepath.Join(root, "extensions", "wander-policy.ts")
+		filepath.Join(root, mcpFile)
 }
 
 const (
@@ -785,7 +791,7 @@ const (
 
 func configurePiLike(env *Env, root, mcpFile, host string) error {
 	o := env.Opts
-	prompts, mcp, extension := piLayout(root, mcpFile)
+	prompts, mcp := piLayout(o, root, mcpFile)
 	if factoryReady(o) {
 		if err := writePromptFiles(env, prompts, "$ARGUMENTS", host); err != nil {
 			return err
@@ -793,39 +799,27 @@ func configurePiLike(env *Env, root, mcpFile, host string) error {
 	}
 	if len(mcpServers(o)) > 0 {
 		if err := env.mergeJSON(mcp, func(m map[string]any) {
-			servers := subMap(m, "mcpServers")
-			for _, s := range mcpServers(o) {
-				entry := map[string]any{"type": "stdio", "command": s.Command}
-				if len(s.Args) > 0 {
-					entry["args"] = s.Args
-				}
-				servers[s.Name] = entry
-			}
+			registerMCP(subMap(m, "mcpServers"), o, stdioMCPEntry)
 		}); err != nil {
 			return err
 		}
-	}
-	if policyReady(o) {
-		body := fmt.Sprintf(piPolicyExtension, o.DevshellBin("signet-eval"))
-		return env.WriteFile(extension, []byte(body), 0o644)
 	}
 	return nil
 }
 
 func configuredPiLike(env *Env, a *Agent, root, mcpFile string) bool {
 	o := env.Opts
-	prompts, mcp, extension := piLayout(root, mcpFile)
-	if factoryReady(o) && (!promptsPresent(prompts) || !loaderNamesHost(o, a)) {
+	prompts, mcp := piLayout(o, root, mcpFile)
+	if factoryReady(o) && (!promptsPresent(prompts, o) || !loaderNamesHost(o, a)) {
 		return false
 	}
 	if len(mcpServers(o)) > 0 {
 		m, err := readJSON(mcp)
-		if err != nil || !kindexWired(subMap(m, "mcpServers"), o) {
+		if err != nil || !mcpWired(subMap(m, "mcpServers"), o, stdioMCPEntry) {
 			return false
 		}
 	}
-	// An older extension sends pi's own tool names or lets an ask through; rewrite it.
-	return !policyReady(o) || FileContains(extension, `d === "ask"`)
+	return true
 }
 
 func primeRoot(o Options) string {
@@ -854,18 +848,17 @@ func configuredPi(env *Env, a *Agent) bool {
 // ---- Antigravity -----------------------------------------------------------
 
 // The agy CLI reads global skills from ~/.gemini/antigravity-cli/skills;
-// ~/.gemini/config/skills is the Antigravity app's. MCP servers and hooks are
+// ~/.gemini/config/skills is the Antigravity app's. MCP servers are
 // shared with the app under ~/.gemini/config.
-func antigravityPaths(o Options) (skills, mcp, hooks string) {
+func antigravityPaths(o Options) (skills, mcp string) {
 	base := filepath.Join(o.Home, ".gemini", "config")
 	return filepath.Join(o.Home, ".gemini", "antigravity-cli", "skills"),
-		filepath.Join(base, "mcp_config.json"),
-		filepath.Join(base, "hooks.json")
+		filepath.Join(base, "mcp_config.json")
 }
 
 func configureAntigravity(_ context.Context, env *Env, a *Agent) error {
 	o := env.Opts
-	skills, mcp, hooks := antigravityPaths(o)
+	skills, mcp := antigravityPaths(o)
 	if factoryReady(o) {
 		// Antigravity skills double as slash commands: one SKILL.md per dir.
 		if err := writeSkillDirs(env, skills, seatHost(a)); err != nil {
@@ -877,41 +870,23 @@ func configureAntigravity(_ context.Context, env *Env, a *Agent) error {
 	}
 	if len(mcpServers(o)) > 0 {
 		if err := env.mergeJSON(mcp, func(m map[string]any) {
-			servers := subMap(m, "mcpServers")
-			for _, s := range mcpServers(o) {
-				entry := map[string]any{"command": s.Command}
-				if len(s.Args) > 0 {
-					entry["args"] = s.Args
-				}
-				servers[s.Name] = entry
-			}
+			registerMCP(subMap(m, "mcpServers"), o, plainMCPEntry)
 		}); err != nil {
 			return err
 		}
-	}
-	if policyReady(o) {
-		return env.mergeJSON(hooks, func(m map[string]any) {
-			addHook(m, "PreToolUse", "", policyHookCommand(o, "antigravity"), 10)
-		})
 	}
 	return nil
 }
 
 func configuredAntigravity(env *Env, a *Agent) bool {
 	o := env.Opts
-	skills, mcp, hooks := antigravityPaths(o)
-	if factoryReady(o) && (!skillDirsPresent(skills) || !loaderNamesHost(o, a) || !hasAllowRules(antigravitySettingsPath(o), antigravityAllowRules(o))) {
+	skills, mcp := antigravityPaths(o)
+	if factoryReady(o) && (!skillDirsPresent(skills, o) || !loaderNamesHost(o, a) || !hasAllowRules(antigravitySettingsPath(o), antigravityAllowRules(o))) {
 		return false
 	}
 	if len(mcpServers(o)) > 0 {
 		m, err := readJSON(mcp)
-		if err != nil || !kindexWired(subMap(m, "mcpServers"), o) {
-			return false
-		}
-	}
-	if policyReady(o) {
-		m, err := readJSON(hooks)
-		if err != nil || !hasHook(m, "PreToolUse", policyHookCommand(o, "antigravity")) {
+		if err != nil || !mcpWired(subMap(m, "mcpServers"), o, plainMCPEntry) {
 			return false
 		}
 	}
@@ -927,20 +902,20 @@ func ConfigFiles(o Options, id AgentID) []string {
 		c, s, m := claudePaths(o)
 		files = append(files, c+"/*.md", s, m)
 	case AgentCodex:
-		s, c, h := codexPaths(o)
-		files = append(files, s+"/*/SKILL.md", s+"/*/agents/openai.yaml", c, h)
+		s, c := codexPaths(o)
+		files = append(files, s+"/*/SKILL.md", s+"/*/agents/openai.yaml", c)
 	case AgentOpenCode:
-		c, cfg, pl := opencodePaths(o)
-		files = append(files, c+"/*.md", cfg, pl)
+		c, cfg := opencodePaths(o)
+		files = append(files, c+"/*.md", cfg)
 	case AgentPrime:
-		p, m, e := piLayout(primeRoot(o), primeMCPFile)
-		files = append(files, p+"/*.md", m, e)
+		p, m := piLayout(o, primeRoot(o), primeMCPFile)
+		files = append(files, p+"/*.md", m)
 	case AgentPi:
-		p, m, e := piLayout(piRoot(o), piMCPFile)
-		files = append(files, p+"/*.md", m, e)
+		p, m := piLayout(o, piRoot(o), piMCPFile)
+		files = append(files, p+"/*.md", m)
 	case AgentAntigravity:
-		s, m, h := antigravityPaths(o)
-		files = append(files, s+"/*/SKILL.md", m, h)
+		s, m := antigravityPaths(o)
+		files = append(files, s+"/*/SKILL.md", m)
 	}
 	if p := memoryPath(o, id); p != "" {
 		files = append(files, p)
@@ -951,15 +926,11 @@ func ConfigFiles(o Options, id AgentID) []string {
 
 // Agent configuration keys off what is actually installed, not only what was
 // selected in this run, so `--components agents` on a machine that already
-// has the devshell, policy or Factory wires everything that exists. A
+// has the devshell or Factory wires everything that exists. A
 // component selected in this run counts as ready because its steps precede
 // the agent steps in the plan.
 func devshellReady(o Options) bool {
 	return o.Has(ComponentDevshell) || IsDir(filepath.Join(o.DevshellLink(), "bin"))
-}
-
-func policyReady(o Options) bool {
-	return o.Has(ComponentPolicy) || FileContains(signetRules(o), wanderRulesMarker)
 }
 
 func factoryReady(o Options) bool {

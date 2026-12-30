@@ -41,6 +41,17 @@ def fixture_coordinator_env(tmp_path, monkeypatch):
     return env
 
 
+@pytest.fixture(autouse=True)
+def no_other_factory_runs(tmp_path_factory, monkeypatch):
+    """A keeper counts every Factory run on this machine, so tests side by side would fill
+    each other's slots."""
+    from harness import keeper_settings
+
+    none = tmp_path_factory.getbasetemp() / "no-sockets"
+    none.touch()
+    monkeypatch.setattr(keeper_settings, "LINUX_SOCKETS", none)
+
+
 FIXTURES = Path(__file__).resolve().parent / "fixtures"
 SYNTHETIC_TARGET = FIXTURES / "synthetic_target" / "target.toml"
 EMPTY_GIT_TREE_SHA1 = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"

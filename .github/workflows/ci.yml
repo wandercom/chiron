@@ -52,6 +52,16 @@ jobs:
           fi
           tmux -V
 
+      - name: Prove that the builder's account cannot validate its own build
+        # Root makes two accounts. Neither may reach this runner's own Python and checkout, and
+        # anyone may write to its /opt, so Python for them goes elsewhere. Root must
+        # leave no compiled files in the checkout, because the gate below can't replace them.
+        run: |
+          sudo python3 -m venv /var/lib/ci-receipts
+          sudo /var/lib/ci-receipts/bin/python -m pip install pytest jsonschema
+          sudo env PYTHONDONTWRITEBYTECODE=1 /var/lib/ci-receipts/bin/python -m pytest -rs \
+            -p no:cacheprovider tests/test_ci_receipts_accounts.py
+
       - name: Run deterministic Factory gate
         # One worker per core; oversubscribing starves the native-lane tests' 30s tmux timeouts.
         run: make ship PYTEST_ARGS="-n auto"

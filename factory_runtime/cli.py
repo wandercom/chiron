@@ -82,6 +82,13 @@ def _parser(
     )
     prepared.add_argument("--fixture", required=True, type=Path, action="append",
                           help="one regular synthetic prepared request JSON file")
+    prepared_queue = commands.add_parser(
+        "prepare-queue-handoff", allow_abbrev=False,
+        help="render a revisioned queue receipt for an exact local repository commit",
+    )
+    prepared_queue.add_argument("--fixture", required=True, type=Path, action="append")
+    prepared_queue.add_argument("--repo", required=True, type=Path)
+    prepared_queue.add_argument("--repository-id", required=True)
     routing = commands.add_parser(
         "product-routing", allow_abbrev=False, help="report synthetic product routing advice",
     )
@@ -215,6 +222,14 @@ def _parser(
                           "else .factory/runs in the current directory)")
     ordinary.add_argument("--log")
     ordinary.add_argument("--budget", type=float)
+    commands.add_parser("keeper", help="maintain a pool of local Factory runs")
+    commands.add_parser("receipts", help="tell a Synedrion ledger which builds passed and merged")
+    commands.add_parser("report", help="say what this machine's Factory runs show")
+    resume = commands.add_parser("resume", help="restart an incomplete Factory run")
+    resume.add_argument("run")
+    resume.add_argument("--runs", help="runs directory")
+    resume.add_argument("--seat", choices=["orchestrator"],
+                        help="start only this seat again, in the run's live session")
     attach = commands.add_parser("attach", help="open a run's private tmux session")
     attach.add_argument("run")
     attach.add_argument("--runs", help="runs directory (default: $FACTORY_RUNS_DIR, "
@@ -901,6 +916,11 @@ def main(argv: list[str] | None = None) -> int:
     """Run one command; all refused controls exit non-zero with no traceback laundering."""
 
     raw = sys.argv[1:] if argv is None else argv
+    if raw[:1] in (["keeper"], ["receipts"], ["report"]):
+        name = {"keeper": "keeper_cli.py", "receipts": "ci_receipts.py",
+                "report": "run_report.py"}[raw[0]]
+        script = Path(__file__).resolve().parents[1] / "harness" / name
+        os.execv(sys.executable, [sys.executable, str(script), *raw[1:]])
     if raw[:1] == ["review-scan"]:
         from factory_runtime.review_scan import ReviewParser, review_command
 
@@ -926,6 +946,16 @@ def main(argv: list[str] | None = None) -> int:
             from factory_runtime.prepared_request import prepare_request, read_fixture
             print(json.dumps(prepare_request(read_fixture(arguments.fixture[0])),
                              sort_keys=True, allow_nan=False))
+            return 0
+        if arguments.command == "prepare-queue-handoff":
+            if len(arguments.fixture) != 1:
+                raise ValueError("prepare-queue-handoff requires exactly one --fixture")
+            from factory_runtime.prepared_request import prepare_queue_handoff, read_fixture
+
+            print(json.dumps(prepare_queue_handoff(
+                read_fixture(arguments.fixture[0]), repository=arguments.repo,
+                repository_id=arguments.repository_id,
+            ), sort_keys=True, allow_nan=False))
             return 0
         if arguments.command == "arch-feedback":
             if len(arguments.fixture) != 1:
@@ -1046,11 +1076,13 @@ def main(argv: list[str] | None = None) -> int:
                                        expected_digest=arguments.expect_digest)
             print(json.dumps(result, sort_keys=True, separators=(",", ":")))
             return 0
-        if arguments.command == "attach":
+        if arguments.command in {"attach", "resume"}:
             script = Path(__file__).resolve().parents[1] / "harness/run_record.py"
             runs = arguments.runs or os.environ.get("FACTORY_RUNS_DIR") or ".factory/runs"
-            os.execv(sys.executable, [sys.executable, str(script), "attach",
-                                     "--runs", runs, "--run", arguments.run])
+            seat = getattr(arguments, "seat", None)
+            os.execv(sys.executable, [sys.executable, str(script), arguments.command,
+                                     "--runs", runs, "--run", arguments.run,
+                                     *(["--seat", seat] if seat else [])])
         if arguments.command == "run":
             import importlib.util
             import subprocess

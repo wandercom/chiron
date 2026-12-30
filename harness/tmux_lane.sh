@@ -241,6 +241,22 @@ refuse() {
   exit "$code"
 }
 
+if [ "$ACTION" = launch ] || [ "$ACTION" = qualify ]; then
+  if [ "$ROLE" = coder ] || [ "$ROLE" = tester ]; then
+    HOLD_STATE=$("$FACTORY_PYTHON" -c '
+import sys
+from pathlib import Path
+from harness.keeper_prepare import hold_state
+print(hold_state(Path(sys.argv[1])))
+' "$ROOT") || refuse 70 "keeper hold could not be read"
+    case "$HOLD_STATE" in
+      none|accepted) ;;
+      held) refuse 70 "keeper hold: the Validator explanation needs acceptance" ;;
+      *) refuse 70 "keeper hold could not be read" ;;
+    esac
+  fi
+fi
+
 # The operator names the lane's agent (--agent, default codex) and, optionally, its model
 # (--model). The factory names no model. MODEL_SOURCE records where the model came from:
 # "operator" when named, "codex-config" when a codex lane carries over the model the operator's

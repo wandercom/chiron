@@ -1437,3 +1437,378 @@ An observed denial remains blocked. The report-only command admits at most 4 MiB
 retained run, task and role receipt files; larger retained runs are not changed or invalidated.
 The receipt does not verify full role input bytes or a native control; ordinary run controls
 must perform their own checks.
+
+## Keeping local runs active
+
+Use `factory keeper run --tasks FILE --slots 3` to process a local work source.
+The file uses schema `factory-keeper-tasks/1` and a `tasks` array. Give each task an
+id, workstream, title, absolute repo path, goal, dependency ids in `after`, approval
+(by, at, source, none of them blank), specification (file, sha256) and handover (absolute dir, order).
+List at least two distinct handover files, conversation first and specification
+second, with no repeated entries. A workstream name may be longer than 64 characters. Its
+run, branch and folders then use the first 31 characters and a digest of the whole name, which
+is the same on every machine. The full name stays in the run's task text, its `start` event and
+`factory keeper list`, and `stop`, `say` and `accept` take either one. Reserve `all` for stopping every live run.
+An optional `completion` string describes where the build ends. A task's string
+takes precedence over the file's default. Without either, the handover decides.
+The keeper never merges, deploys or releases.
+
+Use `factory keeper run --synedrion SETTINGS` instead to take approved work from a
+Synedrion service. The settings file is JSON:
+
+```json
+{"url": "https://ledger.example", "token_file": "~/.config/ledger-token",
+ "worker": "mac-1", "engineer": "ada", "model": "builder-model",
+ "repos": {"shop": "/work/shop"},
+ "handover_order": ["1-conversation.md", "2-spec.md"]}
+```
+
+`worker` is the name the service knows this token by. `repos` maps ledger names to
+checkouts here, and work in any other repository is left for another machine.
+`handover_order` lists the files each handover folder holds, conversation first.
+The ledger names a handover folder by one path, which this machine must be able to
+read. Where it is mounted elsewhere, add `folders`, such as
+`{"/srv/handovers": "/Volumes/handovers"}`, to map the start of the path.
+A ledger on this machine can have an `http` address, such as `http://127.0.0.1:8787`. It then needs
+`ledger_account`, the account that runs the ledger here, because without TLS nothing else shows who
+answers. The keeper sends its token only while that account alone holds the port. When it finds
+another one there, it sends nothing and records `source-unreachable` with the cause
+`another-serves-ledger`.
+A claim names the whole offer, so a task that changed since it was read starts nothing.
+A run that is waiting tells the ledger what it waits for, so it never looks idle.
+
+Only Synedrion plans that work: it says what comes first, who has each task and when it is
+finished. The keeper confirms each claim there before it starts or carries on a run. What it
+keeps itself is a copy. `factory keeper list --json` names the ledger in `copy_of` and says in
+`copied_at` when it last answered. Without an answer from the ledger, nothing new starts and
+nothing is finished.
+
+Set `FACTORY_KEEPER_SYNEDRION` to the settings file on a machine whose work is planned in
+Synedrion. `factory keeper run` then needs no source, and `--tasks` is refused with
+`planned-by-synedrion`, because the claims beside a tasks file are a second ledger that
+Synedrion can't see. Once Synedrion has answered a home, that home refuses a tasks file for
+the same reason, with or without that setting.
+
+The setting reaches only keepers started after it. To move a machine that works from a tasks
+file, pause its keeper, let its runs finish or stop them, and stop the keeper. Then set the
+variable and start the keeper again. Runs from before keep their old source in `planned_by`.
+
+Synedrion finishes a task by receipts for one exact commit. The keeper asks GitHub for the
+pull request again, and records a `draft` receipt with its head and link once GitHub shows
+the commit the run recorded. It does so for a pull request that awaits review too, so whoever
+validates or takes over knows the commit. If the head moved, nothing is recorded for either commit.
+Then it asks to finish the task with that commit. A receipt sent again after a restart or a lost
+answer is recorded once. The file source keeps no receipts, and completes as before.
+
+The keeper never gives the `validated` receipt. Synedrion takes that only from somebody who never
+held the task, and the keeper holds it for the whole run. It also starts the Validator, on its own
+account. A result under `validation/` is an unsigned file there that names no seat, so the keeper
+or a Coder could have written the same one. It is evidence to look at, and proves nothing about
+who checked the work. Until somebody else has validated the commit the task stays claimed and
+`undecided`, and no other build of it starts. `factory keeper list`, the `undecided` event and the
+ledger give the reason, and the event lists the results that the run kept for the commit:
+
+| Reason | What the run's own Validator recorded |
+| --- | --- |
+| `needs-independent-validation` | Its checks passed on this commit |
+| `validation-failed` | A check failed or timed out, and has not passed since |
+| `not-validated` | No check ran on this commit |
+| `validated-another-commit` | Checks ran, on other commits only |
+| `validation-unreadable` | A result is damaged, or a check was cut off before it wrote one |
+
+An independent validator needs its own caller name at the service, with a token that the keeper's
+account cannot read. That takes another account, another machine or a build system. It takes the
+commit from the task's draft, runs the jobs itself and sends `receipt/validated` with each job it
+ran. The keeper finishes the task at its next look, about a minute later. The receipt then proves
+that the holder of that token vouched for this commit. It does not prove that the jobs ran. Two
+tokens on one account would satisfy the ledger and separate nothing.
+
+`receipts-unsupported` means that the service is older than receipts. The build waits for the
+upgrade, and other work goes on. A record without a typed commit is held as `commit-needed`, and
+contradictory check evidence holds either source under `completion-evidence-invalid`.
+`contract-not-landed` and `coding-waits` mean that the ledger still wants the contract that the
+task changes or builds to. To give a held task up, use `factory keeper stop NAME`.
+
+Any other refusal to finish hands the build back, because the claim has become useless. The keeper
+releases the task and says `claim-lost` with the ledger's reason. Two are part of normal work:
+
+- `decision-changed` means that a question the task rests on was asked again after the run began,
+  and Synedrion takes that work only from a later claim. The handover names the drafted commit and
+  its pull request, and no keeper builds it again while that pull request is open or merged.
+- `revision-superseded` means that the task is a ticket with a newer revision, so this one can no
+  longer be finished. The keeper also gives a build up for this reason while its pull request only
+  waits, for a review or in `undecided`, because the newer revision waits for that claim to end. A
+  build that is still going is left to end first. `factory keeper stop NAME` ends it sooner.
+
+Each revision of a ticket is built once, by a run of its own. Revision 2 of `ticket-01` is the run
+`ticket-01-r2` on the branch `keeper/ticket-01-r2`, and its receipts name only that branch's commit.
+Synedrion alone decides when a revision may start, and the keeper builds only what it offers. The
+run's task text names the revision and its task document. The pull request of an earlier revision
+stays as it is, open or not, and somebody has to close it by hand. Merging it finishes nothing in
+the ledger for the newer revision. Keepers from before this used one branch, `keeper/ticket-01`,
+for all revisions. A pull request there still refuses the ticket with `pull-request-exists`,
+because nothing shows which revision it is. Upgrade all keepers of a ledger together: an older one
+would not see the new branches, and would start from its local checkout.
+
+Every run starts from the repository's remote, and never from what the checkout here holds. Before
+a start the keeper fetches from the checkout's `origin`, with the operator's own Git sign-in. The
+checkout is not used and not changed, so nobody has to pull it. The `start` event has the commit
+that the run started from as its `base`.
+
+An ordinary task starts at the newest commit of the remote's default branch. A task that waited for
+a merge therefore has the merged work, once the merge is there. Commits that are only in the
+checkout are not in the build. A repository without an `origin` can't be built from. If a start was
+held after its run was on record, as for a sign-in, the run goes on from the commit in that record.
+`newer_on_default_branch` in the event is then the number of commits that it lacks, and 0 otherwise.
+
+A run of a prepared request is built from what was approved. Its branch starts at the exact commit
+that the request names, because the plan was made and approved for that commit. The keeper also
+fetches the commit with the task document, and checks that the file at the named path has the named
+digest and describes this very request. The run gets those bytes in its task text and as
+`approved-request.json`, last in its handover.
+
+Work that landed on the default branch since then is not in the base, and is not lost: merging the
+pull request keeps it. That goes for a merge that this very request waited for too. The run finds
+the newer work at `origin/HEAD`, is told never to undo it, and asks the operator if its change
+conflicts with it or needs it. `newer_on_default_branch` says how many commits the base lacks. To
+build on newer work, prepare a new revision for a newer commit.
+
+If any of this fails the keeper claims nothing, and tries again on its next pass. The
+`start-refused` event says why. The last three reasons are for prepared requests only:
+
+| Reason | What is wrong |
+| --- | --- |
+| `no-remote` | The checkout has no `origin` |
+| `remote-unreachable` | `git` can't list or fetch from it. Try `git ls-remote ADDRESS`, outside the checkout |
+| `no-default-branch` | The remote's `HEAD` names no branch |
+| `commit-not-on-remote` | The remote didn't give one of the two commits. A checkout that has it doesn't count |
+| `document-missing` | The commit has no ordinary file at that path. A link doesn't count |
+| `document-mismatched` | The path leaves the repository, the digest differs, or the file describes another request |
+
+Of the checkout's own Git settings the keeper takes only the address of `origin`, which has to be
+absolute. Whatever is needed to sign in belongs in the operator's global settings.
+
+What was fetched stays under `origins` in the keeper's home, one folder for each remote. The first
+fetch brings the whole history, and has 15 minutes for it. For a repository that needs longer, run
+`git -C FOLDER fetch -u origin main:main` there once by hand, with the name of its default branch.
+The folders can be deleted while no keeper runs. A receipt without a task document pins the commit
+only.
+
+[`factory receipts --synedrion SETTINGS`](CI-RECEIPTS.md) can be the caller that vouches for a
+build where GitHub runs its tests. It is a program of its own, on an account of its own, with its
+own name and token at the service. About once a minute it looks at each claimed task that has a
+draft. It sends `validated` for that exact commit once every job that its settings name has passed
+on it. When another task waits for a finished one, it sends `merged` once GitHub shows that commit's
+pull request as merged into the named branch.
+
+It validates nothing unless it can show that it isn't on the account that builds. A build that
+changes how it is tested, or a test that was there before, is left to somebody else. A receipt it
+can't give is printed once as a JSON line with the reason. [Validating from GitHub's
+jobs](CI-RECEIPTS.md) has the steps to set it up, its settings, each reason, and what its receipt
+doesn't prove. Where something else validates a repository's builds, such as a Validator with an
+account of its own, set `"jobs": null` on that repository. For it the program then sends only
+`merged`, so that tasks waiting for a merge can start.
+
+Keep the tasks file beside its writable claim records. Once a claim has been written, a
+claim file that is missing counts as an outage, because it no longer says who has what.
+Restore it. If no build is running anywhere, delete the `.claims.lock` file beside it too. Each pass reads the current
+owner without extending the lease. If a person gave the task to another worker, the keeper
+stops its local run and preserves the work.
+
+A started task goes to nobody else until its run is confirmed stopped. The end of a lease
+shows only that a machine went quiet. Its keeper and its watcher may both be dead while the
+seats work on, and nothing on another machine can tell. So the keeper gives every run a name
+of its own, and has the claim kept for that run before it opens the first seat. From then on
+the claim ends only with a stop of that very run that its own machine has verified. Neither
+time nor a general "it stopped" ends it. A claim that never led to a start still lapses with
+its lease. Tmux and the Validator can both be gone while a seat works on, so a stop also
+looks for each process that the run's watcher and its receipts recorded.
+
+Until then the other keepers start nothing for that task. They record `not-confirmed-stopped`
+once, and `factory keeper list --json` names the machine and the run it waits for, and since
+when. When that machine is back, its keeper carries the run on or hands the task back.
+`factory keeper stop NAME` on that machine also works while no keeper is running there. It
+ends the seats, looks until nothing of the run is left, and only then releases the task.
+If the source cannot be reached at that moment, it says that the task stays claimed and
+exits 75. Repeat it later, or let the next pass release the task.
+
+A machine can be gone for good. Then somebody can break the glass from another one:
+
+```sh
+factory keeper break-glass TASK --run RUN --may-overlap --by ada --why "that laptop was wiped"
+```
+
+This verifies nothing. If the old run is still going, two builds of the task overlap. It is
+an override and not a way to release, so it has its own `break-glass` event with who, why,
+the run and `may_overlap`. It is refused while the lease still runs, for any other run, and
+on the machine that has the run. Synedrion takes it only from a listed approver. Until then,
+a machine that dies takes its started tasks out of play.
+
+Upgrading from the version before run names strands nothing. Its claims stay held under the
+one name `unnamed`. The keeper that has such a run on record carries it on, or stops it,
+looks until nothing of it is left and releases the task. It looks again even where the older
+version had recorded a stop. With Synedrion, stop the keepers, upgrade the service, then
+upgrade and start each keeper. The runs may stay open. An older keeper that is still up gets
+an error it takes for an outage. It hands nothing back, stops its run before the claim ends,
+and the upgraded keeper on that machine takes over from there.
+
+A claim lasts an hour from the last progress or declared wait. A run stops two minutes
+before its claim can end, so a task is rarely left waiting for a machine that is still up.
+Those two minutes hold a launch that has just begun, the watcher's next look and a
+shutdown that has to be forced. `--lease-seconds` sets the hour, and refuses less than
+480, because a shorter claim could end before its run has stopped.
+The run's own watcher stops it when no keeper is there to do so. A source that stays
+out of reach for most of an hour therefore stops the builds that depend on it. They
+carry on once it answers and the claim is confirmed, and that restart is not counted.
+A run that shows no progress for the whole hour is stopped too, and that one is counted.
+A machine that sleeps past the end of a claim stops the run within seconds of waking.
+
+The keeper notes each claim before it asks for it. If the answer is lost, the next pass
+asks for the same claim again, then starts the task or hands it back.
+A run is started or restarted only under a claim renewed just before, after any slow
+clone. A first start also needs the very offer that was read, so an approval withdrawn
+meanwhile starts nothing. A restart goes on with accepted work and needs the claim only.
+To end a run whose approval was withdrawn later, use `factory keeper stop NAME`.
+Startup looks at the claim again as it opens each seat. A launch that outlasts
+its claim is stopped. A lapsed claim is taken back on the same terms first.
+A task is handed back only once its run has verifiably stopped, also after a failed start.
+The run's watcher is there before its first seat opens, and no seat opens without it. If the
+keeper dies during a start, the watcher stops what was opened. If the keeper hangs there, the
+watcher stops it two minutes before the claim ends. When the keeper comes back, it starts the
+run again, and that restart is not counted.
+A task is done only when its required checks are green. A run closed without that
+gives its task back, and nothing that depends on it starts. A run that cannot be started
+again after ten passes ends the same way. One that only waits for a sign-in does not.
+
+A run that is over but left an open pull request has not failed. Its state is `review`, and
+`awaiting-review` names the pull request once. A draft counts, and is not completed work: the
+task stays claimed, nobody builds it again and nothing that depends on it starts. The run gives
+up its slot and has no process left. Each minute the keeper asks GitHub again. The task is done
+when the pull request is no draft and its required checks are green, and it fails when somebody
+closes the pull request.
+
+Where the target branch has no required checks, GitHub names none, and the build would wait in
+`review` for ever. There the run has to name its checks when it publishes, with one
+`--shutdown-check WORKFLOW/CHECK` for each. Say so in the specification of the work, with the
+names, because the keeper can't tell.
+
+Where GitHub does not settle that, the state is `undecided` and `factory keeper list` gives the
+reason: `github-unreachable`, `pull-request-head-changed` when its head is not the commit the
+run recorded, or `merged-without-green-checks`. The first ends once `gh` can read the pull
+request again. For the others, `factory keeper stop NAME` gives the task back once somebody has
+decided.
+
+A machine can die after GitHub opened a pull request and before the run wrote that down. So
+the run notes what it asks for first, and the keeper looks on GitHub before it restarts such a
+run or calls any run failed. It takes a pull request over, and records `adopted`, only with
+proof that it is this run's own: the same branch, a head that this run committed, and the run's
+attribution in its commits and in the pull request. A similar title proves nothing. A resumed
+Validator is told about it. If the proof is missing the run is `undecided` with
+`pull-request-not-proven`, or `several-pull-requests` if more than one has it.
+
+The keeper also looks before it builds. A task whose branch already has an open or merged pull
+request is refused with `pull-request-exists`, because a build here would be a second one. Close
+the pull request to have the task built again. Without an answer from GitHub, as when `gh` is not
+signed in, tasks from a GitHub checkout wait with `github-unreachable`.
+
+Use a separate durable home per keeper and work source. While a home has open runs, its
+keeper refuses any other source with `another-source`.
+The default is `~/.local/state/factory/keeper`. Set `FACTORY_KEEPER_HOME` or pass
+`--home DIR` on each command to change it. Use `--once` for one pass.
+
+Each run gets an independent branch and private handover copy. The configured
+Validator must support automatic inbox wake and session resume. Of the shipped agents only
+Claude Code does, and the default is Codex. So on the keeper's account set `agent = "claude"` under
+`[roles.validator]` in `~/.config/factory/config.toml`, or `FACTORY_VALIDATOR_AGENT=claude`. With an
+agent that lacks either, the keeper claims nothing new, and builds that are going go on. It says so
+once, in a `start-refused` event with `validator-unsupported` and the agent's name. Work starts at
+the next pass after the setting in the file is right.
+
+Unattended startup of each fresh clone depends on the operator's existing
+seat-trust setting (`FACTORY_SEAT_TRUST`) for the configured agents. The keeper
+never grants trust or answers a prompt. Without prior trust, each new run pauses
+at its folder-trust question. The keeper reports it as `waiting` and names the
+seat so the operator can inspect its window. A waiting run keeps its slot until
+the operator accepts the explanation. Only then can it yield its slot to another task.
+
+A held run waits for you only once its explanation is open as a question. A silent
+one is asked, then restarted, like any other quiet run.
+
+Review the Validator's explanation before `factory keeper accept NAME --by WHO --source TEXT`.
+That releases the author hold. It is refused with `not-explained` until the Validator has
+finished a turn or asked something. Use `factory keeper say -- NAME TEXT` for a single
+quoted message and `factory keeper list --json` for current capacity and questions.
+The home retains `events.jsonl` and all work after a stop. A retry reuses a clone
+only if the keeper's record outside the checkout matches the task and source,
+the expected branch is checked out, and there are no staged, modified or untracked
+files. A clone that no run began in is first brought up to the remote's newest commit, unless
+it has commits that the remote lacks.
+A `leftover-repo` refusal leaves the directory intact and releases the claim.
+For unexpected failures, look for `keeper-error`. Each affected workstream and
+step reports the exception class once until that step succeeds. The event omits
+the exception message and task contents.
+
+`factory keeper pause` suspends new work. Use `unpause` to refill slots or
+`stop NAME` to release one claim. `stop all` also pauses the keeper.
+For a standalone run whose native Validator exited early, use
+`factory resume NAME --runs DIR` after teardown. A deliberate close stays final.
+
+## Telling other tools
+
+A run folder belongs to Factory, and its files can change in any release. A tool that wants to know
+how a run goes reads what Factory says about it:
+
+```sh
+factory report --runs ~/src/orchard/.factory/runs --runs ~/src/shop/.factory/runs
+```
+
+Each pass prints one line of JSON, a minute apart. `--every SECONDS` changes that, and `--once`
+prints one line and ends. The command only reads. It opens no connection and writes to no run,
+clone or store. It ends when its reader does, so it can start a pipe.
+
+A line is a whole message, and a reader that missed one loses nothing by reading the next:
+
+```json
+{"id": "5b1c…", "schema": "factory-runs/1", "from": {"tool": "factory", "version": "0.9.0"},
+ "said_at": "2031-04-03T08:03:10Z", "runs": [{
+  "run": "orchard-labels", "repo": "orchard", "engineer": "ada", "title": "Print fruit labels",
+  "last_event": {"at": "2031-04-03T08:02:00Z", "line": 4},
+  "attention": {"at": "2031-04-03T08:01:30Z", "line": 3, "detail": "Use the backup printer?"},
+  "lanes": {"coder": {"commits": {"1111…": "2031-04-03T08:01:00Z"},
+    "said": {"at": "2031-04-03T08:02:00Z", "line": 4, "detail": "coder: added label layout"}}},
+  "paths": ["labels.py"], "stopped": false,
+  "check": {"result": "validation/round-1/result.json", "finished_at": "2031-04-03T08:03:00Z",
+    "requested": "1111…", "commit": "1111…", "passed": true},
+  "seats": [{"seat": "validator", "why": null, "sessions": [{"session": "…",
+    "heard_at": "2031-04-03T08:02:30Z",
+    "asks": [{"id": "77f0…", "at": "2031-04-03T08:02:30Z", "type": "permission_prompt"}]}]}]}]}
+```
+
+- `id` is a hash of everything else in the message, so the same content has the same ID.
+- `said_at` is when the pass began to read. Of two messages, the later one is the newer account.
+- `repo` is the folder name of the checkout that the run was started for, wherever its run folder is
+  kept. For a keeper's run that is the checkout it cloned.
+- `last_event` and the rows below it carry the line of `events.jsonl` they came from, because two
+  events can share a moment. `attention` is the newest row that waits for a person: an `attention`
+  or a `refusal`.
+- `title` is the first heading of the task, or its first line when it has no heading.
+- `lanes` has each author role that was launched, with its own commits. A role's later rounds count
+  under the same name, and a probe doesn't count. `paths` is every path that one of those commits
+  changed.
+- `check` is the latest finished test result, or null. `commit` is null when the result doesn't
+  name the full commit that was tested. This is the builder's word about its own work. It isn't a
+  validation, and nothing should be marked finished on it alone.
+- `seats` says when each seat's own session last reported, and which questions it raised. An ask
+  keeps its ID in every later message. What the session asked isn't in the message. A seat's `why`
+  is `invalid` when a row of its journal couldn't be read, and `unreadable` when none could. It is
+  `unfinished` when the last row is still being written, so a newer question may be missing.
+
+A run whose files don't say enough has a `why` in place of all but its name, `repo` and `seats`. It
+names the first file at fault, as in `missing: TASK.md` or `git: coder`. When `repo` or `seats` is
+null, it couldn't be told, which isn't the same as none. The other runs of the pass are still told.
+
+A line is never longer than 16 MiB. In a pass that would be, the largest runs are only named, with
+`too large` as their `why`. Fewer `--runs` in one command leaves more room.
+
+A field that a reader doesn't know can appear at any time. A changed meaning gets a
+new `schema`.

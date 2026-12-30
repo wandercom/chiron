@@ -19,8 +19,8 @@ Each harness is data here; launchers (``tmux_lane.sh``, ``factory.sh``,
 harness is one entry.
 
 Each model runs in its own vendor's harness where one exists (it was trained there): Claude in
-Claude Code, GPT in Codex, Gemini in Antigravity, Muse in Muse Code, Grok in its native CLI
-(not yet adapted), and GLM in Claude Code pointed at the local Ollama server.
+Claude Code, GPT in Codex, Gemini in Antigravity, Muse in Muse Code, Grok in Cursor's agent
+(the Grok CLI has no adapter), and GLM in Claude Code pointed at the local Ollama server.
 
 Billing (founder direction, 2026-10-16): a seat runs on the operator's signed-in plan, never on a
 per-use API key, unless the operator launches it metered. ``api_env`` names the variables that
@@ -142,6 +142,8 @@ class Harness:
     # when neither is open. Stated where the registry is read, so the
     # limit is a recorded blocker and never a silent difference.
     native_blocker: str = ""
+    # Coordinator delivery requires a hosted inbox, beyond author lane messaging.
+    coordinator_inbox: bool = False
 
     def turn(self, *, model: str, effort: str, cwd: Path, resume: str = "",
              last_message_file: str = "", max_turns: int = 400,
@@ -819,7 +821,7 @@ HARNESSES: Mapping[str, Harness] = {
                              "it has not seen; answer it in the lane's window. Until the "
                              "session reports starting it is `starting` and nothing is typed "
                              "to it."),
-                         metered=False),
+                         metered=False, coordinator_inbox=True),
     "claude-ollama": ClaudeOllama("claude-ollama", "claude", ("IS_SANDBOX",), True,
                                   memory="beside-operator", dialect="claude"),
     # `codex exec`, with the operator's whole configuration. Only the lane agent `codex-ollama`
@@ -910,6 +912,12 @@ HARNESSES: Mapping[str, Harness] = {
             "has its own commit-msg hook. "
             "Until the session reports starting it is `starting` and nothing is typed to it.")),
 }
+
+
+def coordinator_wake_resume(name: str) -> bool:
+    """A seat must host inbox delivery and continue its retained conversation."""
+    adapter = HARNESSES.get(name)
+    return bool(adapter and adapter.coordinator_inbox and adapter.resumable)
 
 
 def harness(name: str) -> Harness:

@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from factory_runtime import cli
 from harness import run_record
 
 _RUN = subprocess.run  # tests below replace subprocess.run; reading a launcher is not a seat
@@ -713,6 +714,74 @@ def test_a_restarted_claude_orchestrator_gets_its_inbox_wake_back_once(launch, m
         assert [c[c.index("-n") + 1] for c in calls if "new-window" in c] == opened
 
 
+@pytest.fixture
+def watchers(monkeypatch):
+    """The real watcher of each start, ended with the test: the tmux here cannot answer it."""
+    started, spawn = [], subprocess.Popen
+
+    def popen(argv, **kwargs):
+        process = spawn(argv, **kwargs)
+        if "harness.run_lifecycle" in argv:
+            started.append(process)
+        return process
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    yield started
+    for process in started:
+        process.kill()
+        process.wait()
+
+
+@pytest.mark.parametrize("ends", ["before", "between"])
+def test_no_seat_starts_once_the_keepers_claim_is_ending(launch, monkeypatch, watchers, ends):
+    """The checks before a launch can take minutes, and another machine may then own the
+    task. The claim is looked at again right before each seat."""
+    from harness import keeper_prepare
+
+    root = launch[0]
+    calls = _seats(monkeypatch)
+    keeper_prepare.set_stop_at(root, time.time() + 600 if ends == "between" else 0)
+    fixture = subprocess.run
+
+    def slow(argv, **kwargs):
+        if "new-session" in argv:
+            keeper_prepare.set_stop_at(root, 0)
+        return fixture(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", slow)
+    with pytest.raises(ValueError, match="claim on this run is ending"):
+        run_record.start(root.parent, "task")
+    opened = [c for c in calls if "new-session" in c or "new-window" in c]
+    assert len(opened) == (ends == "between")
+    assert any("kill-session" in c for c in calls) == (ends == "between")
+
+
+@pytest.mark.parametrize("fails", ["at once", "after a seat"])
+def test_a_keepers_run_opens_no_seat_without_its_watcher(launch, monkeypatch, watchers, fails):
+    """Whatever happens to the keeper, something outside it has to be able to stop the run."""
+    from harness import keeper_prepare, run_lifecycle
+
+    root = launch[0]
+    calls = _seats(monkeypatch)
+    keeper_prepare.set_stop_at(root, time.time() + 600)
+    if fails == "at once":
+        monkeypatch.setattr(run_lifecycle, "GUARD_READY_SECONDS", 0)
+    fixture = subprocess.run
+
+    def seat(argv, **kwargs):
+        if "new-session" in argv:
+            watchers[0].kill()
+            watchers[0].wait()
+        return fixture(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", seat)
+    with pytest.raises(ValueError, match="the run's watcher"):
+        run_record.start(root.parent, "task")
+    opened = [c for c in calls if "new-session" in c or "new-window" in c]
+    assert len(watchers) == 1 and len(opened) == (fails == "after a seat")
+    assert any("kill-session" in c for c in calls) == (fails == "after a seat")
+
+
 def test_a_resumed_run_wakes_its_seats_despite_an_earlier_completion_stop(launch, monkeypatch):
     # chiron#196: a stop left by an earlier seat kept a resumed run's Validator from being woken.
     from harness import inbox_wake
@@ -881,6 +950,38 @@ def test_a_restarted_orchestrator_that_fails_closes_only_its_window(launch, monk
     notice = json.loads((root / "validator/inbox.jsonl").read_text().splitlines()[-1])["text"]
     assert "the run's session and lanes are untouched" in notice
     assert notice.endswith("--seat orchestrator")
+
+
+def test_a_notice_names_the_factory_that_holds_the_run(tmp_path, monkeypatch):
+    """The `factory` on PATH can be another installation, which cannot read this run."""
+    runs = tmp_path / "with space"
+    root = runs / "task"
+    root.mkdir(parents=True)
+    monkeypatch.delenv("FACTORY_ATTACH_VIA_CLI", raising=False)
+    command = run_record.operator_command("resume", "task", runs, "--seat", "orchestrator")
+    # No `factory` anywhere on PATH, and the command still reaches this checkout's launcher.
+    ran = _RUN(["/bin/sh", "-c", command], capture_output=True, text=True, cwd=tmp_path,
+               env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)})
+    assert ran.returncode != 0 and "unrecognized" not in ran.stderr
+    assert str(root) in ran.stderr, ran.stderr
+    monkeypatch.setenv("FACTORY_ATTACH_VIA_CLI", "1")
+    assert shlex.split(run_record.operator_command("resume", "task", runs)) == [
+        "factory", "resume", "task", "--runs", str(runs)]
+
+
+@pytest.mark.parametrize("seat", [[], ["--seat", "orchestrator"]])
+def test_factory_resume_passes_the_seat_to_restart(tmp_path, monkeypatch, seat):
+    """The host's notices tell the Validator to run `factory resume RUN --seat orchestrator`."""
+    class Started(Exception):
+        pass
+
+    def execv(program, argv):
+        raise Started(argv[2:])
+
+    monkeypatch.setattr(cli.os, "execv", execv)
+    with pytest.raises(Started) as started:
+        cli.main(["resume", "task", "--runs", str(tmp_path), *seat])
+    assert started.value.args[0] == ["resume", "--runs", str(tmp_path), "--run", "task", *seat]
 
 
 def test_a_long_operator_path_still_starts_every_seat(launch, monkeypatch):

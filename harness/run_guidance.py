@@ -834,7 +834,8 @@ def _finding_rows(
         finding_id = _identifier(row["finding_id"], "guidance finding id")
         if finding_id in result:
             raise RunGuidanceError(f"duplicate guidance finding: {finding_id}")
-        if row["severity"] not in {"critical", "standard", "cosmetic"}:
+        severity = row["severity"]
+        if not isinstance(severity, str) or severity not in {"critical", "standard", "cosmetic"}:
             raise RunGuidanceError(f"{finding_id} has invalid severity")
         if row["status"] not in {"open", "resolved"}:
             raise RunGuidanceError(f"{finding_id} has invalid status")

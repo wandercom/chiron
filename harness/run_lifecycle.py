@@ -11,8 +11,11 @@ import json
 import math
 import os
 import re
+import secrets
+import select
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -28,7 +31,14 @@ proof_record = importlib.import_module("harness.proof_record")
 
 TERMINAL = "lifecycle-terminal.json"
 TRACK = "lifecycle-pr.json"
+# What was asked of GitHub, from before the asking until the answer is in TRACK.
+ASKED = "lifecycle-pr-asked.json"
 VALIDATOR_MODE = "validator-mode.json"
+GUARD = "startup-guard.json"
+GUARD_READY_SECONDS = 60
+# How long a stop waits for a run to end by itself, and then for the forced end to be seen.
+ASK_SECONDS = 12.0
+FORCE_SECONDS = 15.0
 PR_URL = re.compile(r"https://github\.com/[^/]+/[^/]+/pull/[1-9][0-9]*")
 SHA = re.compile(r"[0-9a-f]{40}")
 
@@ -246,6 +256,16 @@ def _tmux(doc: dict[str, Any], *args: str) -> subprocess.CompletedProcess[str]:
 
 def _owned(root: Path, doc: dict[str, Any],
            table: dict[int, dict[str, Any]]) -> list[dict[str, Any]]:
+    owned, unseen = _seen(root, doc, table)
+    if unseen:
+        raise ValueError("run pane changed during observation")
+    return owned
+
+
+def _seen(root: Path, doc: dict[str, Any],
+          table: dict[int, dict[str, Any]]) -> tuple[list[dict[str, Any]], bool]:
+    """The run's processes in the table, and whether it has a seat the table is too old for."""
+    unseen = False
     sessions = _tmux(doc, "list-sessions", "-F", "#{session_name} #{pid}")
     if sessions.returncode:
         if "no server running" in sessions.stderr or "No such file" in sessions.stderr:
@@ -262,7 +282,8 @@ def _owned(root: Path, doc: dict[str, Any],
         server_id = int(server)
         panes = _tmux(doc, "list-panes", "-s", "-t", f"={root.name}", "-F",
                       "#{pane_dead} #{pane_pid}")
-        panes.check_returncode()
+        if panes.returncode:
+            raise ValueError("run session changed during observation")
         pids = []
         for line in panes.stdout.splitlines():
             dead, _, pid = line.strip().partition(" ")
@@ -271,43 +292,124 @@ def _owned(root: Path, doc: dict[str, Any],
             if dead != "0" or not pid.isdigit():
                 raise ValueError("run pane identity cannot be established")
             pids.append(int(pid))
-        if any(pid not in table for pid in pids):
-            raise ValueError("run pane changed during observation")
+        unseen = any(pid not in table for pid in pids)
+        pids = [pid for pid in pids if pid in table]
         # Capture pipe-pane helpers owned directly by the private server as well as
         # the pane trees, but leave the server itself to exact-session teardown.
         pids.extend(pid for pid, row in table.items() if row["ppid"] == server_id)
     identities = [{"pid": pid, "started": table[pid]["started"]} for pid in pids]
-    return lane_watchdog.process_tree(table, identities)
+    return lane_watchdog.process_tree(table, identities), unseen
+
+
+def _close_ended_panes(root: Path, doc: dict[str, Any]) -> None:
+    """Close what a finished run left on screen; its session goes with the last pane.
+
+    Killing the session instead could take a seat that opened a moment ago out of sight
+    while its process, which may ignore the hang-up, goes on."""
+    panes = _tmux(doc, "list-panes", "-s", "-t", f"={root.name}", "-F", "#{pane_dead} #{pane_id}")
+    for line in panes.stdout.splitlines():
+        ended, _, pane = line.strip().partition(" ")
+        if ended == "1":
+            _tmux(doc, "kill-pane", "-t", pane)
 
 
 def _retire(root: Path, doc: dict[str, Any], terminal: dict[str, Any]) -> None:
+    """End every process of the run, with force if asking is not enough, and see them gone.
+
+    A seat can open or fork while this looks, so each look signals whatever it finds. All of
+    them go by that one look: another before every signal could not keep up with the forks."""
     owned = terminal.get("owned", [])
-    for signum, grace in ((signal.SIGTERM, 12.0), (signal.SIGKILL, 3.0)):
-        for identity in reversed(owned):
-            lane_watchdog.signal_identity(identity, signum)
-        deadline = time.monotonic() + grace
-        while True:
-            table = lane_watchdog.process_snapshot()
-            if table is None:
-                raise ValueError("run process state cannot be verified")
-            new = _owned(root, doc, table)
-            merged = lane_watchdog.process_tree(table, [*owned, *new])
-            if merged != owned:
-                owned = merged
-                terminal = {**terminal, "owned": owned}
-                store(root / TERMINAL, terminal)
-            if not any(_alive(p, table) for p in owned) or time.monotonic() >= deadline:
+    begun = time.monotonic()
+    asked: set[tuple[int, str]] = set()
+    while True:
+        forced = time.monotonic() - begun >= ASK_SECONDS
+        table = _processes()
+        failure: ValueError | None = None
+        try:
+            seen, unseen = _seen(root, doc, table)
+        except ValueError as error:  # a window closed between two looks, or tmux won't say
+            seen, unseen, failure = [], True, error
+        merged = lane_watchdog.process_tree(table, [*owned, *seen])
+        if merged != owned:
+            owned = merged
+            terminal = {**terminal, "owned": owned}
+            store(root / TERMINAL, terminal)
+        living = [p for p in owned if _alive(p, table)]
+        # tmux may have taken seconds to answer, long enough for a process number to be reused.
+        now = _processes() if living else table
+        for identity in reversed(living):
+            key = (identity["pid"], identity["started"])
+            if forced or key not in asked:
+                asked.add(key)
+                lane_watchdog.signal_identity(
+                    identity, signal.SIGKILL if forced else signal.SIGTERM,
+                    processes=lambda now=now: now)
+        if not living and not unseen:
+            if _tmux(doc, "has-session", "-t", f"={root.name}").returncode:
                 break
-            time.sleep(0.2)
-        if not any(_alive(p, table) for p in owned):
-            break
-    session = _tmux(doc, "has-session", "-t", f"={root.name}")
-    if session.returncode == 0:
-        _tmux(doc, "kill-session", "-t", f"={root.name}").check_returncode()
-    table = lane_watchdog.process_snapshot()
-    if table is None or any(_alive(p, table) for p in [*owned, *_owned(root, doc, table)]):
-        raise ValueError("run process exit not verified")
+            _close_ended_panes(root, doc)
+        if time.monotonic() - begun >= ASK_SECONDS + FORCE_SECONDS:
+            raise failure or ValueError("run process exit not verified")
+        time.sleep(0.2)
     store(root / TERMINAL, {**terminal, "teardown": "stopped"})
+
+
+def _processes() -> dict[int, dict[str, Any]]:
+    table = lane_watchdog.process_snapshot()
+    if table is None:
+        raise OSError("cannot verify run processes")
+    return table
+
+
+def _live(root: Path, doc: dict[str, Any],
+          table: dict[int, dict[str, Any]]) -> list[dict[str, Any]]:
+    """Every process of this run still going, its seats' and its Validator's."""
+    owned = _owned(root, doc, table)
+    return lane_watchdog.process_tree(table, [*owned, *_live_validator(root, table)])
+
+
+def _live_validator(root: Path, table: dict[int, dict[str, Any]]) -> list[dict[str, Any]]:
+    identity = _validator(root)
+    return [identity] if identity and _alive(identity, table) else []
+
+
+def stop_unfinished(root: Path, doc: dict[str, Any]) -> None:
+    """Stop a run so that it can be resumed. Returns only once nothing of it is left."""
+    table = _processes()
+    owned, _ = _seen(root, doc, table)
+    owned = [*owned, *_live_validator(root, table), *_recorded(root)]
+    path = root / TERMINAL
+    terminal = run_record.read_json(path) if path.exists() else {
+        "reason": "validator-exited", "outcome": "incomplete",
+        "observed_at": dt.datetime.now(dt.UTC).isoformat(), "teardown": "pending",
+    }
+    terminal["owned"] = lane_watchdog.process_tree(table, [*terminal.get("owned", []), *owned])
+    store(path, terminal)
+    _retire(root, doc, terminal)
+
+
+def _recorded(root: Path) -> list[dict[str, Any]]:
+    """What the run's own records say it ran, for when neither tmux nor a watcher is left.
+
+    Each seat and lane wrote down its two processes. The watcher noted all it ever saw."""
+    found = list(importlib.import_module("harness.keeper_prepare").remembered(root))
+    for path in (*root.glob("*-process.json"), *root.glob("tmux-lanes/*-process.json")):
+        receipt = run_record.read_json(path)
+        found += [receipt[key] for key in ("worker", "wrapper") if receipt.get(key)]
+    if any(type(p["pid"]) is not int or p["pid"] <= 1 or not isinstance(p["started"], str)
+           for p in found):
+        raise ValueError("a record of the run's processes cannot be read")
+    return [{"pid": p["pid"], "started": p["started"]} for p in found]
+
+
+def claim_ending(root: Path) -> bool:
+    """A keeper confirms its runs before its claim ends. This one has gone quiet too long."""
+    keeper = importlib.import_module("harness.keeper_prepare")
+    return keeper.claim_ending(root, time.time())
+
+
+def claimed(root: Path) -> bool:
+    return importlib.import_module("harness.keeper_prepare").claimed(root)
 
 
 def _validator_terminal(
@@ -316,8 +418,9 @@ def _validator_terminal(
 ) -> tuple[str, dict[str, Any]] | None:
     """Call under lifecycle custody so a handoff cannot race a terminal decision."""
     if not kickoff:
-        return ("validator-exited", {"validator": native}) if (
-            native is not None and not _alive(native, table)
+        # This watcher stops the run first, even with no keeper running, and leaves it resumable.
+        return ("validator-exited", {"validator": native}) if native is not None and (
+            not _alive(native, table) or claim_ending(root)
         ) else None
     inbox = importlib.import_module("harness.inbox_wake")
     if inbox.stopped(root):
@@ -368,18 +471,19 @@ def _native_dialog_state(value: dict[str, Any]) -> tuple[str, tuple[Any, ...] | 
     return "reported", identity
 
 
-def _coordinator_session_matches(root: Path, value: dict[str, Any]) -> bool:
+def _coordinator_session_matches(root: Path, value: dict[str, Any],
+                                 role: str = "orchestrator") -> bool:
     """A retained coordinator marker, when present, must bind this report exactly."""
-    retained = run_record._coordinator_session(root, "orchestrator")
+    retained = run_record._coordinator_session(root, role)
     return retained is None or retained == value.get("session_id")
 
 
-def _native_asking(root: Path) -> tuple[str, tuple[Any, ...] | None]:
+def _native_asking(root: Path, role: str = "orchestrator") -> tuple[str, tuple[Any, ...] | None]:
     """Observe only a currently owned native report; unknown is not a clear or a blocker."""
     try:
         lane = importlib.import_module("harness.persistent_lane")
-        value = lane.inspect(root, "orchestrator")
-        if not _coordinator_session_matches(root, value):
+        value = lane.inspect(root, role)
+        if not _coordinator_session_matches(root, value, role):
             return "unknown", None
         return _native_dialog_state(value)
     except (OSError, ValueError, KeyError, TypeError, AttributeError, ImportError,
@@ -412,7 +516,7 @@ def _native_report_current(root: Path, report: tuple[Any, ...]) -> bool:
 
 
 def _screen_generation(
-    doc: dict[str, Any], target: str,
+    doc: dict[str, Any], target: str, role: str = "orchestrator",
 ) -> tuple[str, str, str, str, int, int] | None:
     shown = _tmux(doc, "display-message", "-p", "-t", target,
                   "#{session_id}\t#{window_id}\t#{pane_id}\t#{pane_pid}\t#{pane_width}"
@@ -423,7 +527,7 @@ def _screen_generation(
     if (shown.returncode or len(fields) != 7 or not re.fullmatch(r"\$[0-9]+", fields[0])
             or not re.fullmatch(r"@[0-9]+", fields[1]) or not re.fullmatch(r"%[0-9]+", fields[2])
             or not all(item.isdigit() for item in fields[3:5]) or int(fields[3]) <= 1
-            or fields[6] != "orchestrator" or target != f"={fields[5]}:={fields[6]}"):
+            or fields[6] != role or target != f"={fields[5]}:={fields[6]}"):
         return None
     return (str(doc["tmux_socket"]), fields[0], fields[1], fields[2],
             int(fields[3]), int(fields[4]))
@@ -447,7 +551,9 @@ def _orchestrator_watch(root: Path, doc: dict[str, Any], state: dict[str, Any]) 
         return True
 
     run = root.name
-    restart = f"`factory resume {run} --runs {root.parent} --seat orchestrator`"
+    command = run_record.operator_command("resume", run, root.parent, "--seat", "orchestrator")
+    restart = f"`{command}`"
+    attach = f"`{run_record.operator_command('attach', run, root.parent)}`"
     exits = root / "orchestrator-exits.jsonl"
     try:
         size = exits.stat().st_size
@@ -476,7 +582,7 @@ def _orchestrator_watch(root: Path, doc: dict[str, Any], state: dict[str, Any]) 
         if state.get("native_told") != report and publish(
                 f"FACTORY_SEAT_DIALOG (from host): run {run}'s Orchestrator's provider "
                 f"reported an operator question ({report[-1]}). Inspect its window "
-                f"(`factory attach {run} --runs {root.parent}`, window orchestrator) "
+                f"({attach}, window orchestrator) "
                 "for its current state; nothing here answers it.", report):
             state["native_told"] = report
         if state.get("native_told") == report:
@@ -538,7 +644,7 @@ def _orchestrator_watch(root: Path, doc: dict[str, Any], state: dict[str, Any]) 
             f"FACTORY_SEAT_DIALOG_POSSIBLE (from host): run {run}'s Orchestrator screen "
             f"resembles a possible dialog or usage limit ({', '.join(kinds)}); whether the "
             "agent is blocked or asking the human is unverified. If needed, inspect its "
-            f"window (`factory attach {run} --runs {root.parent}`, window orchestrator). "
+            f"window ({attach}, window orchestrator). "
             "Nothing here answers a prompt."):
         state["dialog_told"] = digest
 
@@ -611,6 +717,7 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
     supervisor = importlib.import_module("harness.seat_supervisor")
     kickoff = supervisor.kickoff_validator(root)
     observed: list[dict[str, Any]] = []
+    noted: list[dict[str, Any]] = []
     seen = told = False
     unattended: dict[str, Any] = {}
     orchestrator: dict[str, Any]
@@ -684,7 +791,8 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
                 run_record.message(root, "validator", "host", (
                     f"FACTORY_RUN_STOPPED (from host): run {root.name}'s tmux session is gone "
                     "before the run finished, so no lane or Orchestrator is working on it. "
-                    f"Restart it with `factory resume {root.name}`."),
+                    "Restart it with "
+                    f"`{run_record.operator_command('resume', root.name, root.parent)}`."),
                     log=doc.get("log") or os.devnull)
             table = lane_watchdog.process_snapshot()
             if table is not None:
@@ -700,6 +808,9 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
                 observed = lane_watchdog.process_tree(
                     table, [p for p in observed if _alive(p, table)] + current,
                 )
+                if observed != noted and claimed(root):
+                    importlib.import_module("harness.keeper_prepare").remember(root, observed)
+                    noted = observed
                 if kickoff:
                     try:
                         _kickoff_unattended(root, unattended)
@@ -757,5 +868,98 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
         time.sleep(interval)
 
 
+
+class StartupGuard:
+    """The starter's side of the process that watches a keeper's run from before its first seat.
+
+    A keeper can be killed, or hang, between opening a seat and handing the run to a watcher.
+    Its claim then lapses and another machine starts the same task. So the watcher comes first:
+    no seat opens until it has answered, and it becomes the run's ordinary watcher at the end."""
+
+    def __init__(self, root: Path, spawn: Any) -> None:
+        # The newest start owns the run. An earlier start's guard sees this and leaves.
+        token = secrets.token_hex(16)
+        store(root / GUARD, {"token": token})
+        self.channel, theirs = socket.socketpair()
+        with theirs:
+            self.process = spawn(["--guard", str(theirs.fileno()), str(os.getpid()), token],
+                                 pass_fds=(theirs.fileno(),))
+        self.channel.settimeout(GUARD_READY_SECONDS)
+        try:
+            ready = self.channel.recv(1)
+        except OSError:
+            ready = b""
+        if not ready:
+            self.close()
+            raise ValueError("the run's watcher did not start; nothing was started")
+
+    def check(self) -> None:
+        if self.process.poll() is not None:
+            raise ValueError("the run's watcher ended during startup")
+
+    def hand_over(self) -> None:
+        self.channel.sendall(b"w")
+
+    def close(self) -> None:
+        self.channel.close()
+
+
+def guard(root: Path, channel: socket.socket, starter: int, token: str,
+          *, interval: float = 0.5) -> None:
+    """Watch a start from outside it, then the run. Stop what it opened if it dies or overstays."""
+    root, doc = run_record.load(root.parent, root.name)
+    channel.sendall(b"r")
+    starting = True  # the starter holds the run's locks for exactly this long
+    swept = False
+    said = ""
+    while True:
+        try:
+            if starting and select.select([channel], [], [], interval)[0]:
+                word = channel.recv(1)
+                if word and not swept and not claim_ending(root):
+                    watch(root)
+                    return
+                starting = starting and bool(word)
+            elif not starting:
+                time.sleep(interval)
+            if not (root / "harness.json").is_file() or (
+                    run_record.read_json(root / GUARD)["token"] != token):
+                return
+            orphaned = os.getppid() != starter
+            ending = claim_ending(root)
+            if orphaned or ending:
+                if _live(root, doc, _processes()):
+                    swept = True
+                    _sweep(root, doc, token, waiting=not starting or orphaned)
+                # A tmux command its starter left behind can still open a seat. Keep looking
+                # until the claim ends, and for as long as the starter is in there.
+                elif ending and (orphaned or not starting):
+                    return
+            elif not starting and (root / TERMINAL).exists() and (
+                    run_record.read_json(root / TERMINAL)["teardown"] == "stopped"):
+                return  # the start failed and its keeper stopped what it had opened
+        except (OSError, ValueError, KeyError, RuntimeError,
+                subprocess.SubprocessError) as error:
+            # It never gives up, so it says each thing once.
+            if said != (said := f"lifecycle: startup guard: {type(error).__name__}: {error}"):
+                print(said, file=sys.stderr, flush=True)
+            time.sleep(interval)
+
+
+def _sweep(root: Path, doc: dict[str, Any], token: str, *, waiting: bool) -> None:
+    if not waiting:
+        # The starter still holds the locks, so no other start can be under way, and a
+        # starter that hangs would hold them for ever.
+        stop_unfinished(root, doc)
+        return
+    with run_storage_lock(root, lifecycle=True):
+        if run_record.read_json(root / GUARD)["token"] == token:
+            stop_unfinished(root, doc)
+
+
 if __name__ == "__main__":
-    watch(Path(sys.argv[1]))
+    if sys.argv[1] == "--guard":
+        guard(Path(sys.argv[5]), socket.socket(fileno=int(sys.argv[2])), int(sys.argv[3]),
+              sys.argv[4])
+    else:
+        watch(Path(sys.argv[1]))

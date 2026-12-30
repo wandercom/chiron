@@ -20,6 +20,7 @@ read from, so an existing installation changes nothing:
 | Name | Meaning | When unset |
 |---|---|---|
 | `$FACTORY_HOME` | This repository's checkout | The root of this checkout |
+| `$FACTORY_PYTHON` | The Python that runs Factory's own scripts | `$FACTORY_HOME/.venv/bin/python` |
 
 The names are documented locations, not shell expansion: a prompt file is read
 by an agent, not by a shell, so the operator (or the thin loader that dispatches
@@ -62,7 +63,8 @@ them before dispatch; either is conforming.
   [HOW-WE-WRITE-CODE](../docs/standards/HOW-WE-WRITE-CODE.md) (W-rules),
   [TESTING](../docs/standards/TESTING.md) (T-rules),
   [AUTHORITY](../docs/standards/AUTHORITY.md) (H-rules: whose word counts),
-  [REVIEW](../docs/standards/REVIEW.md) (design and code passes), and
+  [CONTRACTS](../docs/standards/CONTRACTS.md) (K-rules),
+  [REVIEW](../docs/standards/REVIEW.md) (design and code passes, challenge lenses), and
   [RESPONSE-STANDARD](../docs/standards/RESPONSE-STANDARD.md) (how any lane talks to a
   human). Operate-phase practices — [Reliability as Signal](../docs/practices/reliability-as-signal.md)
   and [Graduated Incident Response](../docs/practices/incident-response.md) — sit under

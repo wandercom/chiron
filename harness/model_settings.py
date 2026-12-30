@@ -23,7 +23,8 @@ NATIVE_FAMILIES = (
     (("claude", "opus", "sonnet", "haiku", "fable"), ("claude",)),
     (("gpt", "codex", "sol", "o1", "o3", "o4"), ("codex", "codex-interactive")),
     (("gemini", "argon"), ("agy",)),
-    (("grok",), ("grok",)),
+    # Cursor is the supported route for Grok; the Grok CLI has no adapter (owner, 2026-12-29).
+    (("grok",), ("cursor-agent",)),
     (("composer",), ("cursor-agent",)),
     (("muse", "llama"), ("muse",)),
 )
@@ -265,8 +266,7 @@ def require_native_model(agent: str, model: str) -> None:
     if agent == "grok":
         raise RouteSelectionError(
             "native-adapter-unsupported",
-            f"Grok model {model!r} requires native Grok, but Factory has no Grok adapter; "
-            "choose an explicitly supported native route or wait for its adapter"
+            f"the Grok CLI has no Factory adapter; run Grok model {model!r} on cursor-agent"
         )
     if agent in LOCAL_ADAPTERS or agent == "kickoff" or not model:
         return
@@ -275,10 +275,9 @@ def require_native_model(agent: str, model: str) -> None:
         if (any(name == prefix or name.startswith(prefix + "-") for prefix in prefixes)
                 and agent not in native):
             route = " or ".join(native)
-            suffix = "; Factory has no Grok adapter" if native == ("grok",) else ""
             raise RouteSelectionError(
                 "native-route-mismatch",
-                f"model {model!r} cannot run on {agent!r}; use native {route}{suffix}; "
+                f"model {model!r} cannot run on {agent!r}; use native {route}; "
                 "no model or harness was substituted"
             )
 
