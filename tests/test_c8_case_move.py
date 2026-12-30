@@ -4,6 +4,8 @@ A staged addition supplies an index spelling without creating history. The
 veto distinguishes a missed refusal from a legitimate hook failure (both 1).
 """
 
+import os
+
 from .test_commit_allowed_paths import Checkout
 
 
@@ -35,13 +37,17 @@ class CaseMoveTests(WatchedCheckout):
         self.original.write_text("guide\n")
         self.git("add", "--", "README.md")
 
-    def assert_move_refused(self, *, before_stage):
-        self.reject(
+    def assert_move_refused(self, *, before_stage, tracked=()):
+        result = self.reject(
             "refused paths 'README.md', 'Readme.md'",
             "README.md",
             "Readme.md",
+            *tracked,
             before_stage=before_stage,
         )
+        self.assertNotIn("backup", result.stderr)
+        for name in tracked:
+            self.assertNotIn(name, result.stderr)
         self.assertFalse(self.reached.exists())
         self.assertEqual(self.staged.exists(), not before_stage)
         self.assertIn("Readme.md", [p.name for p in self.root.iterdir()])
@@ -57,6 +63,57 @@ class CaseMoveTests(WatchedCheckout):
         self.watch_staging("mv README.md intermediate && mv intermediate Readme.md")
         self.assert_move_refused(before_stage=False)
         self.assertEqual(self.git("show", ":item"), "complete\n")
+
+    def add_ignored_link(self):
+        (self.root / ".git/info/exclude").write_text("/backup\n")
+        os.link(self.original, self.root / "backup")
+        self.assertEqual(self.git("check-ignore", "backup"), "backup\n")
+
+    def test_ignored_hard_link_omitted_before_staging(self):
+        self.add_ignored_link()
+        self.original.rename(self.root / "Readme.md")
+        self.assert_move_refused(before_stage=True)
+        self.assertTrue((self.root / "backup").samefile(self.root / "Readme.md"))
+
+    def test_ignored_hard_link_omitted_after_staging(self):
+        self.add_ignored_link()
+        self.watch_staging("mv README.md intermediate && mv intermediate Readme.md")
+        self.assert_move_refused(before_stage=False)
+        self.assertEqual(self.git("show", ":item"), "complete\n")
+        self.assertTrue((self.root / "backup").samefile(self.root / "Readme.md"))
+
+    def test_independently_indexed_hard_link_omitted(self):
+        os.link(self.original, self.root / "archive")
+        self.git("add", "--", "archive")
+        self.original.rename(self.root / "Readme.md")
+        self.assert_move_refused(before_stage=True, tracked=("archive",))
+        self.assertEqual(self.git("show", ":archive"), "guide\n")
+
+    def test_deleted_name_does_not_implicate_tracked_case_variant(self):
+        sibling = self.root / "readme.md"
+        if sibling.exists():
+            self.skipTest("requires distinct case spellings")
+        self.git("config", "core.ignorecase", "false")
+        os.link(self.original, sibling)
+        self.git("add", "--", sibling.name)
+        self.git("config", "core.ignorecase", "true")
+        self.original.rename(self.root / "Readme.md")
+        self.assertEqual(self.git("show", ":readme.md"), "guide\n")
+        self.assert_move_refused(before_stage=True, tracked=(sibling.name,))
+
+    def test_ignored_case_variant_is_not_a_hidden_git_addition(self):
+        other = self.root / "Readme.md"
+        if other.exists():
+            self.skipTest("requires distinct case spellings")
+        self.original.unlink()
+        (self.root / ".git/info/exclude").write_text("/Readme.md\n")
+        other.write_text("ignored\n")
+        self.assertEqual(self.git("check-ignore", "--no-index", other.name), "Readme.md\n")
+        self.assertIn("AD README.md\0", self.git("status", "--porcelain", "-z"))
+        result = self.reject("'README.md'", "README.md", other.name)
+        self.assertNotIn(other.name, result.stderr)
+        self.assertFalse(self.staged.exists())
+        self.assertFalse(self.reached.exists())
 
     def test_unchanged_spelling_allows_literal_path_to_reach_hook(self):
         self.file.rename(self.root / "-[x]")
@@ -152,3 +209,10 @@ class PrecomposedMoveTests(WatchedCheckout):
         self.assertTrue(self.staged.exists())
         self.assertEqual(self.git("ls-files", "-z"), "Café.md\0item\0")
         self.assertEqual(self.git("show", ":item"), "complete\n")
+
+    def test_decomposed_spelling_is_not_equivalent_with_precomposition_off(self):
+        self.stage_accent(".md")
+        self.git("config", "core.precomposeunicode", "false")
+        self.reject("Café.md", "Café.md", self.disk + ".md")
+        self.assertFalse(self.staged.exists())
+        self.assertFalse(self.reached.exists())

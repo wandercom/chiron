@@ -74,6 +74,7 @@ class Checkout(unittest.TestCase):
         self.assertEqual(self.file.read_text(), "complete\n")
         if before_stage:
             self.assertEqual(self.git("ls-files", "-svz"), index)
+        return result
 
     def success(self, *args, trace=None):
         result = self.invoke(*args, trace=trace)
