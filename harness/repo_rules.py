@@ -131,8 +131,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(f"repo_rules: {exc}", file=sys.stderr)
         return 1
     for entry in manifest["files"]:
-        label = entry.get("id") or entry.get("symlink") or ""
-        print(f"{entry['path']}\t{label}".rstrip())
+        label = (entry.get("id") or entry.get("symlink") or "").rstrip()
+        print(f"{entry['path']}\t{label}" if label else entry["path"])
     return 0
 
 
