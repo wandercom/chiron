@@ -74,13 +74,37 @@ func TestCloneStepNamedRefs(t *testing.T) {
 	git(repo, "branch", "deadbee")
 	git(repo, "branch", hexBranch)
 	git(repo, "tag", "20261229")
+	git(repo, "rm", "-q", "empty")
 	git(repo, "commit", "-q", "--allow-empty", "-m", "latest")
+	commitTag := git(repo, "rev-parse", "--short=7", "HEAD")
+	git(repo, "tag", commitTag, tag)
 
 	ctx := context.Background()
 	env := NewEnv(Options{Home: t.TempDir()})
+	t.Run("ignored draft", func(t *testing.T) {
+		step := &cloneStep{repo: repo, ref: "v1", dest: t.TempDir() + "/checkout"}
+		git(repo, "clone", "-q", repo, step.dest)
+		before := git(step.dest, "rev-parse", "HEAD")
+		if err := os.WriteFile(step.dest+"/.git/info/exclude", []byte("/empty\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		path := step.dest + "/empty"
+		if err := os.WriteFile(path, []byte("draft"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got, _, err := step.Check(ctx, env); err != nil || got != StatusBlocked {
+			t.Errorf("Check = %v, %v, want blocked", got, err)
+		}
+		if err := step.Apply(ctx, env); err == nil || git(step.dest, "rev-parse", "HEAD") != before {
+			t.Fatal("expected ignored draft to block checkout")
+		}
+		if data, err := os.ReadFile(path); err != nil || string(data) != "draft" {
+			t.Fatalf("draft after Apply = %q, %v", data, err)
+		}
+	})
 	for ref, want := range map[string]string{
 		"v1": tag, "topic": branch, "deadbee": branch, "20261229": branch,
-		hexTag: tag, hexBranch: branch,
+		hexTag: tag, hexBranch: branch, commitTag: tag,
 	} {
 		t.Run(ref, func(t *testing.T) {
 			step := &cloneStep{repo: repo, ref: ref, dest: t.TempDir() + "/checkout"}

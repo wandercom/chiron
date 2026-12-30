@@ -207,7 +207,7 @@ func (c *cloneStep) Check(ctx context.Context, env *Env) (Status, string, error)
 }
 
 func (c *cloneStep) requireClean(ctx context.Context, env *Env) error {
-	dirty, err := env.Output(ctx, "git", "-C", c.dest, "status", "--porcelain", "--untracked-files=normal")
+	dirty, err := env.Output(ctx, "git", "-C", c.dest, "status", "--porcelain", "--untracked-files=normal", "--ignored")
 	if err != nil {
 		return fmt.Errorf("cannot check working tree of %s: %w", c.dest, err)
 	}
@@ -217,11 +217,11 @@ func (c *cloneStep) requireClean(ctx context.Context, env *Env) error {
 	return nil
 }
 
-// An empty fetch ref denotes a minimum pin. Only a local commit can
-// take precedence over a hexadecimal branch or tag name.
+// An empty fetch ref denotes a minimum pin. Keep full local pins usable
+// offline, but check origin for named refs before treating a prefix as a pin.
 func (c *cloneStep) resolveTarget(ctx context.Context, env *Env) (commit, ref string, err error) {
 	hex := shaRE.MatchString(c.ref)
-	if hex {
+	if hex && len(c.ref) == 40 {
 		ids, err := env.Output(ctx, "git", "-C", c.dest, "rev-parse", "--disambiguate="+c.ref)
 		if err != nil {
 			return "", "", fmt.Errorf("cannot check object ID %q: %w", c.ref, err)
@@ -295,7 +295,7 @@ func (c *cloneStep) Apply(ctx context.Context, env *Env) error {
 			return err
 		}
 	}
-	if err := env.Run(ctx, c.dest, "git", "checkout", "--quiet", "--detach", target); err != nil {
+	if err := env.Run(ctx, c.dest, "git", "checkout", "--quiet", "--no-overwrite-ignore", "--detach", target); err != nil {
 		return fmt.Errorf("checkout %s: %w (does the revision exist upstream?)", c.ref, err)
 	}
 	return nil
