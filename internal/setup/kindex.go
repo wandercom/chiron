@@ -16,8 +16,8 @@ import (
 // Keep these at the pins in wandercom/tooling-devshell's flake.nix (its
 // kindex and kinbase packages), so both routes run the same code.
 const (
-	PinnedKindexRev  = "e0b97fb754924820d9d55a9c477558436dc781c3" // kindex 0.54.3 plus wandercom/kindex#149, which asks Kinbase what stands now
-	PinnedKinbaseRev = "038c72d717c551ceb2b42710c4289cbc04ea42eb" // kinbase main, 2026-12-29: takes its clock from a verified snapshot, and reads .kin notes instead of Kindex's database
+	PinnedKindexRev  = "473db7a4150bf061f2d57333a825122982caf881" // kindex 0.56.0, which asks Kinbase what stands now
+	PinnedKinbaseRev = "e93506ffd5fa57d3e5aeb908128faa549f55cbbc" // kinbase main, 2026-12-29: takes its clock from a verified snapshot, and reads .kin notes instead of Kindex's database
 
 	kindexRepoURL  = "https://github.com/wandercom/kindex"
 	kinbaseRepoURL = "https://github.com/wandercom/kinbase"

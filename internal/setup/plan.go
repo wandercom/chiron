@@ -95,10 +95,11 @@ func nowUTC() string { return time.Now().UTC().Format(time.RFC3339) }
 // deliberately, re-run the contract checks, and update the assumptions in
 // contract.go if they changed.
 const (
-	// wandercom/tooling-devshell dev, 2026-12-29 ("Merge pull request #196"): the first devshell whose
-	// Kinbase takes its clock from a verified snapshot, which the Kinbase connection step needs.
-	// Also kindex 0.54.3 with wandercom/kindex#149.
-	PinnedDevshellRev = "c01e5448a5c3a4ff2c1250f614ccd56a87957d7d"
+	// wandercom/tooling-devshell dev, 2026-12-30 ("Merge pull request #195"): the first devshell
+	// without the constrain, pact and transmogrifier commands. Also kindex 0.56.0. Keep it at or
+	// after #196, whose Kinbase takes its clock from a verified snapshot, which the Kinbase
+	// connection step needs.
+	PinnedDevshellRev = "d30f398d13eac339e4b14d8c03b12a65360e6b4f"
 	// wandercom/chiron main, 2026-11-16 ("Merge pull request #119"): Factory 0.8.30,
 	// consolidated ordinary and hardened startup.
 	PinnedFactoryRev = "ecddf63b6d1cfd83fb290c488bed1ca43279ae3d"
