@@ -19,7 +19,7 @@ _SPACE = re.compile(rb"(?:\s|" + _NON_ASCII_SPACE + rb")+")
 _RESTRICTED = {b"break", b"continue"}
 _COMPLETE_STATEMENT = _RESTRICTED | {b"debugger"}
 _PREFIX = set(
-    b"( [ { , ; : = ! ? + - * / % & | ^ ~ < > return throw yield await case "
+    b"( [ { , ; : = ! ? + - * / % & | ^ ~ < > ... return throw yield await case "
     b"delete void typeof in of instanceof else do default".split()
 ) | {b""}
 
@@ -184,6 +184,8 @@ def _tokens(data: bytes, i: int = 0, *, tsx: bool = False) -> Iterator[_Token]:
                     and identifier.replace("\u200c", "_").replace("\u200d", "_").isidentifier()
                 )
                 uncertain_label = not statement_label
+        elif data.startswith(b"...", i):
+            i += 3
         elif data.startswith((b"++", b"--"), i):
             i += 2
         else:
