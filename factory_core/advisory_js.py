@@ -27,7 +27,7 @@ def _pairs(raw: list[bytes]) -> dict[int, int]:
     return pairs
 
 
-def _signal(body: list[bytes]) -> str | None:
+def _signal(body: list[bytes], positions: list[int]) -> str | None:
     if body and body[-1] == b";":
         body = body[:-1]
     if not body:
@@ -38,6 +38,20 @@ def _signal(body: list[bytes]) -> str | None:
                 left.startswith((b"'", b'"'))
                 or left.isdigit()
                 or left in (b"true", b"false", b"null")
+            ):
+                return "only-identical-literals"
+        case [
+            b"expect", b"(", whole, b".", fraction, b")", b".",
+            b"toBe" | b"toEqual", b"(", other_whole, b".", other_fraction, b")",
+        ]:
+            # The lexer splits decimals at the dot and drops whitespace and comments.
+            if (
+                whole == other_whole
+                and fraction == other_fraction
+                and whole.isdigit()
+                and fraction.isdigit()
+                and positions[4] - positions[2] == len(whole) + 1
+                and positions[11] - positions[9] == len(whole) + 1
             ):
                 return "only-identical-literals"
     return None
@@ -143,7 +157,7 @@ def inspect_javascript(source: Source) -> list[Body]:
                     fingerprint,
                     evidence,
                     call,
-                    _signal(raw[block + 1 : end]) if call else None,
+                    _signal(raw[block + 1 : end], positions[block + 1 : end]) if call else None,
                 )
             )
     return sorted(bodies, key=lambda b: b.evidence["span"]["start_byte"])
