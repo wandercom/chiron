@@ -1,4 +1,4 @@
-"""Hook admission requires a single matching command and an isolated inspection."""
+"""S-chiron-412-1 requires unambiguous admission and telemetry-free inspection."""
 
 import json
 import os
@@ -11,108 +11,106 @@ import pytest
 
 from harness.codex_hook_admission import HookAdmissionError, validate_listing
 
-ROOT = Path(__file__).resolve().parents[1]
-HASH = "sha256:" + "b" * 64
-HANDLER = '{type="command",command="/fixture/guard"}'
-TIMED_HANDLER = '{type="command",command="/fixture/guard",timeout=25}'
+DEFAULT = 'hooks.PreToolUse=[{hooks=[{type="command",command="/sample/check"}]}]'
+EXPLICIT = 'hooks.PreToolUse=[{hooks=[{type="command",command="/sample/check",timeout=25}]}]'
+EVIDENCE = {
+    "event": "preToolUse",
+    "trust": "trusted",
+    "source": "sessionFlags",
+    "hash": "sha256:" + "b" * 64,
+}
 
 
-def override(*handlers):
-    return f"hooks.PreToolUse=[{{hooks=[{','.join(handlers)}]}}]"
-
-
-def listing(cwd, timeout):
+def listing(cwd, seconds):
     hook = {
         "eventName": "preToolUse",
-        "command": "/fixture/guard",
+        "command": "/sample/check",
         "enabled": True,
         "source": "sessionFlags",
         "trustStatus": "trusted",
         "matcher": None,
-        "timeoutSec": timeout,
-        "currentHash": HASH,
+        "timeoutSec": seconds,
+        "currentHash": "sha256:" + "b" * 64,
     }
     return {"result": {"data": [{"cwd": str(cwd), "errors": [], "hooks": [hook]}]}}
 
 
-def test_rejects_second_handler(tmp_path):
-    second = '{type="command",command="/fixture/extra"}'
+def test_rejects_second_handler_even_when_first_matches(tmp_path):
+    override = (
+        'hooks.PreToolUse=[{hooks=[{type="command",command="/sample/check",timeout=25},'
+        '{type="command",command="/sample/other",timeout=25}]}]'
+    )
+    response = listing(tmp_path, 25)
+    assert validate_listing(response, EXPLICIT, tmp_path) == EVIDENCE
     with pytest.raises(HookAdmissionError):
-        validate_listing(listing(tmp_path, 25), override(TIMED_HANDLER, second), tmp_path)
+        validate_listing(response, override, tmp_path)
 
 
-def test_omitted_timeout_accepts_600(tmp_path):
-    proof = validate_listing(listing(tmp_path, 600), override(HANDLER), tmp_path)
-    assert proof == {
-        "event": "preToolUse",
-        "trust": "trusted",
-        "hash": HASH,
-        "source": "sessionFlags",
-    }
+def test_omitted_timeout_admits_600_with_evidence(tmp_path):
+    assert validate_listing(listing(tmp_path, 600), DEFAULT, tmp_path) == EVIDENCE
 
 
-def test_omitted_timeout_rejects_599(tmp_path):
+def test_omitted_timeout_refuses_599(tmp_path):
     with pytest.raises(HookAdmissionError):
-        validate_listing(listing(tmp_path, 599), override(HANDLER), tmp_path)
+        validate_listing(listing(tmp_path, 599), DEFAULT, tmp_path)
 
 
-# Record the environment at the executable boundary before replying to inspection.
 INSPECTOR = """
 import json
 import os
 import sys
 from pathlib import Path
 
-if "app-server" not in sys.argv:
-    raise SystemExit(1)
-Path("observed.json").write_text(json.dumps(dict(os.environ)))
+root = Path(__file__).parent
+(root / "environment.json").write_text(json.dumps(dict(os.environ)))
 for line in sys.stdin:
     request = json.loads(line)
     if request["method"] == "initialize":
         response = {"result": {}}
     elif request["method"] == "hooks/list":
-        response = json.loads(Path("listing.json").read_text())
+        response = json.loads((root / "listing.json").read_text())
     else:
         continue
     response["id"] = request["id"]
     print(json.dumps(response), flush=True)
 """
 
-# A fresh interpreter keeps synthetic telemetry out of the pytest process.
-INSPECT = """
+CALLER = """
+import json
 import sys
 from pathlib import Path
-
-sys.path.insert(0, sys.argv[1])
 from harness.codex_hook_admission import check_command
 
-check_command([sys.argv[2], "exec", "-c", sys.argv[3]], Path.cwd(), timeout=5)
+command = [sys.argv[1], "exec", "-c", sys.argv[2]]
+print(json.dumps(check_command(command, Path.cwd())))
 """
 
 
-def test_inspection_environment(tmp_path):
-    executable = tmp_path / "codex"
-    # A shebang cannot quote an interpreter path containing spaces.
-    (tmp_path / "inspector.py").write_text(INSPECTOR)
-    executable.write_text(
-        f'#!/bin/sh\nexec {shlex.quote(sys.executable)} inspector.py "$@"\n'
-    )
-    executable.chmod(0o700)
+def test_inspection_strips_only_factory_telemetry(tmp_path):
+    inspector = tmp_path / "fake inspector.py"
+    inspector.write_text(INSPECTOR)
     (tmp_path / "listing.json").write_text(json.dumps(listing(tmp_path, 25)))
-    command = [sys.executable, "-I", "-B", "-c", INSPECT]
-    subprocess.run(
-        [*command, str(ROOT), str(executable), override(TIMED_HANDLER)],
+    launcher = tmp_path / "codex"
+    # A shebang cannot reliably represent an interpreter path containing spaces.
+    launch = shlex.join([sys.executable, "-I", "-B", str(inspector)])
+    launcher.write_text(f'#!/bin/sh\nexec {launch} "$@"\n')
+    launcher.chmod(0o700)
+
+    result = subprocess.run(
+        [sys.executable, "-B", "-P", "-c", CALLER, str(launcher), EXPLICIT],
         cwd=tmp_path,
         env={
             "PATH": os.defpath,
-            "FACTORY_OTEL": "root",
+            "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+            "FACTORY_OTEL": "enabled",
             "FACTORY_OTEL_ENDPOINT": "synthetic",
             "FACTORY_OTELX": "suffix",
-            "INSPECTION_SENTINEL": "preserved",
+            "FACTORY_SENTINEL": "preserved",
         },
-        check=True,
-        timeout=10,
+        capture_output=True, text=True, timeout=10,
     )
-    observed = json.loads((tmp_path / "observed.json").read_text())
-    assert observed["INSPECTION_SENTINEL"] == "preserved"
-    assert not [key for key in observed if key.startswith("FACTORY_OTEL")]
+    assert result.returncode == 0, result.stderr
+    assert json.loads(result.stdout) == EVIDENCE
+    child = json.loads((tmp_path / "environment.json").read_text())
+    assert not [key for key in child if key.startswith("FACTORY_OTEL")]
+    assert child["FACTORY_SENTINEL"] == "preserved"
