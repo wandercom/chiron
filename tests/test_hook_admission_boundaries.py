@@ -2,6 +2,7 @@
 
 import json
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -91,7 +92,11 @@ check_command([sys.argv[2], "exec", "-c", sys.argv[3]], Path.cwd(), timeout=5)
 
 def test_inspection_environment(tmp_path):
     executable = tmp_path / "codex"
-    executable.write_text(f"#!{sys.executable}\n" + INSPECTOR)
+    # A shebang cannot quote an interpreter path containing spaces.
+    (tmp_path / "inspector.py").write_text(INSPECTOR)
+    executable.write_text(
+        f'#!/bin/sh\nexec {shlex.quote(sys.executable)} inspector.py "$@"\n'
+    )
     executable.chmod(0o700)
     (tmp_path / "listing.json").write_text(json.dumps(listing(tmp_path, 25)))
     command = [sys.executable, "-I", "-B", "-c", INSPECT]
