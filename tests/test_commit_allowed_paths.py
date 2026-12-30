@@ -1,180 +1,315 @@
-"""Exercise the outside commit step only in disposable repositories."""
+"""A-chiron-275 and COMMIT-ALLOWED-PATHS.md, exercised through the trusted CLI.
+
+Each refusal starts with an otherwise committable edit. A false success, missing
+diagnostic, moved HEAD or premature staging falsifies the named refusal.
+"""
 
 import os
+import socket
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
-from unittest.mock import patch
-
-from harness import commit_allowed_paths as helper
 
 SCRIPT = Path(__file__).resolve().parents[1] / "harness" / "commit_allowed_paths.py"
 
 
-class EnumerationTests(unittest.TestCase):
-    def setUp(self) -> None:
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.addCleanup(os.chdir, os.getcwd())
-        os.chdir(temp.name)
-        env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-        clean = patch.dict(os.environ, env, clear=True)
-        clean.start()
-        self.addCleanup(clean.stop)
-        subprocess.run(["git", "init", "-q"], check=True)
-        Path("item").touch()
-        Path("nested").mkdir()
-
-    def test_extra_pipe(self) -> None:
-        os.mkfifo("nested/pipe")
-        with self.assertRaisesRegex(ValueError, "nested/pipe"):
-            helper.changes({"item"})
-
-    def test_ignored_pipe(self) -> None:
-        Path(".git/info/exclude").write_text("nested/\n")
-        os.mkfifo("nested/pipe")
-        self.assertEqual(helper.changes({"item"}), ["item"])
-
-    def test_unreadable_directory(self) -> None:
-        Path("nested/extra").touch()
-        scan = os.scandir
-
-        def guarded(path):
-            if path == Path("nested"):
-                raise PermissionError(13, "Permission denied", str(path))
-            return scan(path)
-
-        with patch.object(os, "scandir", guarded):
-            with self.assertRaisesRegex(PermissionError, "nested"):
-                helper.changes({"item"})
-
-    def test_status_warning_with_zero_exit(self) -> None:
-        warning = subprocess.CompletedProcess(
-            ["git", "status"], 0, b"?? item\0", b"warning: cannot open nested/"
-        )
-        with patch.object(subprocess, "run", return_value=warning):
-            with self.assertRaisesRegex(ValueError, "nested/"):
-                helper.changes({"item"})
-
-
-class CommitTests(unittest.TestCase):
-    def setUp(self) -> None:
-        temp = tempfile.TemporaryDirectory()
-        self.addCleanup(temp.cleanup)
-        self.root = Path(temp.name)
-        self.env = {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
-        for role in ("AUTHOR", "COMMITTER"):
-            self.env[f"GIT_{role}_NAME"] = "Fixture"
-            self.env[f"GIT_{role}_EMAIL"] = "fixture@example.invalid"
-        self.git("init", "-q")
+class Checkout(unittest.TestCase):
+    def setUp(self):
+        sandbox = tempfile.TemporaryDirectory()
+        self.addCleanup(sandbox.cleanup)
+        self.home = Path(sandbox.name)
+        self.root = self.home / "tree"
+        self.root.mkdir()
+        self.env = {
+            "PATH": os.environ["PATH"],
+            "HOME": str(self.home),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "LC_ALL": "C",
+        }
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.name", "fixture")
+        self.git("config", "user.email", "fixture@example.invalid")
         self.file = self.root / "item"
-        self.file.write_text("before")
-        (self.root / "other").write_text("keep")
-        self.git("add", ".")
-        self.git("commit", "-qm", "base")
-        self.base = self.git("rev-parse", "HEAD")
-        self.file.write_text("after")
+        self.file.write_text("complete\n")
+        self.head = ""
 
-    def git(self, *args: str) -> bytes:
-        return subprocess.check_output(["git", *args], cwd=self.root, env=self.env)
-
-    def invoke(self, *paths: str) -> subprocess.CompletedProcess[str]:
+    def git(self, *args, data=None):
         return subprocess.run(
-            [sys.executable, str(SCRIPT), "-m", "update", "--", "item", *paths],
-            cwd=self.root, env=self.env, capture_output=True, text=True,
+            ["git", *args], cwd=self.root, env=self.env, input=data, text=True,
+            capture_output=True, check=True, timeout=10,
+        ).stdout
+
+    def invoke(self, *args, trace=None):
+        env = self.env.copy()
+        if trace:
+            env["GIT_TRACE"] = trace
+        return subprocess.run(
+            [sys.executable, "-I", str(SCRIPT), *args], cwd=self.root, env=env,
+            capture_output=True, text=True, timeout=15,
         )
 
-    def refused(self, reason: str, *paths: str) -> None:
-        result = self.invoke(*paths)
-        self.assertNotEqual(result.returncode, 0)
-        self.assertIn(reason, result.stderr)
-        self.assertEqual(self.git("rev-parse", "HEAD"), self.base)
+    def hook(self, name, body):
+        hook = self.root / ".git" / "hooks" / name
+        hook.write_text("#!/bin/sh\nset -e\n" + body + "\n")
+        hook.chmod(0o755)
 
-    def test_exact_files_and_new_parent(self) -> None:
-        name = "-new *\nfile"
-        (self.root / name).write_text("new")
-        self.env["GIT_TRACE"] = "1"
-        result = self.invoke(name, "unused")
-        self.assertNotIn("git push", result.stderr)
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.git("rev-parse", "HEAD^"), self.base)
-        self.assertEqual(self.git("diff", "--name-only", "-z", "HEAD^"), b"-new *\nfile\0item\0")
-        self.assertEqual(self.git("status", "--porcelain"), b"")
+    def refs(self):
+        return self.git("for-each-ref", "--format=%(objectname)", "refs/heads/main").strip()
 
-    def test_untracked_nested(self) -> None:
-        (self.root / "dir").mkdir()
-        (self.root / "dir/extra").touch()
-        self.refused("dir/extra", "dir")
-        self.assertEqual(self.git("diff", "--cached"), b"")
+    def reject(self, diagnostic, *paths, trace=None, before_stage=True):
+        index = self.git("ls-files", "-svz")
+        result = self.invoke("-m", "update", "--", "item", *paths, trace=trace)
+        self.assertEqual(result.returncode, 1, result)
+        self.assertIn(diagnostic, result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(self.refs(), self.head)
+        self.assertEqual(self.file.read_text(), "complete\n")
+        if before_stage:
+            self.assertEqual(self.git("ls-files", "-svz"), index)
 
-    def test_staged_extra(self) -> None:
-        (self.root / "other").write_text("extra")
-        self.git("add", "other")
-        self.refused("other")
+    def success(self, *args, trace=None):
+        result = self.invoke(*args, trace=trace)
+        self.assertEqual(result.returncode, 0, result)
+        self.assertEqual(self.git("rev-parse", "HEAD^").strip(), self.head)
+        self.assertEqual(self.git("log", "-1", "--format=%B").strip(), "full update")
+        self.assertIn(self.git("rev-parse", "--short", "HEAD").strip(), result.stdout)
+        self.assertIn("full update", result.stdout)
+        self.assertEqual(self.git("status", "--porcelain"), "")
+        return result
 
-    def test_deleted(self) -> None:
-        (self.root / "other").unlink()
-        self.refused("other", "other")
 
-    def test_assume_unchanged_deletion(self) -> None:
-        self.git("update-index", "--assume-unchanged", "other")
-        (self.root / "other").unlink()
-        self.assertEqual(self.git("status", "--porcelain"), b" M item\n")
-        self.refused("other")
-        self.assertEqual(self.git("diff", "--cached"), b"")
+class EnumerationTests(Checkout):
+    def test_invalid_arguments_do_not_stage(self):
+        self.assertTrue(SCRIPT.is_file(), SCRIPT)
+        for args in [(), ("--", "item"), ("-m", "edit", "--"), ("-m", "edit", "item")]:
+            with self.subTest(args=args):
+                result = self.invoke(*args)
+                self.assertEqual(result.returncode, 2, result)
+                self.assertTrue(result.stderr.strip())
+                self.assertFalse(self.refs())
+                self.assertFalse(self.git("ls-files"))
 
-    def test_skip_worktree_deletion(self) -> None:
-        self.git("update-index", "--skip-worktree", "other")
-        (self.root / "other").unlink()
-        self.refused("other", "other")
+    def test_directory_and_glob_do_not_authorize_child(self):
+        (self.root / "box").mkdir()
+        (self.root / "box/note").write_text("extra")
+        for entry in ("box", "box/*", "item"):
+            with self.subTest(entry=entry):
+                self.reject("box/note", entry)
 
-    def test_assume_unchanged_symlink(self) -> None:
-        self.git("update-index", "--assume-unchanged", "other")
-        other = self.root / "other"
-        other.unlink()
-        other.symlink_to("item")
-        self.assertEqual(self.git("status", "--porcelain"), b" M item\n")
-        self.refused("other")
-        self.assertEqual(self.git("diff", "--cached"), b"")
+    def test_extra_pipe_hidden_from_status(self):
+        (self.root / "box").mkdir()
+        os.mkfifo(self.root / "box/pipe")
+        self.assertNotIn("pipe", self.git("status", "--porcelain"))
+        self.reject("box/pipe")
 
-    def test_skip_worktree_symlink(self) -> None:
-        self.git("update-index", "--skip-worktree", "other")
-        other = self.root / "other"
-        other.unlink()
-        other.symlink_to("item")
-        self.refused("other", "other")
-        self.assertEqual(self.git("diff", "--cached"), b"")
+    def test_listed_socket_is_not_a_regular_file(self):
+        # Keep the address below the Unix socket length limit on macOS.
+        with tempfile.TemporaryDirectory(dir="/tmp") as folder:
+            path = Path(folder) / "endpoint"
+            with socket.socket(socket.AF_UNIX) as endpoint:
+                try:
+                    endpoint.bind(str(path))
+                except PermissionError:
+                    self.skipTest("sandbox denies Unix socket creation")
+                path.rename(self.root / "endpoint")
+                self.reject("endpoint", "endpoint")
 
-    def test_assume_unchanged_edit(self) -> None:
-        self.git("update-index", "--assume-unchanged", "other")
-        (self.root / "other").write_text("edit")
-        self.refused("other")
+    def test_ignored_directory_still_requires_read_access(self):
+        (self.root / ".git/info/exclude").write_text("closed/\n")
+        closed = self.root / "closed"
+        closed.mkdir()
+        self.addCleanup(closed.chmod, 0o700)
+        closed.chmod(0)
+        if os.access(closed, os.R_OK):
+            self.skipTest("process can read mode-zero directories")
+        self.reject("closed")
 
-    def test_unchanged_flagged_file(self) -> None:
-        self.git("update-index", "--assume-unchanged", "other")
-        result = self.invoke()
-        self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.git("diff", "--name-only", "HEAD^"), b"item\n")
+    def test_status_warning_survives_trace_suppression(self):
+        broken = self.home / "excludes"
+        broken.symlink_to(broken)
+        self.git("config", "core.excludesFile", str(broken))
+        status = subprocess.run(
+            ["git", "status", "--porcelain", "-z"], cwd=self.root, env=self.env,
+            capture_output=True, text=True, check=True, timeout=10,
+        )
+        self.assertIn("warning:", status.stderr)
+        self.reject("warning:", trace="1")
 
-    def test_renamed(self) -> None:
-        self.git("mv", "other", "moved")
-        self.refused("other", "other", "moved")
+    def test_staged_link_disguised_as_regular_file(self):
+        self.git("config", "core.symlinks", "false")
+        (self.root / "alias").write_text("item")
+        blob = self.git("hash-object", "-w", "alias").strip()
+        self.git("update-index", "--add", "--cacheinfo", f"120000,{blob},alias")
+        self.assertTrue(self.git("ls-files", "-s", "alias").startswith("120000 "))
+        self.reject("alias", "alias")
 
-    def test_link(self) -> None:
-        (self.root / "link").symlink_to("item")
-        self.refused("link", "link")
+    def test_untracked_symlink(self):
+        (self.root / "pointer").symlink_to("item")
+        self.reject("pointer", "pointer")
 
-    def test_staged_link(self) -> None:
-        (self.root / "link").symlink_to("item")
-        self.git("add", "link")
-        self.refused("link", "link")
+    def test_conflicted_index(self):
+        ids = [self.git("hash-object", "-w", "--stdin", data=s).strip() for s in "abc"]
+        stages = "".join(f"100644 {oid} {i}\tclash\n" for i, oid in enumerate(ids, 1))
+        self.git("update-index", "--index-info", data=stages)
+        (self.root / "clash").write_text("resolution")
+        self.reject("clash", "clash")
 
-    def test_clean(self) -> None:
-        self.file.write_text("before")
-        self.refused("nothing to commit")
 
-    def test_hook_veto(self) -> None:
-        (self.root / ".git/hooks/pre-commit").symlink_to("/usr/bin/false")
-        self.refused("non-zero exit status")
+class HistoryTests(Checkout):
+    def setUp(self):
+        super().setUp()
+        self.other = self.root / "stable"
+        self.other.write_text("original")
+        self.file.write_text("initial")
+        self.git("add", "item", "stable")
+        self.git("commit", "-qm", "seed")
+        self.head = self.refs()
+        self.file.write_text("complete\n")
+
+    def test_exact_files_and_new_parent(self):
+        self.file.write_text("partial")
+        self.git("add", "item")
+        self.file.write_text("complete\n")
+        name = "new/two words"
+        (self.root / "new").mkdir()
+        (self.root / name).write_text("added")
+        (self.root / ".git/info/exclude").write_text("ignored*\n")
+        os.mkfifo(self.root / "ignored-pipe")
+        (self.root / "ignored-note").write_text("private")
+        self.hook("pre-commit", "echo ran >> .git/visits")
+        self.hook("pre-push", "touch .git/pushed; exit 1")
+        remote = self.home / "remote.git"
+        self.git("init", "--bare", "-q", str(remote))
+        self.git("remote", "add", "origin", str(remote))
+        self.git("config", "push.default", "current")
+        result = self.success("-m", "full update", "--", "item", name, "stable", trace="1")
+        self.assertIn("git commit", result.stderr)
+        self.assertNotIn("git status", result.stderr)
+        self.assertEqual((self.root / ".git/visits").read_text(), "ran\n")
+        self.assertFalse((self.root / ".git/pushed").exists())
+        self.assertFalse(self.git("ls-remote", "origin"))
+        self.assertEqual(self.git("show", "HEAD:item"), "complete\n")
+        self.assertEqual(self.git("show", f"HEAD:{name}"), "added")
+        self.assertEqual(self.git("show", "HEAD:stable"), "original")
+        self.assertEqual(self.git("ls-tree", "-r", "--name-only", "HEAD").splitlines(),
+                         ["item", name, "stable"])
+
+    def test_other_stderr_trace_values_keep_commit_trace(self):
+        for trace in ("2", "true", "yes"):
+            with self.subTest(trace=trace):
+                self.file.write_text(trace)
+                result = self.success("--message", "full update", "--", "item", trace=trace)
+                self.assertIn("git commit", result.stderr)
+                self.assertNotIn("git status", result.stderr)
+                self.assertEqual(self.git("show", "HEAD:item"), trace)
+                self.head = self.refs()
+
+    def test_file_trace_still_records_status(self):
+        log = self.home / "trace"
+        self.success("-m", "full update", "--", "item", trace=str(log))
+        self.assertIn("git status", log.read_text())
+        self.assertIn("git commit", log.read_text())
+
+    def test_clean_checkout(self):
+        self.git("restore", "item")
+        result = self.invoke("-m", "update", "--", "item")
+        self.assertEqual(result.returncode, 1, result)
+        self.assertIn("nothing to commit", result.stderr)
+        self.assertEqual(self.refs(), self.head)
+
+    def test_extra_tracked_before_and_after_git_add(self):
+        self.other.write_text("extra")
+        self.reject("stable")
+        self.git("add", "stable")
+        self.reject("stable")
+
+    def test_listed_deletion(self):
+        self.other.unlink()
+        self.reject("stable", "stable")
+
+    def test_listed_move_even_without_rename_detection(self):
+        self.git("mv", "stable", "moved")
+        self.reject("stable", "stable", "moved")
+        self.git("config", "status.renames", "false")
+        self.reject("stable", "stable", "moved")
+
+    def test_tracked_file_replaced_by_link(self):
+        self.other.unlink()
+        self.other.symlink_to("item")
+        self.reject("stable", "stable")
+
+    def test_hidden_content_and_mode_mismatches_preserve_flags(self):
+        for flag in ("assume-unchanged", "skip-worktree"):
+            with self.subTest(flag=flag):
+                self.git("update-index", "--" + flag, "stable")
+                self.other.write_text("modified")
+                self.reject("stable", "stable")
+                self.other.write_text("original")
+                self.other.chmod(0o755)
+                self.reject("stable", "stable")
+                self.other.unlink()
+                self.reject("stable", "stable")
+                self.other.write_text("original")
+                self.other.chmod(0o644)
+                self.git("update-index", "--no-" + flag, "stable")
+
+    def test_unchanged_hidden_entries_are_allowed(self):
+        self.git("update-index", "--skip-worktree", "stable")
+        self.success("-m", "full update", "--", "item")
+        self.assertEqual(self.git("ls-files", "-v", "stable"), "S stable\n")
+
+    def test_literal_name_does_not_expand_to_ignored_sibling(self):
+        (self.root / "part[1]").write_text("literal")
+        (self.root / "part1").write_text("ignored")
+        (self.root / ".git/info/exclude").write_text("part1\n")
+        self.success("-m", "full update", "--", "item", "part[1]")
+        self.assertEqual(self.git("show", "HEAD:part[1]"), "literal")
+        self.assertNotIn("part1", self.git("ls-tree", "--name-only", "HEAD").splitlines())
+
+    def test_hook_veto(self):
+        self.hook("pre-commit", "echo veto >&2; exit 1")
+        self.reject("veto", before_stage=False)
+
+    def test_rechecks_tree_after_staging(self):
+        # Git can refresh the index during status. Trigger only on the new blob.
+        self.hook("post-index-change", """
+if test "$(git show :item)" = complete && ! test -p late; then
+    mkfifo late
+fi
+""")
+        self.reject("late", before_stage=False)
+        self.assertTrue((self.root / "late").is_fifo())
+
+    def test_rechecks_extra_paths_after_staging(self):
+        self.hook("post-index-change", """
+if test "$(git show :item)" = complete; then
+    echo extra > unexpected
+fi
+""")
+        self.reject("unexpected", before_stage=False)
+        self.assertEqual((self.root / "unexpected").read_text(), "extra\n")
+
+    def test_hidden_entry_below_symlink_even_with_identical_bytes(self):
+        folder = self.root / "folder"
+        folder.mkdir()
+        (folder / "nested").write_text("original")
+        self.git("add", "folder/nested")
+        self.git("commit", "-qm", "nested fixture")
+        self.head = self.refs()
+        self.git("update-index", "--assume-unchanged", "folder/nested")
+        outside = self.home / "outside"
+        folder.rename(outside)
+        folder.symlink_to(outside, target_is_directory=True)
+        (self.root / ".git/info/exclude").write_text("folder\n")
+        self.reject("folder", "folder/nested")
+
+    def test_ignored_link_and_git_metadata_are_not_traversed(self):
+        outside = self.home / "outside"
+        outside.mkdir()
+        os.mkfifo(outside / "pipe")
+        os.mkfifo(self.root / ".git/pipe")
+        (self.root / "ignored").symlink_to(outside, target_is_directory=True)
+        (self.root / ".git/info/exclude").write_text("ignored\n")
+        self.success("-m", "full update", "--", "item")
