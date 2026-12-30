@@ -4,6 +4,7 @@ Each refusal starts with an otherwise committable edit. A false success, missing
 diagnostic, moved HEAD or premature staging falsifies the named refusal.
 """
 
+import itertools
 import os
 import socket
 import subprocess
@@ -16,8 +17,10 @@ SCRIPT = Path(__file__).resolve().parents[1] / "harness" / "commit_allowed_paths
 
 
 class Checkout(unittest.TestCase):
+    temp_parent = None
+
     def setUp(self):
-        sandbox = tempfile.TemporaryDirectory()
+        sandbox = tempfile.TemporaryDirectory(dir=self.temp_parent)
         self.addCleanup(sandbox.cleanup)
         self.home = Path(sandbox.name)
         self.root = self.home / "tree"
@@ -41,12 +44,12 @@ class Checkout(unittest.TestCase):
             capture_output=True, check=True, timeout=10,
         ).stdout
 
-    def invoke(self, *args, trace=None):
+    def invoke(self, *args, trace=None, cwd=None):
         env = self.env.copy()
         if trace:
             env["GIT_TRACE"] = trace
         return subprocess.run(
-            [sys.executable, "-I", str(SCRIPT), *args], cwd=self.root, env=env,
+            [sys.executable, "-I", str(SCRIPT), *args], cwd=cwd or self.root, env=env,
             capture_output=True, text=True, timeout=15,
         )
 
@@ -80,16 +83,60 @@ class Checkout(unittest.TestCase):
         return result
 
 
+class SocketTests(Checkout):
+    # A short checkout path lets bind create the socket in place, even across mounts.
+    temp_parent = "/tmp"
+
+    def test_listed_socket_is_not_a_regular_file(self):
+        with socket.socket(socket.AF_UNIX) as endpoint:
+            try:
+                endpoint.bind(str(self.root / "endpoint"))
+            except PermissionError:
+                self.skipTest("sandbox denies Unix socket creation")
+            self.reject("endpoint", "endpoint")
+
+
 class EnumerationTests(Checkout):
-    def test_invalid_arguments_do_not_stage(self):
+    def test_invalid_arguments_never_run_git(self):
         self.assertTrue(SCRIPT.is_file(), SCRIPT)
-        for args in [(), ("--", "item"), ("-m", "edit", "--"), ("-m", "edit", "item")]:
+        cases = [(), ("--", "item")]
+        for flag in ("-m", "--message"):
+            for tail in [(), ("--",), ("item",), ("item", "--", "item")]:
+                cases.append((flag, "edit", *tail))
+        trace = self.home / "git.trace"
+        for args in cases:
             with self.subTest(args=args):
-                result = self.invoke(*args)
+                result = self.invoke(*args, trace=str(trace))
                 self.assertEqual(result.returncode, 2, result)
-                self.assertTrue(result.stderr.strip())
+                self.assertIn("usage", result.stderr.lower())
+                self.assertNotIn("Traceback", result.stderr)
+                self.assertFalse(trace.exists() and trace.stat().st_size)
                 self.assertFalse(self.refs())
                 self.assertFalse(self.git("ls-files"))
+
+    def test_subdirectory_cannot_authorize_root_edit(self):
+        folder = self.root / "box"
+        folder.mkdir()
+        self.file.rename(folder / "item")
+        result = self.invoke("-m", "edit", "--", "item", cwd=folder)
+        self.assertEqual(result.returncode, 1, result)
+        self.assertTrue(result.stderr.strip())
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertFalse(self.refs())
+        self.assertFalse(self.git("ls-files"))
+
+    def test_git_cannot_write_locked_index(self):
+        lock = self.root / ".git/index.lock"
+        lock.write_text("busy")
+        self.hook("pre-commit", "touch .git/reached; exit 1")
+        result = self.invoke("-m", "edit", "--", "item")
+        self.assertEqual(result.returncode, 1, result)
+        self.assertTrue(result.stderr.strip())
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertFalse(self.refs())
+        self.assertFalse(self.git("ls-files"))
+        self.assertEqual(lock.read_text(), "busy")
+        self.assertFalse((self.root / ".git/reached").exists())
 
     def test_directory_and_glob_do_not_authorize_child(self):
         (self.root / "box").mkdir()
@@ -103,18 +150,6 @@ class EnumerationTests(Checkout):
         os.mkfifo(self.root / "box/pipe")
         self.assertNotIn("pipe", self.git("status", "--porcelain"))
         self.reject("box/pipe")
-
-    def test_listed_socket_is_not_a_regular_file(self):
-        # Keep the address below the Unix socket length limit on macOS.
-        with tempfile.TemporaryDirectory(dir="/tmp") as folder:
-            path = Path(folder) / "endpoint"
-            with socket.socket(socket.AF_UNIX) as endpoint:
-                try:
-                    endpoint.bind(str(path))
-                except PermissionError:
-                    self.skipTest("sandbox denies Unix socket creation")
-                path.rename(self.root / "endpoint")
-                self.reject("endpoint", "endpoint")
 
     def test_ignored_directory_still_requires_read_access(self):
         (self.root / ".git/info/exclude").write_text("closed/\n")
@@ -157,6 +192,62 @@ class EnumerationTests(Checkout):
         self.reject("clash", "clash")
 
 
+class MetadataTests(Checkout):
+    def setUp(self):
+        super().setUp()
+        self.entry = self.root / "box/.git"
+        self.entry.parent.mkdir()
+        # A veto makes reaching the hook visible even when the CLI also exits 1.
+        self.hook("pre-commit", "touch .git/reached; exit 1")
+
+    def assert_refused_before_add(self):
+        self.reject("refused path 'box/.git'")
+        self.assertFalse((self.root / ".git/reached").exists())
+
+    def test_nested_git_fifo_without_writer(self):
+        os.mkfifo(self.entry)
+        self.assertNotIn("box", self.git("status", "--porcelain", "-uall"))
+        self.assert_refused_before_add()
+        self.assertTrue(self.entry.is_fifo())
+
+    def test_nested_git_link_to_valid_metadata(self):
+        self.entry.symlink_to(self.root / ".git", target_is_directory=True)
+        self.assert_refused_before_add()
+        self.assertTrue(self.entry.is_symlink())
+
+    def test_nested_git_ordinary_file(self):
+        self.entry.write_text("ordinary\n")
+        self.assert_refused_before_add()
+
+    def test_nested_git_unresolved_pointer(self):
+        self.entry.write_text("gitdir: missing\n")
+        self.assert_refused_before_add()
+
+    def test_nested_git_invalid_directory(self):
+        self.entry.mkdir()
+        self.assert_refused_before_add()
+
+    def test_ignored_invalid_git_directory_still_scanned(self):
+        (self.root / ".git/info/exclude").write_text("box/.git/\n")
+        closed = self.entry / "closed"
+        closed.mkdir(parents=True)
+        self.addCleanup(closed.chmod, 0o700)
+        closed.chmod(0)
+        if os.access(closed, os.R_OK):
+            self.skipTest("process can read mode-zero directories")
+        self.reject("box/.git/closed")
+
+    def test_nested_git_fifo_appearing_during_add(self):
+        self.hook("post-index-change", """
+if test "$(git show :item)" = complete && ! test -p box/.git; then
+    mkfifo box/.git
+fi
+""")
+        self.reject("refused path 'box/.git'", before_stage=False)
+        self.assertTrue(self.entry.is_fifo())
+        self.assertFalse((self.root / ".git/reached").exists())
+
+
 class HistoryTests(Checkout):
     def setUp(self):
         super().setUp()
@@ -167,6 +258,59 @@ class HistoryTests(Checkout):
         self.git("commit", "-qm", "seed")
         self.head = self.refs()
         self.file.write_text("complete\n")
+
+    def test_staged_deletion_and_listed_replacement(self):
+        self.git("rm", "-q", "stable")
+        self.other.write_text("replacement")
+        records = self.git("status", "--porcelain", "-z", "-uall").split("\0")
+        self.assertIn("D  stable", records)
+        self.assertIn("?? stable", records)
+        self.reject("stable", "stable")
+        self.assertEqual(self.other.read_text(), "replacement")
+        self.assertEqual(self.git("diff", "--cached", "--name-status"), "D\tstable\n")
+
+    def test_generated_literal_paths_round_trip_through_status_and_index(self):
+        # One batch stresses NUL framing even when a name looks like another record.
+        # macOS Git otherwise rewrites decomposed names before reporting status.
+        self.git("config", "core.precomposeunicode", "false")
+        pieces = ("", "-", "--", "?? ", " M ", "\t", "\n", "e\u0301", "[1]", "x" * 100)
+        names = [f"{left}part{right}" for left, right in itertools.product(pieces, repeat=2)]
+        for i, name in enumerate(names):
+            (self.root / name).write_text(str(i))
+        self.success("--message", "full update", "--", "item", *reversed(names))
+        expected = {"item", "stable", *names}
+        self.assertEqual(set(self.git("ls-files", "-z").split("\0")[:-1]), expected)
+        tree = self.git("ls-tree", "-rz", "--name-only", "HEAD")
+        self.assertEqual(set(tree.split("\0")[:-1]), expected)
+
+    def test_ignored_nested_git_fifo_is_allowed(self):
+        (self.root / "box").mkdir()
+        pipe = self.root / "box/.git"
+        os.mkfifo(pipe)
+        (self.root / ".git/info/exclude").write_text("box/.git\n")
+        self.success("-m", "full update", "--", "item")
+        self.assertTrue(pipe.is_fifo())
+        self.assertEqual(self.git("show", "HEAD:item"), "complete\n")
+
+    def test_recognized_git_file_at_checkout_root(self):
+        metadata = self.home / "metadata"
+        self.git("init", "-q", "--separate-git-dir", str(metadata))
+        self.assertTrue((self.root / ".git").is_file())
+        self.git("rev-parse", "--resolve-git-dir", ".git")
+        self.success("-m", "full update", "--", "item")
+        self.assertEqual(self.git("show", "HEAD:item"), "complete\n")
+
+    def test_ignored_nested_repository_metadata_is_not_scanned(self):
+        (self.root / ".git/info/exclude").write_text("box/\n")
+        self.git("init", "-q", "box")
+        self.git("rev-parse", "--resolve-git-dir", "box/.git")
+        closed = self.root / "box/.git/closed"
+        closed.mkdir()
+        self.addCleanup(closed.chmod, 0o700)
+        closed.chmod(0)
+        if os.access(closed, os.R_OK):
+            self.skipTest("process can read mode-zero directories")
+        self.success("-m", "full update", "--", "item")
 
     def test_exact_files_and_new_parent(self):
         self.file.write_text("partial")
