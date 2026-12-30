@@ -53,12 +53,16 @@ def is_git_metadata(entry: os.DirEntry[str]) -> bool:
 
 
 def special_paths(root: Path) -> Iterator[str]:
+    # Match the names Git can hide from status in this checkout.
+    setting = git("config", "--bool", "--default", "false", "--get", "core.ignorecase")
+    ignore_case = setting.strip() == b"true"
     # Git silently omits FIFOs, sockets and devices. Never open these files.
     pending = [root]
     while pending:
         with os.scandir(pending.pop()) as entries:
             for entry in entries:
-                if entry.name == ".git":
+                name = entry.name.lower() if ignore_case else entry.name
+                if name == ".git":
                     if is_git_metadata(entry):
                         continue
                     # Status also hides ordinary files and directories with this name.
@@ -82,13 +86,18 @@ def require_ignored(results: Iterable[tuple[str, int]]) -> None:
             raise ValueError(f"refused path {name!r}")
 
 
+def git_records(data: bytes, source: str) -> list[bytes]:
+    records = data.split(b"\0")
+    if records.pop():
+        raise ValueError(f"cannot verify truncated Git {source}")
+    return records
+
+
 def parse_index(data: bytes) -> tuple[set[str], list[tuple[str, bytes, bytes]]]:
     # With core.symlinks=false, a Git symlink looks regular on disk.
     nonregular = set()
     hidden = []
-    for entry in data.split(b"\0"):
-        if not entry:
-            continue
+    for entry in git_records(data, "index"):
         metadata, raw_name = entry.split(b"\t", 1)
         flag, mode, blob, _ = metadata.split()
         name = os.fsdecode(raw_name)
@@ -143,9 +152,7 @@ def checked_status() -> bytes:
 
 def parse_status(status: bytes) -> dict[str, bytes]:
     records = {}
-    for record in status.split(b"\0"):
-        if not record:
-            continue
+    for record in git_records(status, "status"):
         if len(record) < 4 or record[2:3] != b" ":
             raise ValueError("cannot verify malformed Git status")
         name = os.fsdecode(record[3:])

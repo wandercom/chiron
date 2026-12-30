@@ -41,6 +41,14 @@ recognizes it as Git metadata. A non-ignored `box/.git` that is a pipe,
 link, ordinary file or invalid repository directory causes exit 1 with
 `refused path 'box/.git'` on stderr. The initial scan stops before staging.
 Ignored directories that fail this metadata check are still traversed.
+With `core.ignorecase=true`, the same checks apply to every capitalization
+of `.git`. Diagnostics preserve the spelling on disk, such as
+`refused path 'box/.GIT'`.
+
+Every record in Git's status and index listings must end in a NUL byte.
+An empty listing is valid. A missing final NUL stops the run with exit 1
+and `cannot verify truncated Git status` or `cannot verify truncated Git index`
+on stderr. If detected during the second check, staged changes remain.
 
 All directories, including ignored ones, must be readable. A scan error
 names the inaccessible path, and any Git status diagnostic stops the run
