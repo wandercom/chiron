@@ -129,7 +129,7 @@ class InventoryRow:
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> InventoryRow:
         return cls(
-            id=str(raw.get("id", "")).strip(),
+            id=str(raw.get("id", "")),
             dimension=str(raw.get("dimension", "")).strip(),
             status=str(raw.get("status", STATUS_GAP)),
             source=str(raw.get("source", "")),
