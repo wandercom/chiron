@@ -48,7 +48,7 @@ func goodFactoryTree() map[string]string {
 
 func goodDevshellTree() map[string]string {
 	return map[string]string{
-		"flake.nix":        "default = pkgs.buildEnv { }; kindex",
+		"flake.nix":        "devshellEnv = pkgs.buildEnv { }; default = devshellEnv; kindex",
 		"flake.lock":       "{}",
 		"nix-bootstrap.sh": "#!/bin/bash\nnix profile add 'nixpkgs#direnv' 'nixpkgs#nix-direnv'\necho '# tooling-devshell: source nix-direnv when its helpers are not already loaded'\n",
 		".envrc":           "use flake\n",
@@ -106,10 +106,22 @@ func TestFactoryContractWarnsWhenLocationNameGone(t *testing.T) {
 	}
 }
 
+// --tooling-devshell-ref can name a devshell from before its flake named the
+// default environment.
+func TestDevshellContractPassesOnTheOlderFlake(t *testing.T) {
+	env := testEnv(t, allComponents())
+	tree := goodDevshellTree()
+	tree["flake.nix"] = "default = pkgs.buildEnv { }; kindex"
+	writeTree(t, env.Opts.DevshellDir(), tree)
+	if st, detail, _ := (&contractStep{c: devshellContract()}).Check(context.Background(), env); st != StatusDone {
+		t.Fatalf("got %v %q", st, detail)
+	}
+}
+
 func TestDevshellContractBlocksOnFlakeRefactor(t *testing.T) {
 	env := testEnv(t, allComponents())
 	tree := goodDevshellTree()
-	tree["flake.nix"] = "default = pkgs.buildEnv { };" // kindex dropped
+	tree["flake.nix"] = "devshellEnv = pkgs.buildEnv { }; default = devshellEnv;" // kindex dropped
 	delete(tree, "nix-bootstrap.sh")
 	writeTree(t, env.Opts.DevshellDir(), tree)
 	st, detail, _ := (&contractStep{c: devshellContract()}).Check(context.Background(), env)

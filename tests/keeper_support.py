@@ -161,11 +161,14 @@ class ScriptedDriver:
             raise ScriptedFault(f"{FAULT_MARKER}: {name} broke after it had begun")
 
     # -- the declared seam ------------------------------------------------------------------
+    def check(self) -> None:
+        if self.validator_unsupported:
+            raise StartBlocked("validator-unsupported")
+
     def start(self, name: str, *, task_file: Path, repo: Path) -> None:
         self.start_attempts.append(name)
         self._fault("start", name)
-        if self.validator_unsupported:
-            raise StartBlocked("validator-unsupported")
+        self.check()
         if self.sign_in_needed:
             raise StartBlocked("sign-in")
         text = Path(task_file).read_text(encoding="utf-8")
@@ -541,6 +544,8 @@ class World:
         self.worker = worker
         self.tasks_path = root / "work" / "tasks.json"
         self.repo = make_repository(root / "origin")
+        # What others see. A start comes from here, and only what was pushed is in it.
+        self.remote = make_remote(self.repo, root / "remote.git")
         self.clock = Clock()
         self.driver = ScriptedDriver(self.home)
         self.free_bytes = 100 * GIB

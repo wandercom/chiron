@@ -23,7 +23,7 @@ from typing import Any
 
 from harness import keeper_driver, lane_dialogue, lane_watchdog, run_record
 from harness.keeper import FactoryDriver, Keeper, StartBlocked
-from tests.keeper_support import REPO_ROOT, World, git, make_remote
+from tests.keeper_support import REPO_ROOT, World, git
 
 GITHUB_REPO = "fixture-owner/product"
 
@@ -131,8 +131,7 @@ class RealRuns(World):
     def __init__(self, root: Path, monkeypatch: Any) -> None:
         super().__init__(root)
         address = f"https://github.com/{GITHUB_REPO}.git"
-        git(self.repo, "remote", "add", "origin", address)
-        self.remote = make_remote(self.repo, root / "remote.git")
+        git(self.repo, "remote", "set-url", "origin", address)
         # The operator's own Git configuration is what leads to the repository on GitHub.
         config = root / "operator-gitconfig"
         config.write_text(f'[include]\n\tpath = {os.environ.get("GIT_CONFIG_GLOBAL", "")}\n'

@@ -43,11 +43,12 @@ sudo git clone FACTORY_REPOSITORY /opt/factory
 sudo chmod -R go-w /opt/factory
 ```
 
-**4. Make its token**, in a file that only it can read. The second command prints the hash. Never
-print the token.
+**4. Make its token**, in a file that only it can read. The account's own shell makes the file, and
+with `set -C` it refuses to write over one that is there. If it says that the file exists, find out
+whose it is before you remove it. The second command prints the hash. Never print the token.
 
 ```sh
-sudo -u receipts -H sh -c 'umask 077; python3 -c "import secrets; print(secrets.token_urlsafe(32))" > ~/ledger-token'
+sudo -u receipts -H sh -c 'set -C; umask 077; python3 -c "import secrets; print(secrets.token_urlsafe(32))" > ~/ledger-token'
 sudo -u receipts -H sh -c 'python3 -c "import hashlib, sys; print(hashlib.sha256(sys.stdin.read().strip().encode()).hexdigest())" < ~/ledger-token'
 ```
 
@@ -71,7 +72,8 @@ sudo -u receipts -H gh api repos/acme/shop --jq .full_name
  "builders": {"builder-1": "builds"},
  "repos": {"shop": {
    "github": "acme/shop", "branch": "main",
-   "jobs": {".github/workflows/ci.yml": ["unit", "browser"]},
+   "jobs": {".github/workflows/ci.yml": {"unit": ["Run the unit tests"],
+                                         "browser": ["Run the browser tests"]}},
    "protected": ["ci/", "gates-*.json"], "tests": ["checks/*.sh"]}}}
 ```
 
@@ -80,7 +82,7 @@ sudo -u receipts -H gh api repos/acme/shop --jq .full_name
 | `name` | This program's name in the ledger |
 | `builders` | Each name that builds in the ledger, and its account on this machine. A draft by any other name is held |
 | `ledger_account` | The account that runs the ledger, for an `http` address on this machine. Any other address needs `https` |
-| `jobs` | The jobs that run the tests, by workflow file. `null` leaves the validating to somebody else |
+| `jobs` | The jobs that run the tests, by workflow file, each with the steps that run them. `null` leaves the validating to somebody else |
 | `branch` | Where the builds go. The builder must not be able to push there itself |
 | `protected` | More files that decide how the tests run. Added to the usual ones |
 | `tests` | More files that are tests, or folders of them, which end in a slash. Added to the usual ones |
@@ -92,14 +94,23 @@ sudo -u receipts -H gh api repos/acme/shop --jq .full_name
 sudo -u receipts -H python3 /opt/factory/harness/ci_receipts.py --synedrion ~receipts/receipts.json --check
 ```
 
-It prints `{"separate": true}`, or exits 77 and says what is wrong. To see it from the other side,
-try to read the token as the building account. Both commands have to be denied. `--check` can't see
-the rules of `sudo` itself.
+It prints `{"separate": true}`, or exits 77 and says what is wrong. `--check` can't see the rules of
+`sudo` itself, so look at it from the other side too. Use a file without a secret, in the same
+folder and with the same owner and mode as the token. Never try it on the token, because where the
+separation fails that would show it.
 
 ```sh
-sudo -u builds cat ~receipts/ledger-token
-sudo -u builds sudo -n cat ~receipts/ledger-token
+sudo -u receipts -H sh -c 'set -C; umask 077; echo nothing > ~/token-probe; ls -l ~/ledger-token ~/token-probe'
+sudo -u receipts cat ~receipts/token-probe > /dev/null 2>&1; echo "owner: exit $?"
+sudo -u builds cat ~receipts/token-probe > /dev/null 2>&1; echo "builder: exit $?"
+sudo -u builds sudo -n cat ~receipts/token-probe > /dev/null 2>&1; echo "builder with sudo: exit $?"
+sudo -u receipts -H sh -c 'rm ~/token-probe'
 ```
+
+The two lines of `ls` have to show the same mode, `-rw-------`, and the same owner, `receipts`. The
+owner's line has to say `exit 0`, which shows that the file can be read at all. The two lines of the
+builder have to say another number. If one says 0, the account that builds could have read the token.
+Take its hash out of the ledger's callers file before you do anything else.
 
 **8. Start it.** Let the system's service manager run the same command without `--check` for this
 account, and start it again when it ends. `factory receipts` is the same program.
@@ -140,9 +151,17 @@ don't name one that is normally skipped. A check that some other service puts on
 workflow file. It can't be named, and is never looked at. Name the jobs that run the tests, not a
 summary that also passes when they are skipped.
 
+A job is green also when it skipped the step that runs the tests. So every job needs the names of
+those steps, spelled as the workflow file has them in `name:`. For a step without a name GitHub
+shows `Run ` and the first line of its command. Every step of that name has to be there with the
+result `success`. The receipt names the job, its steps, the run, the attempt and the job's page, so
+anyone can look at the log it rests on.
+
 | Reason | What happened |
 | --- | --- |
 | `job-not-passed`, `job-not-finished` | A named job failed, was skipped, still runs or isn't there |
+| `step-not-passed` | A named job passed, but a step that is named for it was skipped, failed or isn't there |
+| `github-unclear` | GitHub's answer lacks something that the receipt needs, such as the steps of a job |
 | `changes-its-own-checks` | The build changes, adds or removes a file that decides how it is tested |
 | `changes-existing-tests` | It changes, renames or removes a test that was there, or adds a file beside the tests that isn't named like a test |
 | `was-for-another-branch`, `another-target-branch` | The pull request goes into another branch, or its branch was once offered to one. Other workflows could have run there |
@@ -170,6 +189,11 @@ never counts. They only add to what is held, except that a new file which `tests
 
 - **That the code is honest.** The tests run in one process with the code they test, and with the
   new tests. Code that is written to forge a result can do so.
+- **That each test ran.** GitHub shows that a step ran and how it ended, and nothing about the tests
+  in it. A step is green when it skipped some of them, and when its command hides a failure, as
+  `|| true` does. Don't name a step with `continue-on-error`. To be sure of the tests, let the
+  workflow have a step after them that reads the test report and fails if a test that has to run was
+  skipped or is missing, and name that step too.
 - **That the change is the right one.** GitHub ran the named jobs and they passed. Nobody read it.
 - **That nothing else loosened the checks**, if `protected` doesn't name what matters. Look for
   scripts that the jobs run, lists of known failures, and locked versions of the test tools.

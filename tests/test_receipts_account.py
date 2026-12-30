@@ -20,7 +20,8 @@ from harness.commit_validator_separation import NotSeparate
 from harness.keeper_source import Refused, SourceUnavailable
 
 ME = pwd.getpwuid(os.geteuid()).pw_name
-SHOP = {"github": "acme/shop", "branch": "main", "jobs": {".github/workflows/ci.yml": ["unit"]}}
+SHOP = {"github": "acme/shop", "branch": "main",
+        "jobs": {".github/workflows/ci.yml": {"unit": ["Run the tests"]}}}
 
 
 @pytest.fixture

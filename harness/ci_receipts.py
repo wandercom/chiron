@@ -2,10 +2,11 @@
 
 The ledger finishes a task, and starts what comes after it, only on receipts. A keeper cannot
 vouch for its own builds. This is a separate caller with its own token. It records `validated`
-once every test job named in its settings passed on the drafted commit, and `merged` once that
-commit's pull request is merged. With no test jobs it records only merges, and another caller
-validates. It keeps no state, starts no agent, runs nothing from the commit and changes nothing
-on GitHub. It validates nothing unless it can show that it runs on another account than the build.
+once every test job named in its settings passed on the drafted commit and ran the steps named
+there, and `merged` once that commit's pull request is merged. With no test jobs it records only
+merges, and another caller validates. It keeps no state, starts no agent, runs nothing from the
+commit and changes nothing on GitHub. It validates nothing unless it can show that it runs on
+another account than the build.
 """
 
 import argparse
@@ -77,13 +78,13 @@ class Held(Exception):
 
 @dataclass(frozen=True)
 class Repository:
-    """Where the ledger's repository lives, and which jobs of which workflow run its tests.
+    """Where the ledger's repository lives, and which steps of which jobs run its tests.
 
     With no jobs, somebody else validates its builds."""
 
     github: str
     branch: str
-    jobs: Mapping[str, tuple[str, ...]]
+    jobs: Mapping[str, Mapping[str, tuple[str, ...]]]
     event: str = EVENT
     protected: tuple[str, ...] = PROTECTED
     tests: tuple[str, ...] = TESTS
@@ -134,6 +135,27 @@ def pages(ask: GitHub, path: str, key: str) -> Iterator[dict[str, Any]]:
 
 def _job(path: str, name: str) -> str:
     return f"{path.removeprefix(WORKFLOWS)}: {name}"
+
+
+def _not_passed(job: Mapping[str, Any], steps: tuple[str, ...]) -> Iterator[str]:
+    """The named steps that a job didn't pass. It is green also when it skipped them all."""
+    results: dict[str, list[str | None]] = {}
+    for step in job["steps"]:
+        results.setdefault(step["name"], []).append(step["conclusion"])
+    for name in steps:
+        for result in results.get(name, ["not there"]):
+            if result != "success":
+                yield f"{name}: {result}"
+
+
+def _proof(name: str, job: Mapping[str, Any], steps: tuple[str, ...]) -> str:
+    """What the ledger keeps for a job: where to look it up, down to the attempt and the steps.
+
+    A ledger's receipt has one text for each job and no other field, so it is all in there."""
+    run, attempt, url = job["run_id"], job["run_attempt"], job["html_url"]
+    if not (isinstance(run, int) and isinstance(attempt, int) and isinstance(url, str) and url):
+        raise TypeError
+    return f"{name} [{'; '.join(steps)}] run {run} attempt {attempt} {url}"
 
 
 class Receipts:
@@ -224,14 +246,19 @@ class Receipts:
         self._unprotected(repo, pull, commit)
         self._only_here(repo, pull)
         ran = list(self._ran(repo, pull, commit))
-        bad = sorted(f"{name}: {result}" for name, result in ran if result not in (None, "success"))
+        results = [(name, job["conclusion"]) for name, job, _ in ran]
+        bad = sorted(f"{name}: {result}" for name, result in results
+                     if result not in (None, "success"))
         if bad:
             raise Held("job-not-passed", jobs=bad)
-        ended = {name for name, _ in ran} - {name for name, result in ran if result is None}
-        wanted = [_job(path, name) for path, names in repo.jobs.items() for name in names]
-        if missing := sorted(set(wanted) - ended):
+        ended = {name for name, _ in results} - {name for name, result in results if result is None}
+        wanted = {_job(path, name) for path, names in repo.jobs.items() for name in names}
+        if missing := sorted(wanted - ended):
             raise Held("job-not-finished", jobs=missing)
-        return [{"name": name, "result": "passed"} for name in wanted]
+        if idle := sorted(f"{name}: {step}" for name, job, steps in ran
+                          for step in _not_passed(job, steps)):
+            raise Held("step-not-passed", steps=idle)
+        return [{"name": _proof(name, job, steps), "result": "passed"} for name, job, steps in ran]
 
     def _only_here(self, repo: Repository, pull: dict[str, Any]) -> None:
         """A pull request into another branch runs that branch's workflows. Whoever can push one
@@ -247,8 +274,9 @@ class Receipts:
             raise Held("was-for-another-branch", branch=branch)
 
     def _ran(self, repo: Repository, pull: dict[str, Any],
-             commit: str) -> Iterator[tuple[str, str | None]]:
-        """The named jobs in the newest run of each named workflow, for this pull request."""
+             commit: str) -> Iterator[tuple[str, dict[str, Any], tuple[str, ...]]]:
+        """The named jobs in the newest run of each named workflow, for this pull request, each
+        with the steps that it has to have run."""
         actions = f"repos/{repo.github}/actions/runs"
         newest: dict[str, dict[str, Any]] = {}
         for run in pages(self.github, f"{actions}?head_sha={commit}&event={repo.event}",
@@ -265,7 +293,7 @@ class Receipts:
         for path, run in newest.items():
             for job in pages(self.github, f"{actions}/{run['id']}/jobs?filter=latest", "jobs"):
                 if job["name"] in repo.jobs[path]:
-                    yield _job(path, job["name"]), job["conclusion"]
+                    yield _job(path, job["name"]), job, repo.jobs[path][job["name"]]
 
     def _unprotected(self, repo: Repository, pull: dict[str, Any], commit: str) -> None:
         # Two exact commits, because the pull request's own list of files moves with its head.
@@ -298,9 +326,22 @@ def _names(value: object) -> tuple[str, ...]:
     return tuple(value)
 
 
+def _steps(jobs: object) -> dict[str, tuple[str, ...]]:
+    if isinstance(jobs, list):
+        raise ValueError("the settings are incomplete: a job can be green without a test, so "
+                         "`jobs` has to name the steps that run the tests, such as "
+                         '{"unit": ["Run the tests"]}')
+    if not isinstance(jobs, dict):
+        raise TypeError
+    steps = {name: _names(named) for name, named in jobs.items()}
+    if not all(steps) or not all(steps.values()):
+        raise TypeError
+    return steps
+
+
 def _repository(row: Mapping[str, Any]) -> Repository:
     named = row["jobs"]  # `null` says that somebody else validates. Leaving it out is a mistake.
-    jobs = {} if named is None else {path: _names(names) for path, names in named.items()}
+    jobs = {} if named is None else {path: _steps(steps) for path, steps in named.items()}
     texts = (row["github"], row["branch"], row.get("event", EVENT))
     if not all(isinstance(text, str) and text for text in texts):
         raise TypeError
@@ -379,7 +420,7 @@ def main(argv: list[str]) -> int:
                 return code
         return watch(receipts, every=args.every, once=args.once)
     except KeyboardInterrupt:
-        return 0
+        return 130 if args.once and not args.check else 0
     except (OSError, ValueError) as error:
         print("factory receipts: failed:", error, file=sys.stderr)
         return 70

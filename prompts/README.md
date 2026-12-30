@@ -20,6 +20,7 @@ read from, so an existing installation changes nothing:
 | Name | Meaning | When unset |
 |---|---|---|
 | `$FACTORY_HOME` | This repository's checkout | The root of this checkout |
+| `$FACTORY_PYTHON` | The Python that runs Factory's own scripts | `$FACTORY_HOME/.venv/bin/python` |
 
 The names are documented locations, not shell expansion: a prompt file is read
 by an agent, not by a shell, so the operator (or the thin loader that dispatches

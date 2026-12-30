@@ -10,6 +10,7 @@ import (
 	"slices"
 	"sort"
 	"strings"
+	"unicode"
 
 	"github.com/BurntSushi/toml"
 )
@@ -290,9 +291,8 @@ func mcpServers(o Options) []MCPServer {
 		servers = devshellMCPServers(o)
 	}
 	if kindexReady(o) {
-		// The kindex component's kindex is at the devshell's newest pin, the
-		// one with the Kinbase tools, so it takes the kindex server even
-		// beside a devshell whose own kindex is older.
+		// The kindex component's kindex takes the kindex server beside a
+		// devshell whose own kindex is no newer.
 		lean := MCPServer{"kindex", o.LocalBin("kin-mcp"), nil}
 		if i := slices.IndexFunc(servers, func(s MCPServer) bool { return s.Name == "kindex" }); i >= 0 {
 			servers[i] = lean
@@ -402,9 +402,76 @@ func writePromptFiles(env *Env, dir, argToken, host string) error {
 	return nil
 }
 
-func promptsPresent(dir string) bool {
+// Role loaders name the checkout twice. The generated /factory skill lives
+// outside it and has no FACTORY_HOME line.
+func loaderPresent(path string, p FactoryPrompt, o Options) bool {
+	if p.Path != nil {
+		return Exists(path)
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return false
+	}
+	body := string(data)
+	const homePrefix = "$FACTORY_HOME on this machine is "
+	// A path can contain newlines. Find the instruction boundary after the
+	// path and consume each complete instruction before scanning comments.
+	generated := promptLoader(p, o, "", "")
+	rolePath := p.resolve(o)
+	prefix, tail, found := strings.Cut(generated, rolePath)
+	if !found {
+		return false
+	}
+	suffix, _, _ := strings.Cut(tail, "\n")
+	// Match path bytes exactly before scanning any trailing notes.
+	wantRead := prefix + rolePath + suffix
+	wantHome := homePrefix + o.FactoryDir() + "."
+	consume := func(want string) bool {
+		rest, ok := strings.CutPrefix(body, want)
+		if !ok {
+			return false
+		}
+		if rest != "" && !strings.HasPrefix(rest, "<!--") && strings.TrimLeftFunc(rest, unicode.IsSpace) == rest {
+			return false
+		}
+		body = rest
+		return true
+	}
+	var read, home, pendingRead bool
+	for len(body) > 0 {
+		body = strings.TrimLeftFunc(body, unicode.IsSpace)
+		switch {
+		case consume(wantRead):
+			read = true
+			pendingRead = false
+			continue
+		case consume(wantHome):
+			home = true
+			pendingRead = false
+			continue
+		}
+		line, rest, _ := strings.Cut(body, "\n")
+		// An unmatched Read may be unrelated prose or a stale path spanning
+		// several lines. Only the role sentence ending confirms a conflict.
+		visible, _, comment := strings.Cut(line, "<!--")
+		if strings.HasPrefix(visible, prefix) {
+			pendingRead = true
+		}
+		if strings.HasPrefix(visible, homePrefix) || pendingRead && strings.Contains(visible, suffix) {
+			return false
+		}
+		// Resume immediately after the comment, even on the same line.
+		if comment {
+			_, rest, _ = strings.Cut(body[len(visible)+len("<!--"):], "-->")
+		}
+		body = rest
+	}
+	return read && home
+}
+
+func promptsPresent(dir string, o Options) bool {
 	for _, p := range FactoryPrompts {
-		if !Exists(filepath.Join(dir, p.Name+".md")) {
+		if !loaderPresent(filepath.Join(dir, p.Name+".md"), p, o) {
 			return false
 		}
 	}
@@ -425,9 +492,9 @@ func writeSkillDirs(env *Env, dir, host string) error {
 	return nil
 }
 
-func skillDirsPresent(dir string) bool {
+func skillDirsPresent(dir string, o Options) bool {
 	for _, p := range FactoryPrompts {
-		if !Exists(filepath.Join(dir, p.Name, "SKILL.md")) {
+		if !loaderPresent(filepath.Join(dir, p.Name, "SKILL.md"), p, o) {
 			return false
 		}
 	}
@@ -475,7 +542,7 @@ func configureClaude(_ context.Context, env *Env, a *Agent) error {
 func configuredClaude(env *Env, a *Agent) bool {
 	o := env.Opts
 	commands, settings, mcp := claudePaths(o)
-	if factoryReady(o) && (!promptsPresent(commands) || !loaderNamesHost(o, a) || !hasAllowRules(settings, claudeAllowRules(o))) {
+	if factoryReady(o) && (!promptsPresent(commands, o) || !loaderNamesHost(o, a) || !hasAllowRules(settings, claudeAllowRules(o))) {
 		return false
 	}
 	if len(mcpServers(o)) > 0 {
@@ -645,7 +712,7 @@ func codexConfigHas(config, table, key string, want ...string) bool {
 func configuredCodex(env *Env, a *Agent) bool {
 	o := env.Opts
 	skills, config := codexPaths(o)
-	if factoryReady(o) && (!skillDirsPresent(skills) || !loaderNamesHost(o, a)) {
+	if factoryReady(o) && (!skillDirsPresent(skills, o) || !loaderNamesHost(o, a)) {
 		return false
 	}
 	if len(mcpServers(o)) > 0 {
@@ -695,7 +762,7 @@ func configureOpenCode(_ context.Context, env *Env, a *Agent) error {
 func configuredOpenCode(env *Env, _ *Agent) bool {
 	o := env.Opts
 	commands, config := opencodePaths(o)
-	if factoryReady(o) && !promptsPresent(commands) {
+	if factoryReady(o) && !promptsPresent(commands, o) {
 		return false
 	}
 	if len(mcpServers(o)) > 0 {
@@ -743,7 +810,7 @@ func configurePiLike(env *Env, root, mcpFile, host string) error {
 func configuredPiLike(env *Env, a *Agent, root, mcpFile string) bool {
 	o := env.Opts
 	prompts, mcp := piLayout(o, root, mcpFile)
-	if factoryReady(o) && (!promptsPresent(prompts) || !loaderNamesHost(o, a)) {
+	if factoryReady(o) && (!promptsPresent(prompts, o) || !loaderNamesHost(o, a)) {
 		return false
 	}
 	if len(mcpServers(o)) > 0 {
@@ -814,7 +881,7 @@ func configureAntigravity(_ context.Context, env *Env, a *Agent) error {
 func configuredAntigravity(env *Env, a *Agent) bool {
 	o := env.Opts
 	skills, mcp := antigravityPaths(o)
-	if factoryReady(o) && (!skillDirsPresent(skills) || !loaderNamesHost(o, a) || !hasAllowRules(antigravitySettingsPath(o), antigravityAllowRules(o))) {
+	if factoryReady(o) && (!skillDirsPresent(skills, o) || !loaderNamesHost(o, a) || !hasAllowRules(antigravitySettingsPath(o), antigravityAllowRules(o))) {
 		return false
 	}
 	if len(mcpServers(o)) > 0 {

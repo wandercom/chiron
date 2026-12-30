@@ -1469,6 +1469,11 @@ checkouts here, and work in any other repository is left for another machine.
 The ledger names a handover folder by one path, which this machine must be able to
 read. Where it is mounted elsewhere, add `folders`, such as
 `{"/srv/handovers": "/Volumes/handovers"}`, to map the start of the path.
+A ledger on this machine can have an `http` address, such as `http://127.0.0.1:8787`. It then needs
+`ledger_account`, the account that runs the ledger here, because without TLS nothing else shows who
+answers. The keeper sends its token only while that account alone holds the port. When it finds
+another one there, it sends nothing and records `source-unreachable` with the cause
+`another-serves-ledger`.
 A claim names the whole offer, so a task that changed since it was read starts nothing.
 A run that is waiting tells the ledger what it waits for, so it never looks idle.
 
@@ -1545,21 +1550,31 @@ for all revisions. A pull request there still refuses the ticket with `pull-requ
 because nothing shows which revision it is. Upgrade all keepers of a ledger together: an older one
 would not see the new branches, and would start from its local checkout.
 
+Every run starts from the repository's remote, and never from what the checkout here holds. Before
+a start the keeper fetches from the checkout's `origin`, with the operator's own Git sign-in. The
+checkout is not used and not changed, so nobody has to pull it. The `start` event has the commit
+that the run started from as its `base`.
+
+An ordinary task starts at the newest commit of the remote's default branch. A task that waited for
+a merge therefore has the merged work, once the merge is there. Commits that are only in the
+checkout are not in the build. A repository without an `origin` can't be built from. If a start was
+held after its run was on record, as for a sign-in, the run goes on from the commit in that record.
+`newer_on_default_branch` in the event is then the number of commits that it lacks, and 0 otherwise.
+
 A run of a prepared request is built from what was approved. Its branch starts at the exact commit
-that the request names, because the plan was made and approved for that commit. The keeper fetches
-the commit from the checkout's `origin`, with the operator's own Git sign-in. It also fetches the
-commit with the task document, and checks that the file at the named path has the named digest and
-describes this very request. The run gets those bytes in its task text and as
-`approved-request.json`, last in its handover. The local checkout is not used and not changed.
+that the request names, because the plan was made and approved for that commit. The keeper also
+fetches the commit with the task document, and checks that the file at the named path has the named
+digest and describes this very request. The run gets those bytes in its task text and as
+`approved-request.json`, last in its handover.
 
 Work that landed on the default branch since then is not in the base, and is not lost: merging the
-pull request keeps it. The run finds it at `origin/HEAD`, is told never to undo it, and asks the
-operator if its change conflicts with it or needs it. The `start` event has the `base` and, as
-`newer_on_default_branch`, how many commits it lacks. To build on newer work, prepare a new
-revision for a newer commit.
+pull request keeps it. That goes for a merge that this very request waited for too. The run finds
+the newer work at `origin/HEAD`, is told never to undo it, and asks the operator if its change
+conflicts with it or needs it. `newer_on_default_branch` says how many commits the base lacks. To
+build on newer work, prepare a new revision for a newer commit.
 
 If any of this fails the keeper claims nothing, and tries again on its next pass. The
-`start-refused` event says why:
+`start-refused` event says why. The last three reasons are for prepared requests only:
 
 | Reason | What is wrong |
 | --- | --- |
@@ -1576,9 +1591,8 @@ absolute. Whatever is needed to sign in belongs in the operator's global setting
 What was fetched stays under `origins` in the keeper's home, one folder for each remote. The first
 fetch brings the whole history, and has 15 minutes for it. For a repository that needs longer, run
 `git -C FOLDER fetch -u origin main:main` there once by hand, with the name of its default branch.
-The folders can be deleted while no keeper runs. A receipt without
-a task document pins the commit only. Tasks that are not prepared requests start from the checkout
-as before.
+The folders can be deleted while no keeper runs. A receipt without a task document pins the commit
+only.
 
 [`factory receipts --synedrion SETTINGS`](CI-RECEIPTS.md) can be the caller that vouches for a
 build where GitHub runs its tests. It is a program of its own, on an account of its own, with its
@@ -1673,6 +1687,11 @@ up its slot and has no process left. Each minute the keeper asks GitHub again. T
 when the pull request is no draft and its required checks are green, and it fails when somebody
 closes the pull request.
 
+Where the target branch has no required checks, GitHub names none, and the build would wait in
+`review` for ever. There the run has to name its checks when it publishes, with one
+`--shutdown-check WORKFLOW/CHECK` for each. Say so in the specification of the work, with the
+names, because the keeper can't tell.
+
 Where GitHub does not settle that, the state is `undecided` and `factory keeper list` gives the
 reason: `github-unreachable`, `pull-request-head-changed` when its head is not the commit the
 run recorded, or `merged-without-green-checks`. The first ends once `gh` can read the pull
@@ -1698,8 +1717,12 @@ The default is `~/.local/state/factory/keeper`. Set `FACTORY_KEEPER_HOME` or pas
 `--home DIR` on each command to change it. Use `--once` for one pass.
 
 Each run gets an independent branch and private handover copy. The configured
-Validator must support automatic inbox wake and session resume. If either is
-unavailable, the keeper releases the claim and records `validator-unsupported`.
+Validator must support automatic inbox wake and session resume. Of the shipped agents only
+Claude Code does, and the default is Codex. So on the keeper's account set `agent = "claude"` under
+`[roles.validator]` in `~/.config/factory/config.toml`, or `FACTORY_VALIDATOR_AGENT=claude`. With an
+agent that lacks either, the keeper claims nothing new, and builds that are going go on. It says so
+once, in a `start-refused` event with `validator-unsupported` and the agent's name. Work starts at
+the next pass after the setting in the file is right.
 
 Unattended startup of each fresh clone depends on the operator's existing
 seat-trust setting (`FACTORY_SEAT_TRUST`) for the configured agents. The keeper
@@ -1718,7 +1741,9 @@ quoted message and `factory keeper list --json` for current capacity and questio
 The home retains `events.jsonl` and all work after a stop. A retry reuses a clone
 only if the keeper's record outside the checkout matches the task and source,
 the expected branch is checked out, and there are no staged, modified or untracked
-files. A `leftover-repo` refusal leaves the directory intact and releases the claim.
+files. A clone that no run began in is first brought up to the remote's newest commit, unless
+it has commits that the remote lacks.
+A `leftover-repo` refusal leaves the directory intact and releases the claim.
 For unexpected failures, look for `keeper-error`. Each affected workstream and
 step reports the exception class once until that step succeeds. The event omits
 the exception message and task contents.

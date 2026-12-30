@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -52,8 +53,8 @@ oidc_client_secret_file = %q`, k.URL, filepath.Join(dir, "facts.token"), filepat
 		filepath.Join(dir, "cache-production"), k.OIDCClientID, filepath.Join(dir, "oidc-client.secret"))
 }
 
-// kinbaseBin is the kinbase this machine runs: the kindex component's, else
-// the devshell's.
+// kinbaseBin is the kinbase this machine runs: the kindex component's when that
+// one is in use (kindexReady), else the devshell's.
 func kinbaseBin(o Options) string {
 	if kindexReady(o) {
 		return o.LocalBin("kinbase")
@@ -72,14 +73,22 @@ func partDopplerAsk(o Options) NextStep {
 	}
 }
 
+// partConnect runs setup again for the component whose Kinbase this machine
+// uses. It goes through install.sh because loading the devshell turns
+// ~/.local/bin/factory-setup into the devshell's own command of that name,
+// which takes no --components.
 func partConnect(o Options) NextStep {
-	cmd := "~/.local/bin/factory-setup --components kindex"
+	component := ComponentDevshell
+	if kindexReady(o) {
+		component = ComponentKindex
+	}
+	cmd := `gh api -H "Accept: application/vnd.github.raw" repos/wandercom/chiron/contents/install.sh | bash -s -- --components ` + string(component)
 	if o.CompanyConfigPath != "" {
 		cmd += " --company-config '" + strings.ReplaceAll(o.CompanyConfigPath, "'", "'\"'\"'") + "'"
 	}
 	return NextStep{
 		Title: "Connect",
-		Text:  "A Google sign-in tab opens: choose the account authorized for the selected company store. It waits up to 5 minutes, then checks the connection with a fresh signed snapshot. Nothing else is reinstalled.",
+		Text:  "A Google sign-in tab opens: choose the account authorized for the selected company store. It waits up to 5 minutes, then checks the connection with a fresh signed snapshot. Steps that already finished are skipped.",
 		Cmds:  []string{cmd},
 	}
 }
@@ -201,18 +210,33 @@ func verifyCompanyBinding(o Options) (bool, error) {
 	return true, nil
 }
 
-func connected(ctx context.Context, env *Env) bool {
+// connected reports whether the profile is set up and Kinbase answers from it,
+// and what to say about it. A store that is out of reach right now leaves the
+// connection as it is: signing in again would not bring it back.
+func connected(ctx context.Context, env *Env) (bool, string) {
 	bound, err := verifyCompanyBinding(env.Opts)
 	if !bound || err != nil {
-		return false
+		return false, ""
 	}
 	dir := kinbaseDir(env.Opts)
 	for _, f := range []string{"facts.token", "oidc-client.secret", "oidc.json"} {
 		if !nonEmpty(filepath.Join(dir, f)) {
-			return false
+			return false, ""
 		}
 	}
-	return proofClock(ctx, env, "check") == nil
+	url := env.Opts.CompanySettings.Kinbase.URL
+	// Asking makes Kinbase refresh its cache, and a dry run changes nothing.
+	if env.DryRun {
+		return true, "set up for " + url + "; a dry run does not ask Kinbase"
+	}
+	switch err := checkClock(ctx, env); {
+	case err == nil:
+		return true, "connected to " + url
+	case errors.Is(err, errStoreUnreachable):
+		return true, "set up for " + url + ", which did not answer just now"
+	default:
+		return false, ""
+	}
 }
 
 func (s *kinbaseConnectStep) Check(ctx context.Context, env *Env) (Status, string, error) {
@@ -224,8 +248,8 @@ func (s *kinbaseConnectStep) Check(ctx context.Context, env *Env) (Status, strin
 	if _, err := verifyCompanyBinding(o); err != nil {
 		return s.skip(NextStep{Title: "Verify the selected Kinbase profile", Text: err.Error()})
 	}
-	if connected(ctx, env) {
-		return StatusDone, "connected to " + k.URL, nil
+	if ok, detail := connected(ctx, env); ok {
+		return StatusDone, detail, nil
 	}
 	if !env.Interactive {
 		return s.skip(connectNextStep(o, "Signing in opens a browser tab, and this run has no terminal to open it from.",
@@ -291,7 +315,7 @@ func (*kinbaseConnectStep) Apply(ctx context.Context, env *Env) error {
 			return fmt.Errorf("the store did not return a fresh signed snapshot; run it once more, and if it repeats, contact the company store administrator")
 		}
 	}
-	return proofClock(ctx, env, "record")
+	return checkClock(ctx, env)
 }
 
 // writeCompany keeps a matching existing company section intact. The caller
@@ -335,61 +359,96 @@ func withoutTable(text, name string) string {
 }
 
 // freshSnapshot asks the store for a snapshot stamped with this moment: a
-// cached answer is not proof. status refuses to run outside a repository, so
-// it gets a scratch one.
+// cached answer is not proof.
 func freshSnapshot(ctx context.Context, env *Env, kinbase string) bool {
-	repo, err := os.MkdirTemp("", "kinbase-check-*")
+	repo, err := scratchRepo(ctx, env)
 	if err != nil {
 		return false
 	}
 	defer os.RemoveAll(repo)
-	if _, err := env.Output(ctx, "git", "-C", repo, "init", "-q"); err != nil {
-		return false
-	}
 	asOf := time.Now().UTC().Format("2006-01-02T15:04:05") + ".000Z"
 	var got struct {
 		Company struct {
 			RefreshedAt string `json:"refreshed_at"`
 		} `json:"company"`
 	}
-	return json.Unmarshal([]byte(statusJSON(ctx, env, repo, kinbase, asOf)), &got) == nil && got.Company.RefreshedAt == asOf
+	out, _ := kinbaseStatus(ctx, env, repo, kinbase, "--as-of", asOf)
+	return json.Unmarshal([]byte(out), &got) == nil && got.Company.RefreshedAt == asOf
 }
 
-// The proof clock kindex and `kinbase project` replay. A new profile has
-// none, and `kinbase repo init` (which records one) needs a repository
-// certificate, so it is recorded the way wan-kinbase-setup does.
-const proofClockScript = `import datetime, sqlite3, sys, tomllib
-root = tomllib.load(open(sys.argv[1], "rb"))["personal"]["data_root"]
-db = sqlite3.connect(f"{root}/kinbase-personal.sqlite3")
-if sys.argv[2] == "check":
-    row = db.execute("SELECT value FROM meta WHERE key = 'proof-clock:default'").fetchone()
-    sys.exit(0 if row else 1)
-now = datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.000Z")
-db.execute("INSERT OR IGNORE INTO meta(key, value) VALUES ('proof-clock:default', ?)", (now,))
-db.commit()
-`
-
-func proofClock(ctx context.Context, env *Env, mode string) error {
-	py, _ := findPython(ctx, env)
-	if py == "" {
-		return fmt.Errorf("python 3.12+ not found")
+// checkClock asks Kinbase to answer as of its newest verified snapshot, the way
+// kindex reads it. It returns nil when Kinbase could, and otherwise what went
+// wrong. A Kinbase too old for "snapshot" refuses the --as-of value itself; its
+// other refusals are passed on as it words them. Only Kinbase opens its private
+// store.
+func checkClock(ctx context.Context, env *Env) error {
+	repo, err := scratchRepo(ctx, env)
+	if err != nil {
+		return fmt.Errorf("could not make a repository to ask kinbase from: %w", err)
 	}
-	_, err := env.Output(ctx, py, "-c", proofClockScript, filepath.Join(kinbaseDir(env.Opts), "config.toml"), mode)
-	return err
+	defer os.RemoveAll(repo)
+	kinbase := kinbaseBin(env.Opts)
+	out, runErr := kinbaseStatus(ctx, env, repo, kinbase, "--as-of", "snapshot")
+	var got struct {
+		AsOf  string `json:"as_of"`
+		Error struct {
+			Code        string `json:"code"`
+			Message     string `json:"message"`
+			Remediation string `json:"remediation"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal([]byte(out), &got); err != nil {
+		if runErr != nil {
+			err = runErr
+		}
+		return fmt.Errorf("%s did not answer, so its clock was not checked; run this step once more (%w)", kinbase, err)
+	}
+	// An answer from the cache carries as_of beside its error.
+	switch {
+	case got.Error.Code == "" && got.AsOf != "":
+		return nil
+	case got.Error.Code == "COMPANY_UNREACHABLE":
+		return fmt.Errorf("%w: %s", errStoreUnreachable, got.Error.Message)
+	case strings.HasPrefix(got.Error.Remediation, "Pass --as-of"):
+		return fmt.Errorf("%s has no clock: it cannot answer as of its signed snapshot, so it is older than the one setup installs. To replace it, run: %s",
+			kinbase, partConnect(env.Opts).Cmds[0])
+	default:
+		return fmt.Errorf("%s could not answer as of its signed snapshot: %s %s %s", kinbase, got.Error.Code, got.Error.Message, got.Error.Remediation)
+	}
 }
 
-// statusJSON is what `kinbase --json status` prints, exit status aside: it
+// errStoreUnreachable is checkClock's answer when Kinbase works but its store
+// did not reply.
+var errStoreUnreachable = errors.New("the store did not answer; run this step once more")
+
+// scratchRepo is an empty repository: status refuses to run outside one.
+func scratchRepo(ctx context.Context, env *Env) (string, error) {
+	repo, err := os.MkdirTemp("", "kinbase-check-*")
+	if err != nil {
+		return "", err
+	}
+	if _, err := env.Output(ctx, "git", "-C", repo, "init", "-q"); err != nil {
+		os.RemoveAll(repo)
+		return "", err
+	}
+	return repo, nil
+}
+
+// kinbaseStatus is what `kinbase --json status` prints, and how it exited: it
 // reports a refusal in the document as well.
-func statusJSON(ctx context.Context, env *Env, dir, kinbase, asOf string) string {
+func kinbaseStatus(ctx context.Context, env *Env, dir, kinbase string, args ...string) (string, error) {
 	ctx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
 	var out bytes.Buffer
-	c := exec.CommandContext(ctx, kinbase, "--json", "status", "--as-of", asOf)
+	c := exec.CommandContext(ctx, kinbase, append([]string{"--json", "status"}, args...)...)
 	c.Dir = dir
 	c.Env = env.childEnv()
 	c.Stdout = &out
-	_ = env.run(ctx, c)
-	return strings.TrimSpace(out.String())
+	err := env.run(ctx, c)
+	if ctx.Err() != nil {
+		err = ctx.Err()
+	}
+	return strings.TrimSpace(out.String()), err
 }
 
 func nonEmpty(path string) bool {

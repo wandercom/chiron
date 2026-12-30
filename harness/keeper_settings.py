@@ -70,7 +70,7 @@ COMPLETION = (
 RUNS = "runs"
 REPOS = "repos"
 CLONES = "clones"
-# What came from the remotes of prepared requests, and nothing from any checkout.
+# What came from the remotes that runs start from, and nothing from any checkout.
 ORIGINS = "origins"
 HANDOVER = "handover"
 TASKS = "tasks"

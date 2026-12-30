@@ -20,7 +20,14 @@ from pathlib import Path
 
 import pytest
 
-from tests.keeper_support import World, checkout_state, git, make_repository, tree_snapshot
+from tests.keeper_support import (
+    World,
+    checkout_state,
+    git,
+    make_remote,
+    make_repository,
+    tree_snapshot,
+)
 
 
 @pytest.fixture
@@ -74,6 +81,7 @@ def _another_task_of_that_name(clone: Path, world: World) -> None:
 
 def _another_source_repository(clone: Path, world: World) -> None:
     other = make_repository(world.root / "origin-two")
+    make_remote(other, world.root / "remote-two.git")
     world.entries[0]["repo"] = str(other)
     world.write_tasks()
 

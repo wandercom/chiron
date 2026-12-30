@@ -37,11 +37,15 @@ def build_identity() -> dict[str, Any]:
         if stamped is not None:
             result["revision"], result["dirty"] = stamped, False
         return result
+    # Its owner can be another account, such as root, and Git then reads it only if told to. This
+    # process already runs the code in there, so reading its history trusts nobody new.
+    def git(*words: str) -> bytes:
+        return host_git.run_host_git(root, ["-c", f"safe.directory={root}", *words])
+
     try:
-        result["revision"] = host_git.run_host_git(root, ["rev-parse", "HEAD"]).decode().strip()
-        result["dirty"] = bool(host_git.run_host_git(
-            root, ["--no-optional-locks", "status", "--porcelain", "--untracked-files=normal"]
-        ))
+        result["revision"] = git("rev-parse", "HEAD").decode().strip()
+        result["dirty"] = bool(git(
+            "--no-optional-locks", "status", "--porcelain", "--untracked-files=normal"))
     except (OSError, RuntimeError, subprocess.SubprocessError):
         pass  # Installed distributions need not be Git checkouts; unknown is explicit.
     return result
