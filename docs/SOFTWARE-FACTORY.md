@@ -72,6 +72,8 @@ The Validator and Orchestrator each review both code quality and test quality th
 
 Review architecture for local, explicit ownership and reasoning; cohesive modules; necessary extension seams; and code that is understandable and maintainable. Check debugging, logging and telemetry against concrete failure and operating needs: can someone diagnose the failure, correlate relevant work and see its disposition without leaking secrets or creating noisy, unbounded output? Use the applicable architecture/code/testing standards and existing repository conventions. A small local utility does not automatically need services, abstractions, remote telemetry or an observability platform. Prefer the smallest sound design and useful existing instrumentation.
 
+For a change to domain logic, use [W7](standards/HOW-WE-WRITE-CODE.md#decisions) to trace the facts in, the decision out, and the shell's write and recovery path. Give the Tester the behavior and failure contract, not the Coder's construction plan.
+
 Guide with a concrete consequence, evidence and the smallest useful correction. Distinguish necessary corrections from optional improvements and inapplicable guidance. Allow a scoped exclusion with its reason and residual risk in the existing brief or review; no new exception form is needed. Ask the user when an exclusion changes required behavior, creates a consequential tradeoff or exceeds delegated authority. An exclusion cannot silently waive a real security boundary, known damaging defect or required evidence.
 
 The Validator checks the value of every proposed next correction: what improved, what remains, and what another round is likely to buy. Drop an unproductive or nitpicky argument immediately, record the reason briefly, and move on; do not spend three or four rounds debating it. Neither role reopens a resolved point without materially new evidence. The Orchestrator must challenge the Validator's prioritization too, not merely confirm it.
@@ -117,6 +119,47 @@ Acceptance cites the actual candidate and executed evidence, distinguishes untes
 Retain the recoverable subjects as well as their hashes. Record each role's assigned and observed model/client version, distinguishing unknown values and configured choices from live observations. Record the actual independence arrangement and its limits: a different name is not necessarily a different family, and separate conversations are not necessarily separate inputs. Keep transient coordination out of product commits; durable decisions and evidence remain in the local run record.
 
 This document specifies the intended simplified workflow. It does not assert that every implementation path or native provider is qualified. Current cleanup evidence and unfinished work are in `docs/DIRECT-CLEANUP-DECISIONS.md`.
+
+## Keep the work and evidence current
+
+Use the existing brief, review and run record for the following. Scale the
+detail to the task. These are ways to exercise the roles' existing judgment,
+not new approval steps, report formats or run-wide gates.
+
+- **Deliver one coherent contract.** For a material amendment, the Validator
+  cites the governing intent and names what it supersedes
+  ([AUTHORITY H2/H3/H7](standards/AUTHORITY.md)). Check that the accepted
+  behavior agrees with the owner, public interfaces, schemas and fixtures that
+  express it. When a value is carried, stored or returned, check its type,
+  nullability, and each affected boundary. When a behavior is removed, retire
+  its active expectations without erasing the record. Use the existing initial
+  or material-change check-in for the Orchestrator to challenge the amendment.
+  Give each affected lane the consistent, role-appropriate brief; do not
+  pass the Coder's design or the Tester's oracle across the boundary.
+- **Count verified progress.** For repeated or long-running work, first verify
+  a representative unit at the path the user exercises. Describe what is
+  durably complete, what remains, and what the next increment will establish.
+  Attempts, busy workers and duplicate receipts do not increase progress.
+  Where work can restart, check that already-verified work is not counted
+  twice and that unfinished work can still be found without a later event.
+  If the same work repeats without advancing the outcome, diagnose before
+  repeating or widening that work; continue unaffected work.
+- **Keep budget facts distinct.** Report elapsed time against any operator
+  deadline; report metered reservations, provider-observed charges and
+  estimates separately. Subscription quota is not measured spend. Label
+  unverified estimates and unavailable readings rather than substituting
+  zero or assuming modeled token cost is the bill. Honor the user's actual
+  limits without silently changing agents, creating a new cap or waiting for
+  a bill before an explicit deadline can take effect.
+- **Name the artifact the user can exercise.** Distinguish tested, accepted,
+  published and verified through the intended consumer path. When release
+  or rollout is in scope, use the repository's existing workflow and check
+  the actual published artifact or deployed revision from that path. A
+  local fix or a green build is not a release receipt. When publication is
+  outside scope, report the exact verified revision and stop there.
+
+[The paired quality trial](QUALITY-TRIAL.md) is an optional way to test whether
+this guidance improves work without relying on an operator's private context.
 
 ## Defaults, forward progress and optional output
 

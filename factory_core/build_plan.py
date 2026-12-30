@@ -348,6 +348,7 @@ class BuildPlanReport:
 
 
 def _cycle_nodes(steps: Sequence[BuildStep], known: set[str]) -> tuple[str, ...]:
+    """Report both ends of each DFS back edge without consuming Python call frames."""
     dependencies = {
         step.step_id: tuple(item for item in step.depends_on if item in known)
         for step in steps
@@ -357,23 +358,23 @@ def _cycle_nodes(steps: Sequence[BuildStep], known: set[str]) -> tuple[str, ...]
     visited: set[str] = set()
     cycles: set[str] = set()
 
-    def visit(step_id: str) -> None:
-        if step_id in visited:
-            return
-        if step_id in visiting:
-            cycles.add(step_id)
-            return
-        visiting.add(step_id)
-        for dependency in dependencies.get(step_id, ()):
-            if dependency in visiting:
+    for root in sorted(dependencies):
+        if root in visited:
+            continue
+        visiting.add(root)
+        stack = [(root, iter(dependencies[root]))]
+        while stack:
+            step_id, remaining = stack[-1]
+            dependency = next(remaining, None)
+            if dependency is None:
+                stack.pop()
+                visiting.remove(step_id)
+                visited.add(step_id)
+            elif dependency in visiting:
                 cycles.update((step_id, dependency))
-            else:
-                visit(dependency)
-        visiting.remove(step_id)
-        visited.add(step_id)
-
-    for step_id in sorted(dependencies):
-        visit(step_id)
+            elif dependency not in visited:
+                visiting.add(dependency)
+                stack.append((dependency, iter(dependencies.get(dependency, ()))))
     return tuple(sorted(cycles))
 
 
