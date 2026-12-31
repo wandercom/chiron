@@ -366,12 +366,13 @@ class CoverageMap:
         territories_raw = raw.get("territories")
         if not isinstance(territories_raw, (list, tuple)) or not territories_raw:
             raise VerdictError("coverage map requires a non-empty territories list")
+        territories = []
+        for index, item in enumerate(territories_raw):
+            if not isinstance(item, Mapping):
+                raise VerdictError(f"coverage map territories[{index}] must be an object")
+            territories.append(CoverageTerritory.from_dict(item))
         return cls(
-            territories=tuple(
-                CoverageTerritory.from_dict(item)
-                for item in territories_raw
-                if isinstance(item, Mapping)
-            ),
+            territories=tuple(territories),
             adequacy=tuple(
                 AdequacyCriterion.from_dict(item)
                 for item in raw.get("adequacy", ())
