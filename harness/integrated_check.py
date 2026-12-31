@@ -9,57 +9,67 @@ import re
 import subprocess
 import sys
 import tempfile
+from collections import Counter, defaultdict
 from collections.abc import Iterator, Mapping
+from dataclasses import dataclass, field
 from functools import partial
 from itertools import chain
 from pathlib import Path
 from unittest import TextTestResult
 
-# unittest omits successful subtests from even its verbose output. Observe
-# result callbacks in the child without changing the supplied command.
-_UNITTEST_OBSERVER = """
+# Even verbose unittest hides successful subtests. Use the runner's default
+# result factory so a caller-supplied result class keeps its own callbacks.
+_UNITTEST_OBSERVER = """\
+import sys
 import unittest
 from pathlib import Path
 
-Result = unittest.TextTestResult
-start = Result.startTest
-subtest = Result.addSubTest
-stop = Result.stopTest
-finish = Result.stopTestRun
 
-def method_outcomes(result):
-    # A failure outside a skipped subtest never reaches addSubTest.
-    return sum(map(len, (result.failures, result.errors,
-                         result.expectedFailures, result.unexpectedSuccesses)))
+class ObservedResult(unittest.TextTestResult):
+    _active = None
+    _finished = _executed = 0
 
-def start_test(self, test):
-    self._integrated_skips = len(self.skipped)
-    self._integrated_outcomes = method_outcomes(self)
-    self._integrated_executed = False
-    return start(self, test)
+    def _outcomes(self):
+        # An enclosing failure after a skip never reaches addSubTest.
+        return sum(
+            map(len, (self.failures, self.errors, self.expectedFailures, self.unexpectedSuccesses))
+        )
 
-def add_subtest(self, test, sub, err):
-    self._integrated_executed = True
-    return subtest(self, test, sub, err)
+    def startTest(self, test):
+        super().startTest(test)
+        self._active = test
+        self._skips = len(self.skipped)
+        self._before = self._outcomes()
+        self._ran_part = False
 
-def stop_test(self, test):
-    if (len(self.skipped) > self._integrated_skips
-            and not self._integrated_executed
-            and method_outcomes(self) == self._integrated_outcomes):
-        self._integrated_empty = getattr(self, '_integrated_empty', 0) + 1
-    return stop(self, test)
+    def addSubTest(self, test, subtest, err):
+        super().addSubTest(test, subtest, err)
+        self._ran_part = True
 
-def finish_run(self):
-    if self.skipped:
-        count = self.testsRun - getattr(self, '_integrated_empty', 0)
-        Path(__file__).with_name('counts').write_text(
-            f'{self.testsRun} {len(self.skipped)} {count}')
-    return finish(self)
+    def stopTest(self, test):
+        super().stopTest(test)
+        if self._active is test:
+            self._finished += 1
+            if (
+                self._ran_part
+                or len(self.skipped) == self._skips
+                or self._outcomes() > self._before
+            ):
+                self._executed += 1
+        self._active = None
 
-Result.startTest = start_test
-Result.addSubTest = add_subtest
-Result.stopTest = stop_test
-Result.stopTestRun = finish_run
+    def stopTestRun(self):
+        super().stopTestRun()
+        if self.skipped and self._finished == self.testsRun:
+            try:
+                Path(__file__).with_name("counts").write_text(
+                    f"{self.testsRun} {len(self.skipped)} {self._executed}", encoding="ascii"
+                )
+            except OSError as error:
+                print(f"Could not record unittest counts: {error}", file=sys.stderr)
+
+
+unittest.TextTestRunner.resultclass = ObservedResult
 """
 
 
@@ -69,13 +79,18 @@ _SECONDS = r"[0-9]+(?:\.[0-9]+)?s"
 _RAN = re.compile(rf"Ran ({_NUMBER}) tests? in {_SECONDS}")
 _DETAIL = rf"(?:skipped|failures|errors|expected failures|unexpected successes)={_NUMBER}"
 _RESULT = re.compile(rf"NO TESTS RAN|(?:OK|FAILED)(?: \({_DETAIL}(?:, {_DETAIL})*\))?")
-_FIXTURES = ("setUpClass ", "tearDownClass ", "setUpModule ", "tearDownModule ")
-_METHOD = r"\S+ \([^)]+\)"
-_HEADING = re.compile(rf"({_METHOD})(?: \.\.\. ?(.*))?")
-_SUBTEST = re.compile(rf"  ({_METHOD}) ")
+_FIXTURES = {"setUpClass", "tearDownClass", "setUpModule", "tearDownModule"}
 _SUBTEST_END = re.compile(r"(\]|\)) \.\.\. (ERROR|FAIL|skipped .+)$")
-_FAILURE = re.compile(rf"(?:ERROR|FAIL): ({_METHOD})")
+_FAILURE = re.compile(r"(?:ERROR|FAIL): ([^()]+ \([^)]+\))")
 _COMPLETED = {"ok", "expected failure", "unexpected success"}
+_FAILED = {"ERROR", "FAIL"}
+
+
+def _is_fixture(heading: str) -> bool:
+    # TestCase repeats the selected method in its qualified name. A fixture
+    # names only its owning module or class, even if the short names coincide.
+    name, _, owner = heading.partition(" (")
+    return name in _FIXTURES and not owner.endswith(f".{name})")
 
 
 def _subtest_status(label: str, description: str | None, lines: Iterator[str]) -> str | None:
@@ -98,74 +113,109 @@ def _subtest_status(label: str, description: str | None, lines: Iterator[str]) -
     return None
 
 
-def _verbose_records(progress: list[str]) -> Iterator[tuple[bool, str, str]]:
-    """Keep descriptions and multiline subtest messages inside their own record."""
-    lines = iter(progress)
-    description = None
-    for line in lines:
-        if subtest := _SUBTEST.match(line):
-            status = _subtest_status(line[subtest.end() :], description, lines)
+@dataclass
+class _Heading:
+    name: str
+    status: str
+    description: str | None
+    parts: list[str] = field(default_factory=list)
+
+    @property
+    def skips(self) -> int:
+        return sum(s.startswith("skipped ") for s in chain((self.status,), self.parts))
+
+    @property
+    def failed(self) -> bool:
+        return self.status in _FAILED or any(s in _FAILED for s in self.parts)
+
+    def can_close(self, previous: _Heading) -> bool:
+        """After indented subtests, unittest repeats the heading for an outer error or skip."""
+        return (
+            bool(previous.parts)
+            and self.name == previous.name
+            and (self.status in _FAILED or self.status.startswith("skipped "))
+        )
+
+
+def _read_heading(line: str, lines: Iterator[str]) -> _Heading | None:
+    # Generated method names can themselves contain spaces and parentheses.
+    name, marker, status = line.partition(") ...")
+    if " (" not in name:
+        return None
+    if marker:
+        return _Heading(name + ")", status.removeprefix(" "), None)
+    if not line.endswith(")"):
+        return None
+    # A method's first docstring line precedes the real status.
+    description, delimiter, status = next(lines, "").rpartition(" ... ")
+    return _Heading(line, status, description) if delimiter else None
+
+
+@dataclass
+class _Progress:
+    headings: list[_Heading] = field(default_factory=list)
+    last_row: str = ""
+    reports: list[str] = field(default_factory=list)
+
+    def read_row(self, line: str, lines: Iterator[str]) -> None:
+        self.last_row = line
+        if self.headings and line.startswith(prefix := f"  {self.headings[-1].name} "):
+            parent = self.headings[-1]
+            status = _subtest_status(line[len(prefix) :], parent.description, lines)
             if status is not None:
-                yield True, subtest[1], status
-        elif heading := _HEADING.fullmatch(line):
-            description = None
-            result = heading[2]
-            if result is None:
-                # A method's first docstring line precedes the real status.
-                description, delimiter, result = next(lines, "").rpartition(" ... ")
-                if not delimiter:
-                    continue
-            yield False, heading[1], result
+                parent.parts.append(status)
+        elif heading := _read_heading(line, lines):
+            self.headings.append(heading)
 
 
-def _consistent_progress(records: list[tuple[bool, str, str]], ran: int, skipped: int) -> bool:
-    """A quoted progress record in a label cannot raise the runner's own totals."""
-    starts = skips = 0
-    open_method = None
-    for subtest, method, status in records:
-        skips += status.startswith("skipped ")
-        if subtest or method.startswith(_FIXTURES):
-            continue
-        # An error or skip may close a method after its indented subtests.
-        # A new heading or an explicit success starts a separate invocation.
-        if method != open_method or not status or status in _COMPLETED:
-            starts += 1
-        open_method = method if not status else None
-    return starts <= ran and skips <= skipped
+def _read_progress(lines: list[str]) -> _Progress:
+    """Consume entire labels before looking for run boundaries or tracebacks."""
+    run = _Progress()
+    stream = iter(lines)
+    for line in stream:
+        if _RAN.fullmatch(line):
+            run = _Progress()
+        elif run.reports or line == TextTestResult.separator1:
+            run.reports.append(line)
+        elif line and line != TextTestResult.separator2 and not _RESULT.fullmatch(line):
+            run.read_row(line, stream)
+    return run
 
 
-def _verbose_counts(records: list[tuple[bool, str, str]]) -> tuple[int, int, int]:
-    """Count completions, failures and skips that don't consume another method."""
-    completed = failed = extra_skips = 0
-    failed_parent = None
-    saw_skip = False
-    for subtest, method, status in records:
-        if method.startswith(_FIXTURES):
-            extra_skips += status.startswith("skipped ")
-        elif status in ("ERROR", "FAIL"):
-            # Only an outstanding subtest failure can duplicate a method result.
-            # Adjacent method results with the same name are separate selections.
-            failed += method != failed_parent
-            failed_parent = method if subtest else None
-        elif not subtest:
-            completed += status in _COMPLETED
-            failed_parent = None
-            saw_skip = False
-        elif status.startswith("skipped "):
-            extra_skips += saw_skip
-            saw_skip = True
-    return completed, failed, extra_skips
+def _verbose_count(run: _Progress, ran: int, skipped: int, failed: bool) -> int:
+    """Use the runner's invocation total to disambiguate adjacent identical headings."""
+    methods = [h for h in run.headings if not _is_fixture(h.name)]
+    skips = sum(h.skips for h in run.headings)
+    excess = max(0, len(methods) - ran)
+    closures = [
+        (methods[i - 1], method)
+        for i, method in enumerate(methods)
+        if i and method.can_close(methods[i - 1])
+    ]
+    if excess > len(closures) or skips > skipped:
+        return max(0, ran - skipped)
+
+    # Only excess headings can repeat a failure from the same invocation.
+    completed = sum(h.status in _COMPLETED for h in methods)
+    if failed:
+        duplicates = sum(a.failed and b.failed for a, b in closures)
+        failures = sum(h.failed for h in methods) - min(excess, duplicates)
+        completed += max(failures, _reported_failures(run.reports))
+    # Older runners omit the method suffix, making fixture names ambiguous.
+    # Only credit extra skips when all invocations are accounted for.
+    extra_skips = skips - sum(bool(h.skips) for h in methods) if len(methods) >= ran else 0
+    return min(ran, max(ran - skipped + extra_skips, completed))
 
 
 def _reported_failures(lines: list[str]) -> int:
-    """Quiet and dot modes still print one report for each failing method or part."""
+    """Tracebacks can name failures even when progress omits the method."""
     methods = []
     subtests = set()
     for index, line in enumerate(lines):
         if not index or lines[index - 1] != TextTestResult.separator1:
             continue
         match = _FAILURE.match(line)
-        if not match or match[1].startswith(_FIXTURES):
+        if not match or _is_fixture(match[1]):
             continue
         if match.end() == len(line):
             methods.append(match[1])
@@ -174,34 +224,19 @@ def _reported_failures(lines: list[str]) -> int:
     return len(methods) + len(subtests.difference(methods))
 
 
-def _run_sections(lines: list[str]) -> tuple[list[str], list[str]]:
-    """Isolate the last run's progress from its tracebacks and earlier runs."""
-    start = len(lines)
-    while start and not _RAN.fullmatch(lines[start - 1]):
-        start -= 1
-    end = start
-    while end < len(lines) and lines[end] != TextTestResult.separator1:
-        end += 1
-    return lines[start:end], lines[end:]
-
-
 def _visible_count(lines: list[str], ran: int, skipped: int, *, failed: bool) -> int:
     """Use the strongest lower bound from the summary and visible outcomes."""
-    progress, reports = _run_sections(lines)
-    if records := list(_verbose_records(progress)):
-        if not _consistent_progress(records, ran, skipped):
-            return max(0, ran - skipped)
-        completed, failures, extra_skips = _verbose_counts(records)
-    else:
-        # Dot and verbose progress are mutually exclusive. A complete dot row
-        # must account for the skips. F and E can repeat for a single method.
-        completed = failures = extra_skips = 0
-        for line in progress:
-            if line.count("s") == skipped and re.fullmatch(r"[.sEFxu]+", line):
-                completed += sum(line.count(marker) for marker in ".xu")
+    run = _read_progress(lines)
+    if run.headings:
+        return _verbose_count(run, ran, skipped, failed)
+    # Only the final compact row before the reports can be runner progress.
+    row = run.last_row
+    completed = 0
+    if row.count("s") == skipped and re.fullmatch(r"[.sEFxu]+", row):
+        completed = sum(row.count(marker) for marker in ".xu")
     if failed:
-        completed += max(failures, _reported_failures(reports))
-    return min(ran, max(ran - skipped + extra_skips, completed))
+        completed += _reported_failures(run.reports)
+    return min(ran, max(ran - skipped, completed))
 
 
 def _unittest_result(
@@ -226,37 +261,97 @@ _EXECUTED = {"passed", "failed", "xfailed", "xpassed"}
 _EXCLUDED = {"skipped", "deselected"}
 _AUXILIARY = {"warning", "warnings", "error", "errors", "rerun", "reruns"}
 _DURATION = re.compile(rf"{_SECONDS}(?: \([0-9]+:[0-5][0-9]:[0-5][0-9]\))?")
+# Pytest 9 includes failed and skipped subtests in the ordinary totals.
+_PYTEST_LABELS = {
+    "PASSED": "passed",
+    "FAILED": "failed",
+    "SKIPPED": "skipped",
+    "XFAIL": "xfailed",
+    "XPASS": "xpassed",
+    "SUBPASSED": "subtests passed",
+    "SUBFAILED": "failed",
+    "SUBSKIPPED": "skipped",
+    "SUBXFAIL": "xfailed",
+}
+# Serial runs prefix outcomes with the node ID. With distributed workers,
+# the prefix is a worker ID and a changing progress indicator.
+_PYTEST_ROW = re.compile(
+    rf"(\S.*?)(?: \[ *[0-9]+(?:%|/[0-9]+)\])? ({'|'.join(_PYTEST_LABELS)})(?=$|[ (\[])"
+)
 
 
-def _pytest_result(summary: str, code: int) -> tuple[int | None, int] | None:
+def _pytest_summary(summary: str, code: int) -> Counter[str] | None:
     """A complete summary can supersede earlier output without supplying a count."""
     results, timed, duration = summary.partition(" in ")
     if timed and not _DURATION.fullmatch(duration):
         return None
     if results == "no tests ran":
-        return 0, code
+        return Counter(passed=0)
     if code == 5 and timed and re.fullmatch(rf"{_NUMBER} warnings?", results):
-        return 0, code
-    return _pytest_totals(results, code)
+        return Counter(passed=0)
+    return _pytest_totals(results)
 
 
-def _pytest_totals(results: str, code: int) -> tuple[int | None, int] | None:
-    count = 0
-    found = False
+def _pytest_totals(results: str) -> Counter[str] | None:
+    totals: Counter[str] = Counter()
     for item in results.split(", "):
         number, _, label = item.partition(" ")
         if not re.fullmatch(_NUMBER, number):
             return None
-        if label in _EXECUTED:
-            count += int(number)
-            found = True
-        elif label in _EXCLUDED:
-            found = True
-        elif label not in _AUXILIARY and not re.fullmatch(
+        if label not in _EXECUTED | _EXCLUDED | _AUXILIARY and not re.fullmatch(
             r"subtests? (?:passed|failed|skipped|xfailed|xpassed)", label
         ):
             return None
-    return (count if found else None), code
+        totals[label.replace("subtest ", "subtests ")] += int(number)
+    return totals
+
+
+def _pytest_rows(lines: list[str]) -> Iterator[tuple[str, str]]:
+    """Keep progress for the last summary, excluding earlier runs and wrapper counts."""
+    rows = []
+    for line in reversed(lines):
+        text = line.strip("= ")
+        if (
+            text == "test session starts"
+            or _RESULT.fullmatch(line)
+            or _pytest_summary(text, 0) is not None
+        ):
+            break
+        if "::" in line and (row := _PYTEST_ROW.match(line)):
+            rows.append((row[1], row[2]))
+    return reversed(rows)
+
+
+def _pytest_method_ran(status: str, parts: set[str]) -> bool:
+    # A passing parent is also printed when all its subtests skipped.
+    if status == "SKIPPED":
+        return bool(parts - {"SUBSKIPPED"})
+    return status != "PASSED" or parts != {"SUBSKIPPED"}
+
+
+def _pytest_count(lines: list[str], totals: Counter[str]) -> int | None:
+    if not totals.keys() & (_EXECUTED | _EXCLUDED):
+        return None
+    count = sum(totals[label] for label in _EXECUTED)
+    if not (totals["skipped"] or totals["failed"] or totals["xfailed"]):
+        return count
+
+    pending: dict[str, set[str]] = defaultdict(set)
+    seen: Counter[str] = Counter()
+    executed = 0
+    for node, status in _pytest_rows(lines):
+        seen[_PYTEST_LABELS[status]] += 1
+        if status.startswith("SUB"):
+            pending[node].add(status)
+        else:
+            executed += _pytest_method_ran(status, pending.pop(node, set()))
+    # Collection skips have no method row. Every execution, including
+    # successful parts, must be visible before we can infer skip-only parents.
+    if pending or seen["skipped"] > totals["skipped"]:
+        return count
+    if any(seen[label] != totals[label] for label in _EXECUTED | {"subtests passed"}):
+        return count
+    return executed
 
 
 def _command_result(output: str, exit_code: int, observed: str | None) -> tuple[int | None, int]:
@@ -272,9 +367,9 @@ def _command_result(output: str, exit_code: int, observed: str | None) -> tuple[
             return _unittest_result(lines[:index], int(match[1]), outcome, exit_code, observed)
         if line.strip():
             outcome = line if _RESULT.fullmatch(line) else ""
-        result = _pytest_result(line.strip("= "), exit_code)
-        if result is not None:
-            return result
+        totals = _pytest_summary(line.strip("= "), exit_code)
+        if totals is not None:
+            return _pytest_count(lines[:index], totals), exit_code
     return None, exit_code
 
 

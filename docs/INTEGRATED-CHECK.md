@@ -1,8 +1,9 @@
 # Test a change against the current base
 
-Run this from a checkout that already contains both commits. The checker uses
-local refs, so confirm that the base reflects the latest main before relying
-on the result. Repeat the check if either commit moves.
+Run this with Python 3.12 or later from a checkout that already contains
+both commits. The checker uses local refs, so confirm that the base reflects
+the latest main before relying on the result. Repeat the check if either
+commit moves.
 
 ```sh
 python3 harness/integrated_check.py . main topic -- python3 -m unittest discover
@@ -73,40 +74,63 @@ checker normalizes that 5 to 1 and includes `raw_exit_code` 5 to preserve
 the process result. Otherwise exit 5 with a zero count means no tests
 were collected.
 
+### Unittest progress
+
 Even verbose unittest output can omit successful subtests. The checker
 prepends a temporary `observer` directory to the command's `PYTHONPATH`.
-Its `sitecustomize.py` forwards standard `unittest.TextTestResult` callbacks
-and writes a `counts` file when the run includes skips. Both files live
-beside the clone in the checker's temporary directory. The command receives
-`PYTHONDONTWRITEBYTECODE=1` to prevent Python bytecode caches.
+Its `sitecustomize.py` supplies a default result class for
+`unittest.TextTestRunner`. An explicitly supplied result class keeps its
+own callbacks. The observer writes `counts` only for runs with skips and a
+matched start and finish for every invocation. The checker uses the count
+only when the run and skip totals match the summary.
+
+Both files live beside the clone in the checker's temporary directory.
+The command receives `PYTHONDONTWRITEBYTECODE=1` to prevent bytecode caches.
 The observer can shadow an existing `sitecustomize` module. Use one runner
 per command.
 
-If Python ignores the observer (for example with `-I` or `-S`), the checker
-falls back to text. Keep default or verbose progress output for this case.
-With `-v`, adjacent errors from repeated selections count separately.
-Multiple failures within a group of subtests count once. A method's
-docstring may start with `skipped` or contain `... ok` and a Unicode line
-separator. It remains part of the description. A row of dots inside a
-multiline subtest label supplies no progress markers. Only named class
-or module setup and teardown skips count as fixture skips.
+With a custom reporter or a Python option such as `-I` or `-S` that bypasses
+the observer, keep default or verbose progress output. The checker reads
+the final dot row only when it accounts for all skips and there are no
+verbose records.
 
-The checker reads dot progress separately from verbose output. A dot row
-must account for the reported skips. If verbose output implies more methods
-or skips than unittest reports, the checker falls back to the number run
-minus the number skipped, with a minimum of zero.
+With `-v`, the checker groups indented subtests under their method, including
+generated names with spaces. Docstrings can contain `skipped`, `... ok` and
+Unicode line separators. A quoted `Ran` line or dot row inside a multiline
+subtest label stays part of that label. A selected instance method such as
+`setUpModule (example.Case.setUpModule)` counts as a method. A fixture such
+as `setUpModule (example)` names only its owner.
+
+The `Ran` total distinguishes repeated selections from a repeated heading
+for an enclosing error after a subtest. Two failures in one invocation
+count once. A separate selection of the same method that raises an error
+adds another execution. If the headings or skip records contradict the
+summary, the checker falls back to the number run minus the number skipped,
+with a minimum of zero.
 
 Avoid logging lines that look like progress markers. Text alone can omit
-a passing subtest beside a skip. Multiple errors during cleanup can also
+a passing subtest beside a skip. Python 3.9 also omits fixture names and
+some subtest outcomes even with `-v`. Multiple errors during cleanup can
 look like repeated selections. For exact counts in those situations, use
 the observer or a wrapper that reports executed methods explicitly.
 
+### Pytest progress
+
 For pytest, `20 passed, 7 subtests passed` counts 20 executed tests.
-Subtest totals never increase the count. A warning-only summary with
-exit 5 means no tests were collected. An error-only summary with a failing
-exit remains a failure with a null count because collection errors do not
-establish how many tests ran. For example, a final `1 error in 0.03s`
-supersedes an earlier `91 passed` printed during import.
+Pytest 9 can include failed and skipped subtests in its ordinary totals.
+Use `python3 -m pytest -vv -s` to show individual outcomes without capture.
+The checker groups them by test ID until the parent reports its result.
+Two `SUBSKIPPED` rows followed by a passing parent count zero. Two
+`SUBFAILED` rows and their parent count once. If the runner hides progress
+or the rows conflict with the summary, the checker uses the summary totals.
+A parent whose skips are hidden can then look like a successful execution.
+Use a wrapper with an explicit count when the runner hides subtests.
+
+A warning-only summary with exit 5 means no tests were collected. An
+error-only summary with a failing exit remains a failure with a null count
+because collection errors do not establish how many tests ran. For example,
+a final `1 error in 0.03s` supersedes an earlier `91 passed` printed during
+import.
 
 For another runner, wrap it to print a final line such as `12 passed` with
 the actual count and preserve its exit code. The checker trusts the
