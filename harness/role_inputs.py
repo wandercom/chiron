@@ -11,7 +11,9 @@ import argparse
 import hashlib
 import importlib
 import json
+import mmap
 import os
+import re
 import shutil
 import stat
 import sys
@@ -22,12 +24,7 @@ from pathlib import Path, PurePosixPath
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from factory_runtime.host_git import (  # noqa: E402
-    OBJECT_ID,
-    HostGitError,
-    materialize_commit,
-    run_host_git,
-)
+from factory_runtime.host_git import HostGitError, materialize_commit, run_host_git  # noqa: E402
 from factory_runtime.kindex_workspace import NO_INDEX_MARKER, mark_no_index  # noqa: E402
 
 record = (importlib.import_module("harness.run_record") if __package__
@@ -372,14 +369,45 @@ def _launched(root: Path, role: str, repository: Path) -> bool:
     return False
 
 
-def _copy_index_file(source: Path, destination: Path) -> None:
-    """Only copy regular files from the author-owned Git directory."""
-    fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+def _copy_index_file(source: Path, destination: Path) -> int:
+    """Mirror a regular file or its absence and return the number of bytes copied."""
+    try:
+        fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        # Git treats a missing index as empty, but refuses a missing linked file.
+        return 0
     with os.fdopen(fd, "rb") as stream:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ValueError(f"not a regular Git index file: {source}")
         with destination.open("xb") as target:
             shutil.copyfileobj(stream, target)
+            return target.tell()
+
+
+def _shared_index_names(index: mmap.mmap, hash_size: int) -> set[str]:
+    """Find possible shared files even when .git allows lookup but denies listing."""
+    # gitformat-index(5): "link", a four-byte payload length, then the raw shared index ID.
+    # A path can also contain "link". Git decides which file the private index actually uses.
+    names = set()
+    for link in re.finditer(b"link", index):
+        start = link.end() + 4
+        size = int.from_bytes(index[link.end():start], "big")
+        if hash_size <= size <= len(index) - start - hash_size:  # leave the trailing checksum
+            oid = index[start:start + hash_size]
+            if any(oid):  # a zero ID needs no shared file
+                names.add(f"sharedindex.{oid.hex()}")
+    return names
+
+
+def _copy_index(git: Path, private: Path, hash_size: int) -> None:
+    """Only map the private copy. The author can still change or truncate the original."""
+    index = private / "index"
+    if not _copy_index_file(git / "index", index):
+        return
+    with index.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        shared = _shared_index_names(data, hash_size)
+    for name in shared:
+        _copy_index_file(git / name, private / name)
 
 
 def _has_staged_changes(repository: Path, head: str) -> bool:
@@ -388,25 +416,15 @@ def _has_staged_changes(repository: Path, head: str) -> bool:
         "diff-index", "--cached", "--ita-invisible-in-index", "--name-only", "--no-renames",
         "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", head, "--",
     ]
+    # Even rev-parse --shared-index-path refreshes the shared file's mtime. Give Git
+    # only private index files while sharing the clone's existing object store.
     git = repository.resolve() / ".git"
-    shared = [path for path in git.glob("sharedindex.*")
-              if OBJECT_ID.fullmatch(path.name.removeprefix("sharedindex."))]
-    if not shared:
-        return bool(run_host_git(repository, diff))
-
-    # Git refreshes the shared index mtime even on reads with --no-optional-locks.
-    # Give it private index files while sharing the clone's existing object store.
     with tempfile.TemporaryDirectory(prefix="factory-index-") as temporary:
         private = Path(temporary)
         mark_no_index(private)
         (private / "commondir").write_bytes(os.fsencode(git) + b"\n")
         (private / "HEAD").write_text(head + "\n", encoding="ascii")
-        _copy_index_file(git / "index", private / "index")
-        # The link extension contains the shared file's raw hash. Older copies can be large.
-        index = (private / "index").read_bytes()
-        for path in shared:
-            if bytes.fromhex(path.name.removeprefix("sharedindex.")) in index:
-                _copy_index_file(path, private / path.name)
+        _copy_index(git, private, len(head) // 2)
         return bool(run_host_git(repository, [f"--git-dir={private}", *diff]))
 
 
