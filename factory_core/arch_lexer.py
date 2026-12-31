@@ -122,10 +122,8 @@ def _expression_start(earlier: bytes, previous: bytes, statement_end: bool) -> b
     return previous in _PREFIX or statement_end
 
 
-def _starts_jsx(data: bytes, start: int, previous: bytes) -> bool:
-    """A spread can introduce a TSX type parameter list as well as an element."""
-    if previous != b"...":
-        return True
+def _starts_jsx(data: bytes, start: int) -> bool:
+    """Distinguish TSX type parameters from elements at any expression start."""
     # Look only at the parameter header. A comma or default cannot follow a
     # tag name, and an attribute named "extends" may itself have a value.
     name = _WORD.match(data, _skip_trivia(data, start + 1))
@@ -138,7 +136,15 @@ def _starts_jsx(data: bytes, start: int, previous: bytes) -> bool:
         return True
     marker = _skip_trivia(data, name.end())
     if const_modifier and data.startswith(b"=", marker):
-        return data.startswith((b'"', b"'", b"{", b"<"), _skip_trivia(data, marker + 1))
+        value = _skip_trivia(data, marker + 1)
+        if data.startswith((b'"', b"'"), value):
+            # JSX permits multiline attributes, but never a comma after one.
+            try:
+                end = _literal(data, value)
+            except ValueError:
+                return True
+            return not data.startswith(b",", _skip_trivia(data, end))
+        return data.startswith((b"{", b"<"), value)
     if data.startswith((b",", b"="), marker):
         return False
     constraint = _WORD.match(data, marker)
@@ -194,7 +200,7 @@ def _tokens(data: bytes, i: int = 0, *, tsx: bool = False) -> Iterator[_Token]:
             or (previous == b"await" and earlier == b"for")
         )
         control_end = False
-        if tsx and c == b"<" and expression_start and _starts_jsx(data, i, previous):
+        if tsx and c == b"<" and expression_start and _starts_jsx(data, i):
             yield _Token(b"<", i)
             i = yield from _jsx(data, i)
             earlier, previous = previous, b"jsx-element"
