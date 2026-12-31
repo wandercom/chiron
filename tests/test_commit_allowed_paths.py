@@ -64,6 +64,16 @@ class Checkout(unittest.TestCase):
     def refs(self):
         return self.git("for-each-ref", "--format=%(objectname)", "refs/heads/main").strip()
 
+    def seed_tracked(self, name):
+        """Give Git a real rename source in HEAD and an independent unstaged edit."""
+        self.other = self.root / name
+        self.other.write_text("original")
+        self.file.write_text("initial")
+        self.git("add", "--", "item", name)
+        self.git("commit", "-qm", "seed")
+        self.head = self.refs()
+        self.file.write_text("complete\n")
+
     def reject(self, diagnostic, *paths, trace=None, before_stage=True):
         index = self.git("ls-files", "-svz")
         result = self.invoke("-m", "update", "--", "item", *paths, trace=trace)
@@ -74,6 +84,20 @@ class Checkout(unittest.TestCase):
         self.assertEqual(self.file.read_text(), "complete\n")
         if before_stage:
             self.assertEqual(self.git("ls-files", "-svz"), index)
+        return result
+
+    def assert_path_diagnostic(self, stderr, *names):
+        # The documented quoted names are the evidence. A stray third name or a
+        # repeated source is wrong even when all expected substrings occur.
+        label = "refused path " if len(names) == 1 else "refused paths "
+        self.assertIn(label, stderr)
+        reported = stderr.partition(label)[2].strip().split(", ")
+        self.assertCountEqual(reported, [repr(name) for name in names], stderr)
+
+    def reject_paths(self, *names, allowed=None, before_stage=True):
+        listed = names if allowed is None else allowed
+        result = self.reject("refused path", *listed, before_stage=before_stage)
+        self.assert_path_diagnostic(result.stderr, *names)
         return result
 
     def success(self, *args, trace=None):
@@ -128,6 +152,7 @@ class EnumerationTests(Checkout):
         self.assertTrue(SCRIPT.is_file(), SCRIPT)
         cases = [(), ("--", "item")]
         for flag in ("-m", "--message"):
+            cases.extend([(flag,), (flag, "--", "item")])
             for tail in [(), ("--",), ("item",), ("item", "--", "item")]:
                 cases.append((flag, "edit", *tail))
         trace = self.home / "git.trace"
@@ -207,6 +232,21 @@ class EnumerationTests(Checkout):
         self.assertTrue(self.git("ls-files", "-s", "alias").startswith("120000 "))
         self.reject("alias", "alias")
 
+    def test_index_becomes_symlink_during_add_while_disk_stays_regular(self):
+        # Neither the file contents nor Git's added status reveal the mode change.
+        self.git("config", "core.symlinks", "false")
+        self.hook("pre-commit", "touch .git/reached; exit 1")
+        self.hook("post-index-change", """
+if test ! -f .git/switched && test "$(git show :item 2>/dev/null)" = complete; then
+    touch .git/switched
+    git update-index --cacheinfo "120000,$(git rev-parse :item),item"
+fi
+""")
+        self.reject("item", before_stage=False)
+        self.assertTrue(self.git("ls-files", "-s", "item").startswith("120000 "))
+        self.assertFalse(self.file.is_symlink())
+        self.assertFalse((self.root / ".git/reached").exists())
+
     def test_untracked_symlink(self):
         (self.root / "pointer").symlink_to("item")
         self.reject("pointer", "pointer")
@@ -276,31 +316,37 @@ fi
 
 
 class ListingTests(Checkout):
-    """T13. Drop only the final NUL from real Git output at the CLI boundary."""
+    """T13. Remove a terminator or rename source from an otherwise real Git listing."""
 
-    def truncate_listing(self, command, *, after_stage=False):
+    def truncate_listing(self, command, *, after_stage=False, suffix=b"\0"):
         # Restore PATH before delegating so Git and its hooks see the real tools.
         wrapper = self.home / "git"
         wait_for_stage = 'test -f .git/staged || exec git "$@"\n' if after_stage else ""
+        # Leave stdin available for Git's NUL-delimited check-ignore input.
+        fault = self.home / "truncate.py"
         wrapper.write_text(
             "#!/bin/sh\n"
             f"export PATH={shlex.quote(self.env['PATH'])}\n"
             f"{wait_for_stage}"
             f'case " $* " in *" {command} "*) ;; *) exec git "$@" ;; esac\n'
-            f'exec {shlex.quote(sys.executable)} -I - "$@" <<\'PY\'\n'
+            f'exec {shlex.quote(sys.executable)} -I {shlex.quote(str(fault))} "$@"\n'
+        )
+        fault.write_text(
+            f"suffix = {suffix!r}\n"
             """import os
 import subprocess
 import sys
 
 listing = subprocess.run(
-    ["git", *sys.argv[1:]], stdout=subprocess.PIPE, check=True,
+    ["git", *sys.argv[1:]], stdout=subprocess.PIPE,
     env={key: os.environ[key] for key in ("PATH", "HOME", "GIT_CONFIG_NOSYSTEM", "LC_ALL")},
     timeout=10,
-).stdout
-if not listing.endswith(bytes([0])):
-    sys.exit("expected a complete nonempty Git listing")
-sys.stdout.buffer.write(listing[:-1])
-PY
+)
+if listing.returncode:
+    sys.exit(listing.returncode)
+if not listing.stdout.endswith(suffix):
+    sys.exit("missing expected Git listing suffix")
+sys.stdout.buffer.write(listing.stdout[:-len(suffix)])
 """
         )
         wrapper.chmod(0o755)
@@ -335,6 +381,24 @@ fi
         self.truncate_listing("ls-files")
         self.reject("cannot verify truncated Git index", "stable")
 
+    def test_rename_without_source_is_malformed_despite_final_nul(self):
+        self.seed_tracked("source")
+        self.git("mv", "source", "target")
+        records = self.git("status", "--porcelain", "--renames", "-z")
+        self.assertTrue(records.endswith("R  target\0source\0"), records)
+        self.truncate_listing("status", suffix=b"source\0")
+        self.reject("cannot verify malformed Git rename", "source", "target")
+        self.assertEqual((self.root / "target").read_text(), "original")
+
+    def test_truncated_ignored_paths_block_each_check(self):
+        (self.root / ".git/info/exclude").write_text("/pipe\n")
+        os.mkfifo(self.root / "pipe")
+        self.assertEqual(self.git("check-ignore", "-z", "--stdin", data="pipe\0"), "pipe\0")
+        self.truncate_listing("check-ignore")
+        self.reject("cannot verify truncated Git ignored paths")
+        self.assert_truncated_after_stage("check-ignore", "ignored paths")
+        self.assertTrue((self.root / "pipe").is_fifo())
+
     def test_empty_index_then_complete_listings_and_empty_status(self):
         self.assertEqual(self.git("ls-files", "-z"), "")
         self.assertEqual(self.git("status", "--porcelain", "-z"), "?? item\0")
@@ -351,13 +415,7 @@ fi
 class HistoryTests(Checkout):
     def setUp(self):
         super().setUp()
-        self.other = self.root / "stable"
-        self.other.write_text("original")
-        self.file.write_text("initial")
-        self.git("add", "item", "stable")
-        self.git("commit", "-qm", "seed")
-        self.head = self.refs()
-        self.file.write_text("complete\n")
+        self.seed_tracked("stable")
 
     def test_ignorecase_ordinary_uppercase_git_refused_before_staging(self):
         self.git("config", "core.ignorecase", "true")
@@ -510,9 +568,7 @@ fi
         index = self.git("ls-files", "-svz")
         result = self.invoke("-m", "edit", "--", "stable", "Stable")
         self.assertEqual(result.returncode, 1, result)
-        self.assertIn("refused paths", result.stderr)
-        self.assertIn("'stable'", result.stderr)
-        self.assertIn("'Stable'", result.stderr)
+        self.assert_path_diagnostic(result.stderr, "stable", "Stable")
         self.assertNotIn("nothing to commit", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
         self.assertEqual(self.refs(), self.head)
@@ -531,11 +587,22 @@ fi
         self.other.unlink()
         self.reject("stable", "stable")
 
+    def test_separate_listed_addition_does_not_excuse_a_staged_deletion(self):
+        self.git("rm", "-q", "stable")
+        (self.root / "fresh").write_text("unrelated\n")
+        self.git("add", "fresh")
+        records = self.git("status", "--porcelain", "--renames", "-z").split("\0")
+        self.assertIn("D  stable", records)
+        self.assertIn("A  fresh", records)
+        self.reject_paths("stable", allowed=("stable", "fresh"))
+        self.assertFalse(self.other.exists())
+        self.assertEqual(self.git("show", ":fresh"), "unrelated\n")
+
     def test_listed_move_even_without_rename_detection(self):
         self.git("mv", "stable", "moved")
-        self.reject("stable", "stable", "moved")
+        self.reject_paths("stable", "moved")
         self.git("config", "status.renames", "false")
-        self.reject("stable", "stable", "moved")
+        self.reject_paths("stable", "moved")
 
     def test_tracked_file_replaced_by_link(self):
         self.other.unlink()
