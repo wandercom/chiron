@@ -115,45 +115,79 @@ def _jsx(data: bytes, start: int) -> Generator[_Token, None, int]:
     raise ValueError(start)
 
 
-def _tokens(data: bytes, i: int = 0, *, tsx: bool = False) -> Iterator[_Token]:
-    previous = earlier = b""
-    parens: list[bool] = []
-    control_end = line_break = statement_label = uncertain_label = False
+def _expression_start(earlier: bytes, previous: bytes, statement_end: bool) -> bool:
+    # After spread, "of" is an operand, not the separator in a for-of loop.
+    if earlier == b"..." and previous == b"of":
+        return False
+    return previous in _PREFIX or statement_end
+
+
+def _starts_jsx(data: bytes, start: int, previous: bytes) -> bool:
+    """A spread can introduce a TSX type parameter list as well as an element."""
+    if previous != b"...":
+        return True
+    # Look only at the parameter header. A comma or default cannot follow a
+    # tag name, and an attribute named "extends" may itself have a value.
+    name = _WORD.match(data, _skip_trivia(data, start + 1))
+    if not name:
+        return True
+    marker = _skip_trivia(data, name.end())
+    if data.startswith((b",", b"="), marker):
+        return False
+    constraint = _WORD.match(data, marker)
+    if constraint and constraint[0] == b"extends":
+        return data.startswith((b"=", b">", b"/"), _skip_trivia(data, constraint.end()))
+    return True
+
+
+def _skip_trivia(data: bytes, i: int) -> int:
+    """Use the same comment and whitespace boundaries for lookahead and scanning."""
     while i < len(data):
-        start = i
         if space := _SPACE.match(data, i):
             i = space.end()
-            line_break = line_break or _LINE.search(data, start, i) is not None
-            continue
-        if data.startswith(b"//", i) or (i == 0 and data.startswith(b"#!")):
+        elif data.startswith(b"//", i) or (i == 0 and data.startswith(b"#!")):
             end = _LINE.search(data, i)
             i = end.end() if end else len(data)
-            line_break = line_break or end is not None
-            continue
-        if data.startswith(b"/*", i):
+        elif data.startswith(b"/*", i):
             end_comment = data.find(b"*/", i + 2)
             if end_comment < 0:
                 raise ValueError(i)
             i = end_comment + 2
-            line_break = line_break or _LINE.search(data, start, i) is not None
-            continue
+        else:
+            break
+    return i
+
+
+def _tokens(data: bytes, i: int = 0, *, tsx: bool = False) -> Iterator[_Token]:
+    previous = earlier = b""
+    parens: list[bool] = []
+    control_end = statement_label = uncertain_label = False
+    while i < len(data):
+        before = i
+        i = _skip_trivia(data, i)
+        if i == len(data):
+            break
+        line_break = _LINE.search(data, before, i) is not None
+        start = i
         c = data[i : i + 1]
         # A member's IdentifierName is an operand even when it looks like a
         # keyword. A restricted statement's label belongs to that statement
         # only when no line terminator separates it from the keyword.
         member_name = earlier in (b".", b"#")
         statement_end = line_break and (statement_label or previous in _COMPLETE_STATEMENT)
-        expression_start = control_end or not member_name and (previous in _PREFIX or statement_end)
+        expression_start = control_end or not member_name and _expression_start(
+            earlier, previous, statement_end
+        )
         label_position = not line_break and not member_name and previous in _RESTRICTED
         if line_break and uncertain_label and (c == b"/" or (tsx and c == b"<")):
             raise ValueError(start)
-        line_break = statement_label = uncertain_label = False
+        statement_label = uncertain_label = False
         opens_control = c == b"(" and (
             (previous in _CONTROL and not member_name)
             or (previous == b"await" and earlier == b"for")
         )
         control_end = False
-        if tsx and c == b"<" and expression_start:
+        if tsx and c == b"<" and expression_start and _starts_jsx(data, i, previous):
             yield _Token(b"<", i)
             i = yield from _jsx(data, i)
             earlier, previous = previous, b"jsx-element"
