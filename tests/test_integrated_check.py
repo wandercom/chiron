@@ -18,10 +18,12 @@ PYTHON = sys.executable
 CODES = {"passed": 0, "failed": 1, "conflict": 2, "zero_tests": 3, "unknown_count": 4, "error": 5}
 
 
-def suite(methods, *options):
+def suite(methods, *options, no_site=False):
+    # -S bypasses sitecustomize, so only the real runner's text is available.
+    flags = ["-S"] if no_site else []
     source = "import unittest\nclass Cases(unittest.TestCase):\n"
     source += indent(dedent(methods), "    ") + "\nunittest.main()"
-    return [PYTHON, "-B", "-c", source, *options]
+    return [PYTHON, "-B", *flags, "-c", source, *options]
 
 
 def summary(output, code):
@@ -73,7 +75,8 @@ class IntegratedCheck(unittest.TestCase):
         self, command, status, count, exit_code, *, base="main", head="topic", extra_env=None
     ):
         refs = self.git("show-ref")
-        files = self.git("status", "--porcelain", "--untracked-files=all")
+        status_args = ("status", "--porcelain", "--branch", "--untracked-files=all")
+        checkout = self.git(*status_args)
         result = subprocess.run(
             [PYTHON, "-B", str(CHECKER), str(self.repo), base, head, "--", *command],
             cwd=self.root, env={**self.env, **(extra_env or {})}, capture_output=True,
@@ -82,7 +85,7 @@ class IntegratedCheck(unittest.TestCase):
         self.assertEqual(list(self.tmp.iterdir()), [])
         self.assertEqual(set(self.root.iterdir()), {self.repo, self.tmp})
         self.assertEqual(self.git("show-ref"), refs)
-        self.assertEqual(self.git("status", "--porcelain", "--untracked-files=all"), files)
+        self.assertEqual(self.git(*status_args), checkout)
         self.assertEqual(result.returncode, CODES[status], (result.stdout, result.stderr))
         self.assertTrue(result.stdout.strip(), result.stderr)
         report = json.loads(result.stdout)
@@ -100,6 +103,9 @@ class IntegratedCheck(unittest.TestCase):
     def test_command_sees_detached_union_before_its_own_edits(self):
         (self.repo / "right").write_text("dirty")
         (self.repo / "extra").touch()
+        support = self.repo / "caller modules"
+        support.mkdir()
+        (support / "fixture_support.py").write_text('value = "caller"\n')
         probe = dedent("""
             import os, subprocess, sys
             from pathlib import Path
@@ -120,11 +126,14 @@ class IntegratedCheck(unittest.TestCase):
             assert Path("right").read_text() == "head"
             assert not Path("extra").exists()
             assert not git("ls-files", "--others")
-            for obj in Path(".git/objects").glob("??/*"):
+            for obj in Path(".git/objects").glob("*/*"):
                 original = Path(source) / obj
                 assert not original.exists() or not original.samefile(obj)
-            import sitecustomize
+            import fixture_support, sitecustomize
+            assert fixture_support.value == "caller"
             observer = Path(sitecustomize.__file__).resolve()
+            first = os.environ["PYTHONPATH"].split(os.pathsep)[0]
+            assert Path(first).resolve() in observer.parents
             assert Path.cwd() not in observer.parents
             print("observer=", observer, sep="")
             print("clone=", Path.cwd(), sep="")
@@ -134,7 +143,9 @@ class IntegratedCheck(unittest.TestCase):
             print("7 passed")
         """)
         command = [PYTHON, "-c", probe, str(self.repo), self.base, self.tree, "two words"]
-        _, diagnostics = self.check_report(command, "passed", 7, 0, head=self.head)
+        _, diagnostics = self.check_report(
+            command, "passed", 7, 0, head=self.head, extra_env={"PYTHONPATH": str(support)}
+        )
         self.assertIn("probe diagnostic", diagnostics)
         self.assertIn("7 passed", diagnostics)
         for label in ("clone=", "observer="):
@@ -145,22 +156,29 @@ class IntegratedCheck(unittest.TestCase):
             self.assertFalse(path.exists())
         self.assertEqual((self.repo / "right").read_text(), "dirty")
 
+    def check_command_not_run(self, status, **revisions):
+        # A null exit_code alone cannot prove the command had no side effects.
+        marker = self.root / "ran"
+        probe = "import sys\nfrom pathlib import Path\nPath(sys.argv[1]).touch()"
+        command = [PYTHON, "-c", probe + "\nprint('unexpected', 'execution')", str(marker)]
+        _, diagnostics = self.check_report(command, status, None, None, **revisions)
+        self.assertFalse(marker.exists())
+        self.assertTrue(diagnostics.strip())
+        self.assertNotIn("unexpected execution", diagnostics)
+        return diagnostics
+
     def test_unresolved_merge_never_runs_command(self):
         self.head = self.commit("shared", "topic edit")
         self.git("checkout", "-q", "main")
         self.base = self.commit("shared", "main edit")
         self.tree = None
-        marker = self.root / "ran"
-        command = [PYTHON, "-c", f"open({str(marker)!r}, 'w').close()"]
-        _, diagnostics = self.check_report(command, "conflict", None, None)
-        self.assertFalse(marker.exists())
+        diagnostics = self.check_command_not_run("conflict")
+        self.assertIn("CONFLICT", diagnostics)
         self.assertIn("shared", diagnostics)
 
     def test_unknown_revision_has_no_tree_or_execution(self):
         self.head = self.tree = None
-        _, diagnostics = self.check_report(summary("1 passed", 0), "error", None, None,
-                                           head="missing")
-        self.assertTrue(diagnostics.strip())
+        self.check_command_not_run("error", head="missing")
 
     def test_launch_error_retains_merged_tree(self):
         _, diagnostics = self.check_report(["./absent-command"], "error", None, None)
@@ -245,7 +263,7 @@ class IntegratedCheck(unittest.TestCase):
         """), "zero_tests", 0, 0)
 
     def test_verbose_successes_beside_skip_count_once(self):
-        self.check_report(suite("""
+        methods = """
             def test_parts(self):
                 for i in range(3):
                     with self.subTest(i=i):
@@ -254,7 +272,14 @@ class IntegratedCheck(unittest.TestCase):
                         self.assertGreaterEqual(i, 0)
             def test_skip(self):
                 self.skipTest("whole method")
-        """, "-v"), "passed", 1, 0)
+        """
+        # Only the observer can see the two successes within each invocation.
+        for copies in (1, 2):
+            with self.subTest(copies=copies):
+                selections = ["Cases.test_parts"] * copies + ["Cases.test_skip"]
+                command = suite(methods, "-v", *selections)
+                _, diagnostics = self.check_report(command, "passed", copies, 0)
+                self.assertEqual(diagnostics.count("skipped 'unused'"), copies)
 
     def test_multiple_failed_subtests_count_one_method(self):
         self.check_report(suite("""
@@ -269,18 +294,34 @@ class IntegratedCheck(unittest.TestCase):
     def test_fixture_skip_does_not_cancel_completed_method(self):
         source = dedent("""
             import unittest
+            def tearDownModule():
+                raise unittest.SkipTest("module cleanup")
             class Blocked(unittest.TestCase):
                 @classmethod
                 def setUpClass(cls):
                     raise unittest.SkipTest("fixture")
                 def test_blocked(self):
-                    pass
+                    raise AssertionError("blocked method ran")
             class Active(unittest.TestCase):
                 def test_live(self):
                     pass
+                def test_skip(self):
+                    "skipped on this platform"
+                    self.skipTest("method")
+                @classmethod
+                def tearDownClass(cls):
+                    raise unittest.SkipTest("class cleanup")
             unittest.main()
         """)
-        self.check_report([PYTHON, "-c", source], "passed", 1, 0)
+        with self.subTest(mode="observer"):
+            self.check_report([PYTHON, "-c", source], "passed", 1, 0)
+        with self.subTest(mode="verbose fallback"):
+            # Of four skips, only the method skip is included in "Ran 2 tests".
+            command = [PYTHON, "-S", "-c", source, "-v"]
+            _, diagnostics = self.check_report(command, "passed", 1, 0)
+            for name in ("setUpClass", "tearDownClass", "tearDownModule"):
+                self.assertIn(name, diagnostics)
+            self.assertIn("OK (skipped=4)", diagnostics)
 
     def test_without_observer_progress_proves_one_execution(self):
         command = suite("""
@@ -290,14 +331,89 @@ class IntegratedCheck(unittest.TestCase):
                 for i in range(2):
                     with self.subTest(i=i):
                         self.skipTest("unused")
-        """)
-        command.insert(1, "-S")
+        """, no_site=True)
         self.check_report(command, "passed", 1, 0)
 
+    def test_skipped_docstring_without_observer(self):
+        """Regression W9. A description starting with 'skipped' cannot undo a method skip."""
+        command = suite("""
+            def test_unavailable(self):
+                "skipped on this platform"
+                self.skipTest("whole method")
+        """, "-v", no_site=True)
+        _, diagnostics = self.check_report(command, "zero_tests", 0, 0)
+        self.assertIn("skipped on this platform ... skipped 'whole method'", diagnostics)
+
+    def test_repeated_skipped_subtests_without_observer(self):
+        """Regression W9. Each selection has its own group, even across a live method."""
+        methods = """
+            def test_parts(self):
+                for part in range(2):
+                    with self.subTest(part=part):
+                        self.skipTest("unused part")
+            def test_live(self):
+                "skipped on this platform"
+        """
+        parts, live = "Cases.test_parts", "Cases.test_live"
+        for selections, status, count in (
+            ((parts, parts), "zero_tests", 0),
+            ((parts, live, parts, live), "passed", 2),
+        ):
+            with self.subTest(selections=selections):
+                command = suite(methods, "-v", *selections, no_site=True)
+                _, diagnostics = self.check_report(command, status, count, 0)
+                self.assertIn(f"Ran {len(selections)} tests in ", diagnostics)
+                self.assertEqual(diagnostics.count("skipped 'unused part'"), 4)
+                self.assertEqual(diagnostics.count("skipped on this platform ... ok"), count)
+
+    def test_repeated_outer_errors_and_failures_without_observer(self):
+        """Regression. A skipped part cannot hide either enclosing invocation."""
+        for outcome, label in (
+            ("raise ValueError('outer error')", "ERROR"),
+            ("self.fail('outer failure')", "FAIL"),
+        ):
+            with self.subTest(outcome=outcome):
+                command = suite(f"""
+                    def test_outer(self):
+                        with self.subTest(part=1):
+                            self.skipTest("unused part")
+                        {outcome}
+                """, "-v", "Cases.test_outer", "Cases.test_outer", no_site=True)
+                _, diagnostics = self.check_report(command, "failed", 2, 1)
+                self.assertEqual(diagnostics.count(f"{label}: test_outer ("), 2)
+                self.assertEqual(diagnostics.count("skipped 'unused part'"), 2)
+
+    def test_repeated_failing_subtests_without_observer(self):
+        """Regression. Two failures per active invocation still count only once each."""
+        # An all-skipped invocation between failures also rules out capping
+        # the number of failure reports at the number of methods selected.
+        for active in ((True, True), (False, True), (True, False, True)):
+            with self.subTest(active=active):
+                selections = ["Cases.test_parts"] * len(active)
+                command = suite(f"""
+                    runs = iter({active!r})
+                    def test_parts(self):
+                        enabled = next(self.runs)
+                        for part in range(3):
+                            with self.subTest(part=part):
+                                if not enabled or part == 0:
+                                    self.skipTest("unused part")
+                                self.fail("failed part")
+                """, "-v", *selections, no_site=True)
+                count = sum(active)
+                _, diagnostics = self.check_report(command, "failed", count, 1)
+                self.assertIn(f"Ran {len(active)} tests in ", diagnostics)
+                self.assertEqual(diagnostics.count("FAIL: test_parts ("), 2 * count)
+
     def test_last_summary_excludes_skips_and_deselections(self):
-        output = "91 passed\n=== 2 failed, 3 passed, 4 skipped, 6 deselected in 0.02s ===\nend 9"
-        _, diagnostics = self.check_report(summary(output, 8), "failed", 5, 8)
-        self.assertIn("end 9", diagnostics)
+        for totals, code, status, count in (
+            ("2 failed, 3 passed, 4 skipped, 6 deselected", 8, "failed", 5),
+            ("4 skipped, 6 deselected", 0, "zero_tests", 0),
+        ):
+            with self.subTest(totals=totals):
+                output = f"91 passed\n=== {totals} in 0.02s ===\nend 9"
+                _, diagnostics = self.check_report(summary(output, code), status, count, code)
+                self.assertIn("end 9", diagnostics)
 
     def test_collection_error_does_not_invent_an_execution(self):
         self.check_report(summary("=== 1 error in 0.03s ===", 2), "failed", None, 2)
@@ -314,34 +430,26 @@ class IntegratedCheck(unittest.TestCase):
         self.check_report(summary("2 passed", 5), "failed", 2, 5)
 
     def test_missing_summary_never_passes(self):
-        for code, status in [(0, "unknown_count"), (9, "failed")]:
+        for code, status in [(0, "unknown_count"), (5, "failed"), (9, "failed")]:
             with self.subTest(code=code):
                 self.check_report(summary("processed 12 items", code), status, None, code)
 
     def test_missing_base_stops_before_valid_head(self):
         self.base = self.head = self.tree = None
-        _, diagnostics = self.check_report(
-            summary("unexpected execution", 0), "error", None, None, base="missing"
-        )
-        self.assertTrue(diagnostics.strip())
-        self.assertNotIn("unexpected execution", diagnostics)
+        self.check_command_not_run("error", base="missing")
 
     def test_unrelated_histories_are_not_unresolved_entries(self):
         self.git("switch", "--orphan", "isolated")
         self.head = self.commit("separate", "different root")
         self.tree = None
-        marker = self.root / "ran"
-        command = [PYTHON, "-c", f"open({str(marker)!r}, 'w').close()"]
-        _, diagnostics = self.check_report(command, "error", None, None, head="isolated")
-        self.assertFalse(marker.exists())
-        self.assertTrue(diagnostics.strip())
+        self.check_command_not_run("error", head="isolated")
 
     def test_git_policy_is_preserved_only_for_command(self):
         # Denying file transport here must not prevent the checker's local clone.
         config = self.repo / "caller.config"
-        config.write_text(
-            '[protocol "file"]\nallow = never\n[merge]\nff = only\n[probe]\nkey = synthetic\n'
-        )
+        config.write_text('[protocol "file"]\nallow = never\n[probe]\nkey = synthetic\n')
+        system = self.repo / "system.config"
+        system.write_text("[merge]\nff = only\n[probe]\nsystem = enabled\n")
         overrides = {
             "GIT_DIR": ".git",
             "GIT_WORK_TREE": ".",
@@ -354,19 +462,23 @@ class IntegratedCheck(unittest.TestCase):
             **{name: str(self.repo / path) for name, path in overrides.items()},
             "GIT_ALLOW_PROTOCOL": "https",
             "GIT_CONFIG_GLOBAL": str(config),
+            "GIT_CONFIG_SYSTEM": str(system),
+            "GIT_CONFIG_NOSYSTEM": "0",
         }
         probe = dedent("""
             import os, subprocess, sys
             from pathlib import Path
             assert not set(sys.argv[1:]).intersection(os.environ)
             assert os.environ["GIT_ALLOW_PROTOCOL"] == "https"
-            env = {key: os.environ[key] for key in ("PATH", "GIT_CONFIG_GLOBAL",
-                   "GIT_CONFIG_NOSYSTEM", "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL",
-                   "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL")}
+            env = {key: os.environ[key] for key in (
+                "PATH", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM",
+                "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL", "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL",
+            )}
             def git(*args):
                 return subprocess.check_output(["git", *args], env=env, text=True).strip()
             assert Path(git("rev-parse", "--show-toplevel")).resolve() == Path.cwd()
             assert git("config", "probe.key") == "synthetic"
+            assert git("config", "probe.system") == "enabled"
             for role in ("AUTHOR", "COMMITTER"):
                 assert git("var", "GIT_" + role + "_IDENT").startswith(
                     "fixture <fixture@example.invalid> "
@@ -421,7 +533,10 @@ class IntegratedCheck(unittest.TestCase):
 
     def test_last_complete_summary_across_runners(self):
         output = "81 passed\nRan 4 tests in 0.02s\n\nOK (skipped=1)\n1 passed in 1st round"
-        self.check_report(summary(output, 0), "passed", 3, 0)
+        # A malformed log line cannot override unittest. A final wrapper count can.
+        for suffix, count in (("", 3), ("\n12 passed", 12)):
+            with self.subTest(suffix=suffix):
+                self.check_report(summary(output + suffix, 0), "passed", count, 0)
 
     def test_verbose_docstrings_without_observer(self):
         # More skips than methods defeats subtraction. Only the two explicit
@@ -442,8 +557,7 @@ class IntegratedCheck(unittest.TestCase):
                     def test_skip(self):
                         "whole description"
                         self.skipTest("unused")
-                """, "-v")
-                command.insert(1, "-S")
+                """, "-v", no_site=True)
                 status, code = ("passed", 0) if outcome == "pass" else ("failed", 1)
                 _, diagnostics = self.check_report(command, status, count, code)
                 self.assertIn("first description ... ok", diagnostics)
