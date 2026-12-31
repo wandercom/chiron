@@ -71,7 +71,7 @@ class AdapterResolutionError(ValueError):
 
 
 def _validate_adapter(instance: object, protocol: type, *, kind: str, name: str) -> None:
-    """A runtime protocol check can miss methods shadowed on a reused instance."""
+    """A runtime protocol check can miss shadowed methods and properties that fail on access."""
     mismatch = f"adapter {name!r} for seam {kind!r} does not satisfy {protocol.__name__}"
     if not isinstance(instance, protocol):
         raise AdapterResolutionError(
@@ -81,7 +81,11 @@ def _validate_adapter(instance: object, protocol: type, *, kind: str, name: str)
     for method in dir(protocol):
         if method.startswith("_") or not callable(getattr(protocol, method)):
             continue
-        if not callable(getattr(instance, method, None)):
+        try:
+            member = getattr(instance, method)
+        except Exception as exc:
+            raise AdapterResolutionError(f"{mismatch}: cannot access method {method!r}") from exc
+        if not callable(member):
             raise AdapterResolutionError(f"{mismatch}: method {method!r} is not callable")
 
 
