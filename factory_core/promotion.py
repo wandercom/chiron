@@ -312,6 +312,23 @@ def _surface_identity(surface_id: str) -> str:
     return normalize_label(surface_id)
 
 
+@dataclass(frozen=True)
+class _PathMonitor(Monitor):
+    """A promotion input can name a host filename that label normalization would erase."""
+
+    def __post_init__(self) -> None:
+        surface_id = _surface_identity(self.surface_id)
+        super().__post_init__()
+        object.__setattr__(self, "surface_id", surface_id)
+
+
+def _monitor_from_dict(raw: Mapping[str, Any]) -> Monitor:
+    surface_id = str(raw.get("surface_id", ""))
+    if _surface_identity(surface_id) != normalize_label(surface_id):
+        return _PathMonitor.from_dict(raw)
+    return Monitor.from_dict(raw)
+
+
 class _PathSurfaceId(str):
     """Keep a host filename opaque to the resolver's label normalization.
 
@@ -637,7 +654,7 @@ class PromotionRequest:
                 else None
             ),
             monitors=tuple(
-                Monitor.from_dict(item) for item in _mapping_sequence(raw.get("monitors"))
+                _monitor_from_dict(item) for item in _mapping_sequence(raw.get("monitors"))
             ),
             monitor_declared_unit_count=_as_int(
                 raw.get("monitor_declared_unit_count"),
