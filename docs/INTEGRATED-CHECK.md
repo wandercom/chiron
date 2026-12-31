@@ -15,6 +15,12 @@ It records the index tree before running the command in the clone. Uncommitted
 files stay behind. The checker never pushes and removes its temporary directory
 on exit. Use trusted commands and code only. A clone is no sandbox.
 
+The checker restricts its own Git operations to local file transport and
+ignores global and system Git configuration. The command inherits the caller's
+Git identity, configuration and transport policy. The checker removes Git
+environment overrides for the repository, work tree, common directory, index
+and object directories so Git operates in the clone.
+
 Standard error carries diagnostics, including Git's conflict messages, and
 command output. Standard output contains
 one JSON object with base and head commit IDs, merged_tree, command, count,
@@ -34,7 +40,12 @@ The checker itself uses these codes.
 | 5 | error | Setup, merge infrastructure or command launch failed |
 
 Use one plain-text unittest or pytest summary. The last recognized summary
-wins. Skips and deselections do not count. A unittest method with one or
+wins. Counts must contain 1 to 18 ASCII digits. A timing field must give
+seconds such as `0.02s`. Pytest can append a clock duration such as
+`(0:01:05)`. A unittest summary requires the timed `Ran` line followed by
+`OK`, `FAILED` or `NO TESTS RAN`, with any standard result details.
+A log line such as `1 passed in 1st round` supplies no count.
+Skips and deselections do not count. A unittest method with one or
 more completed or failed subtests counts once, even if another subtest skips.
 A method that fails or raises an error after a skipped subtest also counts
 once. A method containing only skipped subtests counts zero. Fixture skips do not
@@ -56,14 +67,17 @@ This can shadow an existing sitecustomize module. Use one runner per command.
 If Python ignores the observer (for example with -I or -S), the checker
 falls back to text. Keep default or verbose progress output for this case.
 The fallback groups verbose subtest skips and named ERROR or FAIL reports
-by enclosing method. A method with both counts once. Progress markers for
+by enclosing method, including when a docstring puts the status on the
+next line. A method with both counts once. Explicit verbose `ok` results
+count as completed methods. Progress markers for
 successful methods also give a lower bound. Avoid
 logging lines that look like progress markers. Text alone cannot reliably
 distinguish a passing subtest beside a skip from a fully skipped method.
 For exact counts in that situation, use a wrapper that reports executed
 methods explicitly.
 
-For pytest, a warning-only summary with
+For pytest, `20 passed, 7 subtests passed` counts 20 executed tests.
+Subtest totals never increase the count. A warning-only summary with
 exit 5 means no tests were collected. An error-only summary with a failing
 exit remains a failure with a null count because collection errors do not
 establish how many tests ran. For another runner, wrap it to

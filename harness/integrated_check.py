@@ -9,9 +9,9 @@ import re
 import subprocess
 import sys
 import tempfile
+from collections.abc import Iterator
 from functools import partial
 from pathlib import Path
-
 
 # unittest omits successful subtests from even its verbose output. Observe
 # result callbacks in the child without changing the supplied command.
@@ -61,18 +61,41 @@ Result.stopTestRun = finish_run
 """
 
 
+# Bound decimal fields before conversion, including numbers from wrappers.
+_NUMBER = r"[0-9]{1,18}"
+_SECONDS = r"[0-9]+(?:\.[0-9]+)?s"
+_RAN = re.compile(rf"Ran ({_NUMBER}) tests? in {_SECONDS}")
+_DETAIL = rf"(?:skipped|failures|errors|expected failures|unexpected successes)={_NUMBER}"
+_RESULT = re.compile(rf"NO TESTS RAN|(?:OK|FAILED)(?: \({_DETAIL}(?:, {_DETAIL})*\))?")
+_FIXTURES = ("setUpClass ", "tearDownClass ", "setUpModule ", "tearDownModule ")
+
+
+def _progress(lines: list[str]) -> Iterator[str]:
+    """Rejoin unittest's optional docstring line with the test it describes."""
+    for index in reversed(range(len(lines))):
+        line = lines[index]
+        if _RAN.fullmatch(line):
+            break
+        if re.match(r"(?:  )?\S+ \([^)]+\)", line) and " ... " not in line:
+            if index + 1 < len(lines) and " ... " in lines[index + 1]:
+                line += " " + lines[index + 1]
+        yield line
+
+
 def _visible_count(lines: list[str], ran: int, skipped: int) -> int:
     """Group verbose skip and failure events by their enclosing method."""
     skipped_methods = []
     failed_methods = set()
     fixture_skips = 0
     completed = 0
-    for line in reversed(lines):
-        if line.startswith("Ran "):
-            break
+    for line in _progress(lines):
         if re.fullmatch(r"[.sEFxu]+", line):
             # F and E may repeat for multiple subtests in one method.
             completed += sum(line.count(marker) for marker in ".xu")
+        elif re.fullmatch(
+            r"\S+ \([^)]+\).* \.\.\. (?:ok|expected failure|unexpected success)", line
+        ):
+            completed += 1
         elif re.match(r"(?:setUp|tearDown)(?:Class|Module) \(.+\) \.\.\. skipped ", line):
             fixture_skips += 1
         elif line.startswith("skipped "):
@@ -80,7 +103,7 @@ def _visible_count(lines: list[str], ran: int, skipped: int) -> int:
         elif match := re.match(r"  (\S+ \([^)]+\)).* \.\.\. skipped ", line):
             skipped_methods.append(match[1])
         elif match := re.match(r"(?:ERROR|FAIL): (\S+ \([^)]+\))", line):
-            if not match[1].startswith(("setUpClass ", "tearDownClass ", "setUpModule ", "tearDownModule ")):
+            if not match[1].startswith(_FIXTURES):
                 failed_methods.add(match[1])
 
     skip_only = set(skipped_methods) - failed_methods
@@ -97,24 +120,45 @@ def _unittest_result(lines: list[str], ran: int, outcome: str, code: int,
     if not match:
         return ran, code
     skipped = int(match[1])
-    if observed.startswith(f"{ran} {skipped} "):
-        return int(observed.split()[2]), code
+    if counts := re.fullmatch(rf"{ran} {skipped} ({_NUMBER})", observed):
+        return int(counts[1]), code
     count = _visible_count(lines, ran, skipped)
-    if ran and re.search(r"failures=[1-9]", outcome):
+    if ran and re.search(r"[(,] *failures=[1-9]", outcome):
         count = max(1, count)
     return count, code
 
 
+_EXECUTED = {"passed", "failed", "xfailed", "xpassed"}
+_EXCLUDED = {"skipped", "deselected"}
+_AUXILIARY = {"warning", "warnings", "error", "errors", "rerun", "reruns"}
+_DURATION = re.compile(rf"{_SECONDS}(?: \([0-9]+:[0-5][0-9]:[0-5][0-9]\))?")
+
+
 def _pytest_count(summary: str, code: int) -> int | None:
-    if code == 5 and re.fullmatch(r"\d+ warnings? in [\d.]+s.*", summary):
+    results, timed, duration = summary.partition(" in ")
+    if timed and not _DURATION.fullmatch(duration):
+        return None
+    if results == "no tests ran":
         return 0
-    if re.fullmatch(r"no tests ran(?: in .+)?", summary):
+    if code == 5 and timed and re.fullmatch(rf"{_NUMBER} warnings?", results):
         return 0
-    if re.fullmatch(r"\d+ \w+(?:, \d+ \w+)*(?: in [\d.]+s.*)?", summary):
-        outcomes = re.findall(r"(\d+) (?:passed|failed|xfailed|xpassed)\b", summary)
-        if outcomes or "skipped" in summary or "deselected" in summary:
-            return sum(map(int, outcomes))
-    return None
+
+    count = 0
+    found = False
+    for item in results.split(", "):
+        number, _, label = item.partition(" ")
+        if not re.fullmatch(_NUMBER, number):
+            return None
+        if label in _EXECUTED:
+            count += int(number)
+            found = True
+        elif label in _EXCLUDED:
+            found = True
+        elif label not in _AUXILIARY and not re.fullmatch(
+            r"subtests? (?:passed|failed|skipped|xfailed|xpassed)", label
+        ):
+            return None
+    return count if found else None
 
 
 def _command_result(output: str, exit_code: int, observed: str) -> tuple[int | None, int]:
@@ -123,10 +167,12 @@ def _command_result(output: str, exit_code: int, observed: str) -> tuple[int | N
     lines = output.splitlines()
     for index in reversed(range(len(lines))):
         line = lines[index]
-        if match := re.fullmatch(r"Ran (\d+) tests? in .+", line):
+        if outcome and (match := _RAN.fullmatch(line)):
+            if outcome == "NO TESTS RAN" and match[1] != "0":
+                return None, exit_code
             return _unittest_result(lines[:index], int(match[1]), outcome, exit_code, observed)
-        if line.startswith(("OK (", "FAILED (")):
-            outcome = line
+        if line.strip():
+            outcome = line if _RESULT.fullmatch(line) else ""
         count = _pytest_count(line.strip("= "), exit_code)
         if count is not None:
             return count, exit_code
@@ -143,7 +189,12 @@ def _outcome(count: int | None, code: int) -> tuple[str, int]:
     return "passed", 0
 
 
-def _run_command(work: Path, command: list[str], env: dict[str, str]) -> tuple[str, int, str]:
+def _run_command(work: Path, command: list[str]) -> tuple[str, int, str]:
+    env = os.environ.copy()
+    # Keep caller configuration, but do not redirect Git out of the clone.
+    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
+                "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"):
+        env.pop(key, None)
     observer = work.parent / "observer"
     observer.mkdir()
     (observer / "sitecustomize.py").write_text(_UNITTEST_OBSERVER)
@@ -182,16 +233,22 @@ def _merge(repo: Path, work: Path, base: str, head: str, env: dict[str, str]) ->
     git(work, "fetch", "-q", "origin", base, head)
     git(work, "remote", "remove", "origin")
     git(work, "checkout", "-q", "--detach", base)
+    _merge_head(work, head, env)
+    return git(work, "write-tree")
+
+
+def _merge_failure(error: subprocess.CalledProcessError, unmerged: str) -> Exception:
+    return MergeConflict() if unmerged else error
+
+
+def _merge_head(work: Path, head: str, env: dict[str, str]) -> None:
+    git = partial(_git, env)
     try:
         git(work, "-c", "user.name=Check", "-c", "user.email=check@example.invalid",
             "merge", "--no-commit", "--no-ff", head)
     except subprocess.CalledProcessError as error:
-        if error.stdout:
-            print(error.stdout, file=sys.stderr, end="")
-        if git(work, "ls-files", "-u"):
-            raise MergeConflict from error
-        raise
-    return git(work, "write-tree")
+        print(error.stdout, file=sys.stderr, end="")
+        raise _merge_failure(error, git(work, "ls-files", "-u")) from None
 
 
 def _git(env: dict[str, str], directory: Path, *argv: str) -> str:
@@ -228,7 +285,7 @@ def main() -> int:
         with tempfile.TemporaryDirectory(prefix="integrated-") as tmp:
             work = Path(tmp) / "clone"
             report["merged_tree"] = _merge(repo, work, base, head, env)
-            fields, checker_code = _command_report(*_run_command(work, args.command, env))
+            fields, checker_code = _command_report(*_run_command(work, args.command))
         report.update(fields)
         return checker_code
     except MergeConflict:
