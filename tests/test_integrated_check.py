@@ -1,4 +1,4 @@
-"""Black-box checks for docs/INTEGRATED-CHECK.md and the two ticket regressions.
+"""Black-box checks for docs/INTEGRATED-CHECK.md and ticket regressions.
 
 Use real local branches and unittest callbacks. Plain text examples exercise
 the documented wrapper interface independently of installed test runners.
@@ -69,12 +69,15 @@ class IntegratedCheck(unittest.TestCase):
         self.git("commit", "-qm", name)
         return self.git("rev-parse", "HEAD")
 
-    def check_report(self, command, status, count, exit_code, *, head="topic"):
+    def check_report(
+        self, command, status, count, exit_code, *, base="main", head="topic", extra_env=None
+    ):
         refs = self.git("show-ref")
         files = self.git("status", "--porcelain", "--untracked-files=all")
         result = subprocess.run(
-            [PYTHON, "-B", str(CHECKER), str(self.repo), "main", head, "--", *command],
-            cwd=self.root, env=self.env, capture_output=True, text=True, timeout=30, check=False,
+            [PYTHON, "-B", str(CHECKER), str(self.repo), base, head, "--", *command],
+            cwd=self.root, env={**self.env, **(extra_env or {})}, capture_output=True,
+            text=True, timeout=30, check=False,
         )
         self.assertEqual(list(self.tmp.iterdir()), [])
         self.assertEqual(set(self.root.iterdir()), {self.repo, self.tmp})
@@ -107,6 +110,8 @@ class IntegratedCheck(unittest.TestCase):
             source, base, tree, arg = sys.argv[1:]
             assert arg == "two words"
             assert Path.cwd() != Path(source)
+            assert os.environ["PYTHONDONTWRITEBYTECODE"] == "1"
+            assert sys.dont_write_bytecode
             assert git("rev-parse", "HEAD") == base
             assert git("rev-parse", "--abbrev-ref", "HEAD") == "HEAD"
             assert git("write-tree") == tree
@@ -128,13 +133,14 @@ class IntegratedCheck(unittest.TestCase):
             print("probe diagnostic", file=sys.stderr)
             print("7 passed")
         """)
-        command = [PYTHON, "-B", "-c", probe, str(self.repo), self.base, self.tree, "two words"]
+        command = [PYTHON, "-c", probe, str(self.repo), self.base, self.tree, "two words"]
         _, diagnostics = self.check_report(command, "passed", 7, 0, head=self.head)
         self.assertIn("probe diagnostic", diagnostics)
         self.assertIn("7 passed", diagnostics)
         for label in ("clone=", "observer="):
             self.assertIn(label, diagnostics)
             path = Path(diagnostics.split(label, 1)[1].splitlines()[0])
+            self.assertIn(self.tmp, path.resolve().parents)
             self.assertTrue(path.is_absolute())
             self.assertFalse(path.exists())
         self.assertEqual((self.repo / "right").read_text(), "dirty")
@@ -148,7 +154,7 @@ class IntegratedCheck(unittest.TestCase):
         command = [PYTHON, "-c", f"open({str(marker)!r}, 'w').close()"]
         _, diagnostics = self.check_report(command, "conflict", None, None)
         self.assertFalse(marker.exists())
-        self.assertTrue(diagnostics.strip())
+        self.assertIn("shared", diagnostics)
 
     def test_unknown_revision_has_no_tree_or_execution(self):
         self.head = self.tree = None
@@ -311,3 +317,134 @@ class IntegratedCheck(unittest.TestCase):
         for code, status in [(0, "unknown_count"), (9, "failed")]:
             with self.subTest(code=code):
                 self.check_report(summary("processed 12 items", code), status, None, code)
+
+    def test_missing_base_stops_before_valid_head(self):
+        self.base = self.head = self.tree = None
+        _, diagnostics = self.check_report(
+            summary("unexpected execution", 0), "error", None, None, base="missing"
+        )
+        self.assertTrue(diagnostics.strip())
+        self.assertNotIn("unexpected execution", diagnostics)
+
+    def test_unrelated_histories_are_not_unresolved_entries(self):
+        self.git("switch", "--orphan", "isolated")
+        self.head = self.commit("separate", "different root")
+        self.tree = None
+        marker = self.root / "ran"
+        command = [PYTHON, "-c", f"open({str(marker)!r}, 'w').close()"]
+        _, diagnostics = self.check_report(command, "error", None, None, head="isolated")
+        self.assertFalse(marker.exists())
+        self.assertTrue(diagnostics.strip())
+
+    def test_git_policy_is_preserved_only_for_command(self):
+        # Denying file transport here must not prevent the checker's local clone.
+        config = self.repo / "caller.config"
+        config.write_text(
+            '[protocol "file"]\nallow = never\n[merge]\nff = only\n[probe]\nkey = synthetic\n'
+        )
+        overrides = {
+            "GIT_DIR": ".git",
+            "GIT_WORK_TREE": ".",
+            "GIT_COMMON_DIR": ".git",
+            "GIT_INDEX_FILE": ".git/index",
+            "GIT_OBJECT_DIRECTORY": ".git/objects",
+            "GIT_ALTERNATE_OBJECT_DIRECTORIES": ".git/objects",
+        }
+        extra = {
+            **{name: str(self.repo / path) for name, path in overrides.items()},
+            "GIT_ALLOW_PROTOCOL": "https",
+            "GIT_CONFIG_GLOBAL": str(config),
+        }
+        probe = dedent("""
+            import os, subprocess, sys
+            from pathlib import Path
+            assert not set(sys.argv[1:]).intersection(os.environ)
+            assert os.environ["GIT_ALLOW_PROTOCOL"] == "https"
+            env = {key: os.environ[key] for key in ("PATH", "GIT_CONFIG_GLOBAL",
+                   "GIT_CONFIG_NOSYSTEM", "GIT_AUTHOR_NAME", "GIT_AUTHOR_EMAIL",
+                   "GIT_COMMITTER_NAME", "GIT_COMMITTER_EMAIL")}
+            def git(*args):
+                return subprocess.check_output(["git", *args], env=env, text=True).strip()
+            assert Path(git("rev-parse", "--show-toplevel")).resolve() == Path.cwd()
+            assert git("config", "probe.key") == "synthetic"
+            for role in ("AUTHOR", "COMMITTER"):
+                assert git("var", "GIT_" + role + "_IDENT").startswith(
+                    "fixture <fixture@example.invalid> "
+                )
+            print("1 passed")
+        """)
+        self.check_report([PYTHON, "-c", probe, *overrides], "passed", 1, 0, extra_env=extra)
+
+    def test_generated_incomplete_durations_never_supply_counts(self):
+        # T13: alter only the duration of otherwise recognizable summaries.
+        for duration in ("1st round", "1", "1.2s later", "NaNs", "1s\x00", "0.2s (0:01"):
+            with self.subTest(duration=duration):
+                self.check_report(summary(f"1 passed in {duration}", 0), "unknown_count", None, 0)
+        for duration in ("0.001", "0.001s extra", "infs"):
+            with self.subTest(duration=duration):
+                output = f"Ran 2 tests in {duration}\n\nOK"
+                self.check_report(summary(output, 0), "unknown_count", None, 0)
+
+    def test_unittest_requires_complete_result(self):
+        for result in ("", "OKAY", "FAILED to start", "finished"):
+            with self.subTest(result=result):
+                output = f"Ran 3 tests in 0.004s\n\n{result}"
+                self.check_report(summary(output, 0), "unknown_count", None, 0)
+
+    def test_generated_count_boundaries(self):
+        for template in ("{} passed", "Ran {} tests in 0.12s\n\nOK"):
+            for width in (1, 17, 18, 19, 5000):
+                with self.subTest(template=template, width=width):
+                    output = template.format("9" * width)
+                    if width <= 18:
+                        self.check_report(summary(output, 0), "passed", 10**width - 1, 0)
+                    else:
+                        self.check_report(summary(output, 0), "unknown_count", None, 0)
+            for field in ("", "-0", "１２", "0" * 18 + "1"):
+                with self.subTest(template=template, field=field):
+                    output = template.format(field)
+                    self.check_report(summary(output, 0), "unknown_count", None, 0)
+
+    def test_oversized_secondary_counts_invalidate_summary(self):
+        for template in ("3 passed, {} skipped", "Ran 3 tests in 0.01s\n\nOK (skipped={})"):
+            with self.subTest(template=template):
+                output = template.format("9" * 5000)
+                self.check_report(summary(output, 0), "unknown_count", None, 0)
+
+    def test_generated_subtest_totals_do_not_change_method_count(self):
+        for passed, parts in ((20, 7), (3, 31), (0, 2)):
+            for suffix in ("", " in 65.00s (0:01:05)"):
+                with self.subTest(passed=passed, parts=parts, suffix=suffix):
+                    output = f"{passed} passed, {parts} subtests passed{suffix}"
+                    status = "passed" if passed else "zero_tests"
+                    self.check_report(summary(output, 0), status, passed, 0)
+
+    def test_last_complete_summary_across_runners(self):
+        output = "81 passed\nRan 4 tests in 0.02s\n\nOK (skipped=1)\n1 passed in 1st round"
+        self.check_report(summary(output, 0), "passed", 3, 0)
+
+    def test_verbose_docstrings_without_observer(self):
+        # More skips than methods defeats subtraction. Only the two explicit
+        # successes and any failing enclosing method actually executed.
+        for outcome, count in (("pass", 2), ("self.fail('bad')", 3), ("raise ValueError", 3)):
+            with self.subTest(outcome=outcome):
+                command = suite(f"""
+                    def test_first(self):
+                        "first description"
+                    def test_second(self):
+                        "second description"
+                    def test_parts(self):
+                        "part description"
+                        for i in range(4):
+                            with self.subTest(i=i):
+                                self.skipTest("unused")
+                        {outcome}
+                    def test_skip(self):
+                        "whole description"
+                        self.skipTest("unused")
+                """, "-v")
+                command.insert(1, "-S")
+                status, code = ("passed", 0) if outcome == "pass" else ("failed", 1)
+                _, diagnostics = self.check_report(command, status, count, code)
+                self.assertIn("first description ... ok", diagnostics)
+                self.assertIn("part description", diagnostics)
