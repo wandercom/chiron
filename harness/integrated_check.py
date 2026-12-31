@@ -9,9 +9,11 @@ import re
 import subprocess
 import sys
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from functools import partial
+from itertools import chain
 from pathlib import Path
+from unittest import TextTestResult
 
 # unittest omits successful subtests from even its verbose output. Observe
 # result callbacks in the child without changing the supplied command.
@@ -69,73 +71,142 @@ _DETAIL = rf"(?:skipped|failures|errors|expected failures|unexpected successes)=
 _RESULT = re.compile(rf"NO TESTS RAN|(?:OK|FAILED)(?: \({_DETAIL}(?:, {_DETAIL})*\))?")
 _FIXTURES = ("setUpClass ", "tearDownClass ", "setUpModule ", "tearDownModule ")
 _METHOD = r"\S+ \([^)]+\)"
-_DESCRIPTION = re.compile(rf"(?:  )?{_METHOD}")
-_VERBOSE = re.compile(rf"(  )?({_METHOD}).* \.\.\.(?: (.*))?")
+_HEADING = re.compile(rf"({_METHOD})(?: \.\.\. ?(.*))?")
+_SUBTEST = re.compile(rf"  ({_METHOD}) ")
+_SUBTEST_END = re.compile(r"(\]|\)) \.\.\. (ERROR|FAIL|skipped .+)$")
 _FAILURE = re.compile(rf"(?:ERROR|FAIL): ({_METHOD})")
+_COMPLETED = {"ok", "expected failure", "unexpected success"}
 
 
-def _progress(lines: list[str]) -> Iterator[str]:
-    """Read the last run in order, consuming each docstring with its description."""
-    index = len(lines)
-    while index and not _RAN.fullmatch(lines[index - 1]):
-        index -= 1
-    while index < len(lines):
-        line = lines[index]
-        index += 1
-        if " ..." not in line and _DESCRIPTION.match(line):
-            if index < len(lines) and " ..." in lines[index]:
-                line += " " + lines[index]
-                index += 1
-        yield line
+def _subtest_status(label: str, description: str | None, lines: Iterator[str]) -> str | None:
+    """A message can contain newlines and even another runner's progress."""
+    if description is not None:
+        # unittest repeats the parent's description after the entire label.
+        prefix = description + " ... "
+        for line in lines:
+            if line.startswith(prefix):
+                return line[len(prefix) :]
+        return None
+
+    # A message appears in brackets, optionally followed by parameters.
+    message = label.startswith("[")
+    for line in chain((label,), lines):
+        if match := _SUBTEST_END.search(line):
+            if message and match[1] == ")" and "] (" not in line[: match.start()]:
+                continue
+            return match[2]
+    return None
 
 
-def _verbose_counts(progress: list[str]) -> tuple[int, int, int]:
+def _verbose_records(progress: list[str]) -> Iterator[tuple[bool, str, str]]:
+    """Keep descriptions and multiline subtest messages inside their own record."""
+    lines = iter(progress)
+    description = None
+    for line in lines:
+        if subtest := _SUBTEST.match(line):
+            status = _subtest_status(line[subtest.end() :], description, lines)
+            if status is not None:
+                yield True, subtest[1], status
+        elif heading := _HEADING.fullmatch(line):
+            description = None
+            result = heading[2]
+            if result is None:
+                # A method's first docstring line precedes the real status.
+                description, delimiter, result = next(lines, "").rpartition(" ... ")
+                if not delimiter:
+                    continue
+            yield False, heading[1], result
+
+
+def _consistent_progress(records: list[tuple[bool, str, str]], ran: int, skipped: int) -> bool:
+    """A quoted progress record in a label cannot raise the runner's own totals."""
+    starts = skips = 0
+    open_method = None
+    for subtest, method, status in records:
+        skips += status.startswith("skipped ")
+        if subtest or method.startswith(_FIXTURES):
+            continue
+        # An error or skip may close a method after its indented subtests.
+        # A new heading or an explicit success starts a separate invocation.
+        if method != open_method or not status or status in _COMPLETED:
+            starts += 1
+        open_method = method if not status else None
+    return starts <= ran and skips <= skipped
+
+
+def _verbose_counts(records: list[tuple[bool, str, str]]) -> tuple[int, int, int]:
     """Count completions, failures and skips that don't consume another method."""
     completed = failed = extra_skips = 0
-    parent = failed_parent = None
+    failed_parent = None
     saw_skip = False
-    for line in progress:
-        if not (match := _VERBOSE.fullmatch(line)):
-            continue
-        indent, method, status = match.groups("")
+    for subtest, method, status in records:
         if method.startswith(_FIXTURES):
             extra_skips += status.startswith("skipped ")
         elif status in ("ERROR", "FAIL"):
-            # A failing subtest and its enclosing method can both report errors.
-            failed += failed_parent != method
-            failed_parent = method
-        elif not indent:
-            # Each new invocation starts its own group, even for the same name.
-            parent = method
+            # Only an outstanding subtest failure can duplicate a method result.
+            # Adjacent method results with the same name are separate selections.
+            failed += method != failed_parent
+            failed_parent = method if subtest else None
+        elif not subtest:
+            completed += status in _COMPLETED
             failed_parent = None
             saw_skip = False
-            completed += status in ("ok", "expected failure", "unexpected success")
-        elif method == parent and status.startswith("skipped "):
+        elif status.startswith("skipped "):
             extra_skips += saw_skip
             saw_skip = True
     return completed, failed, extra_skips
 
 
-def _visible_count(lines: list[str], ran: int, skipped: int) -> int:
+def _reported_failures(lines: list[str]) -> int:
+    """Quiet and dot modes still print one report for each failing method or part."""
+    methods = []
+    subtests = set()
+    for index, line in enumerate(lines):
+        if not index or lines[index - 1] != TextTestResult.separator1:
+            continue
+        match = _FAILURE.match(line)
+        if not match or match[1].startswith(_FIXTURES):
+            continue
+        if match.end() == len(line):
+            methods.append(match[1])
+        else:
+            subtests.add(match[1])
+    return len(methods) + len(subtests.difference(methods))
+
+
+def _run_sections(lines: list[str]) -> tuple[list[str], list[str]]:
+    """Isolate the last run's progress from its tracebacks and earlier runs."""
+    start = len(lines)
+    while start and not _RAN.fullmatch(lines[start - 1]):
+        start -= 1
+    end = start
+    while end < len(lines) and lines[end] != TextTestResult.separator1:
+        end += 1
+    return lines[start:end], lines[end:]
+
+
+def _visible_count(lines: list[str], ran: int, skipped: int, *, failed: bool) -> int:
     """Use the strongest lower bound from the summary and visible outcomes."""
-    progress = list(_progress(lines))
-    completed, failed, extra_skips = _verbose_counts(progress)
-    failed_methods = set()
-    for line in progress:
-        if re.fullmatch(r"[.sEFxu]+", line):
-            # F and E may repeat for multiple subtests in one method.
-            completed += sum(line.count(marker) for marker in ".xu")
-        elif match := _FAILURE.match(line):
-            if not match[1].startswith(_FIXTURES):
-                failed_methods.add(match[1])
+    progress, reports = _run_sections(lines)
+    if records := list(_verbose_records(progress)):
+        if not _consistent_progress(records, ran, skipped):
+            return max(0, ran - skipped)
+        completed, failures, extra_skips = _verbose_counts(records)
+    else:
+        # Dot and verbose progress are mutually exclusive. A complete dot row
+        # must account for the skips. F and E can repeat for a single method.
+        completed = failures = extra_skips = 0
+        for line in progress:
+            if line.count("s") == skipped and re.fullmatch(r"[.sEFxu]+", line):
+                completed += sum(line.count(marker) for marker in ".xu")
+    if failed:
+        completed += max(failures, _reported_failures(reports))
+    return min(ran, max(ran - skipped + extra_skips, completed))
 
-    # Error reports repeat verbose failures but also appear in quiet runs.
-    visible = completed + max(failed, len(failed_methods))
-    return min(ran, max(ran - skipped + extra_skips, visible))
 
-
-def _unittest_result(lines: list[str], ran: int, outcome: str, code: int,
-                     observed: str) -> tuple[int, int]:
+def _unittest_result(
+    lines: list[str], ran: int, outcome: str, code: int, observed: str | None
+) -> tuple[int, int]:
     # Python 3.12 can return the no-collection code for a broken fixture.
     if ran == 0 and code == 5 and re.search(r"^FAILED \(.*\berrors=[1-9]", outcome):
         return 0, 1
@@ -143,9 +214,9 @@ def _unittest_result(lines: list[str], ran: int, outcome: str, code: int,
     if not match:
         return ran, code
     skipped = int(match[1])
-    if counts := re.fullmatch(rf"{ran} {skipped} ({_NUMBER})", observed):
+    if observed is not None and (counts := re.fullmatch(rf"{ran} {skipped} ({_NUMBER})", observed)):
         return int(counts[1]), code
-    count = _visible_count(lines, ran, skipped)
+    count = _visible_count(lines, ran, skipped, failed=outcome.startswith("FAILED"))
     if ran and re.search(r"[(,] *failures=[1-9]", outcome):
         count = max(1, count)
     return count, code
@@ -157,15 +228,19 @@ _AUXILIARY = {"warning", "warnings", "error", "errors", "rerun", "reruns"}
 _DURATION = re.compile(rf"{_SECONDS}(?: \([0-9]+:[0-5][0-9]:[0-5][0-9]\))?")
 
 
-def _pytest_count(summary: str, code: int) -> int | None:
+def _pytest_result(summary: str, code: int) -> tuple[int | None, int] | None:
+    """A complete summary can supersede earlier output without supplying a count."""
     results, timed, duration = summary.partition(" in ")
     if timed and not _DURATION.fullmatch(duration):
         return None
     if results == "no tests ran":
-        return 0
+        return 0, code
     if code == 5 and timed and re.fullmatch(rf"{_NUMBER} warnings?", results):
-        return 0
+        return 0, code
+    return _pytest_totals(results, code)
 
+
+def _pytest_totals(results: str, code: int) -> tuple[int | None, int] | None:
     count = 0
     found = False
     for item in results.split(", "):
@@ -181,13 +256,14 @@ def _pytest_count(summary: str, code: int) -> int | None:
             r"subtests? (?:passed|failed|skipped|xfailed|xpassed)", label
         ):
             return None
-    return count if found else None
+    return (count if found else None), code
 
 
-def _command_result(output: str, exit_code: int, observed: str) -> tuple[int | None, int]:
+def _command_result(output: str, exit_code: int, observed: str | None) -> tuple[int | None, int]:
     """Count executed cases from the last recognized summary."""
     outcome = ""
-    lines = output.splitlines()
+    # unittest splits descriptions on LF only. Unicode separators are user text.
+    lines = output.replace("\r\n", "\n").split("\n")
     for index in reversed(range(len(lines))):
         line = lines[index]
         if outcome and (match := _RAN.fullmatch(line)):
@@ -196,9 +272,9 @@ def _command_result(output: str, exit_code: int, observed: str) -> tuple[int | N
             return _unittest_result(lines[:index], int(match[1]), outcome, exit_code, observed)
         if line.strip():
             outcome = line if _RESULT.fullmatch(line) else ""
-        count = _pytest_count(line.strip("= "), exit_code)
-        if count is not None:
-            return count, exit_code
+        result = _pytest_result(line.strip("= "), exit_code)
+        if result is not None:
+            return result
     return None, exit_code
 
 
@@ -212,25 +288,65 @@ def _outcome(count: int | None, code: int) -> tuple[str, int]:
     return "passed", 0
 
 
-def _run_command(work: Path, command: list[str]) -> tuple[str, int, str]:
-    env = os.environ.copy()
-    # Keep caller configuration, but do not redirect Git out of the clone.
-    for key in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE",
-                "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES"):
-        env.pop(key, None)
-    observer = work.parent / "observer"
-    observer.mkdir()
-    (observer / "sitecustomize.py").write_text(_UNITTEST_OBSERVER)
+def _run_command(
+    work: Path, command: list[str], caller: Mapping[str, str]
+) -> tuple[dict[str, object], int]:
+    observer = _install_observer(work.parent)
+    env = _command_environment(caller, observer)
+    output, code = _capture_command(work, command, env)
+    observed = _observed_counts(observer)
+    return _command_report(output, code, observed)
+
+
+def _git_environment(caller: Mapping[str, str]) -> dict[str, str]:
+    env = {key: value for key, value in caller.items() if not key.startswith("GIT_")}
+    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_ALLOW_PROTOCOL="file")
+    return env
+
+
+def _command_environment(caller: Mapping[str, str], observer: Path) -> dict[str, str]:
+    """Keep caller configuration, but do not redirect Git out of the clone."""
+    locations = {
+        "GIT_DIR",
+        "GIT_WORK_TREE",
+        "GIT_COMMON_DIR",
+        "GIT_INDEX_FILE",
+        "GIT_OBJECT_DIRECTORY",
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    }
+    env = {key: value for key, value in caller.items() if key not in locations}
     search = env.get("PYTHONPATH")
     env["PYTHONPATH"] = str(observer) + (os.pathsep + search if search else "")
     env["PYTHONDONTWRITEBYTECODE"] = "1"
+    return env
+
+
+def _install_observer(directory: Path) -> Path:
+    observer = directory / "observer"
+    observer.mkdir()
+    (observer / "sitecustomize.py").write_text(_UNITTEST_OBSERVER, encoding="utf-8")
+    return observer
+
+
+def _observed_counts(observer: Path) -> str | None:
+    try:
+        return (observer / "counts").read_text(encoding="ascii", errors="replace")
+    except FileNotFoundError:
+        # Only a standard unittest run with skips produces an observation.
+        return None
+
+
+def _capture_command(work: Path, command: list[str], env: dict[str, str]) -> tuple[str, int]:
     result = subprocess.run(
-        command, cwd=work, env=env, stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT, text=True, errors="replace",
+        command,
+        cwd=work,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
     )
-    print(result.stdout, file=sys.stderr, end="")
-    counts = observer / "counts"
-    return result.stdout, result.returncode, counts.read_text() if counts.is_file() else ""
+    output = result.stdout.decode(errors="replace")
+    print(output, file=sys.stderr, end="")
+    return output, result.returncode
 
 
 def _arguments() -> argparse.Namespace:
@@ -267,22 +383,33 @@ def _merge_failure(error: subprocess.CalledProcessError, unmerged: str) -> Excep
 def _merge_head(work: Path, head: str, env: dict[str, str]) -> None:
     git = partial(_git, env)
     try:
-        git(work, "-c", "user.name=Check", "-c", "user.email=check@example.invalid",
-            "merge", "--no-commit", "--no-ff", head)
+        git(
+            work,
+            "-c",
+            "user.name=Check",
+            "-c",
+            "user.email=check@example.invalid",
+            "merge",
+            "--no-commit",
+            "--no-ff",
+            head,
+        )
     except subprocess.CalledProcessError as error:
-        print(error.stdout, file=sys.stderr, end="")
+        # A conflict message can contain raw filename bytes in any locale.
+        sys.stderr.buffer.write(error.stdout)
         raise _merge_failure(error, git(work, "ls-files", "-u")) from None
 
 
 def _git(env: dict[str, str], directory: Path, *argv: str) -> str:
     result = subprocess.run(
-        ["git", *argv], cwd=directory, env=env, text=True, stdout=subprocess.PIPE,
-        check=True,
+        ["git", *argv], cwd=directory, env=env, stdout=subprocess.PIPE, check=True
     )
-    return result.stdout.strip()
+    return result.stdout.decode(errors="backslashreplace").strip()
 
 
-def _command_report(output: str, raw_code: int, observed: str) -> tuple[dict[str, object], int]:
+def _command_report(
+    output: str, raw_code: int, observed: str | None
+) -> tuple[dict[str, object], int]:
     count, code = _command_result(output, raw_code, observed)
     status, checker_code = _outcome(count, code)
     fields: dict[str, object] = dict(count=count, exit_code=code, status=status)
@@ -293,12 +420,17 @@ def _command_report(output: str, raw_code: int, observed: str) -> tuple[dict[str
 
 def main() -> int:
     args = _arguments()
-    env = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
-    env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GIT_ALLOW_PROTOCOL="file")
+    caller = os.environ.copy()
+    env = _git_environment(caller)
 
     report: dict[str, object] = dict(
-        base=None, head=None, merged_tree=None, command=args.command,
-        count=None, exit_code=None, status="error",
+        base=None,
+        head=None,
+        merged_tree=None,
+        command=args.command,
+        count=None,
+        exit_code=None,
+        status="error",
     )
     try:
         repo = args.repo.resolve(strict=True)
@@ -308,13 +440,14 @@ def main() -> int:
         with tempfile.TemporaryDirectory(prefix="integrated-") as tmp:
             work = Path(tmp) / "clone"
             report["merged_tree"] = _merge(repo, work, base, head, env)
-            fields, checker_code = _command_report(*_run_command(work, args.command))
+            fields, checker_code = _run_command(work, args.command, caller)
         report.update(fields)
         return checker_code
     except MergeConflict:
         report["status"] = "conflict"
         return 2
-    except (OSError, subprocess.CalledProcessError) as error:
+    # Path.resolve raises RuntimeError for symlink loops through Python 3.12.
+    except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
         print(error, file=sys.stderr)
         return 5
     finally:
