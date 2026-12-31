@@ -101,8 +101,9 @@ def _moves(
             by_source[before[key.source_path]].add(key)
         for key in new:
             by_target[after[key.source_path]].add(key)
-        # Each exact destination can account for at most one disappearing source.
-        unmatched = {oid for oid, sources in by_source.items() if len(sources) > len(gained[oid])}
+        # A disappearing copy outside the rule can account for an exact destination,
+        # leaving an in-scope source available for an edited move.
+        unmatched = {oid for oid in by_source if len(lost[oid]) > len(gained[oid])}
         surplus = {
             oid for oid, targets in by_target.items() if len(targets) > len(by_source.get(oid, ()))
         }
