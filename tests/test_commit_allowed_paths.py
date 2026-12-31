@@ -4,6 +4,7 @@ Each refusal starts with an otherwise committable edit. A false success, missing
 diagnostic, moved HEAD or premature staging falsifies the named refusal.
 """
 
+import ast
 import itertools
 import os
 import shlex
@@ -42,8 +43,14 @@ class Checkout(unittest.TestCase):
 
     def git(self, *args, data=None):
         return subprocess.run(
-            ["git", *args], cwd=self.root, env=self.env, input=data, text=True,
-            capture_output=True, check=True, timeout=10,
+            ["git", *args],
+            cwd=self.root,
+            env=self.env,
+            input=data,
+            text=True,
+            capture_output=True,
+            check=True,
+            timeout=10,
         ).stdout
 
     def invoke(self, *args, trace=None, cwd=None):
@@ -52,14 +59,38 @@ class Checkout(unittest.TestCase):
         if trace:
             env["GIT_TRACE"] = trace
         return subprocess.run(
-            [sys.executable, "-I", str(SCRIPT), *args], cwd=cwd or self.root, env=env,
-            capture_output=True, text=True, timeout=15,
+            [sys.executable, "-I", str(SCRIPT), *args],
+            cwd=cwd or self.root,
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=15,
         )
 
     def hook(self, name, body):
         hook = self.root / ".git" / "hooks" / name
         hook.write_text("#!/bin/sh\nset -e\n" + body + "\n")
         hook.chmod(0o755)
+
+    def watch_refusal(self, action=":", *, entry="item"):
+        self.reached = self.root / ".git/reached"
+        self.staged = self.root / ".git/staged"
+        self.hook("pre-commit", "echo veto >&2\ntouch .git/reached\nexit 1")
+        self.watch_staging(action, entry=entry)
+
+    def watch_staging(self, action=":", *, entry="item"):
+        # A status refresh can also fire this hook. Compare the entry with its
+        # starting state to catch even partial staging that is later rolled back.
+        initial = self.git("ls-files", "--stage", "--", entry).rstrip("\n")
+        self.hook(
+            "post-index-change",
+            f"""
+if test ! -f .git/staged &&
+    test "$(git ls-files --stage -- {shlex.quote(entry)})" != {shlex.quote(initial)}; then
+    touch .git/staged
+    {action}
+fi""",
+        )
 
     def refs(self):
         return self.git("for-each-ref", "--format=%(objectname)", "refs/heads/main").strip()
@@ -87,17 +118,38 @@ class Checkout(unittest.TestCase):
         return result
 
     def assert_path_diagnostic(self, stderr, *names):
-        # The documented quoted names are the evidence. A stray third name or a
-        # repeated source is wrong even when all expected substrings occur.
+        # Commas can be part of a name. Check the quoted spelling as well as
+        # the multiset so neither escaped substitutes nor duplicates pass.
         label = "refused path " if len(names) == 1 else "refused paths "
-        self.assertIn(label, stderr)
-        reported = stderr.partition(label)[2].strip().split(", ")
-        self.assertCountEqual(reported, [repr(name) for name in names], stderr)
+        prefix, marker, payload = stderr.partition(label)
+        self.assertEqual(marker, label, stderr)
+        self.assertNotIn("refused path", prefix)
+        payload = payload.strip()
+        try:
+            reported = ast.literal_eval(f"[{payload}]")
+        except (ValueError, SyntaxError):
+            self.fail(f"Malformed refusal diagnostic: {stderr!r}")
+        self.assertCountEqual(reported, names, stderr)
+        self.assertEqual(payload, ", ".join(map(repr, reported)))
 
     def reject_paths(self, *names, allowed=None, before_stage=True):
         listed = names if allowed is None else allowed
         result = self.reject("refused path", *listed, before_stage=before_stage)
         self.assert_path_diagnostic(result.stderr, *names)
+        return result
+
+    def assert_initial_refusal(self, *names, allowed=None):
+        """A seeded edit must still be unstaged and the veto hook untouched."""
+        # Fixture staging is complete. Watch every path, including an
+        # offending file that might be staged and then restored before exit.
+        self.watch_refusal(entry=".")
+        entries = os.listdir(self.root)
+        result = self.reject_paths(*names, allowed=allowed)
+        self.assertFalse(self.staged.exists())
+        self.assertFalse(self.reached.exists())
+        self.assertEqual(self.git("show", ":item"), "initial")
+        self.assertIn("item", self.git("diff", "--name-only", "-z").split("\0"))
+        self.assertCountEqual(os.listdir(self.root), entries)
         return result
 
     def success(self, *args, trace=None):
@@ -218,8 +270,13 @@ class EnumerationTests(Checkout):
         broken.symlink_to(broken)
         self.git("config", "core.excludesFile", str(broken))
         status = subprocess.run(
-            ["git", "status", "--porcelain", "-z"], cwd=self.root, env=self.env,
-            capture_output=True, text=True, check=True, timeout=10,
+            ["git", "status", "--porcelain", "-z"],
+            cwd=self.root,
+            env=self.env,
+            capture_output=True,
+            text=True,
+            check=True,
+            timeout=10,
         )
         self.assertIn("warning:", status.stderr)
         self.reject("warning:", trace="1")
@@ -235,17 +292,12 @@ class EnumerationTests(Checkout):
     def test_index_becomes_symlink_during_add_while_disk_stays_regular(self):
         # Neither the file contents nor Git's added status reveal the mode change.
         self.git("config", "core.symlinks", "false")
-        self.hook("pre-commit", "touch .git/reached; exit 1")
-        self.hook("post-index-change", """
-if test ! -f .git/switched && test "$(git show :item 2>/dev/null)" = complete; then
-    touch .git/switched
-    git update-index --cacheinfo "120000,$(git rev-parse :item),item"
-fi
-""")
-        self.reject("item", before_stage=False)
+        self.watch_refusal('git update-index --cacheinfo "120000,$(git rev-parse :item),item"')
+        self.reject_paths("item", allowed=(), before_stage=False)
+        self.assertEqual(self.git("show", ":item"), "complete\n")
         self.assertTrue(self.git("ls-files", "-s", "item").startswith("120000 "))
         self.assertFalse(self.file.is_symlink())
-        self.assertFalse((self.root / ".git/reached").exists())
+        self.assertFalse(self.reached.exists())
 
     def test_untracked_symlink(self):
         (self.root / "pointer").symlink_to("item")
@@ -268,7 +320,7 @@ class MetadataTests(Checkout):
         self.hook("pre-commit", "touch .git/reached; exit 1")
 
     def assert_refused_before_add(self):
-        self.reject("refused path 'box/.git'")
+        self.reject_paths("box/.git", allowed=())
         self.assertFalse((self.root / ".git/reached").exists())
 
     def test_nested_git_fifo_without_writer(self):
@@ -305,12 +357,9 @@ class MetadataTests(Checkout):
         self.reject("box/.git/closed")
 
     def test_nested_git_fifo_appearing_during_add(self):
-        self.hook("post-index-change", """
-if test "$(git show :item)" = complete && ! test -p box/.git; then
-    mkfifo box/.git
-fi
-""")
-        self.reject("refused path 'box/.git'", before_stage=False)
+        self.watch_staging("mkfifo box/.git")
+        self.reject_paths("box/.git", allowed=(), before_stage=False)
+        self.assertEqual(self.git("show", ":item"), "complete\n")
         self.assertTrue(self.entry.is_fifo())
         self.assertFalse((self.root / ".git/reached").exists())
 
@@ -353,13 +402,11 @@ sys.stdout.buffer.write(listing.stdout[:-len(suffix)])
         self.cli_path = str(self.home) + os.pathsep + self.env["PATH"]
 
     def assert_truncated_after_stage(self, command, source):
-        self.hook("post-index-change", """
-if test "$(git show :item)" = complete; then
-    touch .git/staged
-fi
-""")
+        self.watch_refusal()
         self.truncate_listing(command, after_stage=True)
         self.reject(f"cannot verify truncated Git {source}", before_stage=False)
+        self.assertTrue(self.staged.exists())
+        self.assertFalse(self.reached.exists())
         self.assertEqual(self.git("show", ":item"), "complete\n")
 
     def test_truncated_status_after_staging_leaves_item_staged(self):
@@ -412,6 +459,42 @@ fi
         self.reject("nothing to commit")
 
 
+class RenameHistoryTests(Checkout):
+    """C8 regressions. A second status for a path must not erase either rename endpoint."""
+
+    def setUp(self):
+        super().setUp()
+        self.seed_tracked("README.md")
+
+    def test_recreated_source_cannot_hide_a_staged_rename(self):
+        self.git("mv", "README.md", "Handbook.md")
+        self.other.write_text("replacement")
+        status = ("status", "--porcelain", "--renames", "-z", "-uall")
+        records = self.git(*status)
+        self.assertIn("R  Handbook.md\0README.md\0", records)
+        self.assertIn("?? README.md\0", records)
+        self.assert_initial_refusal("README.md", "Handbook.md")
+        self.assertEqual(self.git(*status), records)
+        self.assertEqual(self.other.read_text(), "replacement")
+        self.assertEqual((self.root / "Handbook.md").read_text(), "original")
+
+    def test_intent_to_add_move_keeps_both_comma_names(self):
+        source = self.root / "Guide, draft.md"
+        target = self.root / "Handbook, final.md"
+        source.write_text("chapter\n")
+        self.git("add", "--", source.name)
+        source.rename(target)
+        self.git("add", "--intent-to-add", "--", target.name)
+        status = ("status", "--porcelain", "--renames", "-z", "-uall")
+        records = self.git(*status)
+        self.assertIn(f"A  {source.name}\0", records)
+        self.assertIn(f" R {target.name}\0{source.name}\0", records)
+        self.assert_initial_refusal(source.name, target.name)
+        self.assertEqual(self.git(*status), records)
+        self.assertFalse(source.exists())
+        self.assertEqual(target.read_text(), "chapter\n")
+
+
 class HistoryTests(Checkout):
     def setUp(self):
         super().setUp()
@@ -422,13 +505,7 @@ class HistoryTests(Checkout):
         entry = self.root / "box/.GIT"
         entry.parent.mkdir()
         entry.write_text("ordinary\n")
-        self.hook("post-index-change", """
-if test "$(git show :item)" = complete; then
-    touch .git/staged
-fi
-""")
-        self.reject("refused path 'box/.GIT'")
-        self.assertFalse((self.root / ".git/staged").exists())
+        self.assert_initial_refusal("box/.GIT", allowed=())
         self.assertEqual(entry.read_text(), "ordinary\n")
 
     def test_ignorecase_genuine_uppercase_git_file_is_allowed(self):
@@ -455,9 +532,27 @@ fi
         records = self.git("status", "--porcelain", "-z", "-uall").split("\0")
         self.assertIn("D  stable", records)
         self.assertIn("?? stable", records)
-        self.reject("stable", "stable")
+        self.assert_initial_refusal("stable")
         self.assertEqual(self.other.read_text(), "replacement")
         self.assertEqual(self.git("diff", "--cached", "--name-status"), "D\tstable\n")
+
+    def test_independent_additions_with_intent_to_add_commit_complete_files(self):
+        # Same literal names as the move, but the staged addition still exists.
+        # Two columns in one record are not two records for the same path.
+        guide = self.root / "Guide, draft.md"
+        handbook = self.root / "Handbook, final.md"
+        guide.write_text("draft\n")
+        self.git("add", "--", guide.name)
+        guide.write_text("complete guide\n")
+        handbook.write_text("independent\n")
+        self.git("add", "--intent-to-add", "--", handbook.name)
+        records = self.git("status", "--porcelain", "--renames", "-z").split("\0")
+        self.assertIn(f"AM {guide.name}", records)
+        self.assertIn(f" A {handbook.name}", records)
+        self.success("-m", "full update", "--", "item", guide.name, handbook.name)
+        self.assertEqual(self.git("show", "HEAD:item"), "complete\n")
+        self.assertEqual(self.git("show", f"HEAD:{guide.name}"), "complete guide\n")
+        self.assertEqual(self.git("show", f"HEAD:{handbook.name}"), "independent\n")
 
     def test_generated_literal_paths_round_trip_through_status_and_index(self):
         # One batch stresses NUL framing even when a name looks like another record.
@@ -527,8 +622,9 @@ fi
         self.assertEqual(self.git("show", "HEAD:item"), "complete\n")
         self.assertEqual(self.git("show", f"HEAD:{name}"), "added")
         self.assertEqual(self.git("show", "HEAD:stable"), "original")
-        self.assertEqual(self.git("ls-tree", "-r", "--name-only", "HEAD").splitlines(),
-                         ["item", name, "stable"])
+        self.assertEqual(
+            self.git("ls-tree", "-r", "--name-only", "HEAD").splitlines(), ["item", name, "stable"]
+        )
 
     def test_other_stderr_trace_values_keep_commit_trace(self):
         for trace in ("2", "true", "yes"):
@@ -585,7 +681,7 @@ fi
 
     def test_listed_deletion(self):
         self.other.unlink()
-        self.reject("stable", "stable")
+        self.reject_paths("stable")
 
     def test_separate_listed_addition_does_not_excuse_a_staged_deletion(self):
         self.git("rm", "-q", "stable")
@@ -642,23 +738,18 @@ fi
         self.reject("veto", before_stage=False)
 
     def test_rechecks_tree_after_staging(self):
-        # Git can refresh the index during status. Trigger only on the new blob.
-        self.hook("post-index-change", """
-if test "$(git show :item)" = complete && ! test -p late; then
-    mkfifo late
-fi
-""")
-        self.reject("late", before_stage=False)
+        self.watch_refusal("mkfifo late")
+        self.reject_paths("late", allowed=(), before_stage=False)
+        self.assertEqual(self.git("show", ":item"), "complete\n")
         self.assertTrue((self.root / "late").is_fifo())
+        self.assertFalse(self.reached.exists())
 
     def test_rechecks_extra_paths_after_staging(self):
-        self.hook("post-index-change", """
-if test "$(git show :item)" = complete; then
-    echo extra > unexpected
-fi
-""")
-        self.reject("unexpected", before_stage=False)
+        self.watch_refusal("echo extra > unexpected")
+        self.reject_paths("unexpected", allowed=(), before_stage=False)
+        self.assertEqual(self.git("show", ":item"), "complete\n")
         self.assertEqual((self.root / "unexpected").read_text(), "extra\n")
+        self.assertFalse(self.reached.exists())
 
     def test_hidden_entry_below_symlink_even_with_identical_bytes(self):
         folder = self.root / "folder"

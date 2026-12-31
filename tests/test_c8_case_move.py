@@ -16,24 +16,7 @@ class WatchedCheckout(Checkout):
 
     def watch_checkout(self):
         self.git("config", "core.ignorecase", "true")
-        self.reached = self.root / ".git/reached"
-        self.staged = self.root / ".git/staged"
-        self.hook("pre-commit", "echo veto >&2\ntouch .git/reached\nexit 1")
-        self.watch_staging()
-
-    def watch_staging(self, action=":", *, entry="item"):
-        # A status refresh can also fire this hook. Compare the entry with its
-        # starting state to catch even partial staging that is later rolled back.
-        initial = self.git("ls-files", "--stage", "--", entry).rstrip("\n")
-        self.hook(
-            "post-index-change",
-            f"""
-if test ! -f .git/staged &&
-    test "$(git ls-files --stage -- {shlex.quote(entry)})" != {shlex.quote(initial)}; then
-    touch .git/staged
-    {action}
-fi""",
-        )
+        self.watch_refusal()
 
 
 class TrackedCaseMoveTests(WatchedCheckout):
@@ -43,21 +26,14 @@ class TrackedCaseMoveTests(WatchedCheckout):
         self.seed_tracked(source)
         self.watch_checkout()
 
-    def assert_initial_refusal(self, *names):
-        entries = os.listdir(self.root)
-        result = self.reject_paths(*names)
-        self.assertFalse(self.staged.exists())
-        self.assertFalse(self.reached.exists())
-        self.assertEqual(self.git("show", ":item"), "initial")
-        self.assertIn("item", self.git("diff", "--name-only", "-z").split("\0"))
-        self.assertCountEqual(os.listdir(self.root), entries)
-        return result
+    def stage_readme_move(self):
+        self.git("mv", "README.md", "intermediate")
+        self.git("mv", "intermediate", "Readme.md")
 
     def test_staged_case_move_reports_both_names_with_renames_disabled(self):
         self.prepare("README.md")
         self.git("config", "status.renames", "false")
-        self.git("mv", "README.md", "intermediate")
-        self.git("mv", "intermediate", "Readme.md")
+        self.stage_readme_move()
         # Only the destination survives in the index. Git's rename record
         # supplies the source even when both names are on the allowlist.
         self.assertEqual(self.git("ls-files", "-z"), "Readme.md\0item\0")
@@ -69,6 +45,18 @@ class TrackedCaseMoveTests(WatchedCheckout):
         result = self.assert_initial_refusal("README.md", "Readme.md")
         self.assertIn(self.README_REFUSAL, result.stderr)
         self.assertEqual((self.root / "Readme.md").read_text(), "original")
+
+    def test_second_case_move_keeps_the_original_staged_source(self):
+        self.prepare("README.md")
+        self.stage_readme_move()
+        moved = (self.root / "Readme.md").rename(self.root / "readme.MD")
+        # The three spellings belong to HEAD, the index and the directory.
+        status = self.git("status", "--porcelain", "-z", "--renames")
+        self.assertIn("Readme.md\0README.md\0", status)
+        self.assertIn("readme.MD", os.listdir(self.root))
+        self.assert_initial_refusal("README.md", "Readme.md", "readme.MD")
+        self.assertEqual(self.git("show", ":Readme.md"), "original")
+        self.assertEqual(moved.read_text(), "original")
 
     def test_rename_staged_during_add_blocks_commit_and_keeps_the_index(self):
         self.prepare("README.md")
@@ -97,6 +85,140 @@ class TrackedCaseMoveTests(WatchedCheckout):
         self.assertTrue(link.samefile(moved))
         self.assertIn("file.md", os.listdir(self.root))
         self.assertEqual(moved.read_text(), "original")
+
+    def test_unlisted_dotless_i_hard_link_is_an_extra_path_alongside_the_move(self):
+        self.prepare("File.md")
+        link = self.root / "fıle.md"
+        os.link(self.other, link)
+        moved = self.other.rename(self.root / "file.md")
+        self.assertTrue(link.samefile(moved))
+        self.assertIn("file.md", os.listdir(self.root))
+        self.assertIn("?? fıle.md\0", self.git("status", "--porcelain", "-z", "-uall"))
+        pair = ("File.md", "file.md")
+        self.assert_initial_refusal(*pair, link.name, allowed=pair)
+        # Listing the independent link clears only that refusal, despite its shared inode.
+        self.assert_initial_refusal(*pair, allowed=(*pair, link.name))
+        self.assertTrue(link.samefile(moved))
+        self.assertEqual(moved.read_text(), "original")
+
+    def prepare_greek_move(self):
+        # Folding U+0390 decomposes its accents. The ticket requires NFC again
+        # after the fold, while keeping the original strings for the diagnostic.
+        source, target = "Ϊ\u0301.md", "ΐ.md"
+        self.git("config", "core.precomposeunicode", "true")
+        self.prepare(source)
+        self.assertIn(source, self.git("ls-files", "-z").split("\0"))
+        return source, target
+
+    def test_ignored_greek_move_reports_both_spellings_when_the_old_name_resolves(self):
+        source, target = self.prepare_greek_move()
+        rules = self.root / ".git/info/exclude"
+        rules.write_text("*.md\n")
+        moved = self.other.rename(self.root / target)
+        self.assertIn(target, os.listdir(self.root))
+        if self.other.exists():
+            self.assertTrue(self.other.samefile(moved))
+            self.assertEqual(self.git("status", "--porcelain", "-z"), " M item\0")
+        else:
+            # A deleted name on a distinct-name volume cannot implicate an
+            # ignored replacement. Unignore it to exercise the same fold there.
+            self.assert_initial_refusal(source, allowed=(source, target))
+            rules.write_text("")
+        self.assert_initial_refusal(source, target)
+        self.assertEqual(moved.read_text(), "original")
+
+    def test_greek_move_during_staging_blocks_the_commit_hook(self):
+        source, target = self.prepare_greek_move()
+        if (self.root / target).exists():
+            (self.root / ".git/info/exclude").write_text("*.md\n")
+        self.watch_staging(
+            f"mv {shlex.quote(source)} intermediate && mv intermediate {shlex.quote(target)}"
+        )
+        self.reject_paths(source, target, before_stage=False)
+        self.assertTrue(self.staged.exists())
+        self.assertFalse(self.reached.exists())
+        self.assertEqual(self.git("show", ":item"), "complete\n")
+        self.assertEqual(self.git("show", ":" + source), "original")
+        self.assertCountEqual(self.git("ls-files", "-z").split("\0")[:-1], ["item", source])
+        self.assertIn(target, os.listdir(self.root))
+        self.assertEqual((self.root / target).read_text(), "original")
+
+    def test_composed_untracked_record_reports_the_decomposed_destination_once(self):
+        # Git can precompose the untracked record even though the directory
+        # still contains the combining accent. There are only two endpoints.
+        self.git("config", "core.precomposeunicode", "true")
+        self.prepare("CAFÉ.md")
+        target = "cafe\u0301.md"
+        moved = self.other.rename(self.root / target)
+        self.assertIn(target, os.listdir(self.root))
+        status = self.git("status", "--porcelain", "-z", "-uall")
+        spelling = "café.md" if (self.root / "café.md").exists() else target
+        self.assertIn(f"?? {spelling}\0", status)
+        self.assert_initial_refusal("CAFÉ.md", target)
+        self.assertEqual(moved.read_text(), "original")
+
+    def test_precomposition_and_case_folding_do_not_expand_the_allowlist(self):
+        self.git("config", "core.precomposeunicode", "true")
+        self.prepare("Café.md")
+        self.other.write_text("revised")
+        for alias in ("Cafe\u0301.md", "café.md"):
+            with self.subTest(alias=alias):
+                self.assert_initial_refusal("Café.md", allowed=(alias,))
+                self.assertEqual(self.other.read_text(), "revised")
+        self.reject("veto", "Café.md", before_stage=False)
+        self.assertTrue(self.reached.exists())
+        self.assertEqual(self.git("show", ":Café.md"), "revised")
+
+    def prepare_hidden_entry(self, flag):
+        self.prepare("hidden")
+        self.git("update-index", flag, "hidden")
+        (self.root / "README.md").write_text("guide\n")
+        self.git("add", "--", "README.md")
+
+    def test_initial_refusal_combines_status_case_move_and_hidden_edit(self):
+        self.prepare_hidden_entry("--assume-unchanged")
+        self.other.write_text("changed")
+        (self.root / "README.md").rename(self.root / "Readme.md")
+        (self.root / "extra").write_text("outside")
+        status = self.git("status", "--porcelain", "-z", "-uall")
+        self.assertNotIn("hidden", status)
+        self.assertIn("?? extra\0", status)
+        self.assert_initial_refusal(
+            "hidden",
+            "README.md",
+            "Readme.md",
+            "extra",
+            allowed=("hidden", "README.md", "Readme.md"),
+        )
+        self.assertEqual(self.other.read_text(), "changed")
+        self.assertEqual((self.root / "extra").read_text(), "outside")
+        self.assertEqual((self.root / "Readme.md").read_text(), "guide\n")
+
+    def test_second_check_reports_new_hidden_edit_and_extra_alongside_move(self):
+        self.prepare_hidden_entry("--skip-worktree")
+        self.watch_staging(
+            "mv README.md intermediate && mv intermediate Readme.md\n"
+            "echo changed > hidden\n"
+            "echo outside > extra"
+        )
+        self.reject_paths(
+            "hidden",
+            "README.md",
+            "Readme.md",
+            "extra",
+            allowed=("README.md", "Readme.md"),
+            before_stage=False,
+        )
+        self.assertTrue(self.staged.exists())
+        self.assertFalse(self.reached.exists())
+        self.assertEqual(self.git("show", ":item"), "complete\n")
+        self.assertEqual(self.git("ls-files", "-z"), "README.md\0hidden\0item\0")
+        self.assertEqual(self.git("show", ":README.md"), "guide\n")
+        self.assertEqual(self.git("show", ":hidden"), "original")
+        self.assertEqual(self.git("ls-files", "-v", "hidden"), "S hidden\n")
+        self.assertEqual(self.other.read_text(), "changed\n")
+        self.assertEqual((self.root / "extra").read_text(), "outside\n")
+        self.assertIn("Readme.md", os.listdir(self.root))
 
     def test_full_case_fold_recognizes_sharp_s_and_double_s(self):
         # Lowercasing alone would lose the destination. When both names
@@ -378,12 +500,13 @@ class PrecomposedMoveTests(WatchedCheckout):
                 self.assertEqual(status, f"A  {indexed}\0?? item\0")
             else:
                 self.assertIn(f"AD {indexed}\0", status)
-        self.reject(
+        result = self.reject(
             f"refused paths '{indexed}', '{moved}'",
             indexed,
             moved,
             before_stage=not during_add,
         )
+        self.assert_path_diagnostic(result.stderr, indexed, moved)
         self.assertFalse(self.reached.exists())
         self.assertEqual(self.staged.exists(), during_add)
         self.assertIn(new, [p.name for p in self.root.iterdir()])
