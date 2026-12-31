@@ -1,4 +1,4 @@
-"""Regression for U-chiron-2073-1. A diff separator makes the remaining names paths."""
+"""U-chiron-2073-1 regressions. The first -- separates read options from literal paths."""
 
 import os
 import random
@@ -8,18 +8,25 @@ from pathlib import Path
 
 import pytest
 
+from harness import git_read
+
 READER = Path(__file__).resolve().parents[1] / "harness" / "git_read.py"
 NOTES = "--output-notes.txt"
 CONTROL = f"./{NOTES}"
 NOTES_ROW = f"1\t1\t{NOTES}"
 INDEX_ROW = "2\t0\tindex.txt"
+REFUSAL = "options that write a file or run a diff program are refused"
 
 
 def run(repo, *args):
     return subprocess.run(
-        args, cwd=repo, capture_output=True, text=True, timeout=5,
-        env={"PATH": os.environ["PATH"], "GIT_CONFIG_NOSYSTEM": "1",
-             "GIT_CONFIG_GLOBAL": os.devnull, "LC_ALL": "C"},
+        args, cwd=repo, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=5,
+        env={
+            "PATH": os.environ["PATH"],
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_CONFIG_GLOBAL": os.devnull,
+            "LC_ALL": "C",
+        },
     )
 
 
@@ -45,6 +52,7 @@ def read(repo, *args):
 def diff(repo, *args):
     result = read(repo, "diff", *args)
     assert result.returncode == 0, (args, result.stderr)
+    assert result.stderr == ""
     return result.stdout.splitlines()
 
 
@@ -67,6 +75,12 @@ def test_diff_selection_survives_reordering_and_retries(repo, seed):
 @pytest.mark.parametrize("path", [CONTROL, NOTES])
 def test_selected_patch_matches_complete_diff(repo, path):
     """A correct count cannot hide a wrong file, missing hunk or swapped edit."""
+    # Either repository-supplied program would fail the read if the guard were lost.
+    info = repo / ".git" / "info"
+    info.mkdir(exist_ok=True)
+    (info / "attributes").write_text("*.txt diff=books\n")
+    run(repo, "git", "config", "diff.external", "false").check_returncode()
+    run(repo, "git", "config", "diff.books.textconv", "false").check_returncode()
     full = diff(repo, "--patch")
     assert [line for line in full if line.startswith("diff --git ")] == [
         f"diff --git a/{NOTES} b/{NOTES}", "diff --git a/index.txt b/index.txt",
@@ -78,24 +92,110 @@ def test_selected_patch_matches_complete_diff(repo, path):
     ]
 
 
-@pytest.mark.parametrize("option", ["--output=report", "--ext-diff", "--textconv"])
-def test_separator_does_not_authorize_earlier_options(repo, option):
+@pytest.mark.parametrize("subcommand", ["diff", "log", "show", "status", "rev-parse", "ls-files"])
+def test_path_reads_qualify_every_dash_name_after_the_first_separator(repo, subcommand):
+    """Git can hide duplicate prefixes in its output. Check the public command result too."""
+    argv = git_read.command([
+        "-C", str(repo), subcommand, "--", "index.txt", "-x.txt", "--no-index", "--",
+        "-", NOTES, CONTROL, "./-x.txt", "shelf/-leaf.txt", "--ext-diff", "--textconv",
+    ])
+    assert argv[argv.index("--"):] == [
+        "--", "index.txt", "./-x.txt", "./--no-index", "./--",
+        "./-", CONTROL, CONTROL, "./-x.txt", "shelf/-leaf.txt", "./--ext-diff", "./--textconv",
+    ]
+
+
+@pytest.mark.parametrize(("left", "right"), [
+    pytest.param("-x.txt", "--no-index", id="option-like-filenames"),
+    pytest.param("--", "-", id="separator-and-stdin"),
+])
+def test_no_index_reads_both_files_and_reports_a_difference(repo, left, right):
+    """A bare '-' reads stdin. Other bare names can silently change the reported paths."""
+    (repo / left).write_text("Shelf\nSand\n")
+    (repo / right).write_text("Shelf\nWind\nClay\n")
+    args = ("diff", "--no-index", "--numstat", "--")
+    qualified = (f"./{left}", f"./{right}")
+    expected = run(repo, "git", *args, *qualified)
+    # Sand was removed, Wind and Clay were added. Git reports differences with exit 1.
+    assert expected.returncode == 1
+    assert expected.stdout.startswith("2\t1\t")
+    for paths in (qualified, (left, right)):
+        result = read(repo, *args, *paths)
+        assert result.returncode == 1, (paths, result.stderr)
+        assert result.stdout == expected.stdout
+        assert result.stderr == ""
+
+
+@pytest.mark.parametrize(("args", "expected"), [
+    pytest.param(("ls-files",), f"{NOTES}\n", id="ls-files"),
+    pytest.param(("status", "--porcelain=v1"), f"AM {NOTES}\n", id="status"),
+    pytest.param(("rev-parse",), f"--\n{CONTROL}\n", id="rev-parse"),
+])
+def test_bibliography_selection_outside_diff(repo, args, expected):
+    """A diff-only fix still refuses the same file when listing or resolving it."""
+    # The index adds the notes, the worktree modifies them, and rev-parse echoes paths.
+    for path in (CONTROL, NOTES):
+        result = read(repo, *args, "--", path)
+        assert result.returncode == 0, (path, result.stderr)
+        assert result.stdout == expected
+        assert result.stderr == ""
+
+
+def test_option_names_after_separator_select_only_the_staged_files(repo):
+    """A second -- is a filename. Even an exact option spelling must select a file."""
+    names = ("--", "--ext-diff", "--output", "--output=report", "--textconv")
+    for name in names:
+        (repo / name).write_text("Grasses\n")
+    run(repo, "git", "add", "--", *names).check_returncode()
+    expected = [f"1\t0\t{name}" for name in names]
+    for paths in (tuple(f"./{name}" for name in names), names):
+        assert diff(repo, "--cached", "--numstat", "--", *paths) == expected
+        assert not (repo / "report").exists()
+
+
+@pytest.mark.parametrize("args", [
+    ("diff", "--numstat", "--output=report", "--", CONTROL),
+    ("diff", "--numstat", "--output", "report", "--", CONTROL),
+    ("diff", "--numstat", "--ext-diff", "--", CONTROL),
+    ("diff", "--numstat", "--textconv", "--", CONTROL),
+    ("diff", "--numstat", "--output=report"),
+    ("diff", "--numstat", "--output=report", "--", NOTES),
+    ("log", "--output=report", "--", CONTROL),
+    ("show", "--textconv", "--", CONTROL),
+    ("status", "--output=report", "--", CONTROL),
+    ("rev-parse", "--output=report", "--", CONTROL),
+    ("ls-files", "--output=report", "--", CONTROL),
+], ids=" ".join)
+def test_separator_does_not_authorize_earlier_options(repo, args):
     """Passing a dangerous option to Git would allow a write or program execution."""
-    result = read(repo, "diff", "--numstat", option, "--", CONTROL)
-    assert result.returncode == 64
+    result = read(repo, *args)
+    assert result.returncode == 64, (args, result.stderr)
     assert result.stdout == ""
-    assert "refused" in result.stderr
+    assert REFUSAL in result.stderr
     assert not (repo / "report").exists()
     assert diff(repo, "--numstat", "--", CONTROL) == [NOTES_ROW]
 
 
-def test_invalid_revision_preserves_git_failure_and_allows_retry(repo):
+def test_separator_does_not_allow_staging(repo):
+    """Passing through an index write would replace the staged Sand with Wind."""
+    result = read(repo, "add", "--", CONTROL)
+    assert result.returncode == 64
+    assert result.stdout == ""
+    assert result.stderr
+    staged = run(repo, "git", "show", f":{NOTES}")
+    staged.check_returncode()
+    assert staged.stdout == "Dunes\nSand\n"
+
+
+@pytest.mark.parametrize("subcommand", ["diff", "log", "show"])
+@pytest.mark.parametrize("path", [CONTROL, NOTES])
+def test_invalid_revision_preserves_git_failure_and_allows_retry(repo, path, subcommand):
     """A failed read must not look like an empty diff or poison the next selection."""
-    args = ("diff", "--numstat", "missing-revision", "--", CONTROL)
+    args = (subcommand, "--numstat", "missing-revision", "--", path)
     expected = run(repo, "git", *args)
     assert expected.returncode != 0
     result = read(repo, *args)
     assert result.returncode == expected.returncode
     assert result.stdout == ""
     assert "missing-revision" in result.stderr
-    assert diff(repo, "--numstat", "--", CONTROL) == [NOTES_ROW]
+    assert diff(repo, "--numstat", "--", path) == [NOTES_ROW]
