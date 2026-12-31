@@ -91,6 +91,36 @@ def test_tsx_quoted_attribute(reverse: bool) -> None:
     assert_scan(files, reverse, [(path, spec, specifier_span(source, spec), resolution, status)])
 
 
+@pytest.mark.parametrize("reverse", [False, True], ids=["forward", "reverse"])
+@pytest.mark.parametrize("source", [
+    pytest.param(
+        b'const sheet = <Panel extends disabled>require("../cloth/leaf")</Panel>;\n'
+        b'const leaf = require("../cloth/leaf.ts");',
+        id="boolean-attributes-after-assignment",
+    ),
+    pytest.param(
+        b'const sheet = {...<Panel extends disabled>require("../cloth/leaf")</Panel>};\n'
+        b'const leaf = require("../cloth/leaf.ts");',
+        id="boolean-attributes",
+    ),
+    pytest.param(
+        b'const sheet = {...<Panel extends disabled>(require("../cloth/leaf"))</Panel>};\n'
+        b'const leaf = require("../cloth/leaf.ts");',
+        id="parenthesized-jsx-text",
+    ),
+    pytest.param(
+        b'const sheet = {...<Panel extends disabled>(x: Panel) => require("../cloth/leaf.ts")};',
+        id="constrained-arrow",
+    ),
+])
+def test_tsx_spread_extends_boundary(source: bytes, reverse: bool) -> None:
+    """Counting JSX text or skipping a constrained arrow body changes the sole real edge."""
+    path = "fold/a.tsx"
+    files = {"cloth/leaf.ts": b"export const leaf = 1;", "gilt/blank.ts": b"", path: source}
+    spec, resolution, status = EXPLICIT
+    assert_scan(files, reverse, [(path, spec, specifier_span(source, spec), resolution, status)])
+
+
 def assert_scan(
     files: dict[str, bytes],
     reverse: bool,
