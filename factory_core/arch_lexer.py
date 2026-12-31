@@ -122,6 +122,21 @@ def _expression_start(earlier: bytes, previous: bytes, statement_end: bool) -> b
     return previous in _PREFIX or statement_end
 
 
+def _jsx_after_extends(data: bytes, start: int) -> bool:
+    """A bare JSX attribute can look like a one-word type constraint."""
+    value = _skip_trivia(data, start)
+    if data.startswith((b"=", b">", b"/"), value):
+        return True
+    word = _WORD.match(data, value)
+    if not word:
+        return False
+    end = _skip_trivia(data, word.end())
+    if data.startswith(b">", end):
+        # A generic arrow needs a parameter list after the closing angle.
+        return not data.startswith(b"(", _skip_trivia(data, end + 1))
+    return data.startswith(b"/", end)
+
+
 def _starts_jsx(data: bytes, start: int) -> bool:
     """Distinguish TSX type parameters from elements at any expression start."""
     # Look only at the parameter header. A comma or default cannot follow a
@@ -149,7 +164,7 @@ def _starts_jsx(data: bytes, start: int) -> bool:
         return False
     constraint = _WORD.match(data, marker)
     if constraint and constraint[0] == b"extends":
-        return data.startswith((b"=", b">", b"/"), _skip_trivia(data, constraint.end()))
+        return _jsx_after_extends(data, constraint.end())
     return True
 
 
