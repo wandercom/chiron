@@ -36,10 +36,12 @@ def record_counts(counts):
 
 
 class ObservedResult(unittest.TextTestResult):
-    _active = None
-    _finished = _executed = 0
+    # A custom reporter may inherit TextTestRunner.resultclass and delegate
+    # any subset of these callbacks. Keep its state entirely separate.
+    __active = None
+    __finished = __executed = 0
 
-    def _outcomes(self):
+    def __outcomes(self):
         # An enclosing failure after a skip never reaches addSubTest.
         return sum(
             map(len, (self.failures, self.errors, self.expectedFailures, self.unexpectedSuccesses))
@@ -47,31 +49,33 @@ class ObservedResult(unittest.TextTestResult):
 
     def startTest(self, test):
         super().startTest(test)
-        self._active = test
-        self._skips = len(self.skipped)
-        self._before = self._outcomes()
-        self._ran_part = False
+        if type(self) is ObservedResult:
+            self.__active = test
+            self.__skips = len(self.skipped)
+            self.__before = self.__outcomes()
+            self.__ran_part = False
 
     def addSubTest(self, test, subtest, err):
         super().addSubTest(test, subtest, err)
-        self._ran_part = True
+        if self.__active is test:
+            self.__ran_part = True
 
     def stopTest(self, test):
         super().stopTest(test)
-        if self._active is test:
-            self._finished += 1
+        if self.__active is test:
+            self.__finished += 1
             if (
-                self._ran_part
-                or len(self.skipped) == self._skips
-                or self._outcomes() > self._before
+                self.__ran_part
+                or len(self.skipped) == self.__skips
+                or self.__outcomes() > self.__before
             ):
-                self._executed += 1
-        self._active = None
+                self.__executed += 1
+            self.__active = None
 
     def stopTestRun(self):
         super().stopTestRun()
-        if self.skipped and self._finished == self.testsRun:
-            record_counts(f"{self.testsRun} {len(self.skipped)} {self._executed}")
+        if type(self) is ObservedResult and self.skipped and self.__finished == self.testsRun:
+            record_counts(f"{self.testsRun} {len(self.skipped)} {self.__executed}")
 
 
 unittest.TextTestRunner.resultclass = ObservedResult
@@ -80,8 +84,11 @@ unittest.TextTestRunner.resultclass = ObservedResult
 def running_pytest():
     if sys.argv[:1] != ["-m"]:
         return bool(sys.argv) and Path(sys.argv[0]).name in {"pytest", "py.test"}
+    # Python already removed its own options. The original token just before
+    # the remaining arguments is either the module name or a fused -mpytest.
     args = getattr(sys, "orig_argv", ())
-    return "-m" in args and args[args.index("-m") + 1] == "pytest"
+    target = args[-len(sys.argv)] if args else ""
+    return target == "pytest" or (target.startswith("-") and target.endswith("mpytest"))
 
 
 # Register only where this directory is importable. An isolated interpreter
@@ -103,6 +110,7 @@ import pytest
 from sitecustomize import previous_plugins, record_counts
 
 FIELDS = {json.dumps(_PYTEST_FIELDS)}
+CALLED = pytest.StashKey[bool]()
 
 if previous_plugins is None:
     del os.environ["PYTEST_PLUGINS"]
@@ -112,6 +120,30 @@ else:
 
 def pytest_configure(config):
     config.pluginmanager.register(Results())
+
+
+def pytest_sessionfinish(session):
+    # This includes addopts from the environment and configuration files.
+    # Collection can print arbitrary import-time output and no final footer.
+    if session.config.option.collectonly:
+        record_counts("pytest collectonly")
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_runtest_call(item):
+    # The skipping wrapper can stop a call even after successful setup.
+    # A reason supplied by a running test can itself start with [NOTRUN].
+    item.stash[CALLED] = True
+
+
+@pytest.hookimpl(hookwrapper=True)
+def pytest_runtest_makereport(item, call):
+    outcome = yield
+    if call.when == "setup":
+        item.stash[CALLED] = False
+    elif call.when == "call" and not item.stash.get(CALLED, False):
+        # Keep the distinction when a worker forwards the report.
+        outcome.get_result().integrated_not_run = True
 
 
 class Results:
@@ -125,15 +157,14 @@ class Results:
         # acquire a no-run mark during setup.
         if report.when != "call":
             return
-        reason = getattr(report, "wasxfail", None)
-        xfailed = reason is not None and not str(reason).startswith("[NOTRUN]")
-        ran = not report.skipped or xfailed
+        xfailed = report.skipped and hasattr(report, "wasxfail")
+        ran = not report.skipped or (xfailed and not getattr(report, "integrated_not_run", False))
         key = (getattr(report, "worker_id", None), report.nodeid)
         if isinstance(report, getattr(pytest, "SubtestReport", ())):
             self.saw_part = True
             self.parts[key] = self.parts.get(key, False) or ran
         else:
-            self.executed += self.parts.pop(key, ran) or report.failed or xfailed
+            self.executed += self.parts.pop(key, ran) or report.failed or (xfailed and ran)
 
     def pytest_terminal_summary(self, terminalreporter):
         stats = terminalreporter.stats
@@ -153,9 +184,8 @@ _DETAIL = rf"(?:skipped|failures|errors|expected failures|unexpected successes)=
 _RESULT = re.compile(rf"NO TESTS RAN|(?:OK|FAILED)(?: \({_DETAIL}(?:, {_DETAIL})*\))?")
 _FIXTURES = {"setUpClass", "tearDownClass", "setUpModule", "tearDownModule"}
 _PART_STATUS = r"ERROR|FAIL|skipped .+"
-_SUBTEST_END = re.compile(rf"(\]|\)) \.\.\. ({_PART_STATUS})$")
-_MESSAGE_END = re.compile(rf"\](?: \([^=()]*=.*\))?(?: \.\.\. ({_PART_STATUS}))?$")
-_DESCRIPTION_STATUS = re.compile(rf".+ \.\.\. (?:{_PART_STATUS})")
+_PARAMETER_END = re.compile(rf"\) \.\.\. ({_PART_STATUS})$")
+_MESSAGE_END = re.compile(rf"\](?: \([^=()]*=.*\))? \.\.\. ({_PART_STATUS})$")
 # TestCase.__str__ repeats the entire method name, including any parentheses
 # introduced by a generator. Older runners only include the owning class.
 _FAILURE = re.compile(
@@ -172,19 +202,41 @@ def _is_fixture(heading: str) -> bool:
     return name in _FIXTURES and not owner.endswith(f".{name})")
 
 
+def _introduces_description(line: str) -> bool:
+    # A bracketed docstring on the next line may look like a message ending.
+    # Quoted summaries such as "OK (skipped=1)" never introduce a docstring.
+    return (
+        not line.startswith("  ")
+        and line.endswith(")")
+        and " (" in line
+        and not _RESULT.fullmatch(line)
+    )
+
+
 def _unittest_rows(lines: list[str]) -> list[str]:
-    """Resolve the final closing bracket before interpreting quoted runner output."""
+    """Resolve unescaped closing delimiters before interpreting quoted run boundaries."""
     rows: list[str] = []
-    message = None
-    for line, following in pairwise(chain(lines, ("",))):
-        if line.startswith("  ") and ") [" in line:
-            message = len(rows)
+    prefix = ""
+    message: tuple[int, str] | None = None
+    for line in lines:
+        if prefix and line.startswith(prefix):
+            message = len(rows), prefix
         elif message is not None and (end := _MESSAGE_END.search(line)):
-            # unittest prints messages verbatim. An earlier "] ... skipped"
-            # and even a complete retry transcript can be part of the message.
-            if end[1] or _DESCRIPTION_STATUS.fullmatch(following):
-                line = rows[message].rpartition(") [")[0] + ") [" + line[end.start() :]
-                del rows[message:]
+            # A complete-looking skip and retry can both be part of the
+            # label. Its last delimiter supplies the actual outcome.
+            start, prefix = message
+            line = prefix + line[end.start() :]
+            del rows[start:]
+        elif _introduces_description(line):
+            # A described method repeats its docstring for every part.
+            # None of those rows can close a preceding method's message.
+            prefix = ""
+            message = None
+        elif not line.startswith("  ") and ") ..." in line:
+            # Only this method's indented subtest can open a message. An
+            # arbitrary indented annotation in the label cannot take it over.
+            name, _, status = line.partition(") ...")
+            prefix = "" if status.strip() else f"  {name}) ["
         rows.append(line)
     return rows
 
@@ -199,13 +251,10 @@ def _subtest_status(label: str, description: str | None, lines: Iterator[str]) -
                 return line[len(prefix) :]
         return None
 
-    # A message appears in brackets, optionally followed by parameters.
-    message = label.startswith("[")
+    ending = _MESSAGE_END if label.startswith("[") else _PARAMETER_END
     for line in chain((label,), lines):
-        if match := _SUBTEST_END.search(line):
-            if message and match[1] == ")" and "] (" not in line[: match.start()]:
-                continue
-            return match[2]
+        if match := ending.search(line):
+            return match[1]
     return None
 
 
@@ -240,7 +289,7 @@ def _read_heading(line: str, lines: Iterator[str]) -> _Heading | None:
         return None
     if marker:
         return _Heading(name + ")", status.removeprefix(" "), None)
-    if not line.endswith(")"):
+    if not _introduces_description(line):
         return None
     # A method's first docstring line precedes the real status.
     description, delimiter, status = next(lines, "").rpartition(" ... ")
@@ -308,7 +357,7 @@ def _verbose_count(run: _Progress, ran: int, skipped: int, failed: bool) -> int:
     return min(ran, max(ran - skipped + extra_skips, completed))
 
 
-def _reported_failures(lines: list[str]) -> int:
+def _reported_failures(lines: list[str], *, compact: bool = False) -> int:
     """Tracebacks can name failures even when progress omits the method."""
     methods = []
     subtests = set()
@@ -322,7 +371,10 @@ def _reported_failures(lines: list[str]) -> int:
             methods.append(match["heading"])
         else:
             subtests.add(match["heading"])
-    return len(methods) + len(subtests.difference(methods))
+    # In compact mode the same selection can have a part failure on one
+    # invocation and a method error on another. Keep both up to the Ran total.
+    # Verbose progress already disambiguates repeated and closing headings.
+    return len(methods) + len(subtests if compact else subtests.difference(methods))
 
 
 def _visible_count(lines: list[str], ran: int, skipped: int, *, failed: bool) -> int:
@@ -336,7 +388,7 @@ def _visible_count(lines: list[str], ran: int, skipped: int, *, failed: bool) ->
     if row.count("s") == skipped and re.fullmatch(r"[.sEFxu]+", row):
         completed = sum(row.count(marker) for marker in ".xu")
     if failed:
-        completed += _reported_failures(run.reports)
+        completed += _reported_failures(run.reports, compact=True)
     return min(ran, max(ran - skipped, completed))
 
 
@@ -376,6 +428,8 @@ _COLLECTED = re.compile(
     rf"(?:no tests|(?:{_NUMBER}/)?{_NUMBER} tests?) collected"
     rf"(?: \({_NUMBER} deselected\))?(?:, {_NUMBER} errors?)?"
 )
+# At -qq pytest prints just one file count per collected Python module.
+_COLLECTION_LISTING = re.compile(rf"^.+\.py: {_NUMBER}[\r\n]*\Z", re.MULTILINE)
 # Pytest 9 includes failed and skipped subtests in the ordinary totals.
 _PYTEST_LABELS = {
     "PASSED": "passed",
@@ -390,12 +444,12 @@ _PYTEST_LABELS = {
 }
 _OUTCOMES = "|".join(_PYTEST_LABELS)
 # Match the outcome after the complete ID, which can itself contain " PASSED ".
-_PYTEST_ROW = re.compile(rf"(?:(\S.*) )?({_OUTCOMES})( *(?:[\[(].*)?)")
+_PYTEST_ROW = re.compile(rf"(?:^| )({_OUTCOMES})(?= *(?:[\[(]|$))")
 _WORKER_ROW = re.compile(rf"(\[[\w.-]+\])(?: \[ *[0-9]+(?:%|/[0-9]+)\])? ({_OUTCOMES})(?=$|[ (\[])")
 _REPORT_SECTION = re.compile(
     r"=+ (FAILURES|ERRORS|PASSES|warnings summary|short test summary info) =+"
 )
-_NOT_RUN = re.compile(r"XFAIL .+::.+ - \[NOTRUN\](?: |$)")
+_NOT_RUN = re.compile(r"XFAIL (?:at (?:setup|teardown) of \S|.+::.+ - \[NOTRUN\](?: |$))")
 
 
 def _pytest_summary(summary: str, code: int) -> Counter[str] | None:
@@ -424,26 +478,36 @@ def _pytest_totals(results: str) -> Counter[str] | None:
     return totals
 
 
-def _pytest_row(line: str, following: str) -> tuple[str, str] | None:
+def _pytest_status(line: str) -> re.Match[str] | None:
+    """Read the first outcome outside the parameter ID, before any part label or reason."""
+    for match in _PYTEST_ROW.finditer(line):
+        prefix = line[: match.start()]
+        if not prefix or ("::" in prefix and prefix.count("[") == prefix.count("]")):
+            return match
+    return None
+
+
+def _pytest_row(line: str, following: str) -> tuple[str, str, str] | None:
     """One parent at a time runs on each worker. A serial run has one stream."""
     if worker := _WORKER_ROW.match(line):
-        return worker[1], worker[2]
-    row = _PYTEST_ROW.fullmatch(line)
-    if not row or (row[1] and "::" not in row[1]):
+        return worker[1], worker[2], line[worker.end() :]
+    row = _pytest_status(line)
+    if not row:
         return None
     # With -s, a print can finish the line pytest opened with the node ID.
     # The outcome then starts its own line. Long reasons can also wrap.
-    reason = row[3].strip() or following.lstrip()
-    if row[2] == "XFAIL" and reason.startswith("([NOTRUN]"):
-        return "", "NOTRUN"
-    return "", row[2]
+    suffix = line[row.end() :].strip()
+    reason = suffix or following.lstrip()
+    if row[1] == "XFAIL" and reason.startswith("([NOTRUN]"):
+        return "", "NOTRUN", suffix
+    return "", row[1], suffix
 
 
 def _pytest_method_ran(status: str, parts: set[str]) -> bool:
     # A passing parent is also printed when all its subtests skipped.
     if status == "SKIPPED":
         return bool(parts - {"SUBSKIPPED"})
-    return status != "PASSED" or parts != {"SUBSKIPPED"}
+    return status not in {"PASSED", "XPASS"} or parts != {"SUBSKIPPED"}
 
 
 @dataclass
@@ -482,21 +546,36 @@ class _PytestProgress:
         return bool(_RESULT.fullmatch(line) or _pytest_summary(text, 0))
 
 
+def _consume_label(suffix: str, rows: Iterator[tuple[str, str]]) -> None:
+    """Both the message and parameter values can contain a whole outcome line."""
+    for opening, closing in (("[", "]"), ("(", ")")):
+        if not suffix.startswith(opening):
+            continue
+        for line in chain((suffix,), (row for row, _ in rows)):
+            if closing in line:
+                suffix = line.partition(closing)[2].lstrip()
+                break
+
+
 def _pytest_progress(lines: list[str]) -> _PytestProgress:
     """Read progress in order, before tracebacks repeat multiline labels."""
     run = _PytestProgress()
     section = ""
-    for line, following in pairwise(chain(lines, ("",))):
+    rows = pairwise(chain(lines, ("",)))
+    for line, following in rows:
         if run.boundary(line, section):
             run = _PytestProgress()
             section = ""
         elif heading := _REPORT_SECTION.fullmatch(line):
             section = heading[1]
-        elif section:
-            if section == "short test summary info" and _NOT_RUN.match(line):
-                run.summary_not_run += 1
-        elif row := _pytest_row(line, following):
-            run.record(*row)
+        elif section in {"", "short test summary info"} and _NOT_RUN.match(line):
+            # A wrapper can relay short reports without their section heading.
+            run.summary_not_run += 1
+        elif not section and (row := _pytest_row(line, following)):
+            stream, status, suffix = row
+            run.record(stream, status)
+            if status.startswith("SUB"):
+                _consume_label(suffix, rows)
     return run
 
 
@@ -513,32 +592,54 @@ def _pytest_count(lines: list[str], totals: Counter[str], observed: str | None) 
     run = _pytest_progress(lines)
     if run.complete(totals):
         count = run.parents
-    # -rx can repeat the progress reason, or be its only untruncated copy.
+    # -rx can repeat a no-run reason and also identifies fixture-only xfails.
     not_run = max(run.not_run, run.summary_not_run)
     return count - min(count, totals["xfailed"], not_run)
 
 
-def _pytest_collection(command: list[str]) -> bool:
-    """Direct pytest collection can suppress its entire footer with -qq."""
+def _python_module(args: Iterator[str]) -> str | None:
+    """Consume only interpreter options, stopping at a script, -c, stdin or --."""
+    for arg in args:
+        if arg == "--check-hash-based-pycs":
+            next(args, None)
+            continue
+        option = re.fullmatch(r"-[bBdEiIOPqRsSuvx]*(?:([mWX])(.*))?", arg)
+        if arg == "-" or not option:
+            break
+        if option[1]:
+            value = option[2] or next(args, None)
+            if option[1] == "m":
+                return value
+    return None
+
+
+def _pytest_collection(command: list[str], observed: str | None, output: str) -> bool:
+    """Only a direct pytest invocation can override the last printed summary."""
     program = Path(command[0]).name
-    args = command[1:]
-    if "--" in args:
-        args = args[: args.index("--")]
-    if not {"--co", "--collect-only", "--collectonly"}.intersection(args):
-        return False
-    if program in {"pytest", "py.test"}:
+    args = iter(command[1:])
+    if program not in {"pytest", "py.test"}:
+        python = re.fullmatch(r"(?:python|pypy)[0-9.]*t?", program)
+        if not python or _python_module(args) != "pytest":
+            return False
+    if observed == "pytest collectonly":
         return True
-    if "-m" not in args or not program.startswith(("python", "pypy")):
-        return False
-    module = args.index("-m") + 1
-    return args[module : module + 1] == ["pytest"]
+    # An isolated interpreter bypasses sitecustomize. A final file listing
+    # still identifies configured collection even if -qq hides the footer.
+    if observed is None and _COLLECTION_LISTING.search(output):
+        return True
+    for arg in args:
+        if arg == "--":
+            break
+        if arg in {"--co", "--collect-only", "--collectonly"}:
+            return True
+    return False
 
 
 def _command_result(
     output: str, exit_code: int, observed: str | None, command: list[str]
 ) -> tuple[int | None, int]:
     """Count executed cases from the last recognized summary."""
-    if _pytest_collection(command):
+    if _pytest_collection(command, observed, output):
         return 0, exit_code
     outcome = ""
     # unittest splits descriptions on LF only. Unicode separators are user text.
