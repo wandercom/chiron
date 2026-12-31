@@ -386,6 +386,14 @@ def verify(runs: Path, run: str, role: str, repository: Path, *, replacing: bool
         except HostGitError as error:
             raise ValueError("role inputs are not descended from the prepared projection") \
                 from error
+        # A round can leave ignored build output, so keep the worktree out of this check.
+        staged = run_host_git(repository, [
+            "diff-index", "--cached", "--name-only", "--no-renames", "--no-ext-diff",
+            "--no-textconv", "--ignore-submodules=none", initial, "--",
+        ])
+        if staged:
+            raise ValueError("staged changes relative to HEAD prevent session replacement. "
+                             "Commit or unstage them first.")
         return receipt
     if initial != receipt["initial_commit"]:
         raise ValueError(f"role inputs changed before first launch: HEAD is {initial[:12]}, "
@@ -425,7 +433,8 @@ def main() -> int:
     parser.add_argument("--include", action="append", default=[])
     parser.add_argument("--exclude", action="append", default=[])
     parser.add_argument("--replacing", action="store_true",
-                        help="a replacement round's clone: HEAD descends from the projection")
+                        help="require a prior launch, a HEAD descended from the projection "
+                             "and an index matching HEAD")
     args = parser.parse_args()
     try:
         if args.action == "prepare":
