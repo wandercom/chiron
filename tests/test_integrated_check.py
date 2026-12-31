@@ -32,6 +32,34 @@ def summary(output, code):
     return [PYTHON, "-c", f"print({output!r}); raise SystemExit({code})"]
 
 
+def inspect_observer(runner):
+    # Only the runner loads sitecustomize. Inspect the documented files after
+    # its exit, while the checker still owns the temporary directory.
+    wrapper = dedent("""
+        import os, subprocess, sys
+        from pathlib import Path
+        keys = ("PATH", "HOME", "PYTHONPATH", "PYTHONDONTWRITEBYTECODE")
+        env = {key: os.environ[key] for key in keys}
+        result = subprocess.run(sys.argv[1:], env=env, timeout=15, check=False)
+        observer = Path.cwd().parent / "observer"
+        assert (observer / "sitecustomize.py").is_file()
+        counts = observer / "counts"
+        recorded = counts.exists()
+        if recorded:
+            assert counts.is_file() and counts.stat().st_size > 0
+        files = subprocess.check_output(
+            ["git", "ls-files", "--others"],
+            env={"PATH": env["PATH"], "HOME": env["HOME"], "GIT_CONFIG_NOSYSTEM": "1"},
+            timeout=5,
+        )
+        assert not files, files
+        evidence = "with counts" if recorded else "without counts"
+        print("finished batch 84", evidence, file=sys.stderr)
+        raise SystemExit(result.returncode)
+    """)
+    return [PYTHON, "-S", "-c", wrapper, *runner]
+
+
 class IntegratedCheck(unittest.TestCase):
     def setUp(self):
         space = tempfile.TemporaryDirectory()
@@ -146,9 +174,11 @@ class IntegratedCheck(unittest.TestCase):
         probe = dedent("""
             import os, subprocess, sys
             from pathlib import Path
+            env = {"PATH": os.environ["PATH"], "HOME": os.environ["HOME"],
+                   "GIT_CONFIG_NOSYSTEM": "1"}
             def git(*args):
                 return subprocess.check_output(
-                    ["git", *args], env={"PATH": os.environ["PATH"]}, text=True, timeout=5
+                    ["git", *args], env=env, text=True, timeout=5
                 ).strip()
             source, base, tree, *args = sys.argv[1:]
             assert args == ["two words", "", "$HOME", "*", "--help"]
@@ -193,6 +223,20 @@ class IntegratedCheck(unittest.TestCase):
             self.assertTrue(path.is_absolute())
             self.assertFalse(path.exists())
         self.assertEqual((self.repo / "right").read_text(), "dirty")
+
+    def test_fast_forwardable_head_stays_staged_on_the_detached_base(self):
+        """A fast-forward would give the right tree but silently move HEAD to the topic."""
+        self.base = self.git("rev-parse", "topic^")
+        self.tree = self.git("rev-parse", "topic^{tree}")
+        command = ["git", "status", "--porcelain=v2", "--branch"]
+        _, diagnostics = self.check_report(command, "unknown_count", None, 0, base=self.base)
+        lines = diagnostics.splitlines()
+        self.assertIn(f"# branch.oid {self.base}", lines)
+        self.assertIn("# branch.head (detached)", lines)
+        self.assertTrue(
+            any(line.startswith("1 A. ") and line.endswith(" right") for line in lines),
+            diagnostics,
+        )
 
     def check_command_not_run(self, status, **revisions):
         # A null exit_code alone cannot prove the command had no side effects.
@@ -249,7 +293,7 @@ class IntegratedCheck(unittest.TestCase):
         return subprocess.run(
             command,
             cwd=self.repo,
-            env={"PATH": self.env["PATH"]},
+            env={"PATH": self.env["PATH"], "HOME": str(self.root)},
             capture_output=True,
             timeout=15,
             check=False,
@@ -275,8 +319,12 @@ class IntegratedCheck(unittest.TestCase):
     def test_explicit_zero_run_errors_normalize_five_on_any_python(self):
         output = "Ran 0 tests in 0.001s\n\nFAILED (errors=2)\nlog line 57"
         report, diagnostics = self.check_report(summary(output, 5), "failed", 0, 1)
+        self.assertIs(type(report["raw_exit_code"]), int)
         self.assertEqual(report["raw_exit_code"], 5)
         self.assertIn("log line 57", diagnostics)
+        # Only the last summary may trigger normalization of the process exit.
+        empty = output + "\nRan 0 tests in 0.002s\n\nNO TESTS RAN"
+        self.check_report(summary(empty, 5), "zero_tests", 0, 5)
 
     def test_empty_discovery_preserves_process_exit(self):
         command = suite("pass")
@@ -294,27 +342,92 @@ class IntegratedCheck(unittest.TestCase):
                 with self.subTest(part=2):
                     self.assertEqual(Path("left").read_text(), "base")
         """)
-        # Check the documented files after the runner exits, before checker cleanup.
-        # The wrapper ignores sitecustomize so only the runner can record the skip.
-        wrapper = dedent("""
-            import os, subprocess, sys
-            from pathlib import Path
-            keys = ("PATH", "PYTHONPATH", "PYTHONDONTWRITEBYTECODE")
-            env = {key: os.environ[key] for key in keys}
-            result = subprocess.run(sys.argv[1:], env=env, timeout=15, check=False)
-            counts = Path.cwd().parent / "observer" / "counts"
-            assert counts.is_file() and counts.stat().st_size > 0
-            files = subprocess.check_output(
-                ["git", "ls-files", "--others"], env={"PATH": env["PATH"]}, timeout=5
-            )
-            assert not files, files
-            print("finished batch 84", file=sys.stderr)
-            raise SystemExit(result.returncode)
-        """)
-        command = [PYTHON, "-S", "-c", wrapper, *runner]
-        _, diagnostics = self.check_report(command, "passed", 1, 0)
+        _, diagnostics = self.check_report(inspect_observer(runner), "passed", 1, 0)
         self.assertIn("OK (skipped=1)", diagnostics)
-        self.assertIn("finished batch 84", diagnostics)
+        self.assertIn("finished batch 84 with counts", diagnostics)
+
+    def test_explicit_result_class_keeps_its_own_start_and_stop_callbacks(self):
+        """Regressions W9/T16 and W20/T16. Either override must work independently."""
+        source = dedent("""
+            import sys, unittest
+            seen = []
+            class Start(unittest.TextTestResult):
+                def startTest(self, test):
+                    seen.append(test.id())
+                    unittest.TestResult.startTest(self, test)
+            class Stop(unittest.TextTestResult):
+                def stopTest(self, test):
+                    seen.append(test.id())
+            class Cases(unittest.TestCase):
+                def test_live(self):
+                    pass
+                def test_skip(self):
+                    self.skipTest("unused")
+            reporter = {"start": Start, "stop": Stop}[sys.argv[1]]
+            runner = unittest.TextTestRunner(resultclass=reporter)
+            result = runner.run(unittest.defaultTestLoader.loadTestsFromTestCase(Cases))
+            assert type(result) is reporter
+            print(sys.argv[1], *seen)
+            raise SystemExit(not result.wasSuccessful())
+        """)
+        for callback in ("start", "stop"):
+            with self.subTest(callback=callback):
+                command = inspect_observer([PYTHON, "-c", source, callback])
+                _, diagnostics = self.check_report(command, "passed", 1, 0)
+                self.assertIn(
+                    f"{callback} __main__.Cases.test_live __main__.Cases.test_skip",
+                    diagnostics.splitlines(),
+                )
+                self.assertIn("OK (skipped=1)", diagnostics)
+                self.assertIn("finished batch 84 without counts", diagnostics)
+
+    def test_observer_requires_skips_and_complete_invocations(self):
+        """A partial observation must not replace the runner's progress with zero."""
+        incomplete = dedent("""
+            import unittest
+            class Cases(unittest.TestCase):
+                def test_skip(self):
+                    self.skipTest("unused")
+            class Partial(unittest.TestCase):
+                def run(self, result):
+                    result.startTest(self)
+                    result.addSuccess(self)
+                    # Deliberately omit stopTest for just this invocation.
+            cases = unittest.TestSuite([Cases("test_skip"), Partial()])
+            unittest.TextTestRunner().run(cases)
+        """)
+        for runner, result_line in (
+            (suite("def test_live(self): pass"), "OK"),
+            ([PYTHON, "-c", incomplete], "OK (skipped=1)"),
+        ):
+            with self.subTest(result=result_line):
+                _, diagnostics = self.check_report(inspect_observer(runner), "passed", 1, 0)
+                self.assertIn(result_line, diagnostics.splitlines())
+                self.assertIn("finished batch 84 without counts", diagnostics)
+
+    def test_observer_totals_must_both_match_the_reported_summary(self):
+        """An observation for one run with two skips cannot override a different summary."""
+        source = dedent("""
+            import io, sys, unittest
+            class Cases(unittest.TestCase):
+                def test_parts(self):
+                    for step in range(3):
+                        with self.subTest(step=step):
+                            if step < 2:
+                                self.skipTest("unused")
+            result = unittest.TextTestRunner(stream=io.StringIO()).run(Cases("test_parts"))
+            assert result.testsRun == 1 and len(result.skipped) == 2 and result.wasSuccessful()
+            print(sys.argv[1])
+        """)
+        # Only the matching report can use the hidden success. Otherwise use run - skips.
+        for ran, skipped, count in (("1 test", 2, 1), ("1 test", 1, 0), ("4 tests", 2, 2)):
+            with self.subTest(ran=ran, skipped=skipped):
+                output = f"Ran {ran} in 0.01s\n\nOK (skipped={skipped})"
+                command = inspect_observer([PYTHON, "-c", source, output])
+                status = "passed" if count else "zero_tests"
+                _, diagnostics = self.check_report(command, status, count, 0)
+                self.assertIn(output, diagnostics)
+                self.assertIn("finished batch 84 with counts", diagnostics)
 
     def test_skipped_subtest_cannot_hide_enclosing_failure_or_error(self):
         """Regression: both outcomes execute the enclosing method once."""
@@ -412,6 +525,27 @@ class IntegratedCheck(unittest.TestCase):
             self.assertIn("Ran 2 tests in ", diagnostics)
             self.assertIn("OK (skipped=2)", diagnostics)
 
+    def test_explicitly_selected_set_up_module_is_a_method_skip(self):
+        """Regression W9/T13. Treating this as a fixture would invent a passing test."""
+        methods = """
+            def setUpModule(self):
+                self.skipTest("selected method")
+        """
+        command = suite(methods, "-v", "Cases.setUpModule", no_site=True)
+        _, diagnostics = self.check_report(command, "zero_tests", 0, 0)
+        self.assertIn(
+            "setUpModule (__main__.Cases.setUpModule) ... skipped 'selected method'", diagnostics
+        )
+        self.assertIn("Ran 1 test in ", diagnostics)
+        # A real module fixture names only its owner. The same run and skip
+        # totals must now leave the live method intact.
+        fixture = (
+            "setUpModule (test_blocked) ... skipped 'module unavailable'\n"
+            "test_live (test_active.Cases.test_live) ... ok\n\n"
+            f"{'-' * 70}\nRan 1 test in 0.01s\n\nOK (skipped=1)"
+        )
+        self.check_report(summary(fixture, 0), "passed", 1, 0)
+
     def test_without_observer_progress_proves_one_execution(self):
         command = suite("""
             def test_live(self):
@@ -452,6 +586,7 @@ class IntegratedCheck(unittest.TestCase):
             "log\n...\nend",
             "log\n.s\nend",
             "log\ntest_echo (__main__.Cases.test_echo) ... ok\nend",
+            "log\nRan 1 test in 0.001s\n.s\nend",
         ):
             with self.subTest(label=label):
                 command = suite(f"""
@@ -476,6 +611,54 @@ class IntegratedCheck(unittest.TestCase):
         _, diagnostics = self.check_report(command, "passed", 1, 0)
         self.assertEqual(diagnostics.count("part description ... skipped 'unused'"), 2)
         self.assertIn("test_ready (", diagnostics)
+
+    def test_generated_method_names_keep_dot_rows_inside_skipped_labels(self):
+        """Regression W9/T13. A space or parenthesis must not hide a subtest heading."""
+        source = dedent(r"""
+            import sys, unittest
+            parts = int(sys.argv.pop(1))
+            class Cases(unittest.TestCase):
+                def test_live(self):
+                    pass
+                def part(self):
+                    for _ in range(parts):
+                        with self.subTest("log\n.s\nend"):
+                            self.skipTest("unused")
+            setattr(Cases, "test route (edge)", Cases.part)
+            unittest.main()
+        """)
+        # In the second run, falling back to two methods minus two skips
+        # would conceal the independent success.
+        for parts, extra, status, count in (
+            (1, [], "zero_tests", 0),
+            (2, ["Cases.test_live"], "passed", 1),
+        ):
+            with self.subTest(parts=parts):
+                runner = [PYTHON, "-S", "-c", source, str(parts), "-v"]
+                command = [*runner, "Cases.test route (edge)", *extra]
+                _, diagnostics = self.check_report(command, status, count, 0)
+                self.assertIn("test route (edge) (__main__.Cases.test route (edge))", diagnostics)
+                self.assertEqual(diagnostics.count("[log\n.s\nend] ... skipped 'unused'"), parts)
+
+    def test_quoted_run_and_traceback_boundaries_keep_prior_success(self):
+        """Regression W9/T13. Splitting inside the label loses the only real success."""
+        for line in ("Ran 8 tests in 0.01s", "=" * 70, "-" * 70):
+            with self.subTest(quoted=line):
+                # Cutting progress at the quoted line leaves two skips for two
+                # methods. Subtracting those skips would give a false zero.
+                label = f"start\n{line}\nend"
+                methods = f"""
+                    def test_live(self):
+                        pass
+                    def test_parts(self):
+                        for part in range(2):
+                            with self.subTest({label!r}, part=part):
+                                self.skipTest("unused")
+                """
+                command = suite(methods, "-v", no_site=True)
+                _, diagnostics = self.check_report(command, "passed", 1, 0)
+                self.assertEqual(diagnostics.count(f"[{label}]"), 2)
+                self.assertIn("OK (skipped=2)", diagnostics)
 
     def test_contradictory_progress_falls_back_to_summary(self):
         """Inconsistent method or skip totals require max(0, run - skipped)."""
@@ -560,6 +743,29 @@ class IntegratedCheck(unittest.TestCase):
                 self.assertIn("Ran 3 tests in ", diagnostics)
                 self.assertIn("FAILED (errors=3, skipped=1)", diagnostics)
                 self.assertEqual(diagnostics.count("ERROR: test_repeat ("), 3)
+
+    def test_separate_selection_and_enclosing_error_have_different_run_totals(self):
+        """Regression W20/T8. Only a separate selection adds a second execution."""
+        # In the first two cases even the order of the progress lines is identical.
+        for runs in (("both",), ("parts", "error"), ("error", "parts")):
+            with self.subTest(runs=runs):
+                methods = f"""
+                    runs = iter({runs!r})
+                    def test_repeat(self):
+                        run = next(self.runs)
+                        if run in ("parts", "both"):
+                            with self.subTest(step=0):
+                                self.skipTest("unused")
+                            with self.subTest(step=1):
+                                self.fail("part failed")
+                        if run in ("error", "both"):
+                            raise RuntimeError("method error")
+                """
+                selections = ["Cases.test_repeat"] * len(runs)
+                command = suite(methods, "-v", *selections, no_site=True)
+                _, diagnostics = self.check_report(command, "failed", len(runs), 1)
+                self.assertIn(f"Ran {len(runs)} test", diagnostics)
+                self.assertIn("FAILED (failures=1, errors=1, skipped=1)", diagnostics)
 
     def test_repeated_failing_subtests_without_observer(self):
         """Regression. Two failures per active invocation still count only once each."""
@@ -730,6 +936,43 @@ class IntegratedCheck(unittest.TestCase):
                     output = f"{passed} passed, {parts} subtests passed{suffix}"
                     status = "passed" if passed else "zero_tests"
                     self.check_report(summary(output, 0), status, passed, 0)
+
+    def test_visible_pytest_subtests_count_executed_parents(self):
+        """Regressions W9/T13 and W5/T13. The parent PASSED row alone is misleading."""
+        # Plain pytest 9 -vv -s rows keep this input available to unittest-only
+        # callers and older pytest versions that cannot emit subtest progress.
+        skipped = dedent("""
+            test_parts.py::Cases::test_skips SUBSKIPPED(index=0) (unused)
+            test_parts.py::Cases::test_skips SUBSKIPPED(index=1) (unused)
+            test_parts.py::Cases::test_skips PASSED
+        """).strip()
+        failed = dedent("""
+            test_parts.py::Cases::test_failures SUBFAILED(index=0)
+            test_parts.py::Cases::test_failures SUBFAILED(index=1)
+            test_parts.py::Cases::test_failures PASSED
+        """).strip()
+        mixed = dedent("""
+            test_parts.py::Cases::test_mixed SUBSKIPPED(index=0) (unused)
+            test_parts.py::Cases::test_mixed SUBPASSED(index=1)
+            test_parts.py::Cases::test_mixed SUBPASSED(index=2)
+            test_parts.py::Cases::test_mixed PASSED
+            test_parts.py::Cases::test_whole SKIPPED (unavailable)
+            test_parts.py::Cases::test_live PASSED
+        """).strip()
+        # Mixed and live each contribute one. An independent failure must
+        # survive grouping the two failed parts in the last run.
+        successes = f"{skipped}\n{mixed}"
+        failures = f"{mixed}\ntest_parts.py::Cases::test_error FAILED\n{failed}"
+        for rows, totals, code, status, count in (
+            (skipped, "1 passed, 2 skipped", 0, "zero_tests", 0),
+            (failed, "2 failed, 1 passed", 1, "failed", 1),
+            (successes, "3 passed, 4 skipped, 2 subtests passed", 0, "passed", 2),
+            (failures, "3 failed, 3 passed, 2 skipped, 2 subtests passed", 1, "failed", 4),
+        ):
+            with self.subTest(totals=totals):
+                output = f"{rows}\n\n=== {totals} in 0.01s ==="
+                _, diagnostics = self.check_report(summary(output, code), status, count, code)
+                self.assertIn(output, diagnostics)
 
     def test_last_complete_summary_across_runners(self):
         output = "81 passed\nRan 4 tests in 0.02s\n\nOK (skipped=1)\n1 passed in 1st round"
