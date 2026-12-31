@@ -68,47 +68,70 @@ _RAN = re.compile(rf"Ran ({_NUMBER}) tests? in {_SECONDS}")
 _DETAIL = rf"(?:skipped|failures|errors|expected failures|unexpected successes)={_NUMBER}"
 _RESULT = re.compile(rf"NO TESTS RAN|(?:OK|FAILED)(?: \({_DETAIL}(?:, {_DETAIL})*\))?")
 _FIXTURES = ("setUpClass ", "tearDownClass ", "setUpModule ", "tearDownModule ")
+_METHOD = r"\S+ \([^)]+\)"
+_DESCRIPTION = re.compile(rf"(?:  )?{_METHOD}")
+_VERBOSE = re.compile(rf"(  )?({_METHOD}).* \.\.\.(?: (.*))?")
+_FAILURE = re.compile(rf"(?:ERROR|FAIL): ({_METHOD})")
 
 
 def _progress(lines: list[str]) -> Iterator[str]:
-    """Rejoin unittest's optional docstring line with the test it describes."""
-    for index in reversed(range(len(lines))):
+    """Read the last run in order, consuming each docstring with its description."""
+    index = len(lines)
+    while index and not _RAN.fullmatch(lines[index - 1]):
+        index -= 1
+    while index < len(lines):
         line = lines[index]
-        if _RAN.fullmatch(line):
-            break
-        if re.match(r"(?:  )?\S+ \([^)]+\)", line) and " ... " not in line:
-            if index + 1 < len(lines) and " ... " in lines[index + 1]:
-                line += " " + lines[index + 1]
+        index += 1
+        if " ..." not in line and _DESCRIPTION.match(line):
+            if index < len(lines) and " ..." in lines[index]:
+                line += " " + lines[index]
+                index += 1
         yield line
 
 
+def _verbose_counts(progress: list[str]) -> tuple[int, int, int]:
+    """Count completions, failures and skips that don't consume another method."""
+    completed = failed = extra_skips = 0
+    parent = failed_parent = None
+    saw_skip = False
+    for line in progress:
+        if not (match := _VERBOSE.fullmatch(line)):
+            continue
+        indent, method, status = match.groups("")
+        if method.startswith(_FIXTURES):
+            extra_skips += status.startswith("skipped ")
+        elif status in ("ERROR", "FAIL"):
+            # A failing subtest and its enclosing method can both report errors.
+            failed += failed_parent != method
+            failed_parent = method
+        elif not indent:
+            # Each new invocation starts its own group, even for the same name.
+            parent = method
+            failed_parent = None
+            saw_skip = False
+            completed += status in ("ok", "expected failure", "unexpected success")
+        elif method == parent and status.startswith("skipped "):
+            extra_skips += saw_skip
+            saw_skip = True
+    return completed, failed, extra_skips
+
+
 def _visible_count(lines: list[str], ran: int, skipped: int) -> int:
-    """Group verbose skip and failure events by their enclosing method."""
-    skipped_methods = []
+    """Use the strongest lower bound from the summary and visible outcomes."""
+    progress = list(_progress(lines))
+    completed, failed, extra_skips = _verbose_counts(progress)
     failed_methods = set()
-    fixture_skips = 0
-    completed = 0
-    for line in _progress(lines):
+    for line in progress:
         if re.fullmatch(r"[.sEFxu]+", line):
             # F and E may repeat for multiple subtests in one method.
             completed += sum(line.count(marker) for marker in ".xu")
-        elif re.fullmatch(
-            r"\S+ \([^)]+\).* \.\.\. (?:ok|expected failure|unexpected success)", line
-        ):
-            completed += 1
-        elif re.match(r"(?:setUp|tearDown)(?:Class|Module) \(.+\) \.\.\. skipped ", line):
-            fixture_skips += 1
-        elif line.startswith("skipped "):
-            fixture_skips += 1
-        elif match := re.match(r"  (\S+ \([^)]+\)).* \.\.\. skipped ", line):
-            skipped_methods.append(match[1])
-        elif match := re.match(r"(?:ERROR|FAIL): (\S+ \([^)]+\))", line):
+        elif match := _FAILURE.match(line):
             if not match[1].startswith(_FIXTURES):
                 failed_methods.add(match[1])
 
-    skip_only = set(skipped_methods) - failed_methods
-    unseen = max(0, skipped - fixture_skips - len(skipped_methods))
-    return min(ran, max(ran - unseen - len(skip_only), completed + len(failed_methods)))
+    # Error reports repeat verbose failures but also appear in quiet runs.
+    visible = completed + max(failed, len(failed_methods))
+    return min(ran, max(ran - skipped + extra_skips, visible))
 
 
 def _unittest_result(lines: list[str], ran: int, outcome: str, code: int,

@@ -45,16 +45,21 @@ seconds such as `0.02s`. Pytest can append a clock duration such as
 `(0:01:05)`. A unittest summary requires the timed `Ran` line followed by
 `OK`, `FAILED` or `NO TESTS RAN`, with any standard result details.
 A log line such as `1 passed in 1st round` supplies no count.
-Skips and deselections do not count. A unittest method with one or
-more completed or failed subtests counts once, even if another subtest skips.
-A method that fails or raises an error after a skipped subtest also counts
-once. A method containing only skipped subtests counts zero. Fixture skips do not
-subtract from the number of executed methods. If a broken class fixture
-prevents any method from running, the checker reports failed with count 0
-and exit_code 1. Python 3.12 can exit 5 in this case. When unittest reports
-zero tests and FAILED with errors, the checker normalizes that 5 to 1 and
-includes raw_exit_code 5 to preserve the process result. Otherwise exit 5
-with a zero count means no tests were collected.
+
+Skips and deselections do not count. Unittest counts apply to each invocation
+of a method. Selecting the same method twice counts two executions if both
+finish successfully and zero if both skip. One or more completed or failed
+subtests count once for the enclosing invocation, even if another subtest
+skips. A method that fails or raises an error after a skipped subtest also
+counts once. A method containing only skipped subtests counts zero.
+Fixture skips do not subtract from the number of executed methods.
+
+If a broken class fixture prevents any method from running, the checker
+reports `failed` with count 0 and `exit_code` 1. Python 3.12 can exit 5 in
+this case. When unittest reports zero tests and `FAILED` with errors, the
+checker normalizes that 5 to 1 and includes `raw_exit_code` 5 to preserve
+the process result. Otherwise exit 5 with a zero count means no tests
+were collected.
 
 Even verbose unittest output can omit successful subtests. The checker
 prepends a temporary directory to the command's PYTHONPATH. Its sitecustomize
@@ -64,17 +69,19 @@ The checker sets PYTHONDONTWRITEBYTECODE=1 for the command to keep Python
 from writing bytecode caches outside the temporary directory.
 This can shadow an existing sitecustomize module. Use one runner per command.
 
-If Python ignores the observer (for example with -I or -S), the checker
+If Python ignores the observer (for example with `-I` or `-S`), the checker
 falls back to text. Keep default or verbose progress output for this case.
-The fallback groups verbose subtest skips and named ERROR or FAIL reports
-by enclosing method, including when a docstring puts the status on the
-next line. A method with both counts once. Explicit verbose `ok` results
-count as completed methods. Progress markers for
-successful methods also give a lower bound. Avoid
-logging lines that look like progress markers. Text alone cannot reliably
-distinguish a passing subtest beside a skip from a fully skipped method.
-For exact counts in that situation, use a wrapper that reports executed
-methods explicitly.
+With `-v`, each method heading starts a new group of subtests, even when
+the name repeats. A docstring on the next line belongs to that heading.
+The checker treats a description such as `skipped on this platform` as
+text. It recognizes a fixture skip only when unittest names the class
+or module setup or teardown that skipped.
+
+Explicit successes, progress markers and named `ERROR` or `FAIL` reports
+give a lower bound on executions. Avoid logging lines that look like
+progress markers. Text alone cannot reliably distinguish a passing subtest
+beside a skip from a fully skipped method. For exact counts in that situation,
+use a wrapper that reports executed methods explicitly.
 
 For pytest, `20 passed, 7 subtests passed` counts 20 executed tests.
 Subtest totals never increase the count. A warning-only summary with
