@@ -22,7 +22,12 @@ from pathlib import Path, PurePosixPath
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from factory_runtime.host_git import HostGitError, materialize_commit, run_host_git  # noqa: E402
+from factory_runtime.host_git import (  # noqa: E402
+    OBJECT_ID,
+    HostGitError,
+    materialize_commit,
+    run_host_git,
+)
 from factory_runtime.kindex_workspace import NO_INDEX_MARKER, mark_no_index  # noqa: E402
 
 record = (importlib.import_module("harness.run_record") if __package__
@@ -367,6 +372,44 @@ def _launched(root: Path, role: str, repository: Path) -> bool:
     return False
 
 
+def _copy_index_file(source: Path, destination: Path) -> None:
+    """Only copy regular files from the author-owned Git directory."""
+    fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as stream:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise ValueError(f"not a regular Git index file: {source}")
+        with destination.open("xb") as target:
+            shutil.copyfileobj(stream, target)
+
+
+def _has_staged_changes(repository: Path, head: str) -> bool:
+    """Compare the next commit with the verified HEAD, excluding worktree and intent-only edits."""
+    diff = [
+        "diff-index", "--cached", "--ita-invisible-in-index", "--name-only", "--no-renames",
+        "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", head, "--",
+    ]
+    git = repository.resolve() / ".git"
+    shared = [path for path in git.glob("sharedindex.*")
+              if OBJECT_ID.fullmatch(path.name.removeprefix("sharedindex."))]
+    if not shared:
+        return bool(run_host_git(repository, diff))
+
+    # Git refreshes the shared index mtime even on reads with --no-optional-locks.
+    # Give it private index files while sharing the clone's existing object store.
+    with tempfile.TemporaryDirectory(prefix="factory-index-") as temporary:
+        private = Path(temporary)
+        mark_no_index(private)
+        (private / "commondir").write_bytes(os.fsencode(git) + b"\n")
+        (private / "HEAD").write_text(head + "\n", encoding="ascii")
+        _copy_index_file(git / "index", private / "index")
+        # The link extension contains the shared file's raw hash. Older copies can be large.
+        index = (private / "index").read_bytes()
+        for path in shared:
+            if bytes.fromhex(path.name.removeprefix("sharedindex.")) in index:
+                _copy_index_file(path, private / path.name)
+        return bool(run_host_git(repository, [f"--git-dir={private}", *diff]))
+
+
 def verify(runs: Path, run: str, role: str, repository: Path, *, replacing: bool = False) -> dict:
     root, task = record.load(runs, run)
     if (root / "inputs").is_symlink():
@@ -386,12 +429,7 @@ def verify(runs: Path, run: str, role: str, repository: Path, *, replacing: bool
         except HostGitError as error:
             raise ValueError("role inputs are not descended from the prepared projection") \
                 from error
-        # A round can leave ignored build output, so keep the worktree out of this check.
-        staged = run_host_git(repository, [
-            "diff-index", "--cached", "--name-only", "--no-renames", "--no-ext-diff",
-            "--no-textconv", "--ignore-submodules=none", initial, "--",
-        ])
-        if staged:
+        if _has_staged_changes(repository, initial):
             raise ValueError("staged changes relative to HEAD prevent session replacement. "
                              "Commit or unstage them first.")
         return receipt
@@ -434,7 +472,7 @@ def main() -> int:
     parser.add_argument("--exclude", action="append", default=[])
     parser.add_argument("--replacing", action="store_true",
                         help="require a prior launch, a HEAD descended from the projection "
-                             "and an index matching HEAD")
+                             "and no staged changes relative to HEAD")
     args = parser.parse_args()
     try:
         if args.action == "prepare":
