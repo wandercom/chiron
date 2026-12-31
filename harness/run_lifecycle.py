@@ -1,4 +1,7 @@
-"""Retire one run after Validator exit or exact-head required GitHub checks."""
+"""Retire one run after Validator exit or exact-head required GitHub checks.
+
+A run started with a proof arbiter also needs its ``done`` before passing checks finish it.
+"""
 from __future__ import annotations
 
 import datetime as dt
@@ -24,6 +27,7 @@ from factory_runtime.storage import run_storage_lock
 
 lane_watchdog = importlib.import_module("harness.lane_watchdog")
 run_record = importlib.import_module("harness.run_record")
+proof_record = importlib.import_module("harness.proof_record")
 
 TERMINAL = "lifecycle-terminal.json"
 TRACK = "lifecycle-pr.json"
@@ -125,7 +129,7 @@ def validate_check_names(checks: tuple[str, ...]) -> None:
 
 def track(
     root: Path, url: str, head: str, checks: tuple[str, ...] = (), *,
-    preserve_checks: bool = False,
+    preserve_checks: bool = False, repository: Path | None = None,
 ) -> None:
     if not PR_URL.fullmatch(url) or not SHA.fullmatch(head):
         raise ValueError("cannot track a PR without an exact GitHub URL and full candidate SHA")
@@ -137,7 +141,10 @@ def track(
             if prior.get("url") == url:
                 checks = tuple(prior["expected_checks"])
                 validate_check_names(checks)
-        store(root / TRACK, {"url": url, "head": head, "expected_checks": sorted(set(checks))})
+        # Where the candidate's commits are: the task's own repository may not have them.
+        where = {} if repository is None else {"repository": str(repository.resolve())}
+        store(root / TRACK, {"url": url, "head": head, "expected_checks": sorted(set(checks)),
+                             **where})
 
 
 def green(root: Path) -> dict[str, Any] | None:
@@ -730,6 +737,27 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
             _tell(root, doc, text)
             return True
 
+    unproven = ""
+
+    def finished(evidence: dict[str, Any]) -> bool:
+        """Passing checks finish a run only when its arbiter, if it has one, says done."""
+        nonlocal unproven
+        ruled = proof_record.ruling(root, doc, evidence["pr"])
+        if ruled is None:
+            return True
+        evidence["proof"] = ruled
+        if ruled["done"]:
+            return True
+        text = proof_record.notice(root, evidence["pr"], ruled)
+        if text != unproven:
+            # Said once per answer: a silent refusal would leave the run waiting on nobody.
+            with run_storage_lock(root, lifecycle=True):
+                if _same_validator_generation(root, kickoff, validator):
+                    run_record.message(root, "validator", "host", text,
+                                       log=doc.get("log") or os.devnull)
+                    unproven = text
+        return False
+
     orchestrator["publish"] = publish
     next_ci = 0.0
     while True:
@@ -796,6 +824,8 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
                 ci_evidence = None
                 if finishing is None and time.monotonic() >= next_ci and (root / TRACK).is_file():
                     ci_evidence = green(root)
+                    if ci_evidence is not None and not finished(ci_evidence):
+                        ci_evidence = None
                     next_ci = time.monotonic() + ci_interval
                 if finishing is not None or ci_evidence is not None:
                     with run_storage_lock(root, lifecycle=True):

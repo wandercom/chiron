@@ -200,9 +200,14 @@ lint: check-python ## ruff over core/runtime/scripts/tests and executable Python
 		harness/escalate.py harness/telemetry.py harness/seat_attention.py harness/seat_supervisor.py harness/validator_input.py harness/validator_mirror.py \
 		harness/phase_compiler.py harness/repo_rules.py harness/run_guidance.py harness/semantic_union.py \
 		harness/lane_watchdog.py harness/supervise_advisory.py harness/watchdog.py \
+<<<<<<< HEAD
+		harness/spawn.py harness/with_secret.py harness/run_record.py harness/run_lifecycle.py harness/proof_record.py harness/validate_candidate.py harness/machine_invocation.py \
+		harness/dash_status.py harness/persistent_lane.py harness/native_session.py harness/trusted_start.py harness/inbox_wake.py harness/lane_admission.py harness/role_inputs.py harness/model_settings.py harness/route_status.py harness/native_trust_handoff.py harness/git_read.py
+=======
 		harness/spawn.py harness/with_secret.py harness/run_record.py harness/run_lifecycle.py harness/validate_candidate.py harness/machine_invocation.py \
 		harness/dash_status.py harness/persistent_lane.py harness/native_session.py harness/trusted_start.py harness/inbox_wake.py harness/lane_admission.py harness/role_inputs.py harness/model_settings.py harness/route_status.py harness/native_trust_handoff.py harness/git_read.py \
 		harness/ci_receipts.py harness/receipts_account.py harness/commit_validator_separation.py
+>>>>>>> origin/main
 
 typecheck: check-python ## mypy over core/runtime/scripts and executable Python harness controls
 	$(PY) -m mypy factory_core factory_runtime scripts \
@@ -219,7 +224,7 @@ typecheck: check-python ## mypy over core/runtime/scripts and executable Python 
 		harness/escalate.py harness/telemetry.py harness/seat_attention.py harness/seat_supervisor.py harness/validator_input.py harness/validator_mirror.py \
 		harness/phase_compiler.py harness/repo_rules.py harness/run_guidance.py harness/semantic_union.py \
 		harness/lane_watchdog.py harness/supervise_advisory.py harness/watchdog.py \
-		harness/spawn.py harness/with_secret.py harness/run_record.py harness/run_lifecycle.py harness/validate_candidate.py harness/machine_invocation.py \
+		harness/spawn.py harness/with_secret.py harness/run_record.py harness/run_lifecycle.py harness/proof_record.py harness/validate_candidate.py harness/machine_invocation.py \
 		harness/dash_status.py harness/persistent_lane.py harness/native_session.py harness/trusted_start.py harness/inbox_wake.py harness/lane_admission.py harness/role_inputs.py harness/model_settings.py harness/route_status.py harness/native_trust_handoff.py harness/git_read.py
 	$(PY) -m mypy --explicit-package-bases harness/receipts_account.py harness/commit_validator_separation.py
 

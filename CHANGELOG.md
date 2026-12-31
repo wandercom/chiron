@@ -7,6 +7,13 @@ public API is still pre-1.0.
 
 ### Added
 
+<<<<<<< HEAD
+- `FACTORY_PROOF_ARBITER` names a command outside Factory that rules on a run's proof. Passing
+  required checks then finish the run only when it answers `done` for that commit; otherwise the
+  run stays open and the Validator is told what is missing. Unset, nothing changes. `proof.sh` can
+  take pictures and videos, record each file against the exact commit in `proof.json`, and copy
+  the proof to a place the target declares. See [Proof before done](README.md#proof-before-done).
+=======
 - Grok runs through `cursor-agent` again, and setup's default Tester is `grok-4.7-high` on
   it, so a plain setup no longer needs `--tester`. Every other hosted model family still
   runs only on its own vendor's CLI, and the `grok` agent is still refused.
@@ -21,6 +28,7 @@ public API is still pre-1.0.
   Coder only. No launch requires the file.
 - `docs/standards/REVIEW.md` has seven challenge lenses for a contract or a finished change. The
   Orchestrator applies them to the contract before authors build on it.
+>>>>>>> origin/main
 - The Validator reports run progress on one Dash task. The Orchestrator checks delivery
   from local status. Authors share progress and evidence internally through commits and
   the lane protocol. Run status retains local observations for all four seats.

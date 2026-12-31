@@ -13,8 +13,23 @@
 #   teardown:  <script>        # always runs, even after failures
 #   access:    <path-or-text>  # where a human finds entry points + credentials doc
 #   probe: <name>:: <command>  # exercised via receipt.sh; nonzero = proof failure
+#   picture: <name>:: <command> # takes a screenshot into "$PROOF_FILE" plus .png, .jpg, .webp
+#                              # or .gif while the environment is up
+#   video: <name>:: <command>  # the same for a recording: .mp4, .mov or .webm
+#   link: <name>:: <address>   # an https address where the result can be tried
 #   lfs: required              # read by endgame.sh, not here: judge Git LFS content, never
 #                              # pointer stubs (see harness/README.md, Genericity)
+#
+# Evidence that outlives the run is recorded in proof/proof.json (harness/proof_record.py), for
+# the exact commit checked out here. These four lines turn it on, and picture, video and link
+# need them:
+#   repository: <OWNER/NAME>   # the repository the proof is for
+#   keep:      <command>       # copies "$PROOF_DIR" to a lasting place, before teardown; a key
+#                              # it needs goes through "$PROOF_HARNESS/with_secret.py"
+#   kept-at:   <place>         # that place; {run} and {commit} are filled in
+#   readers:   <who>, <who>    # who can open it there
+#   data:      made-up | real  # what the evidence shows; made-up unless declared
+# FACTORY_PROOF_MAKER names the seat making the proof; unset, it reads as the author's own.
 # usage: proof.sh <run>
 set -uo pipefail
 # shellcheck source=harness/factory_python.sh
@@ -39,6 +54,19 @@ PROVISION=$(conf_one provision); TEARDOWN=$(conf_one teardown); ACCESS=$(conf_on
 PROOF="$ROOT/proof"; mkdir -p "$PROOF"
 export PROOF_DIR="$PROOF"
 FAILED=0
+# An earlier attempt's record never stands for this one.
+rm -f "$PROOF/proof.json"
+COMMIT=""
+python3 "$D/proof_record.py" check "$CONF"; rc=$?
+if [ "$rc" -eq 0 ]; then
+  COMMIT=$(python3 "$D/proof_record.py" version "$H" "$ROOT") || exit 1
+  EVIDENCE=$(mktemp) || exit 1
+  trap 'rm -f "$EVIDENCE"' EXIT
+elif [ "$rc" -ne 3 ]; then
+  exit 64  # A half-declared record is a gap to fix before anything runs.
+fi
+# kind, name, command or address, exit status
+evidence() { [ -z "$COMMIT" ] || printf '%s\0' "$@" >> "$EVIDENCE"; }
 
 echo "== provision =="
 if ! "$D/receipt.sh" bash -c "$PROVISION"; then
@@ -58,12 +86,50 @@ if [ "$FAILED" -eq 0 ]; then
     # artifact so a human can read proof without walking the chain.
     cp "$H/receipts/$RID.log" "$PROOF/$NAME.out" 2>/dev/null \
       || printf '%s\n' "$RECEIPT_LINE" > "$PROOF/$NAME.out"
+    evidence output "$NAME" "$CMD" "$rc"
     if [ "$rc" -eq 0 ]; then
       echo "   $NAME: GREEN ($RID)"
     else
       echo "   $NAME: RED ($RID — see $PROOF/$NAME.out)"; FAILED=1
     fi
   done < <(grep -E '^probe:' "$CONF")
+
+  while IFS= read -r line; do
+    KIND="${line%%:*}"; line="${line#*:}"
+    NAME="${line%%::*}"; CMD="${line#*::}"
+    NAME=$(printf '%s' "$NAME" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+    CMD=$(printf '%s' "$CMD" | sed 's/^[[:space:]]*//; s/[[:space:]]*$//')
+    if [ "$KIND" = link ]; then evidence link "$NAME" "$CMD" 0; continue; fi
+    printf -- '-- %s: %s\n' "$KIND" "$NAME"
+    # Only what this command leaves counts, never an earlier attempt's file.
+    for suffix in png jpg jpeg webp gif mp4 mov webm; do rm -f "$PROOF/$NAME.$suffix"; done
+    RECEIPT_LINE=$(PROOF_FILE="$PROOF/$NAME" "$D/receipt.sh" bash -c "$CMD"); rc=$?
+    RID=${RECEIPT_LINE%% *}
+    if [ "$rc" -eq 0 ] && FILE=$(python3 "$D/proof_record.py" capture "$PROOF" "$KIND" "$NAME"); then
+      echo "   $NAME: GREEN ($RID, $FILE)"
+    else
+      echo "   $NAME: RED ($RID)"; FAILED=1; rc=1
+    fi
+    evidence "$KIND" "$NAME" "$CMD" "$rc"
+  done < <(grep -E '^(picture|video|link):' "$CONF")
+
+  if [ -n "$COMMIT" ]; then
+    echo "== record and keep (before teardown) =="
+    # A command that moved the checkout, or edited it, made evidence of something else.
+    if [ "$(python3 "$D/proof_record.py" version --tracked-only "$H" "$ROOT")" != "$COMMIT" ]; then
+      echo "   the checkout is no longer at $COMMIT: no record" >&2; FAILED=1
+    elif ! KEPT=$(python3 "$D/proof_record.py" write "$PROOF" "$CONF" "$RUN" "$COMMIT" \
+        < "$EVIDENCE"); then
+      FAILED=1
+    elif PROOF_KEPT_AT="$KEPT" PROOF_COMMIT="$COMMIT" PROOF_RUN="$RUN" PROOF_HARNESS="$D" \
+        "$D/receipt.sh" bash -c "$(conf_one keep)"; then
+      echo "   kept at $KEPT"
+    else
+      # The record says where the proof is. When it isn't there, there is no record.
+      rm -f "$PROOF/proof.json"
+      echo "   keep failed: the proof is not at $KEPT" >&2; FAILED=1
+    fi
+  fi
 fi
 
 if [ -n "$TEARDOWN" ]; then
