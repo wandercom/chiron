@@ -1,4 +1,4 @@
-"""U-chiron-2073-1 regressions. The first -- separates read options from literal paths."""
+"""U-chiron-2073-1 regressions for literal paths, options and standard input in Git reads."""
 
 import os
 import random
@@ -93,15 +93,15 @@ def test_selected_patch_matches_complete_diff(repo, path):
 
 
 @pytest.mark.parametrize("subcommand", ["diff", "log", "show", "status", "rev-parse", "ls-files"])
-def test_path_reads_qualify_every_dash_name_after_the_first_separator(repo, subcommand):
-    """Git can hide duplicate prefixes in its output. Check the public command result too."""
+def test_path_reads_preserve_other_operands_after_the_first_separator(repo, subcommand):
+    """Changing unrelated operands can redirect stdin or change the names Git reports."""
     argv = git_read.command([
         "-C", str(repo), subcommand, "--", "index.txt", "-x.txt", "--no-index", "--",
         "-", NOTES, CONTROL, "./-x.txt", "shelf/-leaf.txt", "--ext-diff", "--textconv",
     ])
     assert argv[argv.index("--"):] == [
-        "--", "index.txt", "./-x.txt", "./--no-index", "./--",
-        "./-", CONTROL, CONTROL, "./-x.txt", "shelf/-leaf.txt", "./--ext-diff", "./--textconv",
+        "--", "index.txt", "-x.txt", "--no-index", "--",
+        "-", CONTROL, CONTROL, "./-x.txt", "shelf/-leaf.txt", "./--ext-diff", "./--textconv",
     ]
 
 
@@ -109,17 +109,18 @@ def test_path_reads_qualify_every_dash_name_after_the_first_separator(repo, subc
     pytest.param("-x.txt", "--no-index", id="option-like-filenames"),
     pytest.param("--", "-", id="separator-and-stdin"),
 ])
-def test_no_index_reads_both_files_and_reports_a_difference(repo, left, right):
+def test_no_index_preserves_git_operands_and_reports_a_difference(repo, left, right):
     """A bare '-' reads stdin. Other bare names can silently change the reported paths."""
     (repo / left).write_text("Shelf\nSand\n")
     (repo / right).write_text("Shelf\nWind\nClay\n")
     args = ("diff", "--no-index", "--numstat", "--")
     qualified = (f"./{left}", f"./{right}")
-    expected = run(repo, "git", *args, *qualified)
-    # Sand was removed, Wind and Clay were added. Git reports differences with exit 1.
-    assert expected.returncode == 1
-    assert expected.stdout.startswith("2\t1\t")
     for paths in (qualified, (left, right)):
+        expected = run(repo, "git", *args, *paths)
+        # Empty stdin removes both lines. The file replaces Sand with Wind and Clay.
+        counts = "0\t2\t" if paths[1] == "-" else "2\t1\t"
+        assert expected.returncode == 1
+        assert expected.stdout.startswith(counts)
         result = read(repo, *args, *paths)
         assert result.returncode == 1, (paths, result.stderr)
         assert result.stdout == expected.stdout

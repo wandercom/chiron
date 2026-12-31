@@ -31,16 +31,25 @@ def command(argv: list[str]) -> list[str]:
         raise ValueError(f"`{subcommand}` is not one of: {', '.join(sorted(READS))}")
     if subcommand == "branch" and "--list" not in args:
         raise ValueError("branch is read only with --list")
-    if subcommand in PATH_READS and "--" in args:
-        # Git's --no-index parser can still look for options after the separator.
-        first_path = args.index("--") + 1
-        args[first_path:] = [
-            "./" + arg if arg.startswith("-") else arg for arg in args[first_path:]
-        ]
+    args = _qualify_paths(subcommand, args)
     if any(arg.startswith(REFUSED_PREFIXES) for arg in args):
         raise ValueError("options that write a file or run a diff program are refused")
     extra = ["--no-ext-diff", "--no-textconv"] if subcommand in DIFFS else []
     return ["git", *SAFE, "-C", path, subcommand, *extra, *args]
+
+
+def _qualify_paths(subcommand: str, args: list[str]) -> list[str]:
+    """Disambiguate only filenames that would trigger the option guard."""
+    if subcommand not in PATH_READS or "--" not in args:
+        return args
+    if subcommand == "rev-parse" and args[0] in {"--parseopt", "--sq-quote"}:
+        # These modes consume arguments to parse or quote, even after --.
+        return args
+    # Git's --no-index parser can still look for options after --. A bare - reads stdin.
+    first_path = args.index("--") + 1
+    return args[:first_path] + [
+        "./" + arg if arg.startswith(REFUSED_PREFIXES) else arg for arg in args[first_path:]
+    ]
 
 
 def main(argv: list[str]) -> int:
