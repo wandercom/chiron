@@ -351,16 +351,16 @@ def run_preflight(
                     )
                 )
         required_probes = {
-            probe
+            normalize_label(probe)
             for criterion in coverage.adequacy
             for probe in criterion.required_probe_ids
-            if str(probe).strip()
+            if normalize_label(probe)
         }
         promised = {
-            probe
+            normalize_label(probe)
             for step in plan.steps
             for probe in step.promises_probes
-            if str(probe).strip()
+            if normalize_label(probe)
         }
         if required_probes and not promised:
             not_applicable.append("probe-promises")
