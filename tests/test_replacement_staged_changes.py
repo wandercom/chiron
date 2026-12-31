@@ -130,12 +130,20 @@ def _commit_with_ignored_output(tester):
     _git(tester, "check-ignore", "-q", "build/output.txt")
 
 
+def _assert_staged_guidance(message):
+    message = message.casefold()
+    assert STAGED_DIAGNOSTIC.search(message), message
+    assert re.search(r"\bcommit(?:ted|ting)?\b", message), message
+    assert re.search(r"\bunstag(?:e|ed|ing)\b", message), message
+
+
 def test_replacement_refuses_staged_work_until_committed(tmp_path, staged_tester):
     """Accepting a staged edit, losing it on refusal or blocking the retry breaks #99."""
     runs, tester, receipt = staged_tester
     staged = _git(tester, "diff", "--cached", "HEAD")
-    with _unchanged(tmp_path), pytest.raises(ValueError, match=STAGED_DIAGNOSTIC):
+    with _unchanged(tmp_path), pytest.raises(ValueError) as refusal:
         role_inputs.verify(runs, "task", "tester", tester, replacing=True)
+    _assert_staged_guidance(str(refusal.value))
     assert _git(tester, "diff", "--cached", "HEAD") == staged
 
     _commit_with_ignored_output(tester)
@@ -217,11 +225,18 @@ def _cli_refusal(runs, tester):
     return refused.stderr.casefold()
 
 
-def _zero_checksum(tester):
+def _assert_cli_receipt(runs, tester, receipt):
+    accepted = _verify_command(runs, tester)
+    assert accepted.returncode == 0, accepted.stderr
+    assert json.loads(accepted.stdout) == receipt
+
+
+def _zero_checksum(tester, *options):
     # Ask Git to write its supported all-zero trailer, using this repository's hash width.
-    _git(tester, "-c", "index.skipHash=true", "update-index", "--force-write-index")
+    _git(tester, "-c", "index.skipHash=true", "update-index", "--force-write-index", *options)
     size = len(bytes.fromhex(_git(tester, "rev-parse", "HEAD").decode()))
     assert (tester / ".git/index").read_bytes().endswith(bytes(size))
+    return size
 
 
 def _intent_to_add(tester):
@@ -242,10 +257,36 @@ def test_replacement_cli_refuses_staged_edits(staged_tester, state):
     if state == "with-intent-to-add":
         _intent_to_add(tester)
         assert _git(tester, "diff", "--cached", "--name-status", "HEAD") == b"M\tapi.txt\n"
-    message = _cli_refusal(runs, tester)
-    assert STAGED_DIAGNOSTIC.search(message), message
-    assert re.search(r"\bcommit(?:ted|ting)?\b", message), message
-    assert re.search(r"\bunstag(?:e|ed|ing)\b", message), message
+    _assert_staged_guidance(_cli_refusal(runs, tester))
+
+
+@pytest.mark.parametrize(
+    ("option", "status"),
+    [("--chmod=+x", b"M"), ("--force-remove", b"D")],
+    ids=["mode-only", "deletion"],
+)
+def test_replacement_refuses_index_changes_without_editing_the_file(staged_tester, option, status):
+    """A content-only comparison misses a changed mode or a path removed from the index."""
+    runs, tester, _ = staged_tester
+    _commit(tester, "round two")
+    _git(tester, "update-index", option, "api.txt")
+    assert (tester / "api.txt").read_bytes() == _git(tester, "show", "HEAD:api.txt")
+    assert _git(tester, "diff", "--cached", "--name-status", "HEAD") == status + b"\tapi.txt\n"
+    _assert_staged_guidance(_cli_refusal(runs, tester))
+
+
+def test_staging_an_empty_file_changes_replacement_eligibility(staged_tester):
+    """An intent and a real empty addition share a blob ID but only one changes the tree."""
+    runs, tester, receipt = staged_tester
+    _commit(tester, "round two")
+    (tester / "pending.txt").touch()
+    _git(tester, "add", "--intent-to-add", "pending.txt")
+    assert _git(tester, "diff", "--cached", "HEAD") == b""
+    _assert_cli_receipt(runs, tester, receipt)
+
+    _git(tester, "add", "pending.txt")
+    assert _git(tester, "diff", "--cached", "--name-status", "HEAD") == b"A\tpending.txt\n"
+    _assert_staged_guidance(_cli_refusal(runs, tester))
 
 
 @pytest.mark.parametrize("state", ["ordinary", "zero-checksum", "split"])
@@ -256,9 +297,57 @@ def test_replacement_cli_returns_the_receipt_despite_ignored_output(staged_teste
         _zero_checksum(tester)
     if state == "split":
         _split_index(tester)
-    accepted = _verify_command(runs, tester)
-    assert accepted.returncode == 0, accepted.stderr
-    assert json.loads(accepted.stdout) == receipt
+    _assert_cli_receipt(runs, tester, receipt)
+
+
+@pytest.fixture
+def sparse_tester(staged_tester):
+    # Root files remain visible. A whole directory must collapse to one sparse entry.
+    _, tester, _ = staged_tester
+    (tester / "outside").mkdir()
+    (tester / "outside/hidden.txt").write_text("outside the cone\n")
+    _git(tester, "add", "outside")
+    _commit(tester, "round two with a subdirectory")
+    _git(tester, "sparse-checkout", "set", "--cone", "--sparse-index")
+    assert not (tester / "outside").exists()
+    return staged_tester
+
+
+def _backdate_tree(tester, tree):
+    # Rewriting an existing tree can refresh its timestamp without changing any bytes.
+    oid = tree.decode().strip()
+    os.utime(tester / ".git/objects" / oid[:2] / oid[2:], (1, 1))
+
+
+@pytest.mark.parametrize("existing", [False, True], ids=["new-tree", "existing-tree"])
+def test_sparse_refusal_neither_creates_nor_refreshes_git_objects(sparse_tester, existing):
+    """Round three, C1. Even a correct refusal must leave the object store untouched."""
+    runs, tester, _ = sparse_tester
+    (tester / "api.txt").write_text("round three\n")
+    _git(tester, "add", "api.txt")
+    if existing:
+        tree = _git(tester, "write-tree")
+        # Restaging invalidates Git's cached tree without removing the loose object.
+        _git(tester, "restore", "--staged", "api.txt")
+        _git(tester, "add", "api.txt")
+        _backdate_tree(tester, tree)
+    assert b"S outside/" in _git(tester, "ls-files", "--sparse", "-t").splitlines()
+    assert _git(tester, "diff", "--cached", "--name-status", "HEAD") == b"M\tapi.txt\n"
+    staged = _git(tester, "diff", "--cached", "HEAD")
+    _assert_staged_guidance(_cli_refusal(runs, tester))
+    assert _git(tester, "diff", "--cached", "HEAD") == staged
+
+
+def test_sparse_replacement_preserves_the_committed_tree_timestamp(sparse_tester):
+    """Unstaging makes replacement eligible even when Git must recompute the sparse tree."""
+    runs, tester, receipt = sparse_tester
+    (tester / "api.txt").write_text("unstaged\n")
+    _git(tester, "add", "api.txt")
+    _git(tester, "restore", "--staged", "api.txt")
+    assert b"S outside/" in _git(tester, "ls-files", "--sparse", "-t").splitlines()
+    assert _git(tester, "diff", "--cached", "HEAD") == b""
+    _backdate_tree(tester, _git(tester, "rev-parse", "HEAD^{tree}"))
+    _assert_cli_receipt(runs, tester, receipt)
 
 
 def _split_index(tester):
@@ -376,10 +465,53 @@ def test_replacement_cli_refuses_damaged_indexes(staged_tester, committed_index,
         # the tree and the shared index's name intact while invalidating the checksum.
         data[12] ^= 1
     committed_index.write_bytes(data)
+    _assert_damaged_index_refused(runs, tester)
+
+
+def _assert_damaged_index_refused(runs, tester):
     message = _cli_refusal(runs, tester)
     assert INDEX_DIAGNOSTIC.search(message), message
     with _unchanged(runs.parent), pytest.raises(ValueError, match=INDEX_DIAGNOSTIC):
         role_inputs.verify(runs, "task", "tester", tester, replacing=True)
+
+
+@pytest.mark.parametrize(
+    "option",
+    [
+        pytest.param("--index-version=2", id="entry-padding"),
+        pytest.param("--index-version=4", id="path-terminator"),
+        pytest.param("--untracked-cache", id="extension-payload"),
+    ],
+)
+def test_zero_checksum_cannot_hide_a_short_entry_or_extension(staged_tester, option):
+    """W9/A31/T13. A truncated index can still have a full hash width of trailing zeros."""
+    runs, tester, receipt = staged_tester
+    _commit(tester, "round two")
+    # Rebuild from the two committed files so no cached tree follows the final entry.
+    (tester / ".git/index").unlink()
+    _git(tester, "add", ".gitignore", "api.txt")
+    width = _zero_checksum(tester, option)
+    if option == "--untracked-cache":
+        assert b"UNTR" in (tester / ".git/index").read_bytes()
+    _check_zero_checksum_truncation(runs, tester, receipt, width)
+
+
+def test_zero_checksum_cannot_complete_a_short_sparse_extension_header(sparse_tester):
+    """The last byte of the empty sparse-directory extension's length is also zero."""
+    runs, tester, receipt = sparse_tester
+    width = _zero_checksum(tester)
+    assert (tester / ".git/index").read_bytes().endswith(b"sdir" + bytes(4 + width))
+    _check_zero_checksum_truncation(runs, tester, receipt, width)
+
+
+def _check_zero_checksum_truncation(runs, tester, receipt, width):
+    assert _git(tester, "diff", "--cached", "HEAD") == b""
+    _assert_cli_receipt(runs, tester, receipt)
+    index = tester / ".git/index"
+    truncated = index.read_bytes()[:-1]
+    assert truncated.endswith(bytes(width))
+    index.write_bytes(truncated)
+    _assert_damaged_index_refused(runs, tester)
 
 
 def test_replacement_does_not_mistake_intent_to_add_for_staged_work(tmp_path, staged_tester):
