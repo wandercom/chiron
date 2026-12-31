@@ -122,50 +122,79 @@ def _expression_start(earlier: bytes, previous: bytes, statement_end: bool) -> b
     return previous in _PREFIX or statement_end
 
 
-def _jsx_after_extends(data: bytes, start: int) -> bool:
-    """A bare JSX attribute can look like a one-word type constraint."""
-    value = _skip_trivia(data, start)
-    if data.startswith((b"=", b">", b"/"), value):
-        return True
-    word = _WORD.match(data, value)
-    if not word:
-        return False
-    end = _skip_trivia(data, word.end())
-    if data.startswith(b">", end):
-        # A generic arrow needs a parameter list after the closing angle.
-        return not data.startswith(b"(", _skip_trivia(data, end + 1))
-    return data.startswith(b"/", end)
-
-
-def _starts_jsx(data: bytes, start: int) -> bool:
+def _starts_jsx(data: bytes, start: int, *, in_signature: bool) -> bool:
     """Distinguish TSX type parameters from elements at any expression start."""
-    # Look only at the parameter header. A comma or default cannot follow a
-    # tag name, and an attribute named "extends" may itself have a value.
     name = _WORD.match(data, _skip_trivia(data, start + 1))
-    # In <const T,> the modifier precedes the parameter name. A JSX tag
-    # named "const" can also have an attribute, as in <const T="x" />.
-    const_modifier = name is not None and name[0] == b"const"
-    if name and const_modifier:
-        name = _WORD.match(data, _skip_trivia(data, name.end()))
     if not name:
         return True
     marker = _skip_trivia(data, name.end())
-    if const_modifier and data.startswith(b"=", marker):
-        value = _skip_trivia(data, marker + 1)
-        if data.startswith((b'"', b"'"), value):
-            # JSX permits multiline attributes, but never a comma after one.
-            try:
-                end = _literal(data, value)
-            except ValueError:
-                return True
-            return not data.startswith(b",", _skip_trivia(data, end))
-        return data.startswith((b"{", b"<"), value)
+    # Neither a comma nor a default can follow a JSX tag name.
     if data.startswith((b",", b"="), marker):
         return False
-    constraint = _WORD.match(data, marker)
-    if constraint and constraint[0] == b"extends":
-        return _jsx_after_extends(data, constraint.end())
-    return True
+    second = _WORD.match(data, marker)
+    if not second or (name[0] != b"const" and second[0] != b"extends"):
+        return True
+    if name[0] == b"const" and data.startswith(b",", _skip_trivia(data, second.end())):
+        return False
+    # "const" can be a tag and "extends" a boolean attribute. Even a
+    # parenthesized child is text unless the signature ends in an arrow.
+    try:
+        return not _generic_arrow(data, marker, jsx_defaults=not in_signature)
+    except ValueError:
+        # JSX text and quoted attributes need not be valid TypeScript tokens.
+        return True
+
+
+def _generic_arrow(data: bytes, start: int, *, jsx_defaults: bool) -> bool:
+    """Look for a complete signature before treating an ambiguous tag as code."""
+    tokens = _tokens(data, start)
+    if not _signature_group(data, tokens, b">"):
+        return False
+    params = next(tokens, None)
+    if not params or params.raw != b"(":
+        return False
+    # Parameters can contain JSX defaults. Check nested signatures as plain
+    # TypeScript so their lookahead cannot recursively re-scan the same suffix.
+    tokens = _tokens(data, params.start + 1, tsx=jsx_defaults, in_signature=True)
+    if not _signature_group(data, tokens, b")"):
+        return False
+    after = next(tokens, None)
+    if not after:
+        return False
+    if after.raw == b":":
+        return _arrow_after_return_type(data, tokens)
+    return data.startswith(b"=>", after.start)
+
+
+def _arrow_after_return_type(data: bytes, tokens: Iterator[_Token]) -> bool:
+    """A return type can contain grouped types with their own arrows."""
+    for raw, pos in tokens:
+        if data.startswith(b"=>", pos):
+            return True
+        if raw in (b";", b")", b"]", b"}") or data.startswith(b"</", pos):
+            return False
+        if raw in _CLOSE and not _signature_group(data, tokens, _CLOSE[raw]):
+            return False
+    return False
+
+
+def _signature_group(data: bytes, tokens: Iterator[_Token], closing: bytes) -> bool:
+    """Only type arguments nest angles. Parameter defaults may contain JSX or comparisons."""
+    stack = [closing]
+    for raw, pos in tokens:
+        if data.startswith(b"</", pos):
+            return False
+        if raw in _CLOSE:
+            stack.append(_CLOSE[raw])
+        elif raw == b"<" and stack[-1] == b">":
+            stack.append(b">")
+        elif raw == stack[-1] and not data.startswith(b"=>", pos - 1):
+            stack.pop()
+            if not stack:
+                return True
+        elif raw in (b")", b"]", b"}"):
+            return False
+    return False
 
 
 def _skip_trivia(data: bytes, i: int) -> int:
@@ -186,7 +215,9 @@ def _skip_trivia(data: bytes, i: int) -> int:
     return i
 
 
-def _tokens(data: bytes, i: int = 0, *, tsx: bool = False) -> Iterator[_Token]:
+def _tokens(
+    data: bytes, i: int = 0, *, tsx: bool = False, in_signature: bool = False,
+) -> Iterator[_Token]:
     previous = earlier = b""
     parens: list[bool] = []
     control_end = statement_label = uncertain_label = False
@@ -215,7 +246,9 @@ def _tokens(data: bytes, i: int = 0, *, tsx: bool = False) -> Iterator[_Token]:
             or (previous == b"await" and earlier == b"for")
         )
         control_end = False
-        if tsx and c == b"<" and expression_start and _starts_jsx(data, i):
+        if tsx and c == b"<" and expression_start and _starts_jsx(
+            data, i, in_signature=in_signature
+        ):
             yield _Token(b"<", i)
             i = yield from _jsx(data, i)
             earlier, previous = previous, b"jsx-element"
