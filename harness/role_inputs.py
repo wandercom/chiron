@@ -8,6 +8,7 @@ The receipt records bytes, not permission or user approval.
 from __future__ import annotations
 
 import argparse
+import errno
 import hashlib
 import importlib
 import json
@@ -369,13 +370,20 @@ def _launched(root: Path, role: str, repository: Path) -> bool:
     return False
 
 
-def _copy_index_file(source: Path, destination: Path) -> int:
-    """Mirror a regular file or its absence and return the number of bytes copied."""
+def _copy_index_file(source: Path, destination: Path) -> int | None:
+    """Mirror a regular file and distinguish a missing index from an empty one."""
     try:
         fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         # Git treats a missing index as empty, but refuses a missing linked file.
-        return 0
+        return None
+    except OSError as error:
+        if error.errno != errno.ELOOP:
+            raise
+        raise ValueError(
+            f"Git index file {source} is a symlink. Preserve any staged work, then replace "
+            "the symlink with a regular index file before retrying."
+        ) from error
     with os.fdopen(fd, "rb") as stream:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise ValueError(f"not a regular Git index file: {source}")
@@ -399,15 +407,29 @@ def _shared_index_names(index: mmap.mmap, hash_size: int) -> set[str]:
     return names
 
 
-def _copy_index(git: Path, private: Path, hash_size: int) -> None:
-    """Only map the private copy. The author can still change or truncate the original."""
-    index = private / "index"
-    if not _copy_index_file(git / "index", index):
-        return
-    with index.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
-        shared = _shared_index_names(data, hash_size)
-    for name in shared:
-        _copy_index_file(git / name, private / name)
+def _index_checksum_matches(index: mmap.mmap, hash_size: int) -> bool:
+    """Git diff-index can accept a truncated trailer. index.skipHash writes all zeroes."""
+    checksum = index[-hash_size:]
+    if not any(checksum):
+        return True
+    algorithm = "sha256" if hash_size == 32 else "sha1"
+    with memoryview(index)[:-hash_size] as content:
+        return hashlib.new(algorithm, content).digest() == checksum
+
+
+def _snapshot_index(source: Path, private: Path, hash_size: int) -> set[str]:
+    """Check a private copy and report any shared indexes it may need."""
+    copy = private / source.name
+    size = _copy_index_file(source, copy)
+    if size is None:
+        return set()
+    if size < 12 + hash_size:  # gitformat-index(5): header and trailing checksum
+        raise ValueError(f"truncated Git index file: {source}")
+    # The author can still truncate the original. Only map the private copy.
+    with copy.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        if not _index_checksum_matches(data, hash_size):
+            raise ValueError(f"corrupt or truncated Git index file: {source}")
+        return _shared_index_names(data, hash_size) if source.name == "index" else set()
 
 
 def _has_staged_changes(repository: Path, head: str) -> bool:
@@ -424,7 +446,9 @@ def _has_staged_changes(repository: Path, head: str) -> bool:
         mark_no_index(private)
         (private / "commondir").write_bytes(os.fsencode(git) + b"\n")
         (private / "HEAD").write_text(head + "\n", encoding="ascii")
-        _copy_index(git, private, len(head) // 2)
+        hash_size = len(head) // 2
+        for name in _snapshot_index(git / "index", private, hash_size):
+            _snapshot_index(git / name, private, hash_size)
         return bool(run_host_git(repository, [f"--git-dir={private}", *diff]))
 
 
