@@ -2,8 +2,8 @@
 
 The fixtures enumerate live literals. Their quoted bytes locate the evidence,
 including when an inert copy of the same specifier appears first.
-The round-three regressions distinguish JSX comments from tag punctuation
-and division after a bound contextual name from a regular expression.
+The round-three C1/W5 cases distinguish yield and await as operators from
+the same names used as dividends in ordinary, non-module scripts.
 """
 
 import json
@@ -265,29 +265,31 @@ def test_regex_at_start_of_spread_is_inert(reverse: bool) -> None:
 
 @pytest.mark.parametrize("reverse", [False, True], ids=["forward", "reverse"])
 @pytest.mark.parametrize("source", [
+    # In expression position TypeScript reads <Panel extends disabled> as a type
+    # parameter list. A fragment puts that exact tag in JSX child position.
     pytest.param(
-        b'const sheet = <Panel extends disabled>require("../cloth/leaf")</Panel>;\n'
+        b'const sheet = <><Panel extends disabled>require("../cloth/leaf")</Panel></>;\n'
         b'const leaf = require("../cloth/leaf.ts");',
         id="boolean-attributes-after-assignment",
     ),
     pytest.param(
-        b'const sheet = {...<Panel extends disabled>require("../cloth/leaf")</Panel>};\n'
+        b'const sheet = {...<Panel extends>require("../cloth/leaf")</Panel>};\n'
         b'const leaf = require("../cloth/leaf.ts");',
-        id="boolean-attributes",
+        id="boolean-extends-attribute",
     ),
     pytest.param(
-        b'const sheet = {...<Panel extends disabled>(require("../cloth/leaf"))</Panel>};\n'
+        b'const sheet = {...<Panel extends={true} disabled>(require("../cloth/leaf"))</Panel>};\n'
         b'const leaf = require("../cloth/leaf.ts");',
         id="parenthesized-jsx-text",
     ),
     pytest.param(
-        b'const sheet = {...<Panel extends disabled dim>(require("../cloth/leaf"))</Panel>};\n'
+        b'const sheet = {...<Panel dim extends disabled>(require("../cloth/leaf"))</Panel>};\n'
         b'const leaf = require("../cloth/leaf.ts");',
         id="three-boolean-attributes",
     ),
     pytest.param(
-        b'const sheet = {...<Panel extends disabled>(require("../cloth/leaf"))'
-        b'{() => require("../cloth/leaf.ts")}</Panel>};',
+        b'const sheet = {...<><Panel extends disabled>(require("../cloth/leaf"))'
+        b'{() => require("../cloth/leaf.ts")}</Panel></>};',
         id="jsx-text-before-arrow-expression",
     ),
     pytest.param(
@@ -324,7 +326,7 @@ def test_tsx_spread_extends_boundary(source: bytes, reverse: bool) -> None:
 def test_tsx_identical_literals_keep_the_expression_span(reverse: bool) -> None:
     """Counting the JSX text in place of the spread gives the right total at the wrong bytes."""
     source = (
-        b'const sheet = {...<Panel extends disabled>(require("../cloth/leaf"))'
+        b'const sheet = {...<Panel extends>(require("../cloth/leaf"))'
         b'{render({...require("../cloth/leaf")})}</Panel>};'
     )
     assert_scan({"fold/a.tsx": source}, reverse, {"fold/a.tsx": [(SHORT, 1)]})
@@ -447,6 +449,102 @@ def test_await_operator_keeps_regex_inert(source: bytes, reverse: bool) -> None:
     assert_scan({"sew/b.ts": source}, reverse, {"sew/b.ts": [(SHORT, 0)]})
 
 
+@pytest.mark.parametrize("reverse", [False, True], ids=["forward", "reverse"])
+@pytest.mark.parametrize("condition", ["if (yield)", "while (yield)"])
+def test_generator_control_keeps_yield_as_operator(condition: str, reverse: bool) -> None:
+    """Reading the condition as a binding exposes regex or JSX text around the live spread."""
+    # Slashes are literal in a regex character class. All three copies have identical bytes.
+    source = (
+        "function* fold() {\n"
+        f'  {condition} {{ yield /require("decoy")/.exec(text); }}\n'
+        '  yield /[require("../cloth/leaf.ts")]/.test(text);\n'
+        '  const sheet = {...require("../cloth/leaf.ts")};\n'
+        '  yield <Panel>require("../cloth/leaf.ts")</Panel>;\n'
+        "}"
+    ).encode()
+    assert_scan({"fold/a.tsx": source}, reverse, {"fold/a.tsx": [(EXPLICIT, 1)]})
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["forward", "reverse"])
+@pytest.mark.parametrize(
+    ("opening", "closing"),
+    [
+        pytest.param("const read = async () => { return ", "; };", id="block-arrow"),
+        pytest.param("const read = async text => (", ");", id="expression-arrow"),
+        pytest.param('const book = { async ["read"]() { return ', "; } };", id="object-method"),
+        pytest.param("class Book { async [key]() { return ", "; } }", id="class-method"),
+    ],
+)
+def test_async_scope_inside_await_binding(opening: str, closing: str, reverse: bool) -> None:
+    """Leaking the outer binding invents edges. Leaking the operator hides the last call."""
+    source = (
+        "const await = 8;\n"
+        f"{opening}"
+        '{...await /require("decoy")/.exec(text),\n'
+        ' ...require("../cloth/leaf.ts"),\n'
+        ' ...await <Panel>require("../cloth/leaf.ts")</Panel>}'
+        f"{closing}\n"
+        'const next = {...(await / 2), ...(require("../cloth/leaf.ts"))};'
+    ).encode()
+    # The middle copy is JSX text. The last one follows division in the enclosing script.
+    assert_scan({"sew/b.tsx": source}, reverse, {"sew/b.tsx": [(EXPLICIT, 0), (EXPLICIT, 2)]})
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["forward", "reverse"])
+@pytest.mark.parametrize(
+    ("left", "right"), [("", ""), ("(", ")")], ids=["direct", "parenthesized"]
+)
+def test_awaited_spread_decoys(left: str, right: str, reverse: bool) -> None:
+    """Treating spread as member access before await exposes a package or a second path."""
+    # No outer binding or division here. Only the grouping around await changes.
+    source = (
+        "const read = async () => ({\n"
+        f'  ...{left}await /require("decoy")/.exec(text){right},\n'
+        '  ...(require("../cloth/leaf.ts")),\n'
+        f'  ...{left}await <Panel>require("../cloth/leaf.ts")</Panel>{right}\n'
+        "});"
+    ).encode()
+    assert_scan({"sew/b.tsx": source}, reverse, {"sew/b.tsx": [(EXPLICIT, 0)]})
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["forward", "reverse"])
+@pytest.mark.parametrize("binding", [b"await", b"yield"])
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(
+            b"function fold(dividend) { if (ready) { "
+            b'return {...(dividend / 2), ...require("../cloth/leaf.ts")}; } }',
+            id="parameter-inside-nested-block",
+        ),
+        pytest.param(
+            b"function fold() { const dividend = 8; { const ratio = dividend / 2; "
+            b'return {...(require("../cloth/leaf.ts"))}; } }',
+            id="local-inside-nested-block",
+        ),
+        pytest.param(
+            b"function fold() { const width = 2, dividend = 8; "
+            b'return {...(dividend / width), ...require("../cloth/leaf.ts")}; }',
+            id="second-declarator",
+        ),
+        pytest.param(
+            b"function fold(dividend, width = 2, ratio = dividend / width, "
+            b'sheet = {...require("../cloth/leaf.ts")}) { return sheet; }',
+            id="later-parameter-default",
+        ),
+        pytest.param(
+            b"function fold(dividend, width = 2, "
+            b'ratio = dividend / require("../cloth/leaf.ts")) { return ratio; }',
+            id="loader-as-default-divisor",
+        ),
+    ],
+)
+def test_ordinary_function_keeps_dividend(source: bytes, binding: bytes, reverse: bool) -> None:
+    """Losing the identifier turns division into a regex and swallows the next loader."""
+    script = source.replace(b"dividend", binding)
+    assert_scan({"fold/a.ts": script}, reverse, {"fold/a.ts": [(EXPLICIT, 0)]})
+
+
 def test_mixed_spread_reports_are_independent_of_blob_order() -> None:
     """Reordering blobs must preserve all eight occurrences and the same public report."""
     sources = {
@@ -543,6 +641,12 @@ def assert_report(
     assert sum(counts.values()) == totals.total()
     assert counts[EXPLICIT.status] == totals[EXPLICIT.status]
     assert counts[SHORT.status] == totals[SHORT.status]
+    # All paths are declared. Only heuristic resolution can leave a coverage gap here.
+    if not totals[SHORT.status]:
+        assert coverage["partial"] == []
+        assert coverage["file_counts"]["partial"] == 0
+        assert coverage["status"] == "static-only"
+        assert all(row["status"] == "static-only" for row in rows)
 
 
 def assert_importer(
@@ -559,7 +663,8 @@ def assert_importer(
         source_path=path, target="path:cloth/leaf.ts", edge_kind="require", rule_id=rule
     )
     hits = finding["occurrences"]
-    assert len(edges) == len(hits) == len(calls)
+    assert len(edges) == len(calls), path
+    assert len(hits) == len(calls), path
     ordered = sorted(edges, key=lambda edge: edge["span"]["start_byte"])
     for (target, index), edge, hit in zip(calls, ordered, hits, strict=True):
         span = specifier_span(revision.files[path], target.specifier, occurrence=index)
@@ -601,8 +706,14 @@ def pinned_revision(
     return Revision(commit, tree, files, ids)
 
 
-def repository_bytes(repo: Path) -> dict[Path, bytes]:
-    return {path.relative_to(repo): path.read_bytes() for path in repo.rglob("*") if path.is_file()}
+def repository_state(repo: Path) -> dict[Path, tuple[bytes, int, int]]:
+    """A rewrite can leave the same bytes but change a file's mode or modification time."""
+    state = {}
+    for path in repo.rglob("*"):
+        if path.is_file():
+            info = path.stat()
+            state[path.relative_to(repo)] = (path.read_bytes(), info.st_mode, info.st_mtime_ns)
+    return state
 
 
 @pytest.mark.parametrize("valid_pin", [True, False], ids=["findings", "wrong-declaration-pin"])
@@ -627,7 +738,7 @@ def test_spread_command_is_read_only(tmp_path: Path, valid_pin: bool) -> None:
     policy, pin = write_policy(tmp_path / "layers.json", declaration())
     # Re-reading the worktree would hide the direct call in the requested object.
     (repo / "fold/a.ts").write_bytes(b"")
-    before = repository_bytes(repo)
+    before = repository_state(repo)
     result = subprocess.run(
         [
             sys.executable, "-B", "-P", "-m", "factory_runtime.cli", "arch-layer-scan",
@@ -647,7 +758,7 @@ def test_spread_command_is_read_only(tmp_path: Path, valid_pin: bool) -> None:
         check=False,
     )
     assert not marker.exists()
-    assert repository_bytes(repo) == before
+    assert repository_state(repo) == before
     if not valid_pin:
         assert result.returncode == 2
         assert result.stdout == ""
