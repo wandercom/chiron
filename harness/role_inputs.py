@@ -14,9 +14,9 @@ import importlib
 import json
 import mmap
 import os
-import re
 import shutil
 import stat
+import struct
 import sys
 import tempfile
 from pathlib import Path, PurePosixPath
@@ -374,8 +374,10 @@ def _copy_index_file(source: Path, destination: Path) -> int | None:
     """Mirror a regular file and distinguish a missing index from an empty one."""
     try:
         fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    except FileNotFoundError:
-        # Git treats a missing index as empty, but refuses a missing linked file.
+    except FileNotFoundError as error:
+        # Git treats a missing main index as empty, but a link promises a specific file.
+        if source.name != "index":
+            raise ValueError(f"missing shared Git index file: {source}") from error
         return None
     except OSError as error:
         if error.errno != errno.ELOOP:
@@ -392,64 +394,140 @@ def _copy_index_file(source: Path, destination: Path) -> int | None:
             return target.tell()
 
 
-def _shared_index_names(index: mmap.mmap, hash_size: int) -> set[str]:
-    """Find possible shared files even when .git allows lookup but denies listing."""
-    # gitformat-index(5): "link", a four-byte payload length, then the raw shared index ID.
-    # A path can also contain "link". Git decides which file the private index actually uses.
-    names = set()
-    for link in re.finditer(b"link", index):
-        start = link.end() + 4
-        size = int.from_bytes(index[link.end():start], "big")
-        if hash_size <= size <= len(index) - start - hash_size:  # leave the trailing checksum
-            oid = index[start:start + hash_size]
-            if any(oid):  # a zero ID needs no shared file
-                names.add(f"sharedindex.{oid.hex()}")
-    return names
+def _index_v4_suffix(index: mmap.mmap, offset: int, limit: int, previous: int) -> tuple[int, int]:
+    """Locate the suffix and count the bytes retained from the previous path."""
+    # gitformat-index(5) uses the pack offset encoding for the number of bytes removed.
+    removed = 0
+    while offset < limit:
+        byte = index[offset]
+        offset += 1
+        removed = (removed << 7) + (byte & 0x7F)
+        if removed > previous:
+            raise ValueError("invalid Git index path prefix")
+        if not byte & 0x80:
+            return offset, previous - removed
+        removed += 1
+    raise ValueError("truncated Git index path prefix")
 
 
-def _index_checksum_matches(index: mmap.mmap, hash_size: int) -> bool:
-    """Git diff-index can accept a truncated trailer. index.skipHash writes all zeroes."""
-    checksum = index[-hash_size:]
-    if not any(checksum):
-        return True
-    algorithm = "sha256" if hash_size == 32 else "sha1"
-    with memoryview(index)[:-hash_size] as content:
-        return hashlib.new(algorithm, content).digest() == checksum
+def _index_entries_end(index: mmap.mmap, hash_size: int, limit: int) -> int:
+    """Walk exactly the declared entries, leaving the checksum out of every read."""
+    signature, version, count = struct.unpack_from(">4sII", index)
+    if signature != b"DIRC" or version not in (2, 3, 4):
+        raise ValueError("invalid Git index header")
+    offset, path_length = 12, 0
+    for _ in range(count):
+        # Ten 32-bit stat fields, the object ID, flags and optionally extended flags.
+        flags_at = offset + 40 + hash_size
+        if flags_at + 2 > limit:
+            raise ValueError("truncated Git index entry")
+        (flags,) = struct.unpack_from(">H", index, flags_at)
+        if version == 2 and flags & 0x4000:
+            raise ValueError("invalid extended flags in Git index version 2")
+        path_start = flags_at + (4 if flags & 0x4000 else 2)
+        prefix = 0
+        if version == 4:
+            path_start, prefix = _index_v4_suffix(index, path_start, limit, path_length)
+        nul = index.find(b"\0", path_start, limit)
+        path_length = prefix + nul - path_start
+        if nul < 0 or (flags & 0xFFF) != min(path_length, 0xFFF):
+            raise ValueError("invalid or truncated Git index path")
+        # Versions 2 and 3 pad each entry (including its NUL) to eight bytes.
+        offset = nul + 1 if version == 4 else nul + 8 - (nul - offset) % 8
+        if offset > limit or any(index[nul:offset]):
+            raise ValueError("invalid or truncated Git index padding")
+    return offset
 
 
-def _snapshot_index(source: Path, private: Path, hash_size: int) -> set[str]:
-    """Check a private copy and report any shared indexes it may need."""
+def _index_extensions(index: mmap.mmap, hash_size: int) -> tuple[str | None, bool]:
+    """Check extension boundaries and identify the shared file and sparse index marker."""
+    limit = len(index) - hash_size
+    offset = _index_entries_end(index, hash_size, limit)
+    shared, sparse = None, False
+    while offset < limit:
+        if offset + 8 > limit:
+            raise ValueError("truncated Git index extension header")
+        signature, length = struct.unpack_from(">4sI", index, offset)
+        offset += 8
+        if offset + length > limit:
+            raise ValueError("truncated Git index extension")
+        if signature == b"link":
+            if length < hash_size:
+                raise ValueError("truncated Git index link")
+            oid = index[offset : offset + hash_size]
+            if any(oid):  # A zero ID needs no shared file.
+                shared = f"sharedindex.{oid.hex()}"
+        elif signature == b"sdir":
+            sparse = True
+        offset += length
+    return shared, sparse
+
+
+def _snapshot_index(source: Path, private: Path, algorithm: str) -> tuple[str | None, bool]:
+    """Check a private copy and report the extensions needed to read it."""
     copy = private / source.name
     size = _copy_index_file(source, copy)
     if size is None:
-        return set()
+        return None, False
+    digest = hashlib.new(algorithm)
+    hash_size = digest.digest_size
     if size < 12 + hash_size:  # gitformat-index(5): header and trailing checksum
         raise ValueError(f"truncated Git index file: {source}")
     # The author can still truncate the original. Only map the private copy.
     with copy.open("rb") as stream, mmap.mmap(stream.fileno(), 0, access=mmap.ACCESS_READ) as data:
-        if not _index_checksum_matches(data, hash_size):
-            raise ValueError(f"corrupt or truncated Git index file: {source}")
-        return _shared_index_names(data, hash_size) if source.name == "index" else set()
+        # With index.skipHash, a run of zeroes inside an extension can look like a trailer.
+        extensions = _index_extensions(data, hash_size)
+        checksum = data[-hash_size:]
+        if any(checksum):
+            with memoryview(data)[:-hash_size] as content:
+                digest.update(content)
+            if digest.digest() != checksum:
+                raise ValueError(f"corrupt or truncated Git index file: {source}")
+        return extensions
 
 
-def _has_staged_changes(repository: Path, head: str) -> bool:
+def _index_tree(private: Path, algorithm: str, sparse: bool) -> bytes:
+    """Build the staged tree from the copied index in an independent object store."""
+    run_host_git(private, ["init", "--bare", "--template=", f"--object-format={algorithm}"])
+    options = []
+    if sparse:
+        # A root-only cone keeps sparse directories as tree IDs. No subtrees live here.
+        (private / "info").mkdir(exist_ok=True)
+        (private / "info/sparse-checkout").write_bytes(b"/*\n!/*/\n")
+        options = [
+            "-c",
+            "core.sparseCheckout=true",
+            "-c",
+            "core.sparseCheckoutCone=true",
+            "-c",
+            "index.sparse=true",
+        ]
+    try:
+        # Only the index's modes, names and object IDs are needed to compute the tree.
+        return run_host_git(private, [*options, "write-tree", "--missing-ok"])
+    except HostGitError as error:
+        raise ValueError(f"cannot verify staged changes in the Git index: {error}") from error
+
+
+def _verify_replacement_index(repository: Path, head: str) -> None:
     """Compare the next commit with the verified HEAD, excluding worktree and intent-only edits."""
-    diff = [
-        "diff-index", "--cached", "--ita-invisible-in-index", "--name-only", "--no-renames",
-        "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", head, "--",
-    ]
-    # Even rev-parse --shared-index-path refreshes the shared file's mtime. Give Git
-    # only private index files while sharing the clone's existing object store.
+    # Reading a split index refreshes its shared file. Expanding a sparse index can
+    # write trees and refresh even alternate objects. Share neither with the clone.
     git = repository.resolve() / ".git"
+    algorithm = "sha256" if len(head) == 64 else "sha1"
     with tempfile.TemporaryDirectory(prefix="factory-index-") as temporary:
         private = Path(temporary)
         mark_no_index(private)
-        (private / "commondir").write_bytes(os.fsencode(git) + b"\n")
-        (private / "HEAD").write_text(head + "\n", encoding="ascii")
-        hash_size = len(head) // 2
-        for name in _snapshot_index(git / "index", private, hash_size):
-            _snapshot_index(git / name, private, hash_size)
-        return bool(run_host_git(repository, [f"--git-dir={private}", *diff]))
+        shared, sparse = _snapshot_index(git / "index", private, algorithm)
+        if shared:
+            _snapshot_index(git / shared, private, algorithm)
+        staged_tree = _index_tree(private, algorithm, sparse)
+    head_tree = run_host_git(repository, ["rev-parse", "--verify", f"{head}^{{tree}}"])
+    if staged_tree != head_tree:
+        raise ValueError(
+            "staged changes relative to HEAD prevent session replacement. "
+            "Commit or unstage them first."
+        )
 
 
 def verify(runs: Path, run: str, role: str, repository: Path, *, replacing: bool = False) -> dict:
@@ -471,9 +549,7 @@ def verify(runs: Path, run: str, role: str, repository: Path, *, replacing: bool
         except HostGitError as error:
             raise ValueError("role inputs are not descended from the prepared projection") \
                 from error
-        if _has_staged_changes(repository, initial):
-            raise ValueError("staged changes relative to HEAD prevent session replacement. "
-                             "Commit or unstage them first.")
+        _verify_replacement_index(repository, initial)
         return receipt
     if initial != receipt["initial_commit"]:
         raise ValueError(f"role inputs changed before first launch: HEAD is {initial[:12]}, "
