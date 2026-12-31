@@ -94,8 +94,9 @@ class Transcript:
         end = chunk.rfind(b"\n")
         if end < 0:
             return
-        self.offset += end + 1
-        for line in chunk[: end + 1].splitlines():
+        for line in chunk[: end + 1].splitlines(keepends=True):
+            # The caller may close the iterator at any yield, leaving the rest unread.
+            self.offset += len(line)
             try:
                 yield json.loads(line)
             except ValueError:
