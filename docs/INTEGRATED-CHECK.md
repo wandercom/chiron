@@ -7,6 +7,7 @@ commit moves.
 
 ```sh
 python3 harness/integrated_check.py . main topic -- python3 -m unittest discover
+python3 harness/integrated_check.py . main topic -- python3 -m pytest -vv -s -rx
 ```
 
 Pass the local repository, base and head, then `--` and the command with its
@@ -43,12 +44,18 @@ retains the tree ID because the merge completed.
 | 0 | passed | Command exited zero with a positive count |
 | 1 | failed | Command exited nonzero, except for exit 5 with a zero count |
 | 2 | conflict | Git left unresolved entries and the command never ran |
-| 3 | zero_tests | Summary reported zero executed tests and the command exited 0 or 5 |
+| 3 | zero_tests | Zero tests executed and the command exited 0 or 5 |
 | 4 | unknown_count | Command succeeded without a recognized count |
-| 5 | error | Setup, merge infrastructure or command launch failed |
+| 5 | error | Setup, merge infrastructure or command launch failed, or the checker received SIGTERM |
 
 Missing arguments produce a usage message on standard error and exit 2
 without a JSON report.
+
+If the checker receives `SIGTERM` while waiting for the command, it stops
+and reaps its direct child and removes its own temporary directory. It names
+the signal on standard error and reports `error` with the resolved IDs,
+`count` and `exit_code` null, and checker exit 5. A forced kill such as
+`SIGKILL` prevents cleanup.
 
 ## How the checker counts tests
 
@@ -74,30 +81,41 @@ checker normalizes that 5 to 1 and includes `raw_exit_code` 5 to preserve
 the process result. Otherwise exit 5 with a zero count means no tests
 were collected.
 
-### Unittest progress
+### Temporary observations
 
-Even verbose unittest output can omit successful subtests. The checker
-prepends a temporary `observer` directory to the command's `PYTHONPATH`.
-Its `sitecustomize.py` supplies a default result class for
+Even verbose output can omit individual results. The checker prepends
+`observer` to the command's `PYTHONPATH` and sets `PYTHONDONTWRITEBYTECODE=1`.
+The directory sits beside the clone and contains `sitecustomize.py`,
+`_integrated_pytest.py` and, when needed, a `counts` file. The observer
+can shadow an existing `sitecustomize` module. Use one runner per command.
+
+For unittest, `sitecustomize.py` supplies a default result class for
 `unittest.TextTestRunner`. An explicitly supplied result class keeps its
-own callbacks. The observer writes `counts` only for runs with skips and a
+own callbacks. The observer records only unittest runs with skips and a
 matched start and finish for every invocation. The checker uses the count
 only when the run and skip totals match the summary.
 
-Both files live beside the clone in the checker's temporary directory.
-The command receives `PYTHONDONTWRITEBYTECODE=1` to prevent bytecode caches.
-The observer can shadow an existing `sitecustomize` module. Use one runner
-per command.
+For `pytest`, `py.test` and `python -m pytest`, the startup hook registers
+a temporary reporting plugin through the child process's `PYTEST_PLUGINS`.
+The plugin restores the previous value when imported. It tracks call
+outcomes, grouping subtests by worker and node ID until the parent finishes.
+For subtests or expected failures, it records the execution count and the
+summary totals. The checker uses the count only when the totals match.
+Neither observer writes names, labels or traceback text to `counts`.
+
+### Unittest progress
 
 With a custom reporter or a Python option such as `-I` or `-S` that bypasses
 the observer, keep default or verbose progress output. The checker reads
 the final dot row only when it accounts for all skips and there are no
-verbose records.
+verbose records. In compact mode, traceback headings identify failed
+methods even with generated names such as `test_total(x)` or `test_total (x)`.
 
 With `-v`, the checker groups indented subtests under their method, including
 generated names with spaces. Docstrings can contain `skipped`, `... ok` and
-Unicode line separators. A quoted `Ran` line or dot row inside a multiline
-subtest label stays part of that label. A selected instance method such as
+Unicode line separators. A quoted skip, `Ran` summary, retry or dot row
+inside a multiline subtest label stays part of that label.
+A selected instance method such as
 `setUpModule (example.Case.setUpModule)` counts as a method. A fixture such
 as `setUpModule (example)` names only its owner.
 
@@ -118,13 +136,26 @@ the observer or a wrapper that reports executed methods explicitly.
 
 For pytest, `20 passed, 7 subtests passed` counts 20 executed tests.
 Pytest 9 can include failed and skipped subtests in its ordinary totals.
-Use `python3 -m pytest -vv -s` to show individual outcomes without capture.
-The checker groups them by test ID until the parent reports its result.
 Two `SUBSKIPPED` rows followed by a passing parent count zero. Two
-`SUBFAILED` rows and their parent count once. If the runner hides progress
-or the rows conflict with the summary, the checker uses the summary totals.
-A parent whose skips are hidden can then look like a successful execution.
-Use a wrapper with an explicit count when the runner hides subtests.
+`SUBFAILED` rows and their parent count once. An expected failure that
+ran counts once. A test marked `xfail(run=False)` counts zero.
+
+If the observer is unavailable, use `-vv -s -rx` to expose individual
+results and expected-failure reasons. The text reader groups parts on each
+worker until the parent reports its result. It handles `PASSED` inside a
+node ID, uncaptured output between an ID and its outcome, and multiline
+labels containing `OK` or `91 passed`. It excludes an explicit `[NOTRUN]`
+reason even when it appears only in the short summary.
+
+With hidden or inconsistent progress, the text reader falls back to the
+summary totals. A passing parent can then hide skipped parts, and a bare
+`xfailed` total cannot distinguish a test that ran from one that never
+started. Use a wrapper with an explicit count in those cases.
+
+Collection alone executes zero tests. A final `1 test collected in 0.03s`
+supersedes a count printed during import. For direct pytest commands the
+checker also recognizes `--collect-only`, `--collectonly` and `--co` when
+`-qq` suppresses the summary.
 
 A warning-only summary with exit 5 means no tests were collected. An
 error-only summary with a failing exit remains a failure with a null count
