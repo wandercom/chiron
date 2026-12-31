@@ -7,6 +7,8 @@ from typing import NamedTuple
 
 _LINE = re.compile(rb"\r\n?|[\n]|\xe2\x80[\xa8\xa9]")
 _CONTROL = {b"if", b"while", b"for", b"with", b"switch", b"catch"}
+_DECLARATIONS = {b"const", b"let", b"var"}
+_CONTEXTUAL = frozenset({b"await", b"yield"})
 _CLOSE = {b"(": b")", b"[": b"]", b"{": b"}"}
 # ECMAScript Space_Separator characters, BOM and the two Unicode line
 # terminators. Share the bytes with the word boundary to preserve UTF-8 offsets.
@@ -98,10 +100,10 @@ def _jsx(data: bytes, start: int, operands: frozenset[bytes]) -> Generator[_Toke
             i = yield from _expression(data, i, tsx=True, operands=operands)
         elif c == b"<":
             closing = data.startswith(b"</", i)
-            i = yield from _jsx_tag(data, i, operands)
+            i, self_closing = yield from _jsx_tag(data, i, operands)
             if closing:
                 depth -= 1
-            elif not data.startswith(b"/>", i - 2):
+            elif not self_closing:
                 depth += 1
             if depth == 0:
                 return i
@@ -110,13 +112,18 @@ def _jsx(data: bytes, start: int, operands: frozenset[bytes]) -> Generator[_Toke
     raise ValueError(start)
 
 
-def _jsx_tag(data: bytes, start: int, operands: frozenset[bytes]) -> Generator[_Token, None, int]:
-    """The closing angle of a component's type arguments still precedes its attributes."""
+def _jsx_tag(
+    data: bytes, start: int, operands: frozenset[bytes],
+) -> Generator[_Token, None, tuple[int, bool]]:
+    """Only tag punctuation outside comments, values and type arguments closes a tag."""
     i = start + 1
-    while i < len(data):
+    while (i := _skip_trivia(data, i)) < len(data):
+        # A comment ending immediately before '>' also ends in a slash.
+        if data.startswith(b"/>", i):
+            return i + 2, True
         c = data[i : i + 1]
         if c == b">":
-            return i + 1
+            return i + 1, False
         if c == b"=":
             i = _skip_trivia(data, i + 1)
             if data.startswith(b"<", i):
@@ -137,85 +144,160 @@ def _jsx_tag(data: bytes, start: int, operands: frozenset[bytes]) -> Generator[_
     raise ValueError(start)
 
 
-class _Paren(NamedTuple):
-    control: bool
+class _Group(NamedTuple):
+    """Save outer names while collecting a possible header or crossing its return type."""
+
+    close: bytes
     outer: frozenset[bytes]
-    parameters: frozenset[bytes] = frozenset()
+    pattern: bool = False
+    control: bool = False
+    parameters: frozenset[bytes] | None = None
 
 
 class _Delimiters:
-    """Distinguish contextual names in script parameters from prefix operators."""
+    """Distinguish script bindings of await and yield from prefix operators."""
 
     def __init__(self, operands: frozenset[bytes]) -> None:
-        self.parens: list[_Paren] = []
-        self.braces: list[tuple[frozenset[bytes], frozenset[bytes] | None]] = []
+        self.groups: list[_Group] = []
         self.operands = operands
         self.parameters: frozenset[bytes] | None = None
         self.return_type = False
+        self.older = b""
+        self.async_function = False
+        self.generic_operators: frozenset[bytes] = frozenset()
 
     def observe(self, earlier: bytes, previous: bytes, raw: bytes) -> bool:
         """Return whether a control header just ended."""
-        if previous in (b"yield", b"await"):
-            self._parameter_name(earlier, previous, raw)
+        older, self.older = self.older, earlier
+        if raw == b"function":
+            self.async_function = previous == b"async"
+        if raw == b"<":
+            self.generic_operators = self._header_operators(older, earlier, previous)
+        if previous in _CONTEXTUAL and self._binding_position(earlier, raw):
+            self._bind(previous)
         if raw == b"(":
-            self._open_paren(earlier, previous)
-        elif raw == b")" and self.parens:
-            group = self.parens.pop()
-            self.operands = group.outer
-            self.parameters = None if group.control else group.parameters
-            return group.control
-        elif raw == b"{":
-            self._open_brace(previous)
-        elif raw == b"}" and self.braces:
-            self.operands, self.parameters = self.braces.pop()
-            self.return_type = self.parameters is not None
-            return False
+            self._open_paren(older, earlier, previous)
+        elif raw in (b"{", b"["):
+            self._open_group(previous, raw)
+        elif self.groups and raw == self.groups[-1].close:
+            return self._close_group()
         else:
-            self._after_paren(previous, raw)
+            self._header_token(older, earlier, previous, raw)
             return False
         self.parameters = None
         self.return_type = False
         return False
 
-    def _open_paren(self, earlier: bytes, previous: bytes) -> None:
+    def _open_paren(self, older: bytes, earlier: bytes, previous: bytes) -> None:
         control = (
             (previous in _CONTROL and earlier not in (b".", b"#"))
             or (previous == b"await" and earlier == b"for")
         )
-        self.parens.append(_Paren(control, self.operands))
+        parameters = self.operands
+        if parameters:
+            parameters -= self._header_operators(older, earlier, previous)
+        self.groups.append(_Group(b")", self.operands, control=control, parameters=parameters))
         if earlier == b"=" and previous == b">" and self.parameters is not None:
             self.operands = self.parameters
 
-    def _parameter_name(self, before: bytes, name: bytes, after: bytes) -> None:
-        if (
-            self.parens and before in (b"(", b",", b"...")
-            and after in (b")", b",", b":", b"?", b"=")
-        ):
-            group = self.parens[-1]
-            self.parens[-1] = group._replace(parameters=group.parameters | {name})
+    def _header_operators(self, older: bytes, earlier: bytes, previous: bytes) -> frozenset[bytes]:
+        """A nested async or generator body can use an outer name as an operator."""
+        if previous == b">":
+            return self.generic_operators
+        asynchronous = b"async" in (earlier, previous) or (
+            b"function" in (older, earlier) and self.async_function
+        )
+        if b"*" in (earlier, previous):
+            if asynchronous or older == b"async":
+                return _CONTEXTUAL
+            return frozenset({b"yield"})
+        if asynchronous:
+            return frozenset({b"await"})
+        return frozenset()
 
-    def _open_brace(self, previous: bytes) -> None:
+    def _binding_position(self, before: bytes, after: bytes) -> bool:
+        if before in _DECLARATIONS or (before == b"," and after == b"="):
+            return True
+        if not self.groups:
+            return False
+        group = self.groups[-1]
+        if group.pattern:
+            # In a pattern, {key: await} binds await, but {await: key} does not.
+            return (
+                before in (b"{", b"[", b",", b":", b"...")
+                and after in (b"}", b"]", b",", b"=")
+            )
+        return (
+            group.close == b")" and before in (b"(", b",", b"...")
+            and after in (b")", b",", b":", b"?", b"=")
+        )
+
+    def _bind(self, name: bytes) -> None:
+        if self.groups:
+            group = self.groups[-1]
+            if group.parameters is not None and (group.close == b")" or group.pattern):
+                self.groups[-1] = group._replace(parameters=group.parameters | {name})
+                # A bare yield can also be an expression in an argument list.
+                # Await requires an operand, so a bare await is already a name.
+                if name == b"yield":
+                    return
+        self.operands |= {name}
+
+    def _starts_pattern(self, previous: bytes) -> bool:
+        if previous in _DECLARATIONS:
+            return True
+        if not self.groups:
+            return previous == b","
+        parent = self.groups[-1]
+        if previous == b",":
+            return parent.pattern or parent.close != b"]"
+        if parent.close == b")":
+            return previous in (b"(", b"...")
+        return parent.pattern and previous in (b"[", b":", b"...")
+
+    def _open_group(self, previous: bytes, raw: bytes) -> None:
         # In `): { ... }` this brace can open a type literal or a conditional's
         # alternate. In neither case does it begin the function body.
-        if self.return_type and previous == b":":
-            self.braces.append((self.operands, self.parameters))
-        else:
-            self.braces.append((self.operands, None))
-            if self.parameters is not None:
-                self.operands = self.parameters
+        if self.return_type and (previous == b":" or raw == b"["):
+            self.groups.append(_Group(_CLOSE[raw], self.operands, parameters=self.parameters))
+            return
+        pattern = self._starts_pattern(previous)
+        names = self.groups[-1].parameters if pattern and self.groups else None
+        self.groups.append(_Group(_CLOSE[raw], self.operands, pattern=pattern, parameters=names))
+        if self.parameters is not None and (raw == b"{" or previous == b">"):
+            self.operands = self.parameters
 
-    def _after_paren(self, previous: bytes, raw: bytes) -> None:
-        # A parameter list may be followed by a return type or an arrow before its body.
-        if previous == b")" and raw == b":":
+    def _close_group(self) -> bool:
+        group = self.groups.pop()
+        if group.pattern:
+            # A nested pattern contributes its bindings to the enclosing header.
+            if group.parameters is not None:
+                self.groups[-1] = self.groups[-1]._replace(parameters=group.parameters)
+            self.parameters = None
+        else:
+            self.operands = group.outer
+            self.parameters = group.parameters
+        self.return_type = group.close != b")" and self.parameters is not None
+        return group.control
+
+    def _header_token(self, older: bytes, earlier: bytes, previous: bytes, raw: bytes) -> None:
+        # An arrow ends the return type and may have a single unparenthesized parameter.
+        if (previous, raw) == (b"=", b">"):
+            self.return_type = False
+            if self.parameters is None:
+                self.parameters = self.operands - {b"await"} if older == b"async" else self.operands
+                if earlier in _CONTEXTUAL:
+                    self.parameters |= {earlier}
+        elif (previous, raw) == (b")", b":"):
             self.return_type = True
         elif raw == b";" or (not self.return_type and raw not in (b"=", b">")):
             self.parameters = None
             self.return_type = False
 
     def expression_start(self, earlier: bytes, previous: bytes, statement_end: bool) -> bool:
-        # After spread, "of" cannot separate a for-of header, and a parameter
-        # named "yield" or "await" is the left operand of division or comparison.
-        if earlier == b"..." and (previous == b"of" or previous in self.operands):
+        # A bound name can be the left operand of division or comparison.
+        # Immediately after spread, "of" cannot separate a for-of header either.
+        if previous in self.operands or (earlier == b"..." and previous == b"of"):
             return False
         return previous in _PREFIX or statement_end
 
