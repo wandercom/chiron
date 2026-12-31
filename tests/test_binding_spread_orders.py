@@ -46,6 +46,14 @@ def test_spread_require_occurrences(seed: int, reverse: bool, comment: str, form
 @pytest.mark.parametrize("reverse", [False, True], ids=["forward", "reverse"])
 @pytest.mark.parametrize("source", [
     pytest.param(
+        b'const sheet = {...<const T = "x",>(x: T) => require("../cloth/leaf.ts")};',
+        id="quoted-default-after-spread",
+    ),
+    pytest.param(
+        b"const sheet = <const T = 'x',>(x: T) => require('../cloth/leaf.ts');",
+        id="quoted-default-after-assignment",
+    ),
+    pytest.param(
         b'const sheet = {...<const T,>(x: T) => require("../cloth/leaf.ts")};',
         id="direct",
     ),
@@ -65,6 +73,19 @@ def test_spread_require_occurrences(seed: int, reverse: bool, comment: str, form
 def test_tsx_const_generic_spread(source: bytes, reverse: bool) -> None:
     """Treating a generic arrow as JSX loses the loader in its body or the next statement."""
     path = "fold/a.tsx"
+    files = {"cloth/leaf.ts": b"export const leaf = 1;", "gilt/blank.ts": b"", path: source}
+    spec, resolution, status = EXPLICIT
+    assert_scan(files, reverse, [(path, spec, specifier_span(source, spec), resolution, status)])
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["forward", "reverse"])
+def test_tsx_quoted_attribute(reverse: bool) -> None:
+    """Reading JSX text as generic arrow code would invent a second dependency."""
+    path = "fold/a.tsx"
+    source = (
+        b'const sheet = <Panel T="x">require("../cloth/leaf")</Panel>;\n'
+        b'const leaf = require("../cloth/leaf.ts");'
+    )
     files = {"cloth/leaf.ts": b"export const leaf = 1;", "gilt/blank.ts": b"", path: source}
     spec, resolution, status = EXPLICIT
     assert_scan(files, reverse, [(path, spec, specifier_span(source, spec), resolution, status)])
