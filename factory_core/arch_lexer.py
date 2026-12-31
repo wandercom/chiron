@@ -3,12 +3,15 @@
 import re
 from bisect import bisect_right
 from collections.abc import Generator, Iterator
+from dataclasses import dataclass
 from typing import NamedTuple
 
 _LINE = re.compile(rb"\r\n?|[\n]|\xe2\x80[\xa8\xa9]")
 _CONTROL = {b"if", b"while", b"for", b"with", b"switch", b"catch"}
 _DECLARATIONS = {b"const", b"let", b"var"}
-_CONTEXTUAL = frozenset({b"await", b"yield"})
+_ASYNC = frozenset({b"await"})
+_GENERATOR = frozenset({b"yield"})
+_CONTEXTUAL = _ASYNC | _GENERATOR
 _CLOSE = {b"(": b")", b"[": b"]", b"{": b"}"}
 # ECMAScript Space_Separator characters, BOM and the two Unicode line
 # terminators. Share the bytes with the word boundary to preserve UTF-8 offsets.
@@ -144,160 +147,218 @@ def _jsx_tag(
     raise ValueError(start)
 
 
-class _Group(NamedTuple):
-    """Save outer names while collecting a possible header or crossing its return type."""
+class _Header(NamedTuple):
+    """In `async() {}` the method is named async. Only `async () =>` is an async arrow."""
+
+    operators: frozenset[bytes]
+    function: bool = False
+    async_arrow: bool = False
+
+
+@dataclass(slots=True)
+class _Group:
+    """Each delimiter inherits the enclosing operators unless it opens a function."""
 
     close: bytes
-    outer: frozenset[bytes]
-    pattern: bool = False
+    operators: frozenset[bytes] | None
     control: bool = False
-    parameters: frozenset[bytes] | None = None
+    header: _Header | None = None
+    computed: frozenset[bytes] = frozenset()
+    declaration: bool = False
+    pattern: bool = False
 
-
-class _Delimiters:
-    """Distinguish script bindings of await and yield from prefix operators."""
-
-    def __init__(self, operands: frozenset[bytes]) -> None:
-        self.groups: list[_Group] = []
-        self.operands = operands
-        self.parameters: frozenset[bytes] | None = None
-        self.return_type = False
-        self.older = b""
-        self.async_function = False
-        self.generic_operators: frozenset[bytes] = frozenset()
-
-    def observe(self, earlier: bytes, previous: bytes, raw: bytes) -> bool:
-        """Return whether a control header just ended."""
-        older, self.older = self.older, earlier
-        if raw == b"function":
-            self.async_function = previous == b"async"
-        if raw == b"<":
-            self.generic_operators = self._header_operators(older, earlier, previous)
-        if previous in _CONTEXTUAL and self._binding_position(earlier, raw):
-            self._bind(previous)
-        if raw == b"(":
-            self._open_paren(older, earlier, previous)
-        elif raw in (b"{", b"["):
-            self._open_group(previous, raw)
-        elif self.groups and raw == self.groups[-1].close:
-            return self._close_group()
-        else:
-            self._header_token(older, earlier, previous, raw)
-            return False
-        self.parameters = None
-        self.return_type = False
-        return False
-
-    def _open_paren(self, older: bytes, earlier: bytes, previous: bytes) -> None:
-        control = (
-            (previous in _CONTROL and earlier not in (b".", b"#"))
-            or (previous == b"await" and earlier == b"for")
-        )
-        parameters = self.operands
-        if parameters:
-            parameters -= self._header_operators(older, earlier, previous)
-        self.groups.append(_Group(b")", self.operands, control=control, parameters=parameters))
-        if earlier == b"=" and previous == b">" and self.parameters is not None:
-            self.operands = self.parameters
-
-    def _header_operators(self, older: bytes, earlier: bytes, previous: bytes) -> frozenset[bytes]:
-        """A nested async or generator body can use an outer name as an operator."""
-        if previous == b">":
-            return self.generic_operators
-        asynchronous = b"async" in (earlier, previous) or (
-            b"function" in (older, earlier) and self.async_function
-        )
-        if b"*" in (earlier, previous):
-            if asynchronous or older == b"async":
-                return _CONTEXTUAL
-            return frozenset({b"yield"})
-        if asynchronous:
-            return frozenset({b"await"})
-        return frozenset()
-
-    def _binding_position(self, before: bytes, after: bytes) -> bool:
-        if before in _DECLARATIONS or (before == b"," and after == b"="):
+    def binds(self, before: bytes, after: bytes) -> bool:
+        """Only commas in a declaration list introduce secondary declarators."""
+        if before in _DECLARATIONS or (self.declaration and before == b","):
             return True
-        if not self.groups:
-            return False
-        group = self.groups[-1]
-        if group.pattern:
+        if self.pattern:
             # In a pattern, {key: await} binds await, but {await: key} does not.
             return (
                 before in (b"{", b"[", b",", b":", b"...")
                 and after in (b"}", b"]", b",", b"=")
             )
         return (
-            group.close == b")" and before in (b"(", b",", b"...")
-            and after in (b")", b",", b":", b"?", b"=")
+            self.close == b")" and not self.control and before in (b"(", b",", b"...")
+            and after in (b",", b"=", b":", b"?")
         )
 
-    def _bind(self, name: bytes) -> None:
-        if self.groups:
-            group = self.groups[-1]
-            if group.parameters is not None and (group.close == b")" or group.pattern):
-                self.groups[-1] = group._replace(parameters=group.parameters | {name})
-                # A bare yield can also be an expression in an argument list.
-                # Await requires an operand, so a bare await is already a name.
-                if name == b"yield":
-                    return
-        self.operands |= {name}
-
-    def _starts_pattern(self, previous: bytes) -> bool:
-        if previous in _DECLARATIONS:
+    def starts_pattern(self, previous: bytes) -> bool:
+        if previous in _DECLARATIONS or (self.declaration and previous == b","):
             return True
-        if not self.groups:
-            return previous == b","
-        parent = self.groups[-1]
-        if previous == b",":
-            return parent.pattern or parent.close != b"]"
-        if parent.close == b")":
-            return previous in (b"(", b"...")
-        return parent.pattern and previous in (b"[", b":", b"...")
+        if self.close == b")" and not self.control:
+            return previous in (b"(", b",", b"...")
+        return self.pattern and previous in (b"[", b",", b":", b"...")
 
-    def _open_group(self, previous: bytes, raw: bytes) -> None:
-        # In `): { ... }` this brace can open a type literal or a conditional's
-        # alternate. In neither case does it begin the function body.
-        if self.return_type and (previous == b":" or raw == b"["):
-            self.groups.append(_Group(_CLOSE[raw], self.operands, parameters=self.parameters))
+
+def _method_operators(before: bytes, modifier: bytes) -> frozenset[bytes]:
+    """Modifiers precede the entire name, including a computed property name."""
+    if modifier == b"*":
+        return _CONTEXTUAL if before == b"async" else _GENERATOR
+    return _ASYNC if modifier == b"async" else frozenset()
+
+
+class _Delimiters:
+    """Only the enclosing function's own async and generator modifiers enable operators.
+
+    Ordinary functions allow contextual names throughout their parameters and body,
+    including defaults and nested blocks. No symbol table or binding lifetime is needed.
+    """
+
+    def __init__(self, operands: frozenset[bytes]) -> None:
+        self.groups = [_Group(b"", None)]
+        self.top_level = operands
+        self.header: _Header | None = None
+        self.return_type = False
+        self.older = b""
+        self.function_operators: frozenset[bytes] = frozenset()
+        self.generic: _Header | None = None
+        self.type_depth = 0
+        self.method_operators: frozenset[bytes] = frozenset()
+
+    @property
+    def operands(self) -> frozenset[bytes]:
+        operators = self.groups[-1].operators
+        if operators is None:
+            return self.top_level
+        return _CONTEXTUAL - operators
+
+    def observe(self, earlier: bytes, previous: bytes, raw: bytes, line_break: bool) -> bool:
+        """Return whether a control header just ended."""
+        older, self.older = self.older, earlier
+        self._arrow_boundary(earlier, previous, raw, line_break)
+        if raw == b"function":
+            asynchronous = previous == b"async" and not line_break
+            self.function_operators = _ASYNC if asynchronous else frozenset()
+        elif (previous, raw) == (b"function", b"*"):
+            self.function_operators |= _GENERATOR
+        elif raw == b"#":
+            self.method_operators = _method_operators(earlier, previous)
+        if self.groups[-1].operators is None:
+            self._script_token(earlier, previous, raw)
+        if raw == b"(":
+            self._open_paren(older, earlier, previous)
+        elif raw in (b"{", b"["):
+            self._open_group(earlier, previous, raw)
+        elif raw == self.groups[-1].close:
+            return self._close_group()
+        else:
+            self._header_token(older, earlier, previous, raw)
+            return False
+        self.header = None
+        self.return_type = False
+        return False
+
+    def _script_token(self, earlier: bytes, previous: bytes, raw: bytes) -> None:
+        """At file scope a declared name distinguishes a script from top-level await."""
+        group = self.groups[-1]
+        if previous in _CONTEXTUAL and group.binds(earlier, raw):
+            self.top_level |= {previous}
+        if raw in _DECLARATIONS and previous not in (b".", b"#", b"as"):
+            group.declaration = True
+        elif raw == b";":
+            group.declaration = False
+
+    def _arrow_boundary(
+        self, earlier: bytes, previous: bytes, raw: bytes, line_break: bool,
+    ) -> None:
+        group = self.groups[-1]
+        if group.close not in (b"=>", b":"):
             return
-        pattern = self._starts_pattern(previous)
-        names = self.groups[-1].parameters if pattern and self.groups else None
-        self.groups.append(_Group(_CLOSE[raw], self.operands, pattern=pattern, parameters=names))
-        if self.parameters is not None and (raw == b"{" or previous == b">"):
-            self.operands = self.parameters
+        # A conditional inside the body owns its colon. A colon outside it
+        # ends the arrow in the consequent of an enclosing conditional.
+        if previous == b"?" and earlier != b"?" and raw not in (b"?", b"."):
+            self.groups.append(_Group(b":", group.operators))
+        if raw in (b",", b";", b")", b"]", b"}", b":") or line_break and raw in _DECLARATIONS:
+            # A comma inside a call or array belongs to that group. At the arrow's
+            # own depth it ends the assignment expression, including chained arrows.
+            while self.groups[-1].close == b"=>":
+                self.groups.pop()
+
+    def _open_paren(self, older: bytes, earlier: bytes, previous: bytes) -> None:
+        control = (
+            (previous in _CONTROL and earlier not in (b".", b"#"))
+            or (previous == b"await" and earlier == b"for")
+        )
+        header = None if control else self._header(older, earlier, previous)
+        if not self.type_depth:
+            self.generic = None
+        # A function declaration is unambiguous even before the parameter list
+        # closes. Arguments and conditions still use the enclosing function.
+        operators = header.operators if header and header.function else self.groups[-1].operators
+        self.groups.append(_Group(b")", operators, control, header))
+
+    def _header(self, older: bytes, earlier: bytes, previous: bytes) -> _Header | None:
+        if previous == b">":
+            return self.generic
+        if previous == b"]" or earlier == b"#":
+            return _Header(self.method_operators)
+        if earlier == b".":
+            return None
+        if b"function" in (earlier, previous) or (older, earlier) == (b"function", b"*"):
+            return _Header(self.function_operators, function=True)
+        if previous == b"async" or earlier in (b"async", b"*", b"{", b",", b";", b"}"):
+            return _Header(_method_operators(older, earlier), async_arrow=previous == b"async")
+        return None
+
+    def _open_group(self, earlier: bytes, previous: bytes, raw: bytes) -> None:
+        parent = self.groups[-1]
+        if raw == b"{" and (earlier, previous) == (b"=", b">"):
+            # A block body has an explicit end in place of the expression boundary.
+            parent.close = b"}"
+            return
+        group = _Group(_CLOSE[raw], parent.operators)
+        # A type literal, including one in Promise<{...}>, precedes the body.
+        if self.return_type and (previous in (b":", b"<", b",", b"|", b"&") or raw == b"["):
+            group.header = self.header
+        elif raw == b"{" and self.header is not None:
+            group.operators = self.header.operators
+        else:
+            group.pattern = parent.starts_pattern(previous)
+            if raw == b"[":
+                group.computed = _method_operators(earlier, previous)
+        self.groups.append(group)
 
     def _close_group(self) -> bool:
         group = self.groups.pop()
-        if group.pattern:
-            # A nested pattern contributes its bindings to the enclosing header.
-            if group.parameters is not None:
-                self.groups[-1] = self.groups[-1]._replace(parameters=group.parameters)
-            self.parameters = None
-        else:
-            self.operands = group.outer
-            self.parameters = group.parameters
-        self.return_type = group.close != b")" and self.parameters is not None
+        self.header = group.header
+        self.method_operators = group.computed
+        self.return_type = group.close != b")" and self.header is not None
         return group.control
 
+    def _type_arguments(self, older: bytes, earlier: bytes, previous: bytes, raw: bytes) -> None:
+        """Nested type arguments do not replace the modifiers of the outer header."""
+        if raw == b"<":
+            if not self.type_depth:
+                self.generic = self._header(older, earlier, previous)
+            if self.generic is not None:
+                self.type_depth += 1
+        elif raw == b">" and previous != b"=" and self.type_depth:
+            self.type_depth -= 1
+        elif raw == b";":
+            self.type_depth = 0
+            self.generic = None
+
     def _header_token(self, older: bytes, earlier: bytes, previous: bytes, raw: bytes) -> None:
-        # An arrow ends the return type and may have a single unparenthesized parameter.
+        self._type_arguments(older, earlier, previous, raw)
         if (previous, raw) == (b"=", b">"):
+            asynchronous = self.header.async_arrow if self.header else older == b"async"
+            self.groups.append(_Group(b"=>", _ASYNC if asynchronous else frozenset()))
+            self.header = None
             self.return_type = False
-            if self.parameters is None:
-                self.parameters = self.operands - {b"await"} if older == b"async" else self.operands
-                if earlier in _CONTEXTUAL:
-                    self.parameters |= {earlier}
         elif (previous, raw) == (b")", b":"):
             self.return_type = True
         elif raw == b";" or (not self.return_type and raw not in (b"=", b">")):
-            self.parameters = None
+            self.header = None
             self.return_type = False
 
     def expression_start(self, earlier: bytes, previous: bytes, statement_end: bool) -> bool:
-        # A bound name can be the left operand of division or comparison.
-        # Immediately after spread, "of" cannot separate a for-of header either.
-        if previous in self.operands or (earlier == b"..." and previous == b"of"):
+        # A member name is an operand even when it looks like a keyword.
+        if earlier in (b".", b"#"):
+            return False
+        if previous in _CONTEXTUAL and previous in self.operands:
+            return False
+        # Immediately after spread, "of" cannot separate a for-of header.
+        if earlier == b"..." and previous == b"of":
             return False
         return previous in _PREFIX or statement_end
 
@@ -405,13 +466,53 @@ def _skip_trivia(data: bytes, i: int) -> int:
     return i
 
 
+def _restricted_label(earlier: bytes, previous: bytes, raw: bytes, line_break: bool) -> bool | None:
+    """A label belongs to break or continue only on the same line."""
+    if line_break or previous not in _RESTRICTED or earlier in (b".", b"#"):
+        return False
+    if not _WORD.fullmatch(raw):
+        return False
+    # Python's XID is sufficient but not necessary for ECMAScript identifiers.
+    # Preserve the uncertainty until the next token needs the distinction.
+    identifier = raw.decode().replace("$", "_")
+    if identifier.startswith(("\u200c", "\u200d")):
+        return None
+    if identifier.replace("\u200c", "_").replace("\u200d", "_").isidentifier():
+        return True
+    return None
+
+
+def _statement_end(previous: bytes, label: bool | None, c: bytes, start: int, tsx: bool) -> bool:
+    """After a line break a completed statement changes division to a regex goal."""
+    if label is None and (c == b"/" or (tsx and c == b"<")):
+        raise ValueError(start)
+    return label is True or previous in _COMPLETE_STATEMENT
+
+
+def _token_end(data: bytes, start: int, previous: bytes, expression_start: bool) -> int:
+    """Keep each literal, word and multi-byte punctuator at its original offsets."""
+    c = data[start : start + 1]
+    if c in (b"'", b'"'):
+        return _literal(data, start)
+    if c == b"/":
+        if expression_start and not data.startswith(b"</", start - 1):
+            return _literal(data, start)
+        if previous in (b"}", b"++", b"--"):
+            raise ValueError(start)
+    if c == b"\\":
+        raise ValueError(start)
+    match = _WORD.match(data, start) or _MULTI_PUNCTUATOR.match(data, start)
+    return match.end() if match else start + 1
+
+
 def _tokens(
     data: bytes, i: int = 0, *, tsx: bool = False, in_signature: bool = False,
     operands: frozenset[bytes] = frozenset(),
 ) -> Iterator[_Token]:
     previous = earlier = b""
     delimiters = _Delimiters(operands)
-    control_end = statement_label = uncertain_label = False
+    control_end = False
+    label: bool | None = False
     while i < len(data):
         before = i
         i = _skip_trivia(data, i)
@@ -420,59 +521,25 @@ def _tokens(
         line_break = _LINE.search(data, before, i) is not None
         start = i
         c = data[i : i + 1]
-        # A member's IdentifierName is an operand even when it looks like a
-        # keyword. A restricted statement's label belongs to that statement
-        # only when no line terminator separates it from the keyword.
-        member_name = earlier in (b".", b"#")
-        statement_end = line_break and (statement_label or previous in _COMPLETE_STATEMENT)
-        expression_start = control_end or not member_name and delimiters.expression_start(
+        statement_end = line_break and _statement_end(previous, label, c, start, tsx)
+        expression_start = control_end or delimiters.expression_start(
             earlier, previous, statement_end
         )
-        label_position = not line_break and not member_name and previous in _RESTRICTED
-        if line_break and uncertain_label and (c == b"/" or (tsx and c == b"<")):
-            raise ValueError(start)
-        statement_label = uncertain_label = False
-        control_end = False
         if tsx and c == b"<" and expression_start and _starts_jsx(
             data, i, in_signature=in_signature
         ):
             yield _Token(b"<", i)
             i = yield from _jsx(data, i, delimiters.operands)
-            earlier, previous = previous, b"jsx-element"
-            yield _Token(previous, i - 1)
-            continue
-        if c == b"\x60":
+            start, raw = i - 1, b"jsx-element"
+        elif c == b"\x60":
             yield _Token(c, i)
             i = yield from _template(data, i, tsx, delimiters.operands)
-            earlier, previous = previous, c
-            yield _Token(c, i - 1)
-            continue
-        if c in (b"'", b'"'):
-            i = _literal(data, i)
-        elif c == b"/" and expression_start and not data.startswith(b"</", i - 1):
-            i = _literal(data, i)
-        elif c == b"/" and previous in (b"}", b"++", b"--"):
-            raise ValueError(i)
-        elif c == b"\\":
-            raise ValueError(i)
-        elif word := _WORD.match(data, i):
-            i = word.end()
-            if label_position:
-                identifier = word[0].decode().replace("$", "_")
-                # Python's XID is only a sufficient check here, not the
-                # ECMAScript ID grammar. An uncertified label may still end
-                # the statement, changing the next slash from division to regex.
-                statement_label = (
-                    not identifier.startswith(("\u200c", "\u200d"))
-                    and identifier.replace("\u200c", "_").replace("\u200d", "_").isidentifier()
-                )
-                uncertain_label = not statement_label
-        elif punctuator := _MULTI_PUNCTUATOR.match(data, i):
-            i = punctuator.end()
+            start, raw = i - 1, c
         else:
-            i += 1
-        raw = data[start:i]
-        control_end = delimiters.observe(earlier, previous, raw)
+            i = _token_end(data, start, previous, expression_start)
+            raw = data[start:i]
+        label = _restricted_label(earlier, previous, raw, line_break)
+        control_end = delimiters.observe(earlier, previous, raw, line_break)
         earlier, previous = previous, raw
         yield _Token(previous, start)
 
