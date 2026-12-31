@@ -2,6 +2,8 @@
 
 The fixtures enumerate live literals. Their quoted bytes locate the evidence,
 including when an inert copy of the same specifier appears first.
+The round-three cases cover generic JSX, quoted attributes and division
+after a contextual parameter name. All are supported lexical inputs.
 """
 
 import json
@@ -85,6 +87,8 @@ def test_repeated_spreads_share_one_finding(reverse: bool, left: str, right: str
         f'  .../*é*/{left}require("../cloth/leaf.ts"){right},\n'
         f'  ...{left}require("../cloth/leaf"){right},\n'
         '  ...(require("../cloth/leaf.ts")),\n'
+        '  ...book?./*...*/require("../cloth/leaf.ts"),\n'
+        '  ...book.require?.("../cloth/leaf"),\n'
         "};"
     ).encode()
     # Copy zero of each spelling belongs to a member call.
@@ -128,13 +132,110 @@ def test_tsx_const_generic_spread(source: bytes, reverse: bool) -> None:
 
 
 @pytest.mark.parametrize("reverse", [False, True], ids=["forward", "reverse"])
-def test_tsx_quoted_attribute(reverse: bool) -> None:
-    """Reading JSX text as generic arrow code would invent a second dependency."""
-    source = (
-        b'const sheet = <Panel T="x">require("../cloth/leaf")</Panel>;\n'
-        b'const leaf = require("../cloth/leaf.ts");'
-    )
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param(
+            b'const sheet = {...<Panel<Row> title="ok" />};\n'
+            b'const leaf = require("../cloth/leaf.ts");',
+            id="next-statement",
+        ),
+        pytest.param(
+            b'const sheet = {...<Panel<Row> title="ok" />, ...require("../cloth/leaf.ts")};',
+            id="next-spread",
+        ),
+        pytest.param(
+            b'const sheet = {...<Panel<Row> title="ok" />, ...(require("../cloth/leaf.ts"))};',
+            id="parenthesized-control",
+        ),
+        pytest.param(
+            b'const view = <Panel<Row> title="ok" />;\n'
+            b'const sheet = {...require("../cloth/leaf.ts")};',
+            id="assigned-element-before-direct-spread",
+        ),
+        pytest.param(
+            b'const view = <Panel<Row> title="ok" />;\n'
+            b'const sheet = {...(require("../cloth/leaf.ts"))};',
+            id="assigned-element-before-parenthesized-spread",
+        ),
+        pytest.param(
+            b'const view = <Panel<List<Row>> title="ok" />;\n'
+            b'const sheet = {...require("../cloth/leaf.ts")};',
+            id="nested-type-arguments",
+        ),
+    ],
+)
+def test_tsx_generic_element_before_loader(source: bytes, reverse: bool) -> None:
+    """Closing the opening tag at a type argument's '>' can swallow the next loader."""
     assert_scan({"fold/a.tsx": source}, reverse, {"fold/a.tsx": [(EXPLICIT, 0)]})
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["forward", "reverse"])
+@pytest.mark.parametrize(
+    ("source", "live_copy"),
+    [
+        pytest.param(
+            b'const sheet = <Panel T="x">require("../cloth/leaf")</Panel>;\n'
+            b'const leaf = require("../cloth/leaf.ts");',
+            0,
+            id="jsx-text",
+        ),
+        pytest.param(
+            b"""const sheet = {...<Panel title='require("../cloth/leaf.ts")' />};\n"""
+            b'const leaf = require("../cloth/leaf.ts");',
+            1,
+            id="single-quoted-attribute",
+        ),
+        pytest.param(
+            b"""const sheet = {...<Panel title="{...require('../cloth/leaf.ts')}" """
+            b"data={{...require('../cloth/leaf.ts')}} />};",
+            1,
+            id="double-quoted-attribute-and-object-expression",
+        ),
+        pytest.param(
+            b"""const sheet = {...<Panel<Row> title='{require("../cloth/leaf.ts")}' """
+            b'data={require("../cloth/leaf.ts")} />};',
+            1,
+            id="quoted-braces-and-expression-in-generic-tag",
+        ),
+        pytest.param(
+            b'const sheet = <Panel {...require("../cloth/leaf.ts")} '
+            b"""title='> {require("../cloth/leaf.ts")}' />;""",
+            0,
+            id="spread-attribute-before-quoted-delimiters",
+        ),
+    ],
+)
+def test_tsx_quoted_attribute(source: bytes, live_copy: int, reverse: bool) -> None:
+    """Counting an attribute's literal instead of live code gives the wrong span or total."""
+    assert_scan({"fold/a.tsx": source}, reverse, {"fold/a.tsx": [(EXPLICIT, live_copy)]})
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["forward", "reverse"])
+@pytest.mark.parametrize(
+    "expression",
+    [
+        pytest.param(b'yield / require("../cloth/leaf.ts")', id="divisor"),
+        pytest.param(b'yield / (require("../cloth/leaf.ts")) / 2', id="grouped-divisor"),
+        pytest.param(b'yield / 2, ...require("../cloth/leaf.ts")', id="next-spread"),
+        pytest.param(b'yield / 2, ...(require("../cloth/leaf.ts"))', id="parenthesized-control"),
+    ],
+)
+def test_spread_division_after_yield_parameter(expression: bytes, reverse: bool) -> None:
+    """Treating division as the start of a regex hides the literal that follows it."""
+    # In this non-generator script, yield names the parameter on the left of division.
+    source = b"function fold(yield) { return {..." + expression + b"}; }"
+    assert_scan({"fold/a.ts": source}, reverse, {"fold/a.ts": [(EXPLICIT, 0)]})
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["forward", "reverse"])
+def test_regex_at_start_of_spread_is_inert(reverse: bool) -> None:
+    """Treating every slash after spread as division exposes a fake require in regex text."""
+    source = (
+        b'const sheet = {.../require("decoy")/.exec(text), '
+        b'...(require("../cloth/leaf.ts"))};'
+    )
+    assert_scan({"fold/a.ts": source}, reverse, {"fold/a.ts": [(EXPLICIT, 0)]})
 
 
 @pytest.mark.parametrize("reverse", [False, True], ids=["forward", "reverse"])
@@ -231,7 +332,11 @@ def assert_scan(
     assert sorted((row["path"], row["blob"]) for row in rows) == sorted(
         (path, oid(data)) for path, data in files.items()
     )
-    findings = report["scanner_snapshot"]["findings"]
+    snapshot = report["scanner_snapshot"]
+    scope = snapshot["scope"]
+    assert scope["status"] == "conclusive", scope["partial"]
+    assert scope["partial"] == []
+    findings = snapshot["findings"]
     assert sorted(f["identity"]["source_path"] for f in findings) == sorted(expected)
     by_source = {f["identity"]["source_path"]: f for f in findings}
     for row in rows:
@@ -354,13 +459,26 @@ def test_spread_command_is_read_only(tmp_path: Path, valid_pin: bool) -> None:
     report = parse_report(result)
     assert report["requested"] == {"base": base, "head": head}
     for side, start, end in [("base", 27, 45), ("head", 26, 44)]:
-        findings = report[side]["scanner_snapshot"]["findings"]
+        snapshot = report[side]["scanner_snapshot"]
+        assert snapshot["commit"] == report["requested"][side]
+        assert snapshot["scope"]["status"] == "conclusive"
+        coverage = report[side]["layer_coverage"]
+        assert coverage["declaration_sha256"] == pin
+        findings = snapshot["findings"]
         assert sorted(
             (finding["identity"]["source_path"], hit["span"]["start_byte"], hit["span"]["end_byte"])
             for finding in findings
             for hit in finding["occurrences"]
         ) == [("fold/a.ts", start, end), ("sew/b.ts", 27, 42)]
-        counts = report[side]["layer_coverage"]["edge_counts"]
+        assert sorted(
+            (row["path"], edge["resolution"], edge["status"])
+            for row in coverage["files"]
+            for edge in row["edges"]
+        ) == [
+            ("fold/a.ts", EXPLICIT.resolution, EXPLICIT.status),
+            ("sew/b.ts", SHORT.resolution, SHORT.status),
+        ]
+        counts = coverage["edge_counts"]
         assert (counts[EXPLICIT.status], counts[SHORT.status], counts["unresolved"]) == (1, 1, 0)
         assert sum(counts.values()) == 2
     # Removing only the grouping parentheses cannot resolve or introduce a dependency.
