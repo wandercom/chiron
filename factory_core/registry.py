@@ -73,7 +73,12 @@ class AdapterResolutionError(ValueError):
 def _validate_adapter(instance: object, protocol: type, *, kind: str, name: str) -> None:
     """A runtime protocol check can miss shadowed methods and properties that fail on access."""
     mismatch = f"adapter {name!r} for seam {kind!r} does not satisfy {protocol.__name__}"
-    if not isinstance(instance, protocol):
+    # Even the protocol check can dereference a proxy whose target has expired.
+    try:
+        matches_protocol = isinstance(instance, protocol)
+    except Exception as exc:
+        raise AdapterResolutionError(f"{mismatch}: cannot inspect the returned instance") from exc
+    if not matches_protocol:
         raise AdapterResolutionError(
             f"{mismatch}: the provider returned an object missing one or more of the seam's methods"
         )
