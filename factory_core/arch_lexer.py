@@ -129,9 +129,16 @@ def _starts_jsx(data: bytes, start: int, previous: bytes) -> bool:
     # Look only at the parameter header. A comma or default cannot follow a
     # tag name, and an attribute named "extends" may itself have a value.
     name = _WORD.match(data, _skip_trivia(data, start + 1))
+    # In <const T,> the modifier precedes the parameter name. A JSX tag
+    # named "const" can also have an attribute, as in <const T="x" />.
+    const_modifier = name is not None and name[0] == b"const"
+    if name and const_modifier:
+        name = _WORD.match(data, _skip_trivia(data, name.end()))
     if not name:
         return True
     marker = _skip_trivia(data, name.end())
+    if const_modifier and data.startswith(b"=", marker):
+        return data.startswith((b'"', b"'", b"{", b"<"), _skip_trivia(data, marker + 1))
     if data.startswith((b",", b"="), marker):
         return False
     constraint = _WORD.match(data, marker)
