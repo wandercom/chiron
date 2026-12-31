@@ -19,29 +19,35 @@ does not authorize its children or matches. Unchanged entries are fine.
 The helper checks staged, unstaged and non-ignored untracked changes across
 the checkout before staging anything. It reports offending paths and refuses
 the entire commit for extra files, deletions, moves, type changes, conflicts
-or changed symlinks. Git represents moves as a deletion and an addition when
-rename detection is off. Ignored untracked files stay outside the commit.
+or changed symlinks. Ignored untracked files stay outside the commit.
 
-Git status can hide a case-only move on a case-insensitive filesystem.
-Before and after staging, the helper compares exact index paths with names
-on disk. Renaming `README.md` to `Readme.md` produces
+The helper asks Git to detect renames even when `status.renames` is off.
+For a staged rename, the index contains only the destination. The helper
+reads both names from Git's status record and refuses both. A deletion
+still blocks the commit if Git reports it separately from an addition.
+
+Renaming `README.md` to `Readme.md` produces
 `refused paths 'README.md', 'Readme.md'` on stderr and exits 1 even when
 both names are listed. A move present at the initial check prevents staging.
-With `core.precomposeunicode=true`, the comparison uses Unicode NFC so an
-unchanged accent stored in decomposed form on disk is accepted. A change
-in capitalization still fails, even in a parent directory. The diagnostic
-uses the original index and disk spellings.
 
-If both spellings resolve to the same file, the helper reports both even
-when an ignore rule such as `*.md` matches the new spelling. An unrelated
-ignored hard link or a hard link tracked under its own name stays out of
-this diagnostic.
+On a case-insensitive filesystem, Git status can miss an unstaged case-only
+move. Before and after staging, the helper compares exact index paths with
+names on disk. Only when `core.precomposeunicode=true` does it use Unicode
+NFC to accept an unchanged accent stored in decomposed form. A change in
+capitalization still fails, even in a parent directory. Diagnostics preserve
+the original spellings.
 
-On a case-sensitive disk, the old name may no longer resolve. With
-`core.ignorecase=true`, Git can report a deletion while hiding the new
-spelling. In that case the helper checks Git's non-ignored additions for
-a case-only match. An ignored file with a similar name stays out of the
-diagnostic.
+If the old name still resolves, the helper looks for a disk name with the
+same Unicode case fold and file identity. It reports that spelling even
+when an ignore rule such as `*.md` matches it. For example, moving `File.md`
+to `file.md` reports only those two names. An ignored hard link named
+`fıle.md` (with a dotless `ı`) or a link tracked under its own name stays
+out of the diagnostic.
+
+If the old name no longer resolves, Git can report a deletion while hiding
+the new spelling under `core.ignorecase=true`. The helper checks possible
+replacements with `git check-ignore --no-index` using the checkout's own
+ignore rules. Only non-ignored matches appear alongside the deleted name.
 
 If you stage a deletion and recreate the same file, Git can report both a
 deletion and an untracked file at that path. The helper refuses any repeated
@@ -66,10 +72,12 @@ With `core.ignorecase=true`, the same checks apply to every capitalization
 of `.git`. Diagnostics preserve the spelling on disk, such as
 `refused path 'box/.GIT'`.
 
-Every record in Git's status and index listings must end in a NUL byte.
-An empty listing is valid. A missing final NUL stops the run with exit 1
-and `cannot verify truncated Git status` or `cannot verify truncated Git index`
-on stderr. If detected during the second check, staged changes remain.
+Every record in Git's status, index and ignored-path listings must end in a
+NUL byte. An empty listing is valid. A missing final NUL stops the run with
+exit 1 and `cannot verify truncated Git status`, `cannot verify truncated Git index`
+or `cannot verify truncated Git ignored paths` on stderr. A rename record
+without its source fails with `cannot verify malformed Git rename`. If the
+second check fails, staged changes remain.
 
 All directories, including ignored ones, must be readable. A scan error
 names the inaccessible path, and any Git status diagnostic stops the run

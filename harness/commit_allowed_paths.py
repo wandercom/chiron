@@ -4,12 +4,11 @@ from __future__ import annotations
 
 import argparse
 import os
-import re
 import stat
 import subprocess
 import sys
 import unicodedata
-from collections.abc import Iterable
+from collections.abc import Collection
 from pathlib import Path
 
 
@@ -85,14 +84,32 @@ def scan_worktree(root: Path) -> tuple[set[str], list[str]]:
     return names, special
 
 
-def ignore_status(name: str) -> tuple[str, int]:
-    result = subprocess.run(["git", "check-ignore", "-q", "--", "./" + name], env=git_env())
-    return name, result.returncode
+def ignored_paths(names: Collection[str], *, no_index: bool = False) -> set[str]:
+    """Ask Git about literal disk names without changing the checkout's ignore rules."""
+    if not names:
+        return set()
+    command = ["git", "check-ignore", "-z", "--stdin"]
+    if no_index:
+        command.append("--no-index")
+    # check-ignore rejects --literal-pathspecs. Prefix names to protect a leading colon.
+    result = subprocess.run(
+        command,
+        input=b"".join(os.fsencode("./" + name) + b"\0" for name in names),
+        stdout=subprocess.PIPE,
+        env=git_env(),
+    )
+    if result.returncode == 1:  # No paths matched.
+        return set()
+    result.check_returncode()
+    return {
+        os.fsdecode(raw).removeprefix("./")
+        for raw in git_records(result.stdout, "ignored paths")
+    }
 
 
-def require_ignored(results: Iterable[tuple[str, int]]) -> None:
-    for name, returncode in results:
-        if returncode != 0:
+def require_ignored(names: list[str], ignored: set[str]) -> None:
+    for name in names:
+        if name not in ignored:
             raise ValueError(f"refused path {name!r}")
 
 
@@ -118,25 +135,27 @@ def case_variants(
     listed = {path: spelling(path) for path in disk}
     # A path with its own index entry cannot be another entry's replacement.
     exact = set(indexed.values()) & set(listed.values())
-    available = {path: value for path, value in listed.items() if value not in exact}
-    variants = {}
-    for name, value in indexed.items():
-        if value in exact:
-            continue
-        pattern = re.compile(re.escape(value), re.IGNORECASE)
-        variants[name] = {path for path, other in available.items() if pattern.fullmatch(other)}
-    return variants
+    # Regex ignore-case also equates i and dotless ı, which can be distinct hard links.
+    available: dict[str, set[str]] = {}
+    for path, value in listed.items():
+        if value not in exact:
+            available.setdefault(value.casefold(), set()).add(path)
+    return {
+        name: available.get(value.casefold(), set())
+        for name, value in indexed.items()
+        if value not in exact
+    }
 
 
 def observe_spellings(variants: dict[str, set[str]]) -> dict[str, os.stat_result]:
-    entries = {}
+    entries: dict[str, os.stat_result] = {}
     for name, paths in variants.items():
+        entries.update((path, os.lstat(path)) for path in paths)
         try:
             entries[name] = os.lstat(name)
         except (FileNotFoundError, NotADirectoryError):
             # On a case-sensitive volume the old name really is gone.
             continue
-        entries.update((path, os.lstat(path)) for path in paths)
     return entries
 
 
@@ -144,31 +163,25 @@ def deleted_spellings(
     status: dict[str, bytes],
     variants: dict[str, set[str]],
     entries: dict[str, os.stat_result],
-) -> set[str]:
+) -> dict[str, set[str]]:
     """Only a missing file with a Git deletion can have a hidden addition."""
     return {
-        name
+        name: {path for path in paths if not stat.S_ISDIR(entries[path].st_mode)}
         for name, paths in variants.items()
         if paths and name not in entries and name in status and b"D" in status[name]
     }
 
 
-def untracked_additions(deleted: set[str]) -> set[str]:
-    if not deleted:
-        return set()
-    # Ask Git for non-ignored additions with their literal disk spellings.
-    listing = git(
-        "-c", "core.ignorecase=false", "-c", "core.precomposeunicode=false",
-        "ls-files", "--others", "--exclude-standard", "-z",
-    )
-    return {os.fsdecode(raw) for raw in git_records(listing, "untracked files")}
+def refuse_paths(refused: set[str]) -> None:
+    if refused:
+        raise ValueError("refused paths " + ", ".join(map(repr, sorted(refused))))
 
 
 def refuse_case_moves(
     variants: dict[str, set[str]],
     entries: dict[str, os.stat_result],
-    deleted: set[str],
-    additions: set[str],
+    deleted: dict[str, set[str]],
+    ignored: set[str],
 ) -> None:
     """Ignore rules can hide a tracked alias, so use disk identity whenever it is available."""
     refused = set()
@@ -178,11 +191,11 @@ def refuse_case_moves(
             refused.update(
                 path for path in paths if os.path.samestat(entries[name], entries[path])
             )
-        elif name in deleted and (matches := paths & additions):
+    for name, paths in deleted.items():
+        if matches := paths - ignored:
             refused.add(name)
             refused.update(matches)
-    if refused:
-        raise ValueError("refused paths " + ", ".join(map(repr, sorted(refused))))
+    refuse_paths(refused)
 
 
 def parse_index(data: bytes) -> tuple[set[str], set[str], list[tuple[str, bytes, bytes]]]:
@@ -232,14 +245,16 @@ def inspect_index(
     variants = case_variants(tracked, disk, git_bool("core.precomposeunicode"))
     entries = observe_spellings(variants)
     deleted = deleted_spellings(status, variants, entries)
-    refuse_case_moves(variants, entries, deleted, untracked_additions(deleted))
+    # A case-insensitive index can hide a different disk entry from ls-files --others.
+    ignored = ignored_paths(set().union(*deleted.values()), no_index=True)
+    refuse_case_moves(variants, entries, deleted, ignored)
     return compare_index(nonregular, hidden, read_hidden_files(hidden))
 
 
 def checked_status() -> bytes:
-    # Splitting renames into deletion + addition catches even an allowlisted move.
+    # The index contains only the destination of a staged rename. Ask Git for both names.
     result = subprocess.run(
-        ["git", "status", "--porcelain=v1", "-z", "--no-renames", "-uall",
+        ["git", "status", "--porcelain=v1", "-z", "--renames", "-uall",
          "--ignore-submodules=none"],
         capture_output=True,
         env=git_env(status=True),
@@ -251,14 +266,24 @@ def checked_status() -> bytes:
 
 def parse_status(status: bytes) -> dict[str, bytes]:
     records = {}
-    for record in git_records(status, "status"):
+    listing = iter(git_records(status, "status"))
+    for record in listing:
         if len(record) < 4 or record[2:3] != b" ":
             raise ValueError("cannot verify malformed Git status")
-        name = os.fsdecode(record[3:])
-        # A staged deletion and an untracked replacement share a name.
-        if name in records:
-            raise ValueError(f"refused path {name!r}: multiple Git status records")
-        records[name] = record[:2]
+        code = record[:2]
+        names = [record[3:]]
+        if b"R" in code:
+            # Porcelain -z puts the source after the destination, without a status prefix.
+            source = next(listing, b"")
+            if not source:
+                raise ValueError("cannot verify malformed Git rename")
+            names.append(source)
+        for raw in names:
+            name = os.fsdecode(raw)
+            # A staged deletion and an untracked replacement can share a name.
+            if name in records:
+                raise ValueError(f"refused path {name!r}: multiple Git status records")
+            records[name] = code
     return records
 
 
@@ -274,12 +299,11 @@ def authorize(
     nonregular, hidden = index
     eligible = allowed - nonregular
     accepted_codes = {b"??", b" M", b"M ", b"MM", b"A ", b"AM", b" A"}
-    refused = hidden + [
+    refused = set(hidden) | {
         name for name, (code, regular) in records.items()
         if name not in eligible or not regular or code not in accepted_codes
-    ]
-    if refused:
-        raise ValueError("refused paths " + ", ".join(map(repr, refused)))
+    }
+    refuse_paths(refused)
     if not records:
         raise ValueError("nothing to commit")
     return list(records)
@@ -287,7 +311,8 @@ def authorize(
 
 def changes(allowed: set[str]) -> list[str]:
     disk, special = scan_worktree(Path("."))
-    require_ignored(map(ignore_status, special))
+    ignored = ignored_paths(special)
+    require_ignored(special, ignored)
     status = parse_status(checked_status())
     index = parse_index(git("ls-files", "-v", "--stage", "-z"))
     return authorize(allowed, inspect_paths(status), inspect_index(disk, status, *index))
