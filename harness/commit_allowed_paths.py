@@ -10,8 +10,23 @@ import sys
 import unicodedata
 from collections.abc import Collection
 from pathlib import Path
+from typing import NamedTuple
 
-Status = dict[str, list[bytes]]
+Records = dict[str, list[bytes]]
+REGULAR_MODES = (b"100644", b"100755")
+
+
+class Status(NamedTuple):
+    records: Records
+    staged_removals: set[str]
+    # Deleted regular path -> (name before any staged rename, last blob).
+    deletions: dict[str, tuple[str, bytes]]
+
+
+class Index(NamedTuple):
+    tracked: set[str]
+    nonregular: set[str]
+    hidden: list[tuple[str, bytes, bytes]]
 
 
 def git_env(*, status: bool = False) -> dict[str, str]:
@@ -34,17 +49,22 @@ def git_bool(key: str) -> bool:
     return git("config", "--bool", "--default", "false", "--get", key).strip() == b"true"
 
 
-def regular_mode(name: str) -> bytes | None:
+def worktree_stat(name: str) -> os.stat_result | None:
+    """Never look up a child through a symlink, even for a missing index spelling."""
     path = Path(name)
     try:
-        if any(parent.is_symlink() for parent in path.parents):
+        if any(parent.is_symlink() for parent in reversed(path.parents)):
             return None
-        mode = path.lstat().st_mode
+        return path.lstat()
     except (FileNotFoundError, NotADirectoryError):
         return None
-    if not stat.S_ISREG(mode):
+
+
+def regular_mode(name: str) -> bytes | None:
+    entry = worktree_stat(name)
+    if entry is None or not stat.S_ISREG(entry.st_mode):
         return None
-    return b"100755" if mode & stat.S_IXUSR else b"100644"
+    return b"100755" if entry.st_mode & stat.S_IXUSR else b"100644"
 
 
 def is_git_metadata(entry: os.DirEntry[str]) -> bool:
@@ -108,14 +128,26 @@ def ignored_paths(names: Collection[str], *, no_index: bool = False) -> set[str]
     }
 
 
+def require_safe_git_inputs(special: list[str]) -> None:
+    # Git opens these files during check-ignore and status. A FIFO there
+    # would wait for a writer. Check ancestors first, since even an ignore
+    # query about a subdirectory can read its parent's .gitignore.
+    for name in sorted(special, key=lambda path: path.count("/")):
+        parent, _, leaf = name.rpartition("/")
+        if leaf.lower() not in {".gitignore", ".gitattributes"}:
+            continue
+        if leaf != leaf.lower():
+            canonical = worktree_stat(str(Path(name).with_name(leaf.lower())))
+            if canonical is None or not os.path.samestat(canonical, os.lstat(name)):
+                continue
+        if parent and parent in ignored_paths([parent]):
+            continue
+        raise ValueError(f"cannot verify checkout with special Git input {name!r}")
+
+
 def refusal_message(names: set[str]) -> str:
     label = "refused path " if len(names) == 1 else "refused paths "
     return label + ", ".join(map(repr, sorted(names)))
-
-
-def require_ignored(names: list[str], ignored: set[str]) -> None:
-    if refused := set(names) - ignored:
-        raise ValueError(refusal_message(refused))
 
 
 def git_records(data: bytes, source: str) -> list[bytes]:
@@ -125,35 +157,40 @@ def git_records(data: bytes, source: str) -> list[bytes]:
     return records
 
 
+def folded_name(name: str, precompose: bool) -> str:
+    if not precompose:
+        return name.casefold()
+    # Decompose before folding Greek iota subscripts into separate letters.
+    # Otherwise a following mark can attach to the iota instead of the base.
+    decomposed = unicodedata.normalize("NFD", name)
+    return unicodedata.normalize("NFC", decomposed.casefold())
+
+
 def case_variants(
-    index: set[str],
+    sources: set[str],
     disk: set[str],
     precompose: bool,
 ) -> dict[str, set[str]]:
-    """Pair missing index names with possible disk spellings, preserving both for errors."""
-    if index <= disk:
+    """Pair missing HEAD and index names with possible spellings on disk."""
+    if sources <= disk:
         return {}
 
     def spelling(name: str) -> str:
         # Git can compose accents while the filesystem lists decomposed names.
         return unicodedata.normalize("NFC", name) if precompose else name
 
-    def folded(value: str) -> str:
-        # Case folding can decompose accents again, as in Greek ΐ.
-        return spelling(value.casefold())
-
-    indexed = {name: spelling(name) for name in index}
+    original = {name: spelling(name) for name in sources}
     listed = {path: spelling(path) for path in disk}
     # A path with its own index entry cannot be another entry's replacement.
-    exact = set(indexed.values()) & set(listed.values())
+    exact = set(original.values()) & set(listed.values())
     # Regex ignore-case also equates i and dotless ı, which can be distinct hard links.
     available: dict[str, set[str]] = {}
     for path, value in listed.items():
         if value not in exact:
-            available.setdefault(folded(value), set()).add(path)
+            available.setdefault(folded_name(path, precompose), set()).add(path)
     return {
-        name: available.get(folded(value), set())
-        for name, value in indexed.items()
+        name: available.get(folded_name(name, precompose), set())
+        for name, value in original.items()
         if value not in exact
     }
 
@@ -162,16 +199,14 @@ def observe_spellings(variants: dict[str, set[str]]) -> dict[str, os.stat_result
     entries: dict[str, os.stat_result] = {}
     for name, paths in variants.items():
         entries.update((path, os.lstat(path)) for path in paths)
-        try:
-            entries[name] = os.lstat(name)
-        except (FileNotFoundError, NotADirectoryError):
-            # On a case-sensitive volume the old name really is gone.
-            continue
+        entry = worktree_stat(name)
+        if entry is not None:
+            entries[name] = entry
     return entries
 
 
 def deleted_spellings(
-    status: Status,
+    records: Records,
     variants: dict[str, set[str]],
     entries: dict[str, os.stat_result],
 ) -> dict[str, set[str]]:
@@ -179,7 +214,7 @@ def deleted_spellings(
     return {
         name: {path for path in paths if not stat.S_ISDIR(entries[path].st_mode)}
         for name, paths in variants.items()
-        if paths and name not in entries and any(b"D" in code for code in status.get(name, ()))
+        if paths and name not in entries and any(b"D" in code for code in records.get(name, ()))
     }
 
 
@@ -196,13 +231,14 @@ def case_move_paths(
             refused.add(name)
             refused.update(path for path in paths if os.path.samestat(entries[name], entries[path]))
     for name, paths in deleted.items():
-        if matches := paths - ignored:
-            refused.add(name)
-            refused.update(matches)
+        # The source is still deleted if the other spelling is ignored. Do
+        # not pair it with an independently indexed hard link by content.
+        refused.add(name)
+        refused.update(paths - ignored)
     return refused
 
 
-def parse_index(data: bytes) -> tuple[set[str], set[str], list[tuple[str, bytes, bytes]]]:
+def parse_index(data: bytes) -> Index:
     # With core.symlinks=false, a Git symlink looks regular on disk.
     tracked = set()
     nonregular = set()
@@ -212,12 +248,12 @@ def parse_index(data: bytes) -> tuple[set[str], set[str], list[tuple[str, bytes,
         flag, mode, blob, _ = metadata.split()
         name = os.fsdecode(raw_name)
         tracked.add(name)
-        if mode not in {b"100644", b"100755"}:
+        if mode not in REGULAR_MODES:
             nonregular.add(name)
         # Status can hide changes to assume-unchanged and skip-worktree files.
         if flag.islower() or flag == b"S":
             hidden.append((name, mode, blob))
-    return tracked, nonregular, hidden
+    return Index(tracked, nonregular, hidden)
 
 
 def worktree_entry(name: str) -> tuple[bytes, bytes] | None:
@@ -240,24 +276,103 @@ def read_hidden_files(
     return {name: worktree_entry(name) for name, _, _ in hidden}
 
 
+def added_case_variants(status: Status, precompose: bool) -> set[str]:
+    # An edit can put a staged move below Git's similarity threshold. Only
+    # newly added names can be destinations, never unchanged tracked siblings.
+    removed = {folded_name(name, precompose) for name in status.staged_removals}
+    return {
+        name
+        for name, codes in status.records.items()
+        if any(b"A" in code for code in codes) and folded_name(name, precompose) in removed
+    }
+
+
 def inspect_case_moves(
     disk: set[str],
     status: Status,
     tracked: set[str],
     precompose: bool,
 ) -> set[str]:
-    variants = case_variants(tracked, disk, precompose)
+    variants = case_variants(tracked | status.staged_removals, disk, precompose)
     entries = observe_spellings(variants)
-    deleted = deleted_spellings(status, variants, entries)
+    deleted = deleted_spellings(status.records, variants, entries)
     # A case-insensitive index can hide a different disk entry from ls-files --others.
     ignored = ignored_paths(set().union(*deleted.values()), no_index=True)
     return case_move_paths(variants, entries, deleted, ignored)
 
 
+def possible_aliases(records: Records, tracked: set[str], precompose: bool) -> set[str]:
+    """A configuration change can make Git rewrite a previously literal argument."""
+    if not precompose:
+        return set()
+    names = set()
+    for name in tracked:
+        composed = unicodedata.normalize("NFC", name)
+        if name != composed and (name in records or composed in records):
+            names.add(name)
+    return names
+
+
+def literal_index_matches(names: set[str]) -> set[str]:
+    # Use the same literal argv handling as add and commit. Some Git builds
+    # compose these arguments even though the index still contains the old bytes.
+    if not names:
+        return set()
+    listing = git("ls-files", "--cached", "-z", "--", *names)
+    return {os.fsdecode(raw) for raw in git_records(listing, "index")}
+
+
+def move_candidates(
+    status: Status, disk_nonregular: set[str], case_moves: set[str], refused: set[str]
+) -> tuple[set[bytes], list[str]]:
+    """Only pair missing files that neither end of a case move accounts for."""
+    deleted = {
+        blob
+        for name, (source, blob) in status.deletions.items()
+        if name in disk_nonregular and name not in case_moves and source not in case_moves
+    }
+    if not deleted:
+        return set(), []
+    staged = {
+        name
+        for name, codes in status.records.items()
+        if name not in refused and codes[0] in {b".A", b"A.", b"AM"}
+    }
+    untracked = {
+        name
+        for name, codes in status.records.items()
+        if codes == [b"?"] and name not in disk_nonregular and name not in case_moves
+    }
+    # An unlisted destination is already refused, but its content can still
+    # distinguish a move from an independently staged copy.
+    if not staged:
+        untracked -= refused
+    return deleted, sorted(staged | untracked)
+
+
+def worktree_blobs(names: list[str]) -> dict[str, bytes]:
+    if not names:
+        return {}
+    blobs = git("hash-object", "--", *names).splitlines()
+    return dict(zip(names, blobs, strict=True))
+
+
+def exact_destinations(
+    deleted: set[bytes], observed: dict[str, bytes], records: Records
+) -> set[str]:
+    # Prefer a new worktree name to a separate, already indexed copy.
+    untracked = {blob for name, blob in observed.items() if records[name] == [b"?"]}
+    return {
+        name
+        for name, blob in observed.items()
+        if blob in deleted and (blob not in untracked or records[name] == [b"?"])
+    }
+
+
 def checked_status() -> bytes:
-    # The index contains only the destination of a staged rename. Ask Git for both names.
+    # Porcelain v2 supplies both rename endpoints and the pre-deletion blob IDs.
     result = subprocess.run(
-        ["git", "status", "--porcelain=v1", "-z", "--renames", "-uall", "--ignore-submodules=none"],
+        ["git", "status", "--porcelain=v2", "-z", "--renames", "-uall", "--ignore-submodules=none"],
         capture_output=True,
         env=git_env(status=True),
     )
@@ -266,25 +381,50 @@ def checked_status() -> bytes:
     return result.stdout
 
 
+def status_fields(record: bytes) -> list[bytes]:
+    # Split only the fixed metadata. Even leading spaces in the path are significant.
+    columns = {b"1": 8, b"2": 9, b"u": 10, b"?": 1}.get(record[:1])
+    if columns is None or record[1:2] != b" ":
+        raise ValueError("cannot verify malformed Git status")
+    fields = record.split(b" ", columns)
+    if len(fields) != columns + 1 or not all(fields):
+        raise ValueError("cannot verify malformed Git status")
+    return fields
+
+
+def deleted_blob(fields: list[bytes]) -> bytes | None:
+    if fields[0] not in {b"1", b"2"}:
+        return None
+    _, code, _, head_mode, index_mode, _, head_blob, index_blob, *_ = fields
+    if code[:1] == b"D" and head_mode in REGULAR_MODES:
+        return head_blob
+    if code[1:] == b"D" and index_mode in REGULAR_MODES:
+        return index_blob
+    return None
+
+
 def parse_status(status: bytes) -> Status:
-    records: Status = {}
+    records: Records = {}
+    removed = set()
+    missing = {}
     listing = iter(git_records(status, "status"))
     for record in listing:
-        if len(record) < 4 or record[2:3] != b" ":
-            raise ValueError("cannot verify malformed Git status")
-        code = record[:2]
-        names = [record[3:]]
-        if b"R" in code:
+        fields = status_fields(record)
+        code = b"?" if fields[0] == b"?" else fields[1]
+        name = source = os.fsdecode(fields[-1])
+        # Keep every record, including a recreated source listed as untracked.
+        records.setdefault(name, []).append(code)
+        if fields[0] == b"2":
             # Porcelain -z puts the source after the destination, without a status prefix.
-            source = next(listing, b"")
+            source = os.fsdecode(next(listing, b""))
             if not source:
                 raise ValueError("cannot verify malformed Git rename")
-            names.append(source)
-        for raw in names:
-            # A recreated source can also be untracked. Keep both records and
-            # finish reading the listing so neither end of a rename is lost.
-            records.setdefault(os.fsdecode(raw), []).append(code)
-    return records
+            records.setdefault(source, []).append(code)
+        if code[:1] in {b"D", b"R"}:
+            removed.add(source)
+        if blob := deleted_blob(fields):
+            missing[name] = (source, blob)
+    return Status(records, removed, missing)
 
 
 def nonregular_paths(names: Collection[str]) -> set[str]:
@@ -293,13 +433,13 @@ def nonregular_paths(names: Collection[str]) -> set[str]:
 
 def status_refusals(
     allowed: set[str],
-    records: Status,
+    records: Records,
     index_nonregular: set[str],
     disk_nonregular: set[str],
 ) -> set[str]:
     """Only additions and edits to listed regular files may proceed."""
     eligible = allowed - index_nonregular - disk_nonregular
-    accepted_codes = {b"??", b" M", b"M ", b"MM", b"A ", b"AM", b" A"}
+    accepted_codes = {b"?", b".M", b"M.", b"MM", b"A.", b"AM", b".A"}
     return {
         name
         for name, codes in records.items()
@@ -309,7 +449,7 @@ def status_refusals(
 
 def diagnostic_names(
     refused: set[str],
-    records: Status,
+    records: Records,
     disk: set[str],
     precompose: bool,
 ) -> set[str]:
@@ -317,13 +457,13 @@ def diagnostic_names(
     # name. Prefer its actual spelling, preserving distinct entries and rename records.
     if not precompose:
         return refused
-    composed = {unicodedata.normalize("NFC", name) for name in refused & disk}
-    aliases = {name for name in composed - disk if records.get(name) == [b"??"]}
-    return refused - aliases
+    aliases = {name for name in refused - disk if records.get(name) == [b"?"]}
+    actual = {name for name in disk if unicodedata.normalize("NFC", name) in aliases}
+    return (refused - {unicodedata.normalize("NFC", name) for name in actual}) | actual
 
 
 def authorize(
-    records: Status,
+    records: Records,
     refused: set[str],
     disk: set[str],
     precompose: bool,
@@ -338,14 +478,22 @@ def authorize(
 
 def changes(allowed: set[str]) -> list[str]:
     disk, special = scan_worktree(Path("."))
-    require_ignored(special, ignored_paths(special))
+    require_safe_git_inputs(special)
+    refused = set(special) - ignored_paths(special)
     status = parse_status(checked_status())
-    tracked, nonregular, hidden = parse_index(git("ls-files", "-v", "--stage", "-z"))
+    index = parse_index(git("ls-files", "-v", "--stage", "-z"))
     precompose = git_bool("core.precomposeunicode")
-    moves = inspect_case_moves(disk, status, tracked, precompose)
-    hidden_edits = hidden_changes(hidden, read_hidden_files(hidden))
-    refused = status_refusals(allowed, status, nonregular, nonregular_paths(status))
-    return authorize(status, moves | hidden_edits | refused, disk, precompose)
+    records = status.records
+    disk_nonregular = nonregular_paths(records)
+    aliases = possible_aliases(records, index.tracked, precompose)
+    refused |= aliases.symmetric_difference(literal_index_matches(aliases))
+    refused |= status_refusals(allowed, records, index.nonregular, disk_nonregular)
+    case_moves = inspect_case_moves(disk, status, index.tracked, precompose)
+    refused |= case_moves | added_case_variants(status, precompose)
+    refused |= hidden_changes(index.hidden, read_hidden_files(index.hidden))
+    deleted, candidates = move_candidates(status, disk_nonregular, case_moves, refused)
+    refused |= exact_destinations(deleted, worktree_blobs(candidates), records)
+    return authorize(records, refused, disk, precompose)
 
 
 def parse_args(argv: list[str]) -> tuple[str, set[str]]:
