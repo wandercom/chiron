@@ -194,11 +194,11 @@ def deliver(root: pathlib.Path, *, wait_s: float) -> list[str]:
     except OSError as failure:
         raise LedgerUnreadable(f"the notice record is unreadable: {failure}") from failure
     error = ""
-    for index, notice in enumerate(owed):
-        ident = notice["id"]
-        if index and left() <= 0:
+    for notice in owed:
+        if left() <= 0:
             error = f"the delivery's {wait_s:g} s ran out"
             break
+        ident = notice["id"]
         try:
             if "offset" not in notice:
                 end = run_record.inbox_end(root, "validator", wait_s=left())
