@@ -101,6 +101,29 @@ class SocketTests(Checkout):
 
 
 class EnumerationTests(Checkout):
+    def test_help_flags_print_usage_and_exit_successfully(self):
+        for flag in ("-h", "--help"):
+            with self.subTest(flag=flag):
+                result = self.invoke(flag)
+                self.assertEqual(result.returncode, 0, result)
+                usage = result.stdout + result.stderr
+                self.assertIn("usage", usage.lower())
+                self.assertIn("-m", usage)
+                self.assertIn("--", usage)
+                self.assertNotIn("Traceback", usage)
+                self.assertFalse(self.refs())
+                self.assertFalse(self.git("ls-files"))
+
+    def test_empty_checkout_reports_nothing_to_commit_without_history(self):
+        self.file.unlink()
+        result = self.invoke("-m", "empty", "--", "item")
+        self.assertEqual(result.returncode, 1, result)
+        self.assertIn("nothing to commit", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertFalse(self.refs())
+        self.assertFalse(self.git("ls-files"))
+        self.assertFalse(self.file.exists())
+
     def test_invalid_arguments_never_run_git(self):
         self.assertTrue(SCRIPT.is_file(), SCRIPT)
         cases = [(), ("--", "item")]
@@ -471,6 +494,32 @@ fi
         self.assertEqual(result.returncode, 1, result)
         self.assertIn("nothing to commit", result.stderr)
         self.assertEqual(self.refs(), self.head)
+
+    def test_case_move_of_unchanged_tracked_file_is_not_a_clean_checkout(self):
+        # An early exit on empty status loses a move with no content changes.
+        self.git("restore", "item")
+        self.git("config", "core.ignorecase", "true")
+        self.hook("pre-commit", "touch .git/reached; exit 1")
+        moved = self.other.rename(self.root / "Stable")
+        status = self.git("status", "--porcelain", "-z")
+        if self.other.exists():
+            self.assertTrue(self.other.samefile(moved))
+            self.assertEqual(status, "")
+        else:
+            self.assertIn(" D stable\0", status)
+        index = self.git("ls-files", "-svz")
+        result = self.invoke("-m", "edit", "--", "stable", "Stable")
+        self.assertEqual(result.returncode, 1, result)
+        self.assertIn("refused paths", result.stderr)
+        self.assertIn("'stable'", result.stderr)
+        self.assertIn("'Stable'", result.stderr)
+        self.assertNotIn("nothing to commit", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(self.refs(), self.head)
+        self.assertEqual(self.git("ls-files", "-svz"), index)
+        self.assertFalse((self.root / ".git/reached").exists())
+        self.assertIn("Stable", {entry.name for entry in self.root.iterdir()})
+        self.assertEqual(moved.read_text(), "original")
 
     def test_extra_tracked_before_and_after_git_add(self):
         self.other.write_text("extra")

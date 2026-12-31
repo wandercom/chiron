@@ -18,12 +18,12 @@ class WatchedCheckout(Checkout):
         self.hook("pre-commit", "echo veto >&2\ntouch .git/reached\nexit 1")
         self.watch_staging()
 
-    def watch_staging(self, action=":"):
+    def watch_staging(self, action=":", *, entry="item"):
         # Record even a transient add that the helper later rolls back.
         self.hook(
             "post-index-change",
             f"""
-if test ! -f .git/staged && git show :item >/dev/null 2>&1; then
+if test ! -f .git/staged && git show :{entry} >/dev/null 2>&1; then
     touch .git/staged
     {action}
 fi""",
@@ -31,38 +31,124 @@ fi""",
 
 
 class CaseMoveTests(WatchedCheckout):
+    MOVE_README = "mv README.md intermediate && mv intermediate Readme.md"
+
     def setUp(self):
         super().setUp()
         self.original = self.root / "README.md"
+        self.replacement = self.root / "Readme.md"
         self.original.write_text("guide\n")
         self.git("add", "--", "README.md")
+        # Probe the volume before the move. core.ignorecase is true on both kinds.
+        self.aliases = self.replacement.exists()
 
-    def assert_move_refused(self, *, before_stage, tracked=()):
+    def assert_move_refused(self, *, before_stage, tracked=(), ignored=False):
+        # An ignored destination is evidence only when the old name still resolves.
+        pair = not ignored or self.aliases
+        diagnostic = "refused paths 'README.md', 'Readme.md'" if pair else "'README.md'"
         result = self.reject(
-            "refused paths 'README.md', 'Readme.md'",
+            diagnostic,
             "README.md",
             "Readme.md",
             *tracked,
             before_stage=before_stage,
         )
-        self.assertNotIn("backup", result.stderr)
-        for name in tracked:
+        if not pair:
+            self.assertIn("refused path", result.stderr)
+            self.assertNotIn("Readme.md", result.stderr)
+        for name in ("backup", "item", *tracked):
             self.assertNotIn(name, result.stderr)
         self.assertFalse(self.reached.exists())
         self.assertEqual(self.staged.exists(), not before_stage)
-        self.assertIn("Readme.md", [p.name for p in self.root.iterdir()])
+        names = {p.name for p in self.root.iterdir()}
+        self.assertIn("Readme.md", names)
+        self.assertNotIn("README.md", names)
+        self.assertEqual(self.replacement.read_text(), "guide\n")
+        if self.aliases:
+            self.assertTrue(self.original.samefile(self.replacement))
+        else:
+            self.assertFalse(self.original.exists())
         self.assertEqual(self.git("show", ":README.md"), "guide\n")
+        if not before_stage:
+            self.assertEqual(self.git("show", ":item"), "complete\n")
+
+    def move_hidden_from_status(self):
+        self.original.rename(self.replacement)
+        status = self.git("status", "--porcelain", "-z")
+        if self.aliases:
+            self.assertTrue(self.original.samefile(self.replacement))
+            self.assertEqual(status, "A  README.md\0?? item\0")
+        else:
+            self.assertIn("AD README.md\0", status)
+            self.assertNotIn("Readme.md", status)
 
     def test_listed_case_move_blocks_unrelated_add(self):
-        self.original.rename(self.root / "Readme.md")
-        if self.original.exists():  # Case-insensitive volume
-            self.assertEqual(self.git("status", "--porcelain", "-z"), "A  README.md\0?? item\0")
+        self.move_hidden_from_status()
         self.assert_move_refused(before_stage=True)
 
     def test_move_during_add_blocks_commit_hook(self):
-        self.watch_staging("mv README.md intermediate && mv intermediate Readme.md")
+        self.watch_staging(self.MOVE_README)
         self.assert_move_refused(before_stage=False)
+
+    def test_move_of_newly_indexed_file_requires_fresh_index(self):
+        # Rechecking only the names present at the first scan misses this move.
+        self.git("rm", "--cached", "--", "README.md")
+        self.assertEqual(self.git("ls-files", "-z"), "")
+        self.watch_staging(self.MOVE_README, entry="README.md")
+        self.assert_move_refused(before_stage=False)
+
+    def test_ignored_destination_depends_on_filesystem_identity(self):
+        """Regression. Filtering by Git's additions alone loses a tracked alias."""
+        (self.root / ".git/info/exclude").write_text("*.md\n")
+        self.move_hidden_from_status()
+        self.assertEqual(self.git("check-ignore", "--no-index", "Readme.md"), "Readme.md\n")
+        # Isolate the effect of the ignore rule from Git's case folding.
+        others = ("-c", "core.ignorecase=false", "ls-files", "--others", "-z")
+        self.assertIn("Readme.md", self.git(*others).split("\0"))
+        self.assertEqual(self.git(*others, "--exclude-standard"), "item\0")
+        self.assert_move_refused(before_stage=True, ignored=True)
+
+    def add_both_links_and_ignore_destination(self):
+        os.link(self.original, self.root / "archive")
+        self.git("add", "--", "archive")
+        os.link(self.original, self.root / "backup")
+        (self.root / ".git/info/exclude").write_text("*.md\n/backup\n")
+        self.assertEqual(
+            self.git("check-ignore", "--no-index", "Readme.md", "backup"),
+            "Readme.md\nbackup\n",
+        )
+
+    def assert_links_preserved(self, path):
+        self.assertTrue((self.root / "backup").samefile(path))
+        self.assertTrue((self.root / "archive").samefile(path))
+        self.assertEqual(self.git("show", ":archive"), "guide\n")
+        self.assertNotIn("backup", self.git("ls-files", "-z").split("\0"))
+
+    def test_ignored_destination_with_both_hard_links_before_staging(self):
+        self.add_both_links_and_ignore_destination()
+        self.original.rename(self.replacement)
+        self.assert_move_refused(before_stage=True, tracked=("archive",), ignored=True)
+        self.assert_links_preserved(self.replacement)
+
+    def test_ignored_destination_with_both_hard_links_during_staging(self):
+        self.add_both_links_and_ignore_destination()
+        self.watch_staging(self.MOVE_README)
+        self.assert_move_refused(before_stage=False, tracked=("archive",), ignored=True)
+        self.assert_links_preserved(self.replacement)
+
+    def test_unchanged_name_with_both_hard_links_reaches_hook(self):
+        self.add_both_links_and_ignore_destination()
+        if not self.aliases:
+            # Matching bytes and spelling apart from case do not establish identity.
+            self.replacement.write_text("guide\n")
+            self.assertFalse(self.original.samefile(self.replacement))
+        result = self.reject("veto", "README.md", "archive", before_stage=False)
+        self.assertNotIn("refused path", result.stderr)
+        self.assertTrue(self.staged.exists())
+        self.assertTrue(self.reached.exists())
+        self.assertEqual(self.git("ls-files", "-z"), "README.md\0archive\0item\0")
         self.assertEqual(self.git("show", ":item"), "complete\n")
+        self.assert_links_preserved(self.original)
 
     def add_ignored_link(self):
         (self.root / ".git/info/exclude").write_text("/backup\n")
@@ -71,21 +157,20 @@ class CaseMoveTests(WatchedCheckout):
 
     def test_ignored_hard_link_omitted_before_staging(self):
         self.add_ignored_link()
-        self.original.rename(self.root / "Readme.md")
+        self.original.rename(self.replacement)
         self.assert_move_refused(before_stage=True)
-        self.assertTrue((self.root / "backup").samefile(self.root / "Readme.md"))
+        self.assertTrue((self.root / "backup").samefile(self.replacement))
 
     def test_ignored_hard_link_omitted_after_staging(self):
         self.add_ignored_link()
-        self.watch_staging("mv README.md intermediate && mv intermediate Readme.md")
+        self.watch_staging(self.MOVE_README)
         self.assert_move_refused(before_stage=False)
-        self.assertEqual(self.git("show", ":item"), "complete\n")
-        self.assertTrue((self.root / "backup").samefile(self.root / "Readme.md"))
+        self.assertTrue((self.root / "backup").samefile(self.replacement))
 
     def test_independently_indexed_hard_link_omitted(self):
         os.link(self.original, self.root / "archive")
         self.git("add", "--", "archive")
-        self.original.rename(self.root / "Readme.md")
+        self.original.rename(self.replacement)
         self.assert_move_refused(before_stage=True, tracked=("archive",))
         self.assertEqual(self.git("show", ":archive"), "guide\n")
 
@@ -97,21 +182,21 @@ class CaseMoveTests(WatchedCheckout):
         os.link(self.original, sibling)
         self.git("add", "--", sibling.name)
         self.git("config", "core.ignorecase", "true")
-        self.original.rename(self.root / "Readme.md")
+        self.original.rename(self.replacement)
         self.assertEqual(self.git("show", ":readme.md"), "guide\n")
         self.assert_move_refused(before_stage=True, tracked=(sibling.name,))
 
     def test_ignored_case_variant_is_not_a_hidden_git_addition(self):
-        other = self.root / "Readme.md"
-        if other.exists():
+        if self.aliases:
             self.skipTest("requires distinct case spellings")
         self.original.unlink()
         (self.root / ".git/info/exclude").write_text("/Readme.md\n")
-        other.write_text("ignored\n")
-        self.assertEqual(self.git("check-ignore", "--no-index", other.name), "Readme.md\n")
+        self.replacement.write_text("ignored\n")
+        self.assertEqual(self.git("check-ignore", "--no-index", "Readme.md"), "Readme.md\n")
         self.assertIn("AD README.md\0", self.git("status", "--porcelain", "-z"))
-        result = self.reject("'README.md'", "README.md", other.name)
-        self.assertNotIn(other.name, result.stderr)
+        result = self.reject("'README.md'", "README.md", "Readme.md")
+        self.assertNotIn("Readme.md", result.stderr)
+        self.assertEqual(self.replacement.read_text(), "ignored\n")
         self.assertFalse(self.staged.exists())
         self.assertFalse(self.reached.exists())
 
@@ -135,7 +220,7 @@ class CaseMoveTests(WatchedCheckout):
 
 
 class PrecomposedMoveTests(WatchedCheckout):
-    """A Git-visible deletion would mask the missed identity check on other volumes."""
+    """NFC affects comparison only. The diagnostic preserves both raw spellings."""
 
     def setUp(self):
         super().setUp()
@@ -143,21 +228,27 @@ class PrecomposedMoveTests(WatchedCheckout):
         self.disk = "Cafe\u0301"
         self.index = "Café"
         self.moved = "cafe\u0301"
+        (self.home / self.disk).touch()
+        self.aliases = (self.home / "café").exists()
 
-    def stage_accent(self, suffix):
-        path = self.root / (self.disk + suffix)
+    def stage_accent(self, suffix, *, for_move=False):
+        if not self.aliases and not for_move:
+            self.skipTest("requires case and Unicode aliases on the checkout volume")
+        # On distinct-name volumes, introduce decomposition at rename time so
+        # Git starts with the same NFC index as on a precomposing volume.
+        spelling = self.disk if self.aliases else self.index
+        path = self.root / (spelling + suffix)
         path.parent.mkdir(exist_ok=True)
         path.write_text("guide\n")
-        if not (self.root / ("café" + suffix)).exists():
-            self.skipTest("requires case and Unicode aliases on the checkout volume")
-        self.git("add", "--", self.disk + suffix)
+        self.git("add", "--", spelling + suffix)
         self.assertEqual(self.git("ls-files", "-z"), self.index + suffix + "\0")
         entries = [str(p.relative_to(self.root)) for p in self.root.rglob("*.md")]
-        self.assertIn(self.disk + suffix, entries)
+        self.assertIn(spelling + suffix, entries)
+        return spelling
 
     def check_rename(self, extension, suffix, *, during_add=False):
-        self.stage_accent(extension + suffix)
-        old = self.disk + extension
+        spelling = self.stage_accent(extension + suffix, for_move=True)
+        old = spelling + extension
         new = self.moved + extension
         if during_add:
             self.watch_staging(f"mv '{old}' intermediate && mv intermediate '{new}'")
@@ -166,7 +257,11 @@ class PrecomposedMoveTests(WatchedCheckout):
         indexed = self.index + extension + suffix
         moved = new + suffix
         if not during_add:
-            self.assertEqual(self.git("status", "--porcelain", "-z"), f"A  {indexed}\0?? item\0")
+            status = self.git("status", "--porcelain", "-z")
+            if self.aliases:
+                self.assertEqual(status, f"A  {indexed}\0?? item\0")
+            else:
+                self.assertIn(f"AD {indexed}\0", status)
         self.reject(
             f"refused paths '{indexed}', '{moved}'",
             indexed,
@@ -176,7 +271,11 @@ class PrecomposedMoveTests(WatchedCheckout):
         self.assertFalse(self.reached.exists())
         self.assertEqual(self.staged.exists(), during_add)
         self.assertIn(new, [p.name for p in self.root.iterdir()])
-        self.assertTrue((self.root / indexed).samefile(self.root / moved))
+        self.assertEqual((self.root / moved).read_text(), "guide\n")
+        if self.aliases:
+            self.assertTrue((self.root / indexed).samefile(self.root / moved))
+        else:
+            self.assertFalse((self.root / indexed).exists())
         self.assertEqual(self.git("show", ":" + indexed), "guide\n")
         if during_add:
             self.assertEqual(self.git("show", ":item"), "complete\n")
