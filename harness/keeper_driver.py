@@ -96,16 +96,27 @@ def completion(root: Path) -> Completion | None:
 
 
 def _checks_complete(checks: object, expected: object) -> bool:
-    """Replay must identify each tracked check exactly once, just as live polling does."""
+    """Only the first slash in a tracked name separates the workflow from the check."""
     if not isinstance(checks, list) or not checks or not isinstance(expected, list):
         return False
-    observed: Counter[str] = Counter()
+    observed: Counter[tuple[str, str]] = Counter()
     for check in checks:
         if not isinstance(check, dict) or not check.get("name") or check.get("state") != "SUCCESS":
             return False
         if expected:
-            observed[f"{check.get('workflow') or ''}/{check['name']}"] += 1
-    return all(isinstance(name, str) and observed[name] == 1 for name in expected)
+            workflow = check.get("workflow")
+            if workflow is None:
+                workflow = ""
+            if not isinstance(workflow, str) or not isinstance(check["name"], str):
+                return False
+            observed[workflow, check["name"]] += 1
+    for required in expected:
+        if not isinstance(required, str):
+            return False
+        workflow, separator, name = required.partition("/")
+        if not separator or observed[workflow, name] != 1:
+            return False
+    return True
 
 
 def final(root: Path) -> bool:
