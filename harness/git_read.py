@@ -15,6 +15,7 @@ import sys
 READS = {"log", "show", "diff", "status", "rev-parse", "merge-base", "branch", "ls-files"}
 # Diff output can run a repository's configured external diff or textconv program.
 DIFFS = {"log", "show", "diff"}
+PATH_READS = DIFFS | {"status", "rev-parse", "ls-files"}
 REFUSED_PREFIXES = ("--output", "--ext-diff", "--textconv")
 SAFE = ["-c", "core.fsmonitor=false", "-c", "core.hooksPath=/dev/null", "-c", "diff.external=",
         "--no-pager"]
@@ -30,11 +31,11 @@ def command(argv: list[str]) -> list[str]:
         raise ValueError(f"`{subcommand}` is not one of: {', '.join(sorted(READS))}")
     if subcommand == "branch" and "--list" not in args:
         raise ValueError("branch is read only with --list")
-    if subcommand == "diff" and "--" in args:
-        # Even the no-index parser must see these names as paths if it keeps parsing options.
+    if subcommand in PATH_READS and "--" in args:
+        # Git's --no-index parser can still look for options after the separator.
         first_path = args.index("--") + 1
         args[first_path:] = [
-            "./" + arg if arg.startswith(REFUSED_PREFIXES) else arg for arg in args[first_path:]
+            "./" + arg if arg.startswith("-") else arg for arg in args[first_path:]
         ]
     if any(arg.startswith(REFUSED_PREFIXES) for arg in args):
         raise ValueError("options that write a file or run a diff program are refused")
