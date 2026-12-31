@@ -40,6 +40,41 @@ def test_spread_require_occurrences(seed: int, reverse: bool, comment: str, form
             span = specifier_span(data, spec)
             expected.append((path, spec, span, resolution, status))
 
+    assert_scan(files, reverse, expected)
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["forward", "reverse"])
+@pytest.mark.parametrize("source", [
+    pytest.param(
+        b'const sheet = {...<const T,>(x: T) => require("../cloth/leaf.ts")};',
+        id="direct",
+    ),
+    pytest.param(
+        b'const sheet = {...<const T,>(x: T) => (require("../cloth/leaf.ts"))};',
+        id="parenthesized",
+    ),
+    pytest.param(
+        b'const sheet = {...<const T,>(x: T) => x};\nconst y = require("../cloth/leaf.ts");',
+        id="subsequent",
+    ),
+    pytest.param(
+        b'const sheet = <const T,>(x: T) => ({...require("../cloth/leaf.ts")});',
+        id="spread-in-arrow",
+    ),
+])
+def test_tsx_const_generic_spread(source: bytes, reverse: bool) -> None:
+    """Treating a generic arrow as JSX loses the loader in its body or the next statement."""
+    path = "fold/a.tsx"
+    files = {"cloth/leaf.ts": b"export const leaf = 1;", "gilt/blank.ts": b"", path: source}
+    spec, resolution, status = EXPLICIT
+    assert_scan(files, reverse, [(path, spec, specifier_span(source, spec), resolution, status)])
+
+
+def assert_scan(
+    files: dict[str, bytes],
+    reverse: bool,
+    expected: list[tuple[str, str, dict[str, int], str, str]],
+) -> None:
     policy = compiled({
         "schema": "factory-layer-direction/1",
         "revision": "r1",
@@ -75,6 +110,7 @@ def test_spread_require_occurrences(seed: int, reverse: bool, comment: str, form
         assert occurrence["blob"] == entries[path][0]
 
     counts = coverage["edge_counts"]
+    assert counts["unresolved"] == 0
     assert sum(counts.values()) == len(expected)
     for category in (EXPLICIT[2], SHORT[2]):
         assert counts[category] == sum(item[4] == category for item in expected)
