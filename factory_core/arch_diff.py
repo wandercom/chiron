@@ -101,12 +101,10 @@ def _moves(
             by_source[before[key.source_path]].add(key)
         for key in new:
             by_target[after[key.source_path]].add(key)
-        # A disappearing copy outside the rule can account for an exact destination,
-        # leaving an in-scope source available for an edited move.
+        # Match exact copies across the whole tree. Paths outside the rule can
+        # supply or consume an exact match without contributing an occurrence.
         unmatched = {oid for oid in by_source if len(lost[oid]) > len(gained[oid])}
-        surplus = {
-            oid for oid, targets in by_target.items() if len(targets) > len(by_source.get(oid, ()))
-        }
+        surplus = {oid for oid in by_target if len(gained[oid]) > len(lost[oid])}
         if unmatched and surplus:
             # Keep indistinguishable copies together, leaving balanced exact moves independent.
             connected = unmatched | surplus
