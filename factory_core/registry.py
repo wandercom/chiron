@@ -70,6 +70,21 @@ class AdapterResolutionError(ValueError):
     Protocol is refused rather than returned partially trusted."""
 
 
+def _validate_adapter(instance: object, protocol: type, *, kind: str, name: str) -> None:
+    """A runtime protocol check can miss methods shadowed on a reused instance."""
+    mismatch = f"adapter {name!r} for seam {kind!r} does not satisfy {protocol.__name__}"
+    if not isinstance(instance, protocol):
+        raise AdapterResolutionError(
+            f"{mismatch}: the provider returned an object missing one or more of the seam's methods"
+        )
+
+    for method in dir(protocol):
+        if method.startswith("_") or not callable(getattr(protocol, method)):
+            continue
+        if not callable(getattr(instance, method, None)):
+            raise AdapterResolutionError(f"{mismatch}: method {method!r} is not callable")
+
+
 class AdapterRegistry:
     """A name->implementation registry for the five adapter seams.
 
@@ -94,9 +109,9 @@ class AdapterRegistry:
     def resolve(self, kind: str, name: str, config: Any = None) -> Adapter:
         """Resolve seam ``kind`` selected by ``name`` to a live, seam-conforming instance.
 
-        Calls the registered provider with ``config`` (per-target data) and verifies the result
-        structurally satisfies ``KIND_TO_PROTOCOL[kind]``. Fail-closed on unknown kind,
-        unregistered name, or non-conforming instance."""
+        Calls the registered provider with ``config`` (per-target data) and checks that the
+        result satisfies ``KIND_TO_PROTOCOL[kind]`` and its public methods are callable.
+        Fail-closed on unknown kind, unregistered name, or non-conforming instance."""
         if kind not in KIND_TO_PROTOCOL:
             raise AdapterResolutionError(
                 f"unknown adapter seam {kind!r}; the core owns exactly {tuple(ADAPTER_KINDS)}"
@@ -110,13 +125,7 @@ class AdapterRegistry:
             ) from None
 
         instance = provider(config)
-
-        protocol = KIND_TO_PROTOCOL[kind]
-        if not isinstance(instance, protocol):
-            raise AdapterResolutionError(
-                f"adapter {name!r} for seam {kind!r} does not satisfy {protocol.__name__}: the "
-                "provider returned an object missing one or more of the seam's methods"
-            )
+        _validate_adapter(instance, KIND_TO_PROTOCOL[kind], kind=kind, name=name)
         return instance
 
     def resolve_for(self, manifest: TargetManifest, config: Any = None) -> dict[str, Adapter]:
