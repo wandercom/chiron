@@ -55,11 +55,13 @@ def _literal(data: bytes, start: int) -> int:
     raise ValueError(start)
 
 
-def _expression(data: bytes, start: int, tsx: bool) -> Generator[_Token, None, int]:
+def _expression(
+    data: bytes, start: int, tsx: bool, operands: frozenset[bytes],
+) -> Generator[_Token, None, int]:
     """Expose code between balanced braces at its original byte offsets."""
     yield _Token(b"{", start)
     depth = 0
-    for token in _tokens(data, start + 1, tsx=tsx):
+    for token in _tokens(data, start + 1, tsx=tsx, operands=operands):
         yield token
         if token.raw == b"{":
             depth += 1
@@ -70,7 +72,9 @@ def _expression(data: bytes, start: int, tsx: bool) -> Generator[_Token, None, i
     raise ValueError(start)
 
 
-def _template(data: bytes, start: int, tsx: bool) -> Generator[_Token, None, int]:
+def _template(
+    data: bytes, start: int, tsx: bool, operands: frozenset[bytes],
+) -> Generator[_Token, None, int]:
     i = start + 1
     while i < len(data):
         if data[i] == 92:
@@ -78,48 +82,142 @@ def _template(data: bytes, start: int, tsx: bool) -> Generator[_Token, None, int
         elif data[i] == 96:
             return i + 1
         elif data.startswith(b"${", i):
-            i = yield from _expression(data, i + 1, tsx)
+            i = yield from _expression(data, i + 1, tsx, operands)
         else:
             i += 1
     raise ValueError(start)
 
 
-def _jsx(data: bytes, start: int) -> Generator[_Token, None, int]:
-    """Text and attributes are inert. Only brace expressions resume TypeScript."""
+def _jsx(data: bytes, start: int, operands: frozenset[bytes]) -> Generator[_Token, None, int]:
+    """Keep JSX text and quoted attributes separate from embedded TypeScript."""
     i = start
     depth = 0
-    in_tag = False
-    closing = False
     while i < len(data):
         c = data[i : i + 1]
         if c == b"{":
-            i = yield from _expression(data, i, tsx=True)
-            continue
-        elif not in_tag and c == b"<":
+            i = yield from _expression(data, i, tsx=True, operands=operands)
+        elif c == b"<":
             closing = data.startswith(b"</", i)
-            in_tag = True
-        elif in_tag and c in (b"'", b'"'):
-            end = data.find(c, i + 1)
-            if end < 0:
-                raise ValueError(i)
-            i = end
-        elif in_tag and c == b">":
+            i = yield from _jsx_tag(data, i, operands)
             if closing:
                 depth -= 1
-            elif data[i - 1 : i] != b"/":
+            elif not data.startswith(b"/>", i - 2):
                 depth += 1
             if depth == 0:
-                return i + 1
-            in_tag = False
-        i += 1
+                return i
+        else:
+            i += 1
     raise ValueError(start)
 
 
-def _expression_start(earlier: bytes, previous: bytes, statement_end: bool) -> bool:
-    # After spread, "of" is an operand, not the separator in a for-of loop.
-    if earlier == b"..." and previous == b"of":
+def _jsx_tag(data: bytes, start: int, operands: frozenset[bytes]) -> Generator[_Token, None, int]:
+    """The closing angle of a component's type arguments still precedes its attributes."""
+    i = start + 1
+    while i < len(data):
+        c = data[i : i + 1]
+        if c == b">":
+            return i + 1
+        if c == b"=":
+            i = _skip_trivia(data, i + 1)
+            if data.startswith(b"<", i):
+                i = yield from _jsx(data, i, operands)
+        elif c == b"<":
+            # Type arguments can themselves contain import types.
+            yield _Token(c, i)
+            i = yield from _signature_group(data, _tokens(data, i + 1), b">", i)
+        elif c == b"{":
+            i = yield from _expression(data, i, tsx=True, operands=operands)
+        elif c in (b"'", b'"'):
+            quote = data.find(c, i + 1)
+            if quote < 0:
+                raise ValueError(i)
+            i = quote + 1
+        else:
+            i += 1
+    raise ValueError(start)
+
+
+class _Paren(NamedTuple):
+    control: bool
+    outer: frozenset[bytes]
+    parameters: frozenset[bytes] = frozenset()
+
+
+class _Delimiters:
+    """Distinguish contextual names in script parameters from prefix operators."""
+
+    def __init__(self, operands: frozenset[bytes]) -> None:
+        self.parens: list[_Paren] = []
+        self.braces: list[tuple[frozenset[bytes], frozenset[bytes] | None]] = []
+        self.operands = operands
+        self.parameters: frozenset[bytes] | None = None
+        self.return_type = False
+
+    def observe(self, earlier: bytes, previous: bytes, raw: bytes) -> bool:
+        """Return whether a control header just ended."""
+        if previous in (b"yield", b"await"):
+            self._parameter_name(earlier, previous, raw)
+        if raw == b"(":
+            self._open_paren(earlier, previous)
+        elif raw == b")" and self.parens:
+            group = self.parens.pop()
+            self.operands = group.outer
+            self.parameters = None if group.control else group.parameters
+            return group.control
+        elif raw == b"{":
+            self._open_brace(previous)
+        elif raw == b"}" and self.braces:
+            self.operands, self.parameters = self.braces.pop()
+            self.return_type = self.parameters is not None
+            return False
+        else:
+            self._after_paren(previous, raw)
+            return False
+        self.parameters = None
+        self.return_type = False
         return False
-    return previous in _PREFIX or statement_end
+
+    def _open_paren(self, earlier: bytes, previous: bytes) -> None:
+        control = (
+            (previous in _CONTROL and earlier not in (b".", b"#"))
+            or (previous == b"await" and earlier == b"for")
+        )
+        self.parens.append(_Paren(control, self.operands))
+        if earlier == b"=" and previous == b">" and self.parameters is not None:
+            self.operands = self.parameters
+
+    def _parameter_name(self, before: bytes, name: bytes, after: bytes) -> None:
+        if (
+            self.parens and before in (b"(", b",", b"...")
+            and after in (b")", b",", b":", b"?", b"=")
+        ):
+            group = self.parens[-1]
+            self.parens[-1] = group._replace(parameters=group.parameters | {name})
+
+    def _open_brace(self, previous: bytes) -> None:
+        # In `): { ... }` this brace can open a type literal or a conditional's
+        # alternate. In neither case does it begin the function body.
+        if self.return_type and previous == b":":
+            self.braces.append((self.operands, self.parameters))
+        else:
+            self.braces.append((self.operands, None))
+            if self.parameters is not None:
+                self.operands = self.parameters
+
+    def _after_paren(self, previous: bytes, raw: bytes) -> None:
+        # A parameter list may be followed by a return type or an arrow before its body.
+        if previous == b")" and raw == b":":
+            self.return_type = True
+        elif raw == b";" or (not self.return_type and raw not in (b"=", b">")):
+            self.parameters = None
+            self.return_type = False
+
+    def expression_start(self, earlier: bytes, previous: bytes, statement_end: bool) -> bool:
+        # After spread, "of" cannot separate a for-of header, and a parameter
+        # named "yield" or "await" is the left operand of division or comparison.
+        if earlier == b"..." and (previous == b"of" or previous in self.operands):
+            return False
+        return previous in _PREFIX or statement_end
 
 
 def _starts_jsx(data: bytes, start: int, *, in_signature: bool) -> bool:
@@ -148,16 +246,14 @@ def _starts_jsx(data: bytes, start: int, *, in_signature: bool) -> bool:
 def _generic_arrow(data: bytes, start: int, *, jsx_defaults: bool) -> bool:
     """Look for a complete signature before treating an ambiguous tag as code."""
     tokens = _tokens(data, start)
-    if not _signature_group(data, tokens, b">"):
-        return False
+    _skip_signature_group(data, tokens, b">", start)
     params = next(tokens, None)
     if not params or params.raw != b"(":
         return False
     # Parameters can contain JSX defaults. Check nested signatures as plain
     # TypeScript so their lookahead cannot recursively re-scan the same suffix.
     tokens = _tokens(data, params.start + 1, tsx=jsx_defaults, in_signature=True)
-    if not _signature_group(data, tokens, b")"):
-        return False
+    _skip_signature_group(data, tokens, b")", params.start)
     after = next(tokens, None)
     if not after:
         return False
@@ -173,28 +269,40 @@ def _arrow_after_return_type(data: bytes, tokens: Iterator[_Token]) -> bool:
             return True
         if raw in (b";", b")", b"]", b"}") or data.startswith(b"</", pos):
             return False
-        if raw in _CLOSE and not _signature_group(data, tokens, _CLOSE[raw]):
-            return False
+        if raw in _CLOSE:
+            _skip_signature_group(data, tokens, _CLOSE[raw], pos)
     return False
 
 
-def _signature_group(data: bytes, tokens: Iterator[_Token], closing: bytes) -> bool:
+def _skip_signature_group(
+    data: bytes, tokens: Iterator[_Token], closing: bytes, start: int,
+) -> None:
+    """Lookahead only advances the iterator. The main scan emits the tokens once."""
+    for _ in _signature_group(data, tokens, closing, start):
+        pass
+
+
+def _signature_group(
+    data: bytes, tokens: Iterator[_Token], closing: bytes, start: int,
+) -> Generator[_Token, None, int]:
     """Only type arguments nest angles. Parameter defaults may contain JSX or comparisons."""
     stack = [closing]
-    for raw, pos in tokens:
+    for token in tokens:
+        raw, pos = token
         if data.startswith(b"</", pos):
-            return False
+            raise ValueError(start)
         if raw in _CLOSE:
             stack.append(_CLOSE[raw])
         elif raw == b"<" and stack[-1] == b">":
             stack.append(b">")
         elif raw == stack[-1] and not data.startswith(b"=>", pos - 1):
             stack.pop()
-            if not stack:
-                return True
         elif raw in (b")", b"]", b"}"):
-            return False
-    return False
+            raise ValueError(start)
+        yield token
+        if not stack:
+            return pos + 1
+    raise ValueError(start)
 
 
 def _skip_trivia(data: bytes, i: int) -> int:
@@ -217,9 +325,10 @@ def _skip_trivia(data: bytes, i: int) -> int:
 
 def _tokens(
     data: bytes, i: int = 0, *, tsx: bool = False, in_signature: bool = False,
+    operands: frozenset[bytes] = frozenset(),
 ) -> Iterator[_Token]:
     previous = earlier = b""
-    parens: list[bool] = []
+    delimiters = _Delimiters(operands)
     control_end = statement_label = uncertain_label = False
     while i < len(data):
         before = i
@@ -234,29 +343,25 @@ def _tokens(
         # only when no line terminator separates it from the keyword.
         member_name = earlier in (b".", b"#")
         statement_end = line_break and (statement_label or previous in _COMPLETE_STATEMENT)
-        expression_start = control_end or not member_name and _expression_start(
+        expression_start = control_end or not member_name and delimiters.expression_start(
             earlier, previous, statement_end
         )
         label_position = not line_break and not member_name and previous in _RESTRICTED
         if line_break and uncertain_label and (c == b"/" or (tsx and c == b"<")):
             raise ValueError(start)
         statement_label = uncertain_label = False
-        opens_control = c == b"(" and (
-            (previous in _CONTROL and not member_name)
-            or (previous == b"await" and earlier == b"for")
-        )
         control_end = False
         if tsx and c == b"<" and expression_start and _starts_jsx(
             data, i, in_signature=in_signature
         ):
             yield _Token(b"<", i)
-            i = yield from _jsx(data, i)
+            i = yield from _jsx(data, i, delimiters.operands)
             earlier, previous = previous, b"jsx-element"
             yield _Token(previous, i - 1)
             continue
         if c == b"\x60":
             yield _Token(c, i)
-            i = yield from _template(data, i, tsx)
+            i = yield from _template(data, i, tsx, delimiters.operands)
             earlier, previous = previous, c
             yield _Token(c, i - 1)
             continue
@@ -284,11 +389,9 @@ def _tokens(
             i = punctuator.end()
         else:
             i += 1
-        earlier, previous = previous, data[start:i]
-        if previous == b"(":
-            parens.append(opens_control)
-        elif previous == b")" and parens:
-            control_end = parens.pop()
+        raw = data[start:i]
+        control_end = delimiters.observe(earlier, previous, raw)
+        earlier, previous = previous, raw
         yield _Token(previous, start)
 
 
