@@ -30,11 +30,18 @@ both names are listed. A move present at the initial check prevents staging.
 With `core.precomposeunicode=true`, the comparison uses Unicode NFC so an
 unchanged accent stored in decomposed form on disk is accepted. A change
 in capitalization still fails, even in a parent directory. The diagnostic
-uses the original index and disk spellings. An unrelated ignored hard link
-or a hard link tracked under its own name stays out of this diagnostic.
-On a case-sensitive disk, Git may report a deletion while hiding the new
-spelling with `core.ignorecase=true`. The helper also lists non-ignored
-additions with exact spelling so it can report both paths in that case.
+uses the original index and disk spellings.
+
+If both spellings resolve to the same file, the helper reports both even
+when an ignore rule such as `*.md` matches the new spelling. An unrelated
+ignored hard link or a hard link tracked under its own name stays out of
+this diagnostic.
+
+On a case-sensitive disk, the old name may no longer resolve. With
+`core.ignorecase=true`, Git can report a deletion while hiding the new
+spelling. In that case the helper checks Git's non-ignored additions for
+a case-only match. An ignored file with a similar name stays out of the
+diagnostic.
 
 If you stage a deletion and recreate the same file, Git can report both a
 deletion and an untracked file at that path. The helper refuses any repeated

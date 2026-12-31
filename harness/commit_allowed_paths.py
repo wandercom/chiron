@@ -29,6 +29,10 @@ def git(*args: str) -> bytes:
     return subprocess.check_output(["git", "--literal-pathspecs", *args], env=git_env())
 
 
+def git_bool(key: str) -> bool:
+    return git("config", "--bool", "--default", "false", "--get", key).strip() == b"true"
+
+
 def regular_mode(name: str) -> bytes | None:
     path = Path(name)
     try:
@@ -58,8 +62,7 @@ def scan_worktree(root: Path) -> tuple[set[str], list[str]]:
     names: set[str] = set()
     special: list[str] = []
     # Match the names Git can hide from status in this checkout.
-    setting = git("config", "--bool", "--default", "false", "--get", "core.ignorecase")
-    ignore_case = setting.strip() == b"true"
+    ignore_case = git_bool("core.ignorecase")
     # Git silently omits FIFOs, sockets and devices. Never open these files.
     pending = [root]
     while pending:
@@ -100,64 +103,86 @@ def git_records(data: bytes, source: str) -> list[bytes]:
     return records
 
 
-def missing_after_precomposition(missing: set[str], disk: set[str]) -> set[str]:
-    # Git can compose accents while the filesystem lists decomposed names.
-    composed = {unicodedata.normalize("NFC", name) for name in disk}
-    return {name for name in missing if unicodedata.normalize("NFC", name) not in composed}
+def case_variants(
+    index: set[str], disk: set[str], precompose: bool,
+) -> dict[str, set[str]]:
+    """Pair missing index names with possible disk spellings, preserving both for errors."""
+    if index <= disk:
+        return {}
+
+    def spelling(name: str) -> str:
+        # Git can compose accents while the filesystem lists decomposed names.
+        return unicodedata.normalize("NFC", name) if precompose else name
+
+    indexed = {name: spelling(name) for name in index}
+    listed = {path: spelling(path) for path in disk}
+    # A path with its own index entry cannot be another entry's replacement.
+    exact = set(indexed.values()) & set(listed.values())
+    available = {path: value for path, value in listed.items() if value not in exact}
+    variants = {}
+    for name, value in indexed.items():
+        if value in exact:
+            continue
+        pattern = re.compile(re.escape(value), re.IGNORECASE)
+        variants[name] = {path for path, other in available.items() if pattern.fullmatch(other)}
+    return variants
 
 
-def observe_spellings(
-    missing: set[str], disk: set[str],
-) -> tuple[dict[str, os.stat_result], dict[str, os.stat_result]]:
-    originals = {}
-    for name in missing:
+def observe_spellings(variants: dict[str, set[str]]) -> dict[str, os.stat_result]:
+    entries = {}
+    for name, paths in variants.items():
         try:
-            originals[name] = os.lstat(name)
+            entries[name] = os.lstat(name)
         except (FileNotFoundError, NotADirectoryError):
             # On a case-sensitive volume the old name really is gone.
             continue
+        entries.update((path, os.lstat(path)) for path in paths)
+    return entries
+
+
+def deleted_spellings(
+    status: dict[str, bytes],
+    variants: dict[str, set[str]],
+    entries: dict[str, os.stat_result],
+) -> set[str]:
+    """Only a missing file with a Git deletion can have a hidden addition."""
+    return {
+        name
+        for name, paths in variants.items()
+        if paths and name not in entries and name in status and b"D" in status[name]
+    }
+
+
+def untracked_additions(deleted: set[str]) -> set[str]:
+    if not deleted:
+        return set()
     # Ask Git for non-ignored additions with their literal disk spellings.
     listing = git(
         "-c", "core.ignorecase=false", "-c", "core.precomposeunicode=false",
         "ls-files", "--others", "--exclude-standard", "-z",
     )
-    names = {os.fsdecode(raw) for raw in git_records(listing, "untracked files")}
-    return originals, {path: os.lstat(path) for path in names & disk}
+    return {os.fsdecode(raw) for raw in git_records(listing, "untracked files")}
 
 
 def refuse_case_moves(
+    variants: dict[str, set[str]],
+    entries: dict[str, os.stat_result],
     deleted: set[str],
-    originals: dict[str, os.stat_result],
-    additions: dict[str, os.stat_result],
-    precompose: bool,
+    additions: set[str],
 ) -> None:
-    """Only disk identity establishes an alias. A deletion can also hide an addition."""
-    refused = set(originals)
-    # Matching spelling narrows the diagnostic only. Never infer identity from case.
-    for name in originals.keys() | deleted:
-        spelling = unicodedata.normalize("NFC", name) if precompose else name
-        pattern = re.compile(re.escape(spelling), re.IGNORECASE)
-        for path, entry in additions.items():
-            candidate = unicodedata.normalize("NFC", path) if precompose else path
-            if not pattern.fullmatch(candidate):
-                continue
-            if name in originals and not os.path.samestat(entry, originals[name]):
-                continue
-            refused.update((name, path))
+    """Ignore rules can hide a tracked alias, so use disk identity whenever it is available."""
+    refused = set()
+    for name, paths in variants.items():
+        if name in entries:
+            refused.add(name)
+            refused.update(
+                path for path in paths if os.path.samestat(entries[name], entries[path])
+            )
+        elif name in deleted and (matches := paths & additions):
+            refused.add(name)
+            refused.update(matches)
     if refused:
         raise ValueError("refused paths " + ", ".join(map(repr, sorted(refused))))
-
-
-def check_spellings(index: set[str], disk: set[str], deleted: set[str]) -> None:
-    missing = index - disk
-    if not missing:
-        return
-    setting = git("config", "--bool", "--default", "false", "--get", "core.precomposeunicode")
-    precompose = setting.strip() == b"true"
-    if precompose:
-        missing = missing_after_precomposition(missing, disk)
-    if missing:
-        refuse_case_moves(missing & deleted, *observe_spellings(missing, disk), precompose)
 
 
 def parse_index(data: bytes) -> tuple[set[str], set[str], list[tuple[str, bytes, bytes]]]:
@@ -201,10 +226,13 @@ def read_hidden_files(
 
 
 def inspect_index(
-    disk: set[str], deleted: set[str], tracked: set[str],
+    disk: set[str], status: dict[str, bytes], tracked: set[str],
     nonregular: set[str], hidden: list[tuple[str, bytes, bytes]],
 ) -> tuple[set[str], list[str]]:
-    check_spellings(tracked, disk, deleted)
+    variants = case_variants(tracked, disk, git_bool("core.precomposeunicode"))
+    entries = observe_spellings(variants)
+    deleted = deleted_spellings(status, variants, entries)
+    refuse_case_moves(variants, entries, deleted, untracked_additions(deleted))
     return compare_index(nonregular, hidden, read_hidden_files(hidden))
 
 
@@ -261,9 +289,8 @@ def changes(allowed: set[str]) -> list[str]:
     disk, special = scan_worktree(Path("."))
     require_ignored(map(ignore_status, special))
     status = parse_status(checked_status())
-    deleted = {name for name, code in status.items() if b"D" in code}
     index = parse_index(git("ls-files", "-v", "--stage", "-z"))
-    return authorize(allowed, inspect_paths(status), inspect_index(disk, deleted, *index))
+    return authorize(allowed, inspect_paths(status), inspect_index(disk, status, *index))
 
 
 def parse_args(argv: list[str]) -> tuple[str, set[str]]:
