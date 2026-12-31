@@ -1,46 +1,98 @@
-"""U-chiron-2131-1 and docs/ARCH-LAYER-SCAN.md, lexical occurrence accounting."""
+"""U-chiron-2131-1 regressions for docs/ARCH-LAYER-SCAN.md lines 23–36.
 
+The fixtures enumerate live literals. Their quoted bytes locate the evidence,
+including when an inert copy of the same specifier appears first.
+"""
+
+import json
+import os
+import subprocess
+import sys
+from collections import Counter
+from pathlib import Path
 from random import Random
+from typing import NamedTuple
 
 import pytest
 
 from factory_core.arch_layers import scan_layers
-from tests.arch_scan_support import specifier_span
+from tests.arch_scan_support import (
+    REPO_ROOT,
+    git_text,
+    identity,
+    init_repo,
+    occurrence,
+    parse_report,
+    run_git,
+    specifier_span,
+    write_files,
+    write_policy,
+)
 from tests.test_independent_arch_layers import blobs, compiled, oid
 
-EXPLICIT = ("../cloth/leaf.ts", "exact-relative-tree-path", "outward_exact_rule_match")
-SHORT = ("../cloth/leaf", "heuristic-relative", "outward_heuristic_candidate")
+
+class Target(NamedTuple):
+    specifier: str
+    resolution: str
+    status: str
+
+
+EXPLICIT = Target("../cloth/leaf.ts", "exact-relative-tree-path", "outward_exact_rule_match")
+SHORT = Target("../cloth/leaf", "heuristic-relative", "outward_heuristic_candidate")
+COMMIT = oid("commit")
+TREE = oid("tree")
 
 
 @pytest.mark.parametrize("seed", range(10))
 @pytest.mark.parametrize("reverse", [False, True], ids=["forward", "reverse"])
-@pytest.mark.parametrize("comment", ["", "/**/", "/*" + "x" * 240 + "*/"],
-                         ids=["bare", "empty", "long"])
+@pytest.mark.parametrize(
+    "comment", ["", "/**/", "/*" + "x" * 240 + "*/"], ids=["bare", "empty", "long"]
+)
 @pytest.mark.parametrize("form", ["direct", "parenthesized", "member"])
 def test_spread_require_occurrences(seed: int, reverse: bool, comment: str, form: str) -> None:
     """Dropping a loader, counting a member or shifting a quoted span must fail."""
     rng = Random(seed)
     first, second = (EXPLICIT, SHORT) if seed % 2 == 0 else (SHORT, EXPLICIT)
-    files = {"cloth/leaf.ts": b"export const leaf = 1;", "gilt/blank.ts": b""}
-    expected = []
+    sources = {}
+    expected = {}
     for path, style, target in [
         ("fold/a.ts", form, first),
         ("sew/b.ts", "parenthesized", second),
     ]:
-        spec, resolution, status = target
         # Seed zero preserves the minimal reproducer. Unicode distinguishes byte offsets.
         prefix = "" if not seed else "/*" + "é" * rng.randint(1, 32) + "*/\n"
         quote = '"' if not seed else rng.choice(['"', "'"])
-        literal = quote + spec + quote
+        literal = quote + target.specifier + quote
         call = f"require({literal})"
         expression = {"direct": call, "parenthesized": f"({call})", "member": f"book.{call}"}[style]
-        data = (prefix + "const sheet = {..." + comment + expression + "};").encode()
-        files[path] = data
+        sources[path] = (prefix + "const sheet = {..." + comment + expression + "};").encode()
         if style != "member":
-            span = specifier_span(data, spec)
-            expected.append((path, spec, span, resolution, status))
+            expected[path] = [(target, 0)]
 
-    assert_scan(files, reverse, expected)
+    assert_scan(sources, reverse, expected)
+
+
+@pytest.mark.parametrize("reverse", [False, True], ids=["forward", "reverse"])
+@pytest.mark.parametrize(
+    ("left", "right"), [("", ""), ("(", ")")], ids=["direct", "parenthesized"]
+)
+def test_repeated_spreads_share_one_finding(reverse: bool, left: str, right: str) -> None:
+    """Deduplication by target or substituting a member's span loses a real occurrence."""
+    source = (
+        "const sheet = {\n"
+        '  ...book./*...*/require("../cloth/leaf.ts"),\n'
+        '  ...book?.require("../cloth/leaf"),\n'
+        f'  .../*é*/{left}require("../cloth/leaf.ts"){right},\n'
+        f'  ...{left}require("../cloth/leaf"){right},\n'
+        '  ...(require("../cloth/leaf.ts")),\n'
+        "};"
+    ).encode()
+    # Copy zero of each spelling belongs to a member call.
+    assert_scan(
+        {"fold/a.ts": source},
+        reverse,
+        {"fold/a.ts": [(EXPLICIT, 1), (SHORT, 1), (EXPLICIT, 2)]},
+    )
 
 
 @pytest.mark.parametrize("reverse", [False, True], ids=["forward", "reverse"])
@@ -72,23 +124,17 @@ def test_spread_require_occurrences(seed: int, reverse: bool, comment: str, form
 ])
 def test_tsx_const_generic_spread(source: bytes, reverse: bool) -> None:
     """Treating a generic arrow as JSX loses the loader in its body or the next statement."""
-    path = "fold/a.tsx"
-    files = {"cloth/leaf.ts": b"export const leaf = 1;", "gilt/blank.ts": b"", path: source}
-    spec, resolution, status = EXPLICIT
-    assert_scan(files, reverse, [(path, spec, specifier_span(source, spec), resolution, status)])
+    assert_scan({"fold/a.tsx": source}, reverse, {"fold/a.tsx": [(EXPLICIT, 0)]})
 
 
 @pytest.mark.parametrize("reverse", [False, True], ids=["forward", "reverse"])
 def test_tsx_quoted_attribute(reverse: bool) -> None:
     """Reading JSX text as generic arrow code would invent a second dependency."""
-    path = "fold/a.tsx"
     source = (
         b'const sheet = <Panel T="x">require("../cloth/leaf")</Panel>;\n'
         b'const leaf = require("../cloth/leaf.ts");'
     )
-    files = {"cloth/leaf.ts": b"export const leaf = 1;", "gilt/blank.ts": b"", path: source}
-    spec, resolution, status = EXPLICIT
-    assert_scan(files, reverse, [(path, spec, specifier_span(source, spec), resolution, status)])
+    assert_scan({"fold/a.tsx": source}, reverse, {"fold/a.tsx": [(EXPLICIT, 0)]})
 
 
 @pytest.mark.parametrize("reverse", [False, True], ids=["forward", "reverse"])
@@ -109,59 +155,216 @@ def test_tsx_quoted_attribute(reverse: bool) -> None:
         id="parenthesized-jsx-text",
     ),
     pytest.param(
+        b'const sheet = {...<Panel extends disabled dim>(require("../cloth/leaf"))</Panel>};\n'
+        b'const leaf = require("../cloth/leaf.ts");',
+        id="three-boolean-attributes",
+    ),
+    pytest.param(
+        b'const sheet = {...<Panel extends disabled>(require("../cloth/leaf"))'
+        b'{() => require("../cloth/leaf.ts")}</Panel>};',
+        id="jsx-text-before-arrow-expression",
+    ),
+    pytest.param(
         b'const sheet = {...<Panel extends disabled>(x: Panel) => require("../cloth/leaf.ts")};',
         id="constrained-arrow",
     ),
+    pytest.param(
+        b'const sheet = {...<Panel extends disabled>(x: Panel = wrap(seed()))'
+        b' => require("../cloth/leaf.ts")};',
+        id="nested-parameters",
+    ),
+    pytest.param(
+        b'const sheet = {...<Panel extends disabled>(x: Panel = wrap(")"))'
+        b' /* ) */ => require("../cloth/leaf.ts")};',
+        id="quoted-and-commented-parentheses",
+    ),
+    pytest.param(
+        b'const sheet = {...<Panel extends disabled>(x: Panel = require("../cloth/leaf.ts"))'
+        b' => x};',
+        id="loader-in-parameter-default",
+    ),
+    pytest.param(
+        b'const sheet = {...<Panel extends disabled>(x: Panel): Panel'
+        b' => require("../cloth/leaf.ts")};',
+        id="annotated-arrow",
+    ),
 ])
 def test_tsx_spread_extends_boundary(source: bytes, reverse: bool) -> None:
-    """Counting JSX text or skipping a constrained arrow body changes the sole real edge."""
-    path = "fold/a.tsx"
-    files = {"cloth/leaf.ts": b"export const leaf = 1;", "gilt/blank.ts": b"", path: source}
-    spec, resolution, status = EXPLICIT
-    assert_scan(files, reverse, [(path, spec, specifier_span(source, spec), resolution, status)])
+    """Counting JSX text or skipping code in a constrained arrow changes the sole real edge."""
+    assert_scan({"fold/a.tsx": source}, reverse, {"fold/a.tsx": [(EXPLICIT, 0)]})
 
 
-def assert_scan(
-    files: dict[str, bytes],
-    reverse: bool,
-    expected: list[tuple[str, str, dict[str, int], str, str]],
-) -> None:
-    policy = compiled({
+@pytest.mark.parametrize("reverse", [False, True], ids=["forward", "reverse"])
+def test_tsx_identical_literals_keep_the_expression_span(reverse: bool) -> None:
+    """Counting the JSX text in place of the spread gives the right total at the wrong bytes."""
+    source = (
+        b'const sheet = {...<Panel extends disabled>(require("../cloth/leaf"))'
+        b'{render({...require("../cloth/leaf")})}</Panel>};'
+    )
+    assert_scan({"fold/a.tsx": source}, reverse, {"fold/a.tsx": [(SHORT, 1)]})
+
+
+def declaration() -> dict:
+    return {
         "schema": "factory-layer-direction/1",
         "revision": "r1",
         "layers": [
             {"id": name, "paths": [name + "/"]} for name in ("cloth", "gilt", "fold", "sew")
         ],
-    })
+    }
+
+
+def assert_scan(
+    sources: dict[str, bytes],
+    reverse: bool,
+    expected: dict[str, list[tuple[Target, int]]],
+) -> None:
+    """Each importer lists (target, zero-based quoted copy) in source order."""
+    files = {"cloth/leaf.ts": b"export const leaf = 1;", "gilt/blank.ts": b"", **sources}
+    policy = compiled(declaration())
     entries, contents = blobs(files)
     if reverse:
         contents.reverse()
-    report = scan_layers(oid("commit"), oid("tree"), entries, iter(contents), policy)
+    report = scan_layers(COMMIT, TREE, entries, iter(contents), policy)
     coverage = report["layer_coverage"]
-    edges = [(row["path"], edge) for row in coverage["files"] for edge in row["edges"]]
+    rows = coverage["files"]
+    assert sorted((row["path"], row["blob"]) for row in rows) == sorted(
+        (path, oid(data)) for path, data in files.items()
+    )
     findings = report["scanner_snapshot"]["findings"]
-    assert sorted(path for path, _ in edges) == [item[0] for item in expected]
-    assert sorted(f["identity"]["source_path"] for f in findings) == [item[0] for item in expected]
-    for path, spec, span, resolution, status in expected:
-        rule = f"layer-direction:{path.split('/')[0]}:cloth"
-        edge = next(e for source, e in edges if source == path)
-        assert edge["kind"] == "require"
-        assert edge["target"] == "path:cloth/leaf.ts"
-        assert edge["rule_id"] == rule
-        assert edge["span"] == span
-        assert (edge["resolution"], edge["status"]) == (resolution, status)
-        finding = next(f for f in findings if f["identity"]["source_path"] == path)
-        assert finding["identity"] == {
-            "source_path": path, "target": "path:cloth/leaf.ts",
-            "edge_kind": "require", "rule_id": rule,
-        }
-        occurrence, = finding["occurrences"]
-        assert occurrence["specifier"] == spec
-        assert occurrence["span"] == span
-        assert occurrence["blob"] == entries[path][0]
+    assert sorted(f["identity"]["source_path"] for f in findings) == sorted(expected)
+    by_source = {f["identity"]["source_path"]: f for f in findings}
+    for row in rows:
+        path = row["path"]
+        if path not in expected:
+            assert row["edges"] == []
+        else:
+            assert_importer(files, path, expected[path], row["edges"], by_source[path])
 
+    totals = Counter(target.status for calls in expected.values() for target, _ in calls)
     counts = coverage["edge_counts"]
     assert counts["unresolved"] == 0
-    assert sum(counts.values()) == len(expected)
-    for category in (EXPLICIT[2], SHORT[2]):
-        assert counts[category] == sum(item[4] == category for item in expected)
+    assert sum(counts.values()) == totals.total()
+    assert counts[EXPLICIT.status] == totals[EXPLICIT.status]
+    assert counts[SHORT.status] == totals[SHORT.status]
+
+
+def assert_importer(
+    files: dict[str, bytes],
+    path: str,
+    calls: list[tuple[Target, int]],
+    edges: list[dict],
+    finding: dict,
+) -> None:
+    """One identity can contain several occurrences with different resolution categories."""
+    layer = path.split("/")[0]
+    rule = f"layer-direction:{layer}:cloth"
+    assert finding["identity"] == identity(
+        source_path=path, target="path:cloth/leaf.ts", edge_kind="require", rule_id=rule
+    )
+    hits = finding["occurrences"]
+    assert len(edges) == len(hits) == len(calls)
+    ordered = sorted(edges, key=lambda edge: edge["span"]["start_byte"])
+    for (target, index), edge, hit in zip(calls, ordered, hits, strict=True):
+        span = specifier_span(files[path], target.specifier, occurrence=index)
+        assert edge == {
+            "kind": "require",
+            "span": span,
+            "source_layer": layer,
+            "target": "path:cloth/leaf.ts",
+            "target_blob": oid(files["cloth/leaf.ts"]),
+            "target_layer": "cloth",
+            "resolution": target.resolution,
+            "status": target.status,
+            "rule_id": rule,
+        }
+        assert hit == occurrence(
+            commit=COMMIT, tree=TREE, blob=oid(files[path]), span=span, specifier=target.specifier
+        )
+
+
+def pinned_revision(repo: Path, home: Path, parent: str | None = None) -> str:
+    """Store a synthetic snapshot in a disposable object database without updating any ref."""
+    run_git(repo, ["add", "-A"], home=home)
+    tree = git_text(repo, ["write-tree"], home=home)
+    stamp = "fixture <fixture@example.invalid> 1000000000 +0000"
+    ancestry = f"parent {parent}\n" if parent else ""
+    data = f"tree {tree}\n{ancestry}author {stamp}\ncommitter {stamp}\n\nfixture\n".encode()
+    result = run_git(
+        repo, ["hash-object", "-w", "-t", "commit", "--stdin"], home=home, input_bytes=data
+    )
+    return result.stdout.decode().strip()
+
+
+def repository_bytes(repo: Path) -> dict[Path, bytes]:
+    return {path.relative_to(repo): path.read_bytes() for path in repo.rglob("*") if path.is_file()}
+
+
+@pytest.mark.parametrize("valid_pin", [True, False], ids=["findings", "wrong-declaration-pin"])
+def test_spread_command_is_read_only(tmp_path: Path, valid_pin: bool) -> None:
+    """Findings must reach stdout with exit 0. A bad pin must fail without a report or writes."""
+    home = tmp_path / "home"
+    home.mkdir()
+    repo = tmp_path / "repo"
+    init_repo(repo, home=home)
+    marker = tmp_path / "executed"
+    # The marker uses a member call, so it contributes no lexical dependency.
+    write_files(
+        repo,
+        {
+            "cloth/leaf.ts": f'module.require("fs").writeFileSync({json.dumps(str(marker))}, "x");',
+            "gilt/blank.ts": b"",
+            "fold/a.ts": b'const sheet = {...(require("../cloth/leaf.ts"))};',
+            "sew/b.ts": b'const sheet = {...(require("../cloth/leaf"))};',
+        },
+    )
+    base = pinned_revision(repo, home)
+    write_files(repo, {"fold/a.ts": b'const sheet = {...require("../cloth/leaf.ts")};'})
+    head = pinned_revision(repo, home, parent=base)
+    policy, pin = write_policy(tmp_path / "layers.json", declaration())
+    # Re-reading the worktree would hide the direct call in the requested object.
+    (repo / "fold/a.ts").write_bytes(b"")
+    before = repository_bytes(repo)
+    result = subprocess.run(
+        [
+            sys.executable, "-B", "-P", "-m", "factory_runtime.cli", "arch-layer-scan",
+            "--repo", str(repo), "--base", base, "--head", head,
+            "--declaration", str(policy), "--declaration-sha256", pin if valid_pin else "0" * 64,
+        ],
+        cwd=home,
+        env={
+            "PATH": os.environ.get("PATH", os.defpath),
+            "HOME": str(home),
+            "GIT_CONFIG_NOSYSTEM": "1",
+            "PYTHONPATH": str(REPO_ROOT),
+        },
+        capture_output=True,
+        text=True,
+        timeout=10,
+        check=False,
+    )
+    assert not marker.exists()
+    assert repository_bytes(repo) == before
+    if not valid_pin:
+        assert result.returncode == 2
+        assert result.stdout == ""
+        assert result.stderr.strip()
+        return
+
+    report = parse_report(result)
+    assert report["requested"] == {"base": base, "head": head}
+    for side, start, end in [("base", 27, 45), ("head", 26, 44)]:
+        findings = report[side]["scanner_snapshot"]["findings"]
+        assert sorted(
+            (finding["identity"]["source_path"], hit["span"]["start_byte"], hit["span"]["end_byte"])
+            for finding in findings
+            for hit in finding["occurrences"]
+        ) == [("fold/a.ts", start, end), ("sew/b.ts", 27, 42)]
+        counts = report[side]["layer_coverage"]["edge_counts"]
+        assert (counts[EXPLICIT.status], counts[SHORT.status], counts["unresolved"]) == (1, 1, 0)
+        assert sum(counts.values()) == 2
+    # Removing only the grouping parentheses cannot resolve or introduce a dependency.
+    assert sorted(
+        (d["identity"]["source_path"], d["status"], d["base_occurrences"], d["head_occurrences"])
+        for d in report["differential"]
+    ) == [("fold/a.ts", "inherited", 1, 1), ("sew/b.ts", "inherited", 1, 1)]
