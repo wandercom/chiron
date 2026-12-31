@@ -8,6 +8,7 @@ import ast
 import itertools
 import os
 import shlex
+import signal
 import socket
 import subprocess
 import sys
@@ -58,14 +59,24 @@ class Checkout(unittest.TestCase):
         env["PATH"] = self.cli_path
         if trace:
             env["GIT_TRACE"] = trace
-        return subprocess.run(
+        # A regression can leave Git blocked opening a FIFO even after the
+        # Python process dies. Bound the whole invocation, including Git.
+        with subprocess.Popen(
             [sys.executable, "-I", str(SCRIPT), *args],
             cwd=cwd or self.root,
             env=env,
-            capture_output=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
             text=True,
-            timeout=15,
-        )
+            start_new_session=True,
+        ) as child:
+            try:
+                stdout, stderr = child.communicate(timeout=15)
+            except subprocess.TimeoutExpired:
+                os.killpg(child.pid, signal.SIGKILL)
+                child.communicate()
+                raise
+            return subprocess.CompletedProcess(child.args, child.returncode, stdout, stderr)
 
     def hook(self, name, body):
         hook = self.root / ".git" / "hooks" / name
@@ -95,10 +106,10 @@ fi""",
     def refs(self):
         return self.git("for-each-ref", "--format=%(objectname)", "refs/heads/main").strip()
 
-    def seed_tracked(self, name):
+    def seed_tracked(self, name, contents="original"):
         """Give Git a real rename source in HEAD and an independent unstaged edit."""
         self.other = self.root / name
-        self.other.write_text("original")
+        self.other.write_text(contents)
         self.file.write_text("initial")
         self.git("add", "--", "item", name)
         self.git("commit", "-qm", "seed")
@@ -173,7 +184,7 @@ class SocketTests(Checkout):
                 endpoint.bind(str(self.root / "endpoint"))
             except PermissionError:
                 self.skipTest("sandbox denies Unix socket creation")
-            self.reject("endpoint", "endpoint")
+            self.reject_paths("endpoint")
 
 
 class EnumerationTests(Checkout):
@@ -247,13 +258,31 @@ class EnumerationTests(Checkout):
         (self.root / "box/note").write_text("extra")
         for entry in ("box", "box/*", "item"):
             with self.subTest(entry=entry):
-                self.reject("box/note", entry)
+                self.reject_paths("box/note", allowed=(entry,))
 
     def test_extra_pipe_hidden_from_status(self):
         (self.root / "box").mkdir()
         os.mkfifo(self.root / "box/pipe")
         self.assertNotIn("pipe", self.git("status", "--porcelain"))
-        self.reject("box/pipe")
+        self.reject_paths("box/pipe", allowed=())
+
+    def test_pipe_symlink_and_unlisted_file_share_one_refusal(self):
+        self.seed_tracked("stable")
+        os.mkfifo(self.root / "pipe")
+        (self.root / "pointer").symlink_to("item")
+        (self.root / "extra").write_text("outside\n")
+        records = self.git("status", "--porcelain", "-z", "-uall")
+        self.assertNotIn("pipe", records)
+        self.assertIn("?? extra\0", records)
+        self.assertIn("?? pointer\0", records)
+
+        result = self.assert_initial_refusal(
+            "extra", "pipe", "pointer", allowed=("pipe", "pointer")
+        )
+        self.assertIn("refused paths 'extra', 'pipe', 'pointer'", result.stderr)
+        self.assertTrue((self.root / "pipe").is_fifo())
+        self.assertEqual(os.readlink(self.root / "pointer"), "item")
+        self.assertEqual((self.root / "extra").read_text(), "outside\n")
 
     def test_ignored_directory_still_requires_read_access(self):
         (self.root / ".git/info/exclude").write_text("closed/\n")
@@ -287,7 +316,7 @@ class EnumerationTests(Checkout):
         blob = self.git("hash-object", "-w", "alias").strip()
         self.git("update-index", "--add", "--cacheinfo", f"120000,{blob},alias")
         self.assertTrue(self.git("ls-files", "-s", "alias").startswith("120000 "))
-        self.reject("alias", "alias")
+        self.reject_paths("alias")
 
     def test_index_becomes_symlink_during_add_while_disk_stays_regular(self):
         # Neither the file contents nor Git's added status reveal the mode change.
@@ -301,14 +330,128 @@ class EnumerationTests(Checkout):
 
     def test_untracked_symlink(self):
         (self.root / "pointer").symlink_to("item")
-        self.reject("pointer", "pointer")
+        self.reject_paths("pointer")
 
     def test_conflicted_index(self):
         ids = [self.git("hash-object", "-w", "--stdin", data=s).strip() for s in "abc"]
         stages = "".join(f"100644 {oid} {i}\tclash\n" for i, oid in enumerate(ids, 1))
         self.git("update-index", "--index-info", data=stages)
         (self.root / "clash").write_text("resolution")
-        self.reject("clash", "clash")
+        self.reject_paths("clash")
+
+
+class LoopingParentTests(Checkout):
+    """Following a looping ancestor first would hide the affected paths behind ELOOP."""
+
+    def setUp(self):
+        super().setUp()
+        self.folder = self.root / "folder"
+        (self.folder / "book").mkdir(parents=True)
+        self.child = "folder/book/hidden"
+        self.seed_tracked(self.child, "kept\n")
+
+    def assert_preserved(self):
+        self.assertEqual(os.readlink(self.folder), "folder")
+        self.assertEqual(self.git("show", ":" + self.child), "kept\n")
+        self.assertEqual((self.home / "saved/book/hidden").read_text(), "kept\n")
+        self.assertEqual((self.root / "extra").read_text(), "unlisted\n")
+
+    def test_looping_ancestor_reports_link_hidden_grandchild_and_extra(self):
+        self.git("update-index", "--assume-unchanged", self.child)
+        self.folder.rename(self.home / "saved")
+        self.folder.symlink_to("folder", target_is_directory=True)
+        (self.root / "extra").write_text("unlisted\n")
+        records = self.git("status", "--porcelain", "-z", "-uall")
+        self.assertNotIn(self.child, records)
+        self.assertIn("?? folder\0", records)
+
+        self.assert_initial_refusal("folder", self.child, "extra", allowed=("folder", self.child))
+        self.assert_preserved()
+
+    def test_new_loop_and_pipe_after_staging_do_not_mask_either_hidden_path(self):
+        self.git("update-index", "--skip-worktree", self.child)
+        self.watch_refusal(
+            "mv folder ../saved\nln -s folder folder\nmkfifo pipe\necho unlisted > extra"
+        )
+        self.reject_paths("folder", self.child, "extra", "pipe", allowed=(), before_stage=False)
+        self.assertTrue(self.staged.exists())
+        self.assertFalse(self.reached.exists())
+        self.assertEqual(self.git("show", ":item"), "complete\n")
+        self.assertIn(f"S {self.child}\0", self.git("ls-files", "-v", "-z"))
+        self.assertTrue((self.root / "pipe").is_fifo())
+        self.assert_preserved()
+
+
+class SpecialGitInputTests(Checkout):
+    """Git can wait forever on an active input. These pipes have no writer."""
+
+    def setUp(self):
+        super().setUp()
+        (self.root / "box").mkdir()
+        self.seed_tracked("box/note")
+        self.other.write_text("new contents\n")
+
+    def assert_unsafe_input(self, name, *, during_add=False):
+        pipe = self.root / name
+        index = self.git("ls-files", "-svz")
+        allowed = ["item", "box/note"]
+        if during_add:
+            self.watch_refusal(f"mkfifo {shlex.quote(name)}")
+        else:
+            self.watch_refusal(entry=".")
+            os.mkfifo(pipe)
+            allowed.append(name)
+        # Only the time-bounded CLI should run with the unsafe input present.
+        result = self.invoke("-m", "update", "--", *allowed)
+        self.assertEqual(result.returncode, 1, result)
+        self.assertIn("cannot verify checkout with special Git input", result.stderr)
+        self.assertIn(name, result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
+        self.assertTrue(pipe.is_fifo())
+        pipe.unlink()
+
+        self.assertEqual(self.refs(), self.head)
+        self.assertFalse(self.reached.exists())
+        self.assertEqual(self.staged.exists(), during_add)
+        self.assertEqual(self.file.read_text(), "complete\n")
+        self.assertEqual(self.other.read_text(), "new contents\n")
+        if during_add:
+            self.assertEqual(self.git("show", ":item"), "complete\n")
+        else:
+            self.assertEqual(self.git("ls-files", "-svz"), index)
+
+    def test_ignore_pipe_at_checkout_root_blocks_staging(self):
+        self.assert_unsafe_input(".gitignore")
+
+    def test_attributes_pipe_in_active_directory_blocks_staging(self):
+        self.assert_unsafe_input("box/.gitattributes")
+
+    def test_ignoring_the_input_filename_does_not_disable_attribute_processing(self):
+        # Git still consults the file for box/note. Only ignoring the whole
+        # directory would take it out of the scan.
+        (self.root / ".git/info/exclude").write_text("/box/.gitattributes\n")
+        self.assertEqual(
+            self.git("check-ignore", "--no-index", "box", "box/.gitattributes"),
+            "box/.gitattributes\n",
+        )
+        self.assert_unsafe_input("box/.gitattributes")
+
+    def test_ignore_pipe_appearing_after_staging_blocks_commit(self):
+        self.assert_unsafe_input("box/.gitignore", during_add=True)
+
+    def test_pipes_inside_an_ignored_directory_are_inactive(self):
+        (self.root / ".git/info/exclude").write_text("/ignored/\n")
+        directory = self.root / "ignored"
+        directory.mkdir()
+        pipes = [directory / ".gitignore", directory / ".gitattributes"]
+        for pipe in pipes:
+            os.mkfifo(pipe)
+
+        self.success("-m", "full update", "--", "item", "box/note")
+        self.assertEqual(self.git("show", "HEAD:item"), "complete\n")
+        self.assertEqual(self.git("show", "HEAD:box/note"), "new contents\n")
+        for pipe in pipes:
+            self.assertTrue(pipe.is_fifo())
 
 
 class MetadataTests(Checkout):
@@ -460,7 +603,7 @@ sys.stdout.buffer.write(listing.stdout[:-len(suffix)])
 
 
 class RenameHistoryTests(Checkout):
-    """C8 regressions. A second status for a path must not erase either rename endpoint."""
+    """C8 regressions. Git may repeat a name or omit the destination of a move."""
 
     def setUp(self):
         super().setUp()
@@ -478,11 +621,103 @@ class RenameHistoryTests(Checkout):
         self.assertEqual(self.other.read_text(), "replacement")
         self.assertEqual((self.root / "Handbook.md").read_text(), "original")
 
-    def test_intent_to_add_move_keeps_both_comma_names(self):
+    def stage_guide(self):
         source = self.root / "Guide, draft.md"
         target = self.root / "Handbook, final.md"
         source.write_text("chapter\n")
         self.git("add", "--", source.name)
+        return source, target
+
+    def test_unstaged_move_of_staged_addition_finds_only_the_matching_blob(self):
+        source, target = self.stage_guide()
+        source.rename(target)
+        unrelated = self.root / "Notes, final.md"
+        unrelated.write_text("another\n")
+        records = self.git("status", "--porcelain", "--renames", "-z", "-uall")
+        self.assertIn(f"AD {source.name}\0", records)
+        self.assertIn(f"?? {target.name}\0", records)
+        # A comparison that writes even the unmatched blob leaves evidence
+        # in the object store despite an unchanged index.
+        objects = ("cat-file", "--batch-all-objects", "--batch-check=%(objectname)")
+        before = self.git(*objects)
+        self.assertNotIn(self.git("hash-object", unrelated.name).strip(), before.splitlines())
+
+        self.assert_initial_refusal(
+            source.name, target.name, allowed=(source.name, unrelated.name, target.name)
+        )
+        self.assertEqual(self.git(*objects), before)
+        self.assertFalse(source.exists())
+        self.assertEqual(target.read_text(), "chapter\n")
+        self.assertEqual(unrelated.read_text(), "another\n")
+
+    def test_changed_index_blob_matches_the_move_instead_of_a_copy_of_head(self):
+        # HEAD and the index disagree. The file that disappeared from the
+        # worktree had the staged bytes, while Earlier.md has the old ones.
+        self.other.write_text("revised draft\n")
+        self.git("add", "--", "README.md")
+        moved = self.other.rename(self.root / "Handbook.md")
+        (self.root / "Earlier.md").write_text("original")
+        self.assertIn("MD README.md\0", self.git("status", "--porcelain", "-z"))
+
+        self.assert_initial_refusal(
+            "README.md", "Handbook.md", allowed=("README.md", "Earlier.md", "Handbook.md")
+        )
+        self.assertEqual(moved.read_text(), "revised draft\n")
+        self.assertEqual(self.git("show", ":README.md"), "revised draft\n")
+
+    def test_missing_staged_addition_with_no_match_names_only_the_source(self):
+        source, other = self.stage_guide()
+        source.unlink()
+        # The size and status look like an exact move. The contents differ.
+        other.write_text("another\n")
+        self.assert_initial_refusal(source.name, allowed=(source.name, other.name))
+        self.assertFalse(source.exists())
+        self.assertEqual(other.read_text(), "another\n")
+
+    def move_guide_with_staged_copy(self):
+        source, target = self.stage_guide()
+        copy = self.root / "Archive.md"
+        copy.write_bytes(source.read_bytes())
+        self.git("add", "--", copy.name)
+        source.rename(target)
+        return source, target, copy
+
+    def test_unlisted_destination_does_not_implicate_a_separately_staged_copy(self):
+        source, target, copy = self.move_guide_with_staged_copy()
+        # The unlisted file is already an offense, but ignoring its contents
+        # would leave only the innocent, independently staged match.
+        self.assert_initial_refusal(source.name, target.name, allowed=(source.name, copy.name))
+        self.assertEqual(self.git("show", ":" + copy.name), "chapter\n")
+        self.assertEqual(target.read_text(), "chapter\n")
+
+    def test_all_untracked_matches_take_precedence_over_a_staged_copy(self):
+        source, target, copy = self.move_guide_with_staged_copy()
+        second = self.root / "Other, draft.md"
+        second.write_bytes(target.read_bytes())
+        # Both destinations are explicitly allowed. Only exact contents
+        # implicate either one, and no observation can choose between them.
+        self.assert_initial_refusal(
+            source.name,
+            target.name,
+            second.name,
+            allowed=(second.name, source.name, copy.name, target.name),
+        )
+        self.assertEqual(target.read_text(), "chapter\n")
+        self.assertEqual(second.read_text(), "chapter\n")
+
+    def test_unstaged_move_after_add_refuses_both_names_before_the_commit_hook(self):
+        source, target = self.stage_guide()
+        self.watch_refusal(f"mv {shlex.quote(source.name)} {shlex.quote(target.name)}")
+        self.reject_paths(source.name, target.name, before_stage=False)
+        self.assertTrue(self.staged.exists())
+        self.assertFalse(self.reached.exists())
+        self.assertEqual(self.git("show", ":item"), "complete\n")
+        self.assertEqual(self.git("show", ":" + source.name), "chapter\n")
+        self.assertFalse(source.exists())
+        self.assertEqual(target.read_text(), "chapter\n")
+
+    def test_intent_to_add_move_keeps_both_comma_names(self):
+        source, target = self.stage_guide()
         source.rename(target)
         self.git("add", "--intent-to-add", "--", target.name)
         status = ("status", "--porcelain", "--renames", "-z", "-uall")
@@ -675,13 +910,16 @@ class HistoryTests(Checkout):
 
     def test_extra_tracked_before_and_after_git_add(self):
         self.other.write_text("extra")
-        self.reject("stable")
+        self.reject_paths("stable", allowed=())
         self.git("add", "stable")
-        self.reject("stable")
+        self.reject_paths("stable", allowed=())
 
     def test_listed_deletion(self):
         self.other.unlink()
-        self.reject_paths("stable")
+        # The contract uses the singular even though an authorized edit is pending.
+        result = self.assert_initial_refusal("stable")
+        self.assertIn("refused path 'stable'", result.stderr)
+        self.assertFalse(self.other.exists())
 
     def test_separate_listed_addition_does_not_excuse_a_staged_deletion(self):
         self.git("rm", "-q", "stable")
@@ -703,19 +941,19 @@ class HistoryTests(Checkout):
     def test_tracked_file_replaced_by_link(self):
         self.other.unlink()
         self.other.symlink_to("item")
-        self.reject("stable", "stable")
+        self.reject_paths("stable")
 
     def test_hidden_content_and_mode_mismatches_preserve_flags(self):
         for flag in ("assume-unchanged", "skip-worktree"):
             with self.subTest(flag=flag):
                 self.git("update-index", "--" + flag, "stable")
                 self.other.write_text("modified")
-                self.reject("stable", "stable")
+                self.reject_paths("stable")
                 self.other.write_text("original")
                 self.other.chmod(0o755)
-                self.reject("stable", "stable")
+                self.reject_paths("stable")
                 self.other.unlink()
-                self.reject("stable", "stable")
+                self.reject_paths("stable")
                 self.other.write_text("original")
                 self.other.chmod(0o644)
                 self.git("update-index", "--no-" + flag, "stable")
@@ -763,7 +1001,7 @@ class HistoryTests(Checkout):
         folder.rename(outside)
         folder.symlink_to(outside, target_is_directory=True)
         (self.root / ".git/info/exclude").write_text("folder\n")
-        self.reject("folder", "folder/nested")
+        self.reject("folder/nested", "folder/nested")
 
     def test_ignored_link_and_git_metadata_are_not_traversed(self):
         outside = self.home / "outside"

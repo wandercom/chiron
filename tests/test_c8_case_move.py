@@ -46,6 +46,52 @@ class TrackedCaseMoveTests(WatchedCheckout):
         self.assertIn(self.README_REFUSAL, result.stderr)
         self.assertEqual((self.root / "Readme.md").read_text(), "original")
 
+    def test_case_move_after_cached_removal_keeps_the_head_spelling(self):
+        self.prepare("README.md")
+        self.git("rm", "--cached", "--", "README.md")
+        moved = self.other.rename(self.root / "Readme.md")
+        self.assertEqual(self.git("ls-files", "-z"), "item\0")
+        status = self.git("status", "--porcelain", "-z", "--renames")
+        self.assertIn("D  README.md\0", status)
+        self.assertIn("?? Readme.md\0", status)
+
+        self.assert_initial_refusal("README.md", "Readme.md")
+        self.assertEqual(moved.read_text(), "original")
+        self.assertIn("Readme.md", os.listdir(self.root))
+
+    def test_unstaged_move_of_staged_rename_reports_all_three_names(self):
+        self.prepare("README.md")
+        self.git("mv", "README.md", "Handbook.md")
+        moved = (self.root / "Handbook.md").rename(self.root / "Readme.md")
+        status = self.git("status", "--porcelain", "-z", "--renames")
+        self.assertIn("RD Handbook.md\0README.md\0", status)
+        self.assertIn("?? Readme.md\0", status)
+
+        self.assert_initial_refusal("README.md", "Handbook.md", "Readme.md")
+        self.assertEqual(self.git("show", ":Handbook.md"), "original")
+        self.assertFalse((self.root / "Handbook.md").exists())
+        self.assertEqual(moved.read_text(), "original")
+
+    def test_edited_case_move_below_rename_threshold_reports_the_addition(self):
+        # Only one of three equal-length lines survives. The default rename
+        # threshold leaves separate records and there is no exact blob match.
+        self.seed_tracked("README.md", "one\ntwo\nsix\n")
+        self.watch_checkout()
+        self.stage_readme_move()
+        moved = self.root / "Readme.md"
+        moved.write_text("one\nnew\n")
+        self.git("add", "--", moved.name)
+        self.assertEqual(
+            self.git("diff", "--cached", "-M1%", "--name-status", "-z"),
+            "R033\0README.md\0Readme.md\0",
+        )
+        status = self.git("status", "--porcelain", "-z", "--renames")
+        self.assertIn("D  README.md\0", status)
+        self.assertIn("A  Readme.md\0", status)
+
+        self.assert_initial_refusal("README.md", "Readme.md")
+        self.assertEqual(moved.read_text(), "one\nnew\n")
+
     def test_second_case_move_keeps_the_original_staged_source(self):
         self.prepare("README.md")
         self.stage_readme_move()
@@ -126,6 +172,35 @@ class TrackedCaseMoveTests(WatchedCheckout):
             rules.write_text("")
         self.assert_initial_refusal(source, target)
         self.assertEqual(moved.read_text(), "original")
+
+    def test_combining_dot_belongs_to_alpha_not_the_ignored_iota_hard_link(self):
+        # The capital alpha includes an iota subscript. Folding it before
+        # decomposing transfers the dot to iota and identifies the wrong link.
+        source, target = "ᾼ\u0307.md", "α\u0307ι.md"
+        self.git("config", "core.precomposeunicode", "true")
+        self.prepare(source)
+        link = self.root / "αι\u0307.md"
+        os.link(self.other, link)
+        moved = self.other.rename(self.root / target)
+        rules = self.root / ".git/info/exclude"
+        if self.other.exists():
+            self.assertTrue(self.other.samefile(moved))
+            rules.write_text("*.md\n")
+            self.assertEqual(self.git("status", "--porcelain", "-z"), " M item\0")
+        else:
+            # A missing source can only implicate a non-ignored replacement.
+            # Change the bytes so an exact content match cannot mask a bad fold.
+            rules.write_text(f"/{link.name}\n")
+            moved.write_text("edited\n")
+        self.assertTrue(link.samefile(moved))
+        self.assertIn(target, os.listdir(self.root))
+        self.assertEqual(
+            self.git("check-ignore", "--no-index", "-z", "--stdin", data=link.name + "\0"),
+            link.name + "\0",
+        )
+
+        self.assert_initial_refusal(source, target)
+        self.assertTrue(link.samefile(moved))
 
     def test_greek_move_during_staging_blocks_the_commit_hook(self):
         source, target = self.prepare_greek_move()
@@ -451,9 +526,57 @@ class CaseMoveTests(WatchedCheckout):
 
     def test_unlisted_file_still_blocks_staging(self):
         (self.root / "extra").write_text("outside\n")
-        self.reject("extra", "README.md")
+        self.reject_paths("extra", allowed=("README.md",))
         self.assertFalse(self.staged.exists())
         self.assertFalse(self.reached.exists())
+
+
+class PartialAccentTests(WatchedCheckout):
+    """A partially staged edit must never become two proposed files."""
+
+    def setUp(self):
+        super().setUp()
+        # The index must really contain the decomposed spelling before the
+        # option changes. A newly added or already composed file misses C8.
+        name = "Cafe\u0301.md"
+        self.git("config", "core.precomposeunicode", "false")
+        self.seed_tracked(name)
+        self.other.write_text("partial edit\n")
+        self.git("add", "--", name)
+        self.other.write_text("complete revision\n")
+        self.assertIn(f"MM {name}\0", self.git("status", "--porcelain", "-z"))
+        self.assertEqual(self.git("show", ":" + name), "partial edit\n")
+        self.assertIn(name, os.listdir(self.root))
+        self.watch_checkout()
+
+    def assert_complete_accent_staged(self):
+        name = self.other.name
+        self.reject("veto", name, before_stage=False)
+        self.assertTrue(self.staged.exists())
+        self.assertTrue(self.reached.exists())
+        self.assertEqual(self.git("ls-files", "-z"), f"{name}\0item\0")
+        self.assertEqual(self.git("show", ":" + name), "complete revision\n")
+        self.assertEqual(self.git("show", ":item"), "complete\n")
+        self.assertEqual(self.other.read_text(), "complete revision\n")
+
+    def test_stable_partial_decomposed_edit_stages_complete_file_under_one_name(self):
+        self.assert_complete_accent_staged()
+
+    def test_precomposition_change_cannot_stage_a_second_spelling_beside_stale_bytes(self):
+        name = self.other.name
+        self.git("config", "core.precomposeunicode", "true")
+        # Ask the caller's Git which entry a literal argument selects. On
+        # systems where the option is inert, the same edit must still work.
+        selected = self.git("--literal-pathspecs", "ls-files", "-z", "--", name)
+        if selected == name + "\0":
+            self.assert_complete_accent_staged()
+            return
+
+        # The composed untracked record and the index name refer to one
+        # physical path. Report the disk spelling once, even if both are listed.
+        self.assert_initial_refusal(name, allowed=(name, "Café.md"))
+        self.assertEqual(self.other.read_text(), "complete revision\n")
+        self.assertEqual(self.git("ls-files", "-z"), f"{name}\0item\0")
 
 
 class PrecomposedMoveTests(WatchedCheckout):
@@ -535,7 +658,7 @@ class PrecomposedMoveTests(WatchedCheckout):
         self.git("add", "--", name)
         path.unlink()
         self.assertEqual(self.git("status", "--porcelain", "-z"), f"AD {name}\0?? item\0")
-        self.reject(name, name)
+        self.reject_paths(name)
         self.assertFalse(self.staged.exists())
         self.assertFalse(self.reached.exists())
         self.assertFalse(path.exists())
