@@ -25,6 +25,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from inspect import getmembers
+from itertools import chain
 from typing import Any
 
 from factory_core.adapters import (
@@ -107,12 +108,18 @@ def _validate_adapter(instance: object, protocol: type, *, kind: str, name: str)
             f"{mismatch}: the provider returned an object missing one or more of the seam's methods"
         )
 
+    readers = []
     for method, declaration in getmembers(protocol, callable):
         if method.startswith("_"):
             continue
         read = _METHOD_READERS.get(declaration)
         if read is None:
             raise AdapterResolutionError(f"{mismatch}: no validator for method {method!r}")
+        readers.append((method, read))
+
+    # Binding a lazy method can switch the backend of a method checked earlier.
+    # Check each binding as it initializes, then read them all again on the live instance.
+    for method, read in chain(readers, readers):
         try:
             member = read(instance)
         except Exception as exc:
