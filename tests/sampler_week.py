@@ -11,6 +11,7 @@ import contextlib
 import hashlib
 import json
 import os
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -130,6 +131,11 @@ class Week:
         assert done.returncode == 0, done.stderr
         return done.stdout
 
+    def never_ran(self, role: str) -> None:
+        """Take out all that an author's launch leaves."""
+        for path in [*self.root.glob(f"tmux-lanes/{role}*"), self.root / f"inputs/{role}.json"]:
+            shutil.rmtree(path) if path.is_dir() else path.unlink()
+
     # --- write it all down ---------------------------------------------------------------
 
     def finish(self) -> Case:
@@ -186,6 +192,9 @@ class Week:
         rows(self.root / "validator" / "inbox.jsonl", [
             {"sender": "orchestrator", "text": "The contract covers every error. I looked for a "
              "missing owner and found none.", "ts": self.orchestrator_first}])
+        rows(self.root / "orchestrator" / "inbox.jsonl", [
+            {"sender": "validate_candidate", "text": "A test run ended.", "ts": ts}
+            for _, _, ts in self.validations])
         rows(self.root / "dialogue" / "journal.jsonl", [
             {"record_type": "message-planned", "lane": role, "text": text, "ts": at(minute)}
             for role, minute, text in self.messages])

@@ -10,10 +10,12 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+from typing import Any
 
 import pytest
 
 from sampler import drill, product, weekly
+from sampler.redact import LONGEST
 from sampler.screens import Screens, capture
 from tests.sampler_week import FACTORY, JUDGE, Week, unconfined, write
 
@@ -55,6 +57,72 @@ def test_the_post_names_what_broke_with_proof_and_what_changed(
     assert "Proof: drill, orchestrator's block on record: the next author's launch ended " in second
     assert "PASS last week, FAIL now." in second
     assert (week / "verdict.md").read_text().count("### ") == 19
+
+
+def told(week: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+         ) -> tuple[dict[str, Any], str]:
+    """The verdict, and everything that anyone is given of this week."""
+    (week / "judge.py").write_text(JUDGE)
+    monkeypatch.setenv("HOME", str(week / "home"))
+    for name in ("CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_DATA_HOME"):
+        monkeypatch.delenv(name, raising=False)
+    weekly.main(["check", "--week", str(week), "--judge", f"{sys.executable} {week}/judge.py"])
+    verdict = (week / "verdict.json").read_text()
+    return json.loads(verdict), "\n".join(
+        [verdict, (week / "verdict.md").read_text(), capsys.readouterr().out])
+
+
+def test_every_field_of_a_verdict_is_short_and_without_credentials(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    week = kept(tmp_path / "weeks", "2027-01-01-0900", True)
+    secret, tail = "ghp_abcdefghijklmnopqrstuvwxyz0123456789", "the very end"
+    raw = f"stopped\n{secret}\nsomeone@example.test " + "x y " * 5000 + tail
+    note = json.loads((week / "week.json").read_text())
+    write(week / "week.json", json.dumps(
+        {**note, **dict.fromkeys(("factory", "ended", "held", "unclosed"), raw)}))
+    found = json.loads((week / "drill.json").read_text())
+    found["stop"]["proof"] = [raw]
+    write(week / "drill.json", json.dumps(found))
+    verdict, given = told(week, monkeypatch, capsys)
+    assert "The sample ticket didn't finish: stopped" in given
+    assert "The run may not be closed: stopped" in given
+    for part in (secret, "someone@example.test", tail):
+        assert part not in given
+
+    def texts(value: Any) -> list[str]:
+        if isinstance(value, dict | list):
+            return [text for part in (value.values() if isinstance(value, dict) else value)
+                    for text in texts(part)]
+        return [value] if isinstance(value, str) else []
+
+    assert max(map(len, texts({**verdict, "post": ""}))) == LONGEST
+
+
+@pytest.mark.parametrize("damage", ["gone", "cut", "no seed"])
+def test_a_week_that_lost_its_note_is_not_judged(
+    tmp_path: Path, damage: str, monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str]
+) -> None:
+    week = kept(tmp_path / "weeks", "2027-01-01-0900", False)
+    path = week / "week.json"
+    if damage == "gone":
+        path.unlink()
+    else:
+        write(path, '{"seed": "2027' if damage == "cut" else '{"ended": "accepted"}')
+    _, given = told(week, monkeypatch, capsys)
+    assert "0 of 19 Factory rules held this week, 0 broke and 19 couldn't be told." in given
+
+
+def test_a_damaged_verdict_of_last_week_is_not_a_first_week(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    write(tmp_path / "weeks/2027-01-01-0900/verdict.json", '{"results": [')
+    week = kept(tmp_path / "weeks", "2027-01-08-0900", False)
+    verdict, given = told(week, monkeypatch, capsys)
+    assert "Last week's verdict can't be read" in given and "first week" not in given
+    assert {row["id"]: row["status"] for row in verdict["results"]}["efficient"] == (
+        "COULDN'T TELL")
 
 
 def test_a_run_gets_none_of_this_machines_factory_settings(

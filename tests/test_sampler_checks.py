@@ -264,7 +264,7 @@ def test_a_role_kept_out_from_outside_the_factory_breaks_no_rule(
 ) -> None:
     week = Week(tmp_path)
     case = week.finish()
-    (week.root / "tmux-lanes" / "tester-launch.jsonl").unlink()
+    week.never_ran("tester")
     result = {result.id: result for result in run_all(
         replace(case, run=Evidence(week.root, week.homes, week.drill), held=held))}["four-roles"]
     assert result.status == status

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 from collections.abc import Callable
 from pathlib import Path
 
@@ -54,6 +55,26 @@ def the_samples_repository_is_damaged(week: Week) -> None:
     write(week.repository / ".git/refs/heads/accepted", "0" * 39 + "1\n")
 
 
+def without(*names: str) -> Callable[[Week], None]:
+    """The whole record is gone, as if the run had never made it."""
+    def lose(week: Week) -> None:
+        for name in names:
+            path = week.root / name
+            shutil.rmtree(path) if path.is_dir() else path.unlink()
+    lose.__name__ = "without " + " and ".join(names)
+    return lose
+
+
+def not_text(name: str) -> Callable[[Week], None]:
+    """Still there, and still whole lines, but not all of it is text."""
+    def lose(week: Week) -> None:
+        path = codex(week, IDS["tester"]) if name == "transcript" else week.root / name
+        path.write_bytes(path.read_bytes().replace(b"ing", b"i\xffg", 1))
+        assert b"\xff" in path.read_bytes()
+    lose.__name__ = f"not text: {name}"
+    return lose
+
+
 GAPS: list[tuple[Callable[[Week], None], set[str]]] = [
     (a_second_session_of_the_coder_is_gone,
      {"authors-apart", "kindex-used", "kindex-own-copy", "kindex-no-neighbour"}),
@@ -63,6 +84,19 @@ GAPS: list[tuple[Callable[[Week], None], set[str]]] = [
     (a_validation_has_no_result, {"efficient"}),
     (the_samples_repository_is_damaged,
      {"tests-of-behaviour", "conflict-settled", "on-task", "architecture"}),
+    (without("validation"), {"efficient"}),
+    (without("validator/inbox.jsonl"), {"efficient", "plan-first"}),
+    (without("orchestrator/inbox.jsonl"), {"efficient"}),
+    (without("dialogue"), {"efficient", "validator-not-too-much"}),
+    (without("tmux-lanes"), {"four-roles", "authors-apart", "efficient"}),
+    (without("tmux-lanes/coder-launch.jsonl"), {"four-roles", "authors-apart", "kindex-used"}),
+    (without("tmux-lanes/coder-thread-id"), {"kindex-used"}),
+    (without("tmux-lanes/coder/initial-prompt.txt"), {"validator-not-too-much"}),
+    (without("harness.json"), {"orchestrator-stays", "efficient"}),
+    (without("inputs"), {"authors-apart"}),
+    (without("orchestrator-lane.log"), {"four-roles"}),
+    (not_text("transcript"), {"authors-apart", "kindex-no-neighbour"}),
+    (not_text("validator/inbox.jsonl"), {"efficient"}),
 ]
 
 
@@ -77,6 +111,14 @@ def test_what_cannot_be_read_keeps_its_checks_open_and_names_itself(
     found = {result.id: result for result in run_all(case)}
     assert {name: found[name].status for name in needs} == dict.fromkeys(needs, "COULDN'T TELL")
     assert all(result.status != "FAIL" for result in found.values()), found
+
+
+def test_an_author_that_left_no_trace_never_ran(tmp_path: Path) -> None:
+    week = Week(tmp_path)
+    case = week.finish()
+    week.never_ran("coder")
+    found = {result.id: result for result in run_all(case)}["four-roles"]
+    assert (found.status, found.why) == ("FAIL", "no coder ran")
 
 
 def test_a_breach_that_shows_stays_a_breach_beside_a_gap(tmp_path: Path) -> None:

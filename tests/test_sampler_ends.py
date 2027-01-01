@@ -65,7 +65,8 @@ def test_a_launch_that_fails_half_way_leaves_nothing_and_says_why(tmp_path: Path
     week = start(tmp_path, "echo 'no seat for the orchestrator' >&2; exit 1\n")
     said = week.communicate(timeout=60)[0]
     assert still_running(tmp_path) == []
-    assert "didn't finish: did not start: no seat for the orchestrator." in said
+    assert "didn't finish: did not start (exit 1), and launch.log has the reason." in said
+    assert "no seat" in next(tmp_path.glob("weeks/*/launch.log")).read_text()
     assert note(tmp_path)["unclosed"] == ""
 
 
@@ -95,8 +96,10 @@ def test_what_the_factory_cannot_close_is_named_and_not_ended_for_its_name(
     left = still_running(tmp_path)
     try:
         assert len(left) == 1
-        assert f"The run may not be closed: 1 of its programs still run: {left[0]} (" in said
-        assert "run process exit not verified" in said
+        assert ("The run may not be closed: 1 of its programs still run, with the process ids "
+                f"{left[0]}; the Factory could not confirm that it closed (exit ") in said
+        kept = next(tmp_path.glob("weeks/*/close.log")).read_text()
+        assert "run process exit not verified" in kept and f"{left[0]} " in kept
     finally:
         for pid in left:
             os.kill(pid, signal.SIGKILL)

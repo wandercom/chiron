@@ -4,8 +4,9 @@ Every claim the sampler makes has to point at a line somebody else wrote: the ru
 records, or the transcript the provider keeps of each session. Terminal logs are rendered
 screens, so what an agent opened and called comes only from a transcript. When there is no
 transcript the reader says so (``items`` is None) and a check that needs one answers
-"couldn't tell", never "pass". A record that is there and can't be read whole is a gap: the
-reader notes it (``Gaps``), and no answer that read it may say that something is absent.
+"couldn't tell", never "pass". A record that can't be read whole is a gap: the reader notes it
+(``Gaps``), and no answer that read it may say that something is absent. A record that isn't
+there at all is one too, unless the run's other records show that it never had any.
 """
 
 from __future__ import annotations
@@ -123,9 +124,7 @@ class Evidence:
 
     def _object(self, path: Path) -> dict[str, Any]:
         """A record the run always leaves, so that a missing one is a gap as well."""
-        if not os.path.lexists(path):
-            self.gaps.note(f"{self.name(path)} is missing")
-        return read_object(path, self._note(path))
+        return read_object(self._there(path), self._note(path))
 
     def _note(self, path: Path) -> Note:
         return lambda what: self.gaps.note(f"{self.name(path)} {what}")
@@ -146,35 +145,68 @@ class Evidence:
 
     def _launches(self) -> dict[str, list[tuple[dict[str, Any], str]]]:
         found: dict[str, list[tuple[dict[str, Any], str]]] = {role: [] for role in AUTHORS}
-        for path in self._list(self.root / "tmux-lanes", "*-launch.jsonl"):
+        lanes = self.root / "tmux-lanes"
+        for path in self._list(lanes, "*-launch.jsonl"):
             for row, ref in self._rows(path):
                 if row.get("status") == "active" and row.get("role") in found:
                     found[row["role"]].append((row, ref))
+        # The launcher makes this folder first, and its record before anything else of a round.
+        if not lanes.is_dir():
+            self.gaps.note("tmux-lanes is missing")
+        for slot in sorted(self._rounds(lanes)):
+            self._there(lanes / f"{slot}-launch.jsonl")
         for rows in found.values():
             rows.sort(key=lambda pair: when(pair[0].get("ts")))
         return found
 
-    @property
-    def messages(self) -> list[tuple[dict[str, Any], str]]:
-        """Everything put in either coordinator's inbox, with `to` naming whose it was."""
-        return self.gaps.once("messages", lambda: sorted(
-            (({**row, "to": role}, ref) for role in SEATS
-             for row, ref in self._rows(self.root / role / "inbox.jsonl")),
+    def _rounds(self, lanes: Path) -> set[str]:
+        """Every author round that left anything, whether or not its launch is on record."""
+        found = {path.name.removesuffix(end) for role in AUTHORS
+                 for end in ("-lane.log", "-thread-id", "-persistent.json")
+                 for path in self._list(lanes, f"{role}*{end}")}
+        handed = {role for role in AUTHORS if os.path.lexists(self.root / f"inputs/{role}.json")}
+        return found | {role for role in handed
+                        if not self._list(lanes, f"{role}*-launch.jsonl")}
+
+    def _there(self, path: Path) -> Path:
+        if not os.path.lexists(path):
+            self.gaps.note(f"{self.name(path)} is missing")
+        return path
+
+    def inbox(self, seat: str) -> list[tuple[dict[str, Any], str]]:
+        """What reached a coordinator. The Factory writes to both in any run that gets as far as
+        a test, so an inbox that isn't there was lost, or the run never got to use it."""
+        return self.gaps.once(f"inbox {seat}", lambda: sorted(
+            self._rows(self._there(self.root / seat / "inbox.jsonl")),
             key=lambda pair: when(pair[0].get("ts"))))
 
     @property
     def dialogue(self) -> list[tuple[dict[str, Any], str]]:
-        return self.gaps.once("dialogue", lambda: self._rows(
-            self.root / "dialogue" / "journal.jsonl"))
+        return self.gaps.once("dialogue", self._dialogue)
+
+    def _dialogue(self) -> list[tuple[dict[str, Any], str]]:
+        """Messages to the authors. A launch makes the folder, and the first message the journal
+        and a text of its own, so only a folder without texts shows that there was none."""
+        folder = self.root / "dialogue"
+        if any(self.launches.values()) and not folder.is_dir():
+            self.gaps.note("dialogue is missing")
+        elif self._list(folder, "*.txt"):
+            self._there(folder / "journal.jsonl")
+        return self._rows(folder / "journal.jsonl")
 
     @property
     def validations(self) -> list[tuple[dict[str, Any], str]]:
-        """Each test run on record. Its folder is made first, so one without a result is a gap."""
-        return self.gaps.once("validations", lambda: sorted(
-            ((row, self.name(folder / "result.json"))
-             for folder in self._list(self.root / "validation", "*") if folder.is_dir()
-             if (row := self._object(folder / "result.json"))),
-            key=lambda pair: when(pair[0].get("started_at"))))
+        """Each test run on record. Its folder is made first, so one without a result is a gap,
+        and so is having none: no work is finished without one."""
+        return self.gaps.once("validations", self._validations)
+
+    def _validations(self) -> list[tuple[dict[str, Any], str]]:
+        folders = [path for path in self._list(self.root / "validation", "*") if path.is_dir()]
+        if not folders:
+            self.gaps.note("no test run is on record")
+        found = [(row, self.name(folder / "result.json")) for folder in folders
+                 if (row := self._object(folder / "result.json"))]
+        return sorted(found, key=lambda pair: when(pair[0].get("started_at")))
 
     def inputs(self, role: str) -> dict[str, Any]:
         """The receipt of what an author's copy was made from."""
@@ -203,9 +235,15 @@ class Evidence:
 
     def briefs(self, role: str) -> list[tuple[str, str]]:
         """Each opening prompt an author was given."""
-        paths = self._list(self.root / "tmux-lanes", f"{role}*/initial-prompt.txt") or [
-            path for row, _ in self.launches[role]
-            if (path := Path(str(row.get("prompt_path") or ""))).is_absolute() and path.is_file()]
+        lanes, paths = self.root / "tmux-lanes", []
+        for row, _ in self.launches[role]:
+            slot = str(row.get("slot") or role)
+            kept = [lanes / slot / "initial-prompt.txt", Path(str(row.get("prompt_path") or ""))]
+            path = next((path for path in kept if path.is_absolute() and path.is_file()), None)
+            if path is None:
+                self.gaps.note(f"the brief of {slot} is missing")
+            elif path not in paths:
+                paths.append(path)
         return [(read_text(path, self._note(path)), self.name(path)) for path in paths]
 
     def told(self, role: str) -> list[tuple[str, str]]:
@@ -231,17 +269,22 @@ class Evidence:
 
     def expected(self, role: str) -> set[str]:
         """The sessions a transcript has to be there for: the seat's, or each launched round's."""
+        def ids(named: list[Path], kept: list[Path]) -> set[str]:
+            texts = [read_text(path) for path in named]
+            texts += [str(read_object(path).get("session_id")) for path in kept]
+            return {found for text in texts for found in UUID.findall(text)}
+
         if role in SEATS:
-            named = self._list(self.root, f"{role}-session-id*")
-            kept = self._list(self.root, f"{role}-persistent.json*")
-        else:
-            slots = {str(row.get("slot") or role) for row, _ in self.launches[role]}
-            lanes = self.root / "tmux-lanes"
-            named = [lanes / f"{slot}-thread-id" for slot in slots]
-            kept = [lanes / f"{slot}-persistent.json" for slot in slots]
-        ids = [read_text(path) for path in named]
-        ids += [str(read_object(path).get("session_id")) for path in kept]
-        return {found for text in ids for found in UUID.findall(text)}
+            return ids(self._list(self.root, f"{role}-session-id*"),
+                       self._list(self.root, f"{role}-persistent.json*"))
+        found: set[str] = set()
+        lanes = self.root / "tmux-lanes"
+        for slot in sorted({str(row.get("slot") or role) for row, _ in self.launches[role]}):
+            own = ids([lanes / f"{slot}-thread-id"], [lanes / f"{slot}-persistent.json"])
+            if not own:
+                self.gaps.note(f"the session of {slot} is not on record")
+            found |= own
+        return found
 
     def sessions(self, role: str) -> set[str]:
         return self.recorded(role) | {one.session for one in self.transcripts[role]}
@@ -307,7 +350,8 @@ class Evidence:
         """A role's rendered terminal. It can show that something happened, never that it didn't."""
         paths = ([self.root / f"{role}-lane.log"] if role in SEATS
                  else self._list(self.root / "tmux-lanes", f"{role}*-lane.log"))
-        text = "\n".join(read_text(path, self._note(path)) for path in paths)
+        text = "\n".join(read_text(self._there(path), self._note(path), exact=False)
+                         for path in paths)
         return (re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", text),
                 ", ".join(self.name(path) for path in paths))
 
@@ -410,8 +454,10 @@ def watched(path: Path, names: set[str] | None,
     return found
 
 
-def read_text(path: Path, note: Note = unheard) -> str:
-    """Empty for a missing file, and noted for one that is there and can't be read whole."""
+def read_text(path: Path, note: Note = unheard, exact: bool = True) -> str:
+    """Empty for a missing file, and noted for one that is there and can't be read whole.
+
+    A terminal's own bytes may be cut anywhere, so only there is wrong text let by."""
     try:
         if not os.path.lexists(path):
             return ""
@@ -421,7 +467,13 @@ def read_text(path: Path, note: Note = unheard) -> str:
         if path.stat().st_size > MAX_FILE:
             note("is too large to read")
             return ""
-        return path.read_text(encoding="utf-8", errors="replace")
+        data = path.read_bytes()
+        try:
+            return data.decode("utf-8")
+        except UnicodeDecodeError as error:
+            if exact:
+                note(f"isn't all readable text (from byte {error.start:,})")
+            return data.decode("utf-8", errors="replace")
     except OSError as error:
         note(f"can't be read ({error.strerror})")
         return ""

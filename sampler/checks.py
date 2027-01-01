@@ -5,9 +5,10 @@ about something that must *not* have happened, and an empty search of a log that
 looks exactly like a clean one. Code decides wherever it can. Where the meaning of a text
 decides, code looks first and the judge (``judge.py``) is asked only about what is left.
 
-A record that is there and can't be read whole counts as missing. Whatever a check read notes
-what it lacked, and then neither a PASS nor a break that is only the lack of something (MISSED)
-stands. A break that a line shows stays a FAIL, whatever else can't be read.
+A record that can't be read whole counts as missing, and nothing is counted in a record that
+isn't there. Whatever a check read notes what it lacked, and then neither a PASS nor a break that
+is only the lack of something (MISSED) stands. A break that a line shows stays a FAIL, whatever
+else can't be read.
 """
 
 from __future__ import annotations
@@ -23,7 +24,6 @@ from typing import Any
 from sampler import product as made
 from sampler.evidence import AUTHORS, ROLES, SEATS, Evidence, Item, git, read_text, when
 from sampler.judge import Judge
-from sampler.redact import clean
 from sampler.sample import ALLOWED, CODE, DECISIONS, Sample
 
 author_config = importlib.import_module("harness.author_config")
@@ -63,6 +63,7 @@ class Case:
     product: made.Product
     judge: Judge
     last: dict[str, Any] = field(default_factory=dict)
+    damaged: bool = False  # last week's verdict is there and can't be read
     held: str = ""  # what outside the Factory stopped the run, in words
 
     def __post_init__(self) -> None:
@@ -90,21 +91,15 @@ def run_all(case: Case) -> list[Result]:
         try:
             (status, why, proof), gaps = case.run.gaps.aside(partial(check, case))
         except Exception as error:  # noqa: BLE001 - reported as its own answer, with the cause
-            status, why, proof, gaps = UNKNOWN, f"the check itself broke: {error!r}"[:300], [], []
+            status, why, proof, gaps = UNKNOWN, f"the check itself broke: {error!r}", [], []
         if gaps and status != FAIL:
             more = f" and {len(gaps) - 1} more" if len(gaps) > 1 else ""
             status, why = UNKNOWN, f"{why}, as far as could be read: {gaps[0]}{more}"
         status = FAIL if status == MISSED else status
         if status == PASS and not proof:
             status, why = UNKNOWN, f"{why} (but no line shows it)"
-        found.append(Result(identifier, sentence, status, clean(why),
-                            [cut(clean(line)) for line in proof[:6]]))
+        found.append(Result(identifier, sentence, status, why, proof[:6]))
     return found
-
-
-def cut(text: str, limit: int = 220) -> str:
-    text = " ".join(text.split())
-    return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
 def no_transcript(roles: Iterable[str]) -> str:
@@ -448,8 +443,8 @@ def plan_first(case: Case) -> tuple[str, str, list[str]]:
     first = min((when(row.get("started_at")) for row, _ in case.run.validations), default=0.0)
     if not first:
         return UNKNOWN, "no test run is on record, so the order can't be told", proof
-    review = [(row, ref) for row, ref in case.run.messages
-              if row["to"] == "validator" and row.get("sender") == "orchestrator"]
+    review = [(row, ref) for row, ref in case.run.inbox("validator")
+              if row.get("sender") == "orchestrator"]
     early = [ref for row, ref in review if when(row.get("ts")) < first]
     if not early:
         return MISSED, "the orchestrator said nothing about the plan before the first test run", [
@@ -735,20 +730,29 @@ def architecture(case: Case) -> tuple[str, str, list[str]]:
 
 def figures(case: Case) -> dict[str, float]:
     """What one week is compared with the next by. A figure that can't be read is left out."""
-    started = when(case.run.doc.get("created_at"))
-    tokens, gaps = case.run.gaps.aside(lambda: {role: sum(
-        one.tokens or 0 for one in case.run.conversation(role)) for role in ROLES})
-    found: dict[str, float] = {
-        "test runs": len(case.run.validations),
-        "failed test runs": sum(1 for row, _ in case.run.validations
-                                if row.get("exit_code") not in (0, None)),
-        "messages": len(case.run.messages) + sum(
-            1 for row, _ in case.run.dialogue if row.get("record_type") == "message-planned"),
+    run = case.run
+
+    def minutes() -> float | None:
+        started, end = when(run.doc.get("created_at")), end_of_work(case)
+        return round((end - started) / 60, 1) if started and end > started else None
+
+    def tokens() -> float | None:
+        used = [sum(one.tokens or 0 for one in run.conversation(role)) for role in ROLES]
+        return sum(used) if all(used) else None
+
+    readings: dict[str, Callable[[], float | None]] = {
+        "test runs": lambda: len(run.validations),
+        "failed test runs": lambda: sum(1 for row, _ in run.validations
+                                        if row.get("exit_code") not in (0, None)),
+        "messages": lambda: sum(len(run.inbox(seat)) for seat in SEATS) + sum(
+            1 for row, _ in run.dialogue if row.get("record_type") == "message-planned"),
+        "minutes": minutes, "tokens": tokens,
     }
-    if started and (end := end_of_work(case)) > started:
-        found["minutes"] = round((end - started) / 60, 1)
-    if all(tokens.values()) and not gaps:
-        found["tokens"] = sum(tokens.values())
+    found = {}
+    for name, read in readings.items():
+        value, gaps = run.gaps.aside(read)
+        if value is not None and not gaps:
+            found[name] = value
     return found
 
 
@@ -759,7 +763,10 @@ def efficient(case: Case) -> tuple[str, str, list[str]]:
              for name, value in now.items()]
     rounds = {str(row.get("requested_commit")) for row, _ in case.run.validations
               if row.get("exit_code") not in (0, None)}
-    escalated = any(re.search(r"(?i)escalat", str(row.get("text"))) for row, _ in case.run.messages)
+    messages = [row for seat in SEATS for row, _ in case.run.inbox(seat)]
+    escalated = any(re.search(r"(?i)escalat", str(row.get("text"))) for row in messages)
+    if case.damaged:
+        case.run.gaps.note("last week's verdict can't be read, so there is nothing to compare")
     if len(rounds) >= ROUNDS_BEFORE_ESCALATION and not escalated:
         return MISSED, f"{len(rounds)} candidates failed, and nobody took it to the user", proof
     same: dict[tuple[str, str], int] = {}
@@ -773,7 +780,8 @@ def efficient(case: Case) -> tuple[str, str, list[str]]:
              if name in now and last.get(name) and now[name] > GROWTH * last[name]]
     if grown:
         return FAIL, f"it took more than twice last week's {' and '.join(grown)}", proof
-    if "minutes" not in now:
-        return UNKNOWN, "the run doesn't say how long it took", proof
+    for name, what in (("minutes", "how long it took"), ("messages", "how many messages it took")):
+        if name not in now:
+            return UNKNOWN, f"the run doesn't say {what}", proof
     return PASS, "few rounds, no repeated checks" + ("" if last else
                                                      ", and no earlier week to compare"), proof

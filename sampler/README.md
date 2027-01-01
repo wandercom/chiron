@@ -48,11 +48,18 @@ Orchestrator reach the shared Kindex and Kinbase, and the agents need their own 
 all. A closed box would take both away and test another Factory. What holds them is what holds every
 run: the ticket, a repository without a remote, and the agents' own permission questions, unless the
 machine's owner switched those off (next section). Run it on a machine where a Factory run is
-already welcome.
+already welcome. A week's verdict speaks for the Factory's rules. It doesn't show that the agents
+touched nothing but the sample.
 
-Credentials and mail addresses are taken out (`redact.py`) before a text goes to the judge, and out
-of the verdict and the kept screens. The run's own logs stay as the Factory wrote them, in the
-week's folder on that machine.
+The run's own logs stay as the Factory wrote them, in the week's folder on that machine. The post,
+`verdict.md` and `verdict.json` carry only the rules, the reasons and a few lines of proof, each cut
+to 220 characters (`redact.py`). Why a launch failed or a run wouldn't close is in `launch.log` and
+`close.log` in that folder, and the verdict only points there.
+
+Credentials of known shapes and mail addresses are also taken out of the verdict, the kept screens
+and what the judge is asked. That can't find every secret, and it can't tell a company's own words
+from any other text. So read a verdict before you pass it on to someone who may not see that
+machine's logs.
 
 ## How it ends
 
@@ -89,8 +96,9 @@ passes both on only when they are set, and sets neither.
 
 - **PASS** comes with the lines that prove it. Without them it turns into the next one.
 - **COULDN'T TELL** means a log that would settle it is missing or can't be read whole. That covers
-  one lost session out of two, a cut-off line, a Git copy that doesn't answer and source that can't be
-  parsed. It is never a pass.
+  a whole record that every such run writes, one lost session out of two, a cut-off line, bytes that
+  aren't text, a Git copy that doesn't answer and source that can't be parsed. It is never a pass,
+  and nothing is counted in a record that isn't there.
 - **FAIL** comes with the line that broke the rule. A line that shows a break counts even when other
   logs are missing. A break that is only the lack of something counts when all of it could be read.
 
