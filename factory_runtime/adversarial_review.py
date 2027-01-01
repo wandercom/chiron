@@ -18,8 +18,9 @@ import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Literal
 
+from factory_core.build_plan import BuildPlan, PatternCatalog
 from factory_core.manifest import digest_bytes, digest_obj
 from factory_core.provenance import PhaseArtifact
 from factory_runtime.candidate_diff import (
@@ -908,12 +909,31 @@ def _all_evidence(report: Mapping[str, Any]) -> Sequence[Mapping[str, Any]]:
     return references
 
 
+def _review_content_digest(
+    document: dict[str, Any], generation_schema: Literal["pattern-catalog", "build-plan"] | None
+) -> str:
+    """Use generation's canonical ordering only for complete generation documents."""
+
+    if generation_schema is None:
+        return digest_obj(document)
+    try:
+        validate_document(generation_schema, document)
+    except DocumentValidationError:
+        # Reviews can also bind partial JSON. Hash every field in those inputs because
+        # from_dict would discard unknown fields and supply defaults for missing ones.
+        return digest_obj(document)
+    if generation_schema == "pattern-catalog":
+        return PatternCatalog.from_dict(document).content_digest
+    return BuildPlan.from_dict(document).content_digest
+
+
 def _verify_bound_json_input(
     path: Path,
     *,
     label: str,
     expected_source_digest: str,
     expected_content_digest: str | None = None,
+    generation_schema: Literal["pattern-catalog", "build-plan"] | None = None,
 ) -> dict[str, Any]:
     data = _stable_read(path, label=label)
     if digest_bytes(data) != expected_source_digest:
@@ -924,7 +944,10 @@ def _verify_bound_json_input(
         raise AdversarialReviewError(f"{label} is not valid JSON: {exc}") from exc
     if not isinstance(document, dict):
         raise AdversarialReviewError(f"{label} must be a JSON object")
-    if expected_content_digest is not None and digest_obj(document) != expected_content_digest:
+    if (
+        expected_content_digest is not None
+        and _review_content_digest(document, generation_schema) != expected_content_digest
+    ):
         raise AdversarialReviewError(f"{label} content does not match the review subject")
     return document
 
@@ -1567,12 +1590,14 @@ def verify_validator_adversarial_review(
         label="review pattern catalog",
         expected_source_digest=str(artifacts["pattern-catalog-source"]),
         expected_content_digest=str(artifacts["pattern-catalog"]),
+        generation_schema="pattern-catalog",
     )
     _verify_bound_json_input(
         Path(build_plan_path),
         label="review build plan",
         expected_source_digest=str(artifacts["build-plan-source"]),
         expected_content_digest=str(artifacts["build-plan"]),
+        generation_schema="build-plan",
     )
     _verify_bound_json_input(
         Path(acceptance_catalog_path),
