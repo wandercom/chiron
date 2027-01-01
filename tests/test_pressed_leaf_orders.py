@@ -77,6 +77,31 @@ def tray_report():
     return scan({ROOT: EMPTY}, {ROOT: EMPTY})
 
 
+def native_comparison(base, head, policy):
+    """REVIEW-SCAN binds the unredacted detector output, including omitted findings."""
+    arch = projection(policy)
+    sides = {"base": base, "head": head}
+    return comparison(
+        base.commit, head.commit,
+        {side: Graph.read(item, arch).scan for side, item in sides.items()},
+        {side: item.objects for side, item in sides.items()},
+        arch["rules"],
+    )
+
+
+def expected_architecture_receipt(full):
+    return {
+        "schema": "factory-arch-scan/1",
+        "digest": digest_obj(full),
+        "scanner": full["scanner"],
+        "snapshots": {
+            side: {key: view[key] for key in ("commit", "tree", "policy", "scope")}
+            for side, view in full["snapshots"].items()
+        },
+        "summary": full["summary"],
+    }
+
+
 def tray_advisory(repo):
     base = snapshot({ROOT: EMPTY})
     return advisory(repo, base.commit, [ROOT], base, snapshot({ROOT: EMPTY}))
@@ -113,6 +138,7 @@ def trimmed(report):
 def check_tray(report):
     subject = snapshot({ROOT: EMPTY})
     policy = owner_policy(subject)["architecture"]
+    assert set(report) == {"architecture", "owner_drift", "reachability"}
     native = report["architecture"]
     scanner = native["scanner"]
     assert native["schema"] == "factory-arch-scan/1"
@@ -161,6 +187,10 @@ def test_trim_then_rescan(detached):
         assert repeated == clean
         if detached:
             assert report == clean
+    # Keep the two calls above consecutive so no other detector can reset their state.
+    base = snapshot({ROOT: EMPTY})
+    full = native_comparison(base, snapshot({ROOT: EMPTY}), owner_policy(base))
+    assert clean["architecture"] == expected_architecture_receipt(full)
 
 
 def test_retained_report_keeps_its_configuration_and_digest():
@@ -318,27 +348,10 @@ def test_architecture_receipts_preserve_policy_scope_and_summary():
         "id": "no-leaf", "kind": "forbidden-dependency",
         "from": [ROOT], "to": ["leaf.ts"], "to_packages": [],
     }]
-    # Keep the unredacted detector output so the digest also has to cover a real finding.
-    arch = projection(policy)
-    sides = {"base": base, "head": head}
-    original = comparison(
-        base.commit, head.commit,
-        {side: Graph.read(item, arch).scan for side, item in sides.items()},
-        {side: item.objects for side, item in sides.items()},
-        arch["rules"],
-    )
+    original = native_comparison(base, head, policy)
     assert original["snapshots"]["head"]["findings"]
     assert original["summary"]["new"] == 1
-    expected = {
-        "schema": "factory-arch-scan/1",
-        "digest": digest_obj(original),
-        "scanner": original["scanner"],
-        "snapshots": {
-            side: {key: view[key] for key in ("commit", "tree", "policy", "scope")}
-            for side, view in original["snapshots"].items()
-        },
-        "summary": original["summary"],
-    }
+    expected = expected_architecture_receipt(original)
     # Isolate the input from scanner defaults even if a broken receipt leaks our edit.
     full = deepcopy(original)
     retained = receipt(full)
@@ -372,10 +385,9 @@ def members(edges):
     return {ROOT} | direct | {target for source, target in edges if source in direct}
 
 
-def check_snapshot(evidence, imports):
+def check_snapshot(evidence, imports, subject):
     reachable = members(imports)
     # An edge can change the source blob without changing which modules are reachable.
-    subject = snapshot(modules(imports))
     assert evidence["commit"] == subject.commit
     assert evidence["tree"] == subject.tree
     assert evidence["reasons"] == []
@@ -404,14 +416,19 @@ def check_snapshot(evidence, imports):
             assert source in reachable and target == path
 
 
-def check_membership(graph, before, after):
+def check_membership(report, before, after):
+    graph = report["reachability"]
     assert graph["status"] == "complete"
     assert graph["disposition"] == "report-only"
     assert sorted(graph["paths"]) == sorted(MODULES)
     assert sorted(graph["gained"]) == sorted(members(after) - members(before))
     assert sorted(graph["lost"]) == sorted(members(before) - members(after))
-    check_snapshot(graph["snapshots"]["base"], before)
-    check_snapshot(graph["snapshots"]["head"], after)
+    base = snapshot(modules(before))
+    head = snapshot(modules(after))
+    check_snapshot(graph["snapshots"]["base"], before, base)
+    check_snapshot(graph["snapshots"]["head"], after, head)
+    full = native_comparison(base, head, owner_policy(base))
+    assert report["architecture"] == expected_architecture_receipt(full)
 
 
 @pytest.mark.parametrize("seed", range(10))
@@ -429,20 +446,25 @@ def test_staged_membership_matches_batch_after_trimming(seed):
             current.add(edge)
         else:
             current.discard(edge)
+        retained = scan(modules(initial), modules(current))
+        clean = deepcopy(retained)
         report = scan(modules(before), modules(current))
         delta = report["reachability"]
-        check_membership(delta, before, current)
+        check_membership(report, before, current)
         staged.difference_update(delta["lost"])
         staged.update(delta["gained"])
         assert report["architecture"]["scanner"] == scanner
         staged_digest = report["architecture"]["digest"]
         with trimmed(report):
+            # Check the saved batch before a later scan could restore shared defaults.
+            assert retained["architecture"]["scanner"] == scanner, (seed, step)
             direct = scan(modules(initial), modules(current))
+            assert direct == retained == clean, (seed, step)
             assert direct["architecture"]["scanner"] == scanner
             # Both scans have the same head. The native digest also binds the base tree.
             same_digest = staged_digest == direct["architecture"]["digest"]
             assert same_digest == (before == initial), (seed, step)
             batch = direct["reachability"]
-            check_membership(batch, initial, current)
+            check_membership(direct, initial, current)
             head = batch["snapshots"]["head"]["nodes"]
             assert staged == {n["path"] for n in head if n["status"] == "reachable"}, (seed, step)
