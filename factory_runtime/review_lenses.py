@@ -190,7 +190,7 @@ def _leads(
                 dict(
                     path=m["path"],
                     blob=m["blob"],
-                    span=m["span"],
+                    span=dict(m["span"]),
                     span_sha256=m["span_sha256"],
                     baseline=m["baseline"],
                     owner=authority.owner(m["path"]),
