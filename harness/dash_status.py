@@ -506,6 +506,7 @@ def status(root) -> dict:
                           last_agent=None, last_observed=None)
         due = False
         last_due = None
+        completion_active = False
         observed_count = 0
         try:
             with _ledger(Path(root) / "dash-status", seat) as stream:
@@ -513,6 +514,8 @@ def status(root) -> dict:
                     row = _parse(line, run, seat)
                     item["rows"] = count
                     source = row["source"]
+                    completion_active = _completion_covers_exits(row, completion_active)
+                    covered_exit = row["state"] == "ended" and completion_active
                     if source == "due":
                         event_id = row.get("event_id")
                         identifier = (row["origin_seat"], event_id if event_id is not None
@@ -520,9 +523,7 @@ def status(root) -> dict:
                         if identifier in due_ids:
                             raise ValueError("duplicate reporting due marker")
                         due_ids[identifier] = (row["state"], row["occurrence"], row["ts"])
-                        # A genuine completed report already covers normal
-                        # subsequent lane exits, not a later blocker.
-                        if row["state"] != "ended" or not _delivered_completion(item):
+                        if not covered_exit:
                             last_due = row
                             due = True
                         continue
@@ -548,8 +549,7 @@ def status(root) -> dict:
                             matching_start = (row["state"] == "started"
                                               and last_agent.get("state") == "started"
                                               and last_agent.get("delivered") is True)
-                            if not matching_start and (row["state"] != "ended"
-                                                       or not _delivered_completion(item)):
+                            if not matching_start and not covered_exit:
                                 if not (due and last_due is not None
                                         and last_due["state"] != "started"
                                         and row["state"] == "started"):
@@ -580,9 +580,11 @@ def status(root) -> dict:
     return result
 
 
-def _delivered_completion(item):
-    last = item["last_agent"] or {}
-    return last.get("state") == "completed" and last.get("delivered") is True
+def _completion_covers_exits(row: dict, previously_covered: bool) -> bool:
+    """A reopened session can exit before its startup receipt arrives."""
+    if row["source"] == "agent":
+        return row["state"] == "completed" and row["delivered"] is True
+    return previously_covered and row["state"] != "started"
 
 
 def host_event(root, slot, note, state):
