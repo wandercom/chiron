@@ -273,7 +273,8 @@ def _check_annotations(report, expected):
 
 def test_cli_matches_complete_rejection_report_without_writing(tmp_path):
     """A missing collision variant or changed receipt must fail CLI agreement."""
-    fixture = _mixed_case()[0]
+    # Check the evidence against the input events even if both interfaces omit it.
+    fixture, expected = _mixed_report()
     payload = json.dumps(fixture).encode()
     path = tmp_path / "case.json"
     path.write_bytes(payload)
@@ -305,7 +306,7 @@ def test_cli_matches_complete_rejection_report_without_writing(tmp_path):
     assert result.returncode == 0, result.stderr
     assert result.stderr == b""
     report = json.loads(result.stdout)
-    assert report == evaluate(fixture)
+    assert report == expected
     # Python equates False with 0, but the receipt also binds the JSON types.
     assert _verifies(report, "receipt_digest")
     assert set(tmp_path.iterdir()) == {path, source}
