@@ -31,6 +31,12 @@ def lane(tmp_path: Path, screen: str, following=(CLAUDE,), **row) -> Lane:
     return made
 
 
+def started_again(made: Lane) -> None:
+    """Another watcher over the lane's files, as its process starts (``LaneWatch.run``)."""
+    made.restart()
+    made.watch.arm()
+
+
 def outcomes(made: Lane, *seconds: float) -> set[str]:
     return {made.at(second) for second in seconds}
 
@@ -39,10 +45,16 @@ def told(made: Lane, seat: str, words: str) -> list[str]:
     return [text for text in _seat_messages(made, seat) if words in text]
 
 
+def task_record(root: Path) -> None:
+    (root / "harness.json").write_text(json.dumps(
+        {"schema_version": run_policy.LEGACY_RUN, "run_id": root.name}))
+
+
 def approve(root: Path, *entries: str) -> Path:
     """Overage approved for the run at its start and, until the file changes, still."""
     config = root.parent / "config.toml"
     config.write_text(f"[overage]\napproved = {json.dumps(entries)}\n")
+    task_record(root)
     next_best.keep(root, {}, {"FACTORY_CONFIG": str(config)})
     return config
 
@@ -70,10 +82,9 @@ def test_what_is_not_the_lanes_own_limit_is_not_told_and_cannot_be_handed_on(tmp
     made = lane(tmp_path, screen)
     assert outcomes(made, 60, 200, 400) == {"watching"}
     assert told(made, "validator", "FACTORY_POSSIBLE_LIMIT") == []
-    made.watch.hand_on("validator")
+    with pytest.raises(lane_watchdog.LaneWatchError, match="does not stand at a usage limit"):
+        made.watch.hand_on("validator")
     assert outcomes(made, 410, 440) == {"watching"}
-    [text] = told(made, "validator", "keeps its role")
-    assert "not at a usage limit" in text
     assert made.stops == [] and next_best.used_up(made.root, T0) == []
 
 
@@ -178,6 +189,70 @@ def test_a_request_for_an_earlier_launch_does_nothing_to_this_one(tmp_path):
     assert outcomes(made, 230, 260) == {"watching"} and made.stops == []
 
 
+@pytest.mark.parametrize("gap", ["unreadable", "worked"])
+def test_a_request_never_counts_for_a_limit_that_comes_after(tmp_path, gap):
+    made = lane(tmp_path, f"{WORK}\n{LIMIT}\n")
+    outcomes(made, 60, 200)
+    made.watch.hand_on("validator")
+    made.tmux.capture_rc = int(gap == "unreadable")
+    made.tmux.screen = f"{WORK}\n{LIMIT}\n" + ("compiled alpha\n" if gap == "worked" else "")
+    assert made.at(230) == "watching"
+    assert len(told(made, "validator", "lane keeps its role: it ")) == 1
+    made.tmux.capture_rc, made.tmux.screen = 0, f"{WORK}\ncompiled alpha\n{LIMIT}\n"
+    assert outcomes(made, 260, 390, 420, 900) == {"watching"} and made.stops == []
+    # The later limit is told, and takes a request of its own.
+    assert len(told(made, "validator", "FACTORY_POSSIBLE_LIMIT")) == 2
+    made.watch.hand_on("validator")
+    assert "used-up" in outcomes(made, 930, 960)
+
+
+def test_a_restarted_lane_watcher_confirms_the_limit_for_itself(tmp_path):
+    made = lane(tmp_path, f"{WORK}\n{LIMIT}\n")
+    outcomes(made, 60, 200)
+    made.watch.hand_on("validator")
+    started_again(made)
+    with pytest.raises(lane_watchdog.LaneWatchError, match="does not stand at a usage limit"):
+        made.watch.hand_on("validator")
+    assert outcomes(made, 210, 240, 300, 340, 600) == {"watching"} and made.stops == []
+    assert len(told(made, "validator", "its watcher was restarted")) == 1
+    # It stands for the new watcher too, which tells it and takes a request of its own.
+    assert len(told(made, "validator", "FACTORY_POSSIBLE_LIMIT")) == 2
+    made.watch.hand_on("validator")
+    assert "used-up" in outcomes(made, 630, 660)
+
+
+def test_a_restart_does_not_undo_a_stop_that_was_already_decided(tmp_path):
+    made = lane(tmp_path, f"{WORK}\n{LIMIT}\n")
+    made._stop = lambda target: made.stops.append(target) or "asked"  # its end is not seen yet
+    made.restart()
+    outcomes(made, 60, 200)
+    made.watch.hand_on("validator")
+    made.at(230)
+    assert made.stops == [TARGET] and told(made, "validator", "FACTORY_ROLE_HANDED_ON") == []
+    started_again(made)
+    made.tmux.dead = True
+    assert "used-up" in outcomes(made, 260, 290)
+    assert len(told(made, "validator", "FACTORY_ROLE_HANDED_ON")) == 1
+
+
+@pytest.mark.parametrize("gap", ["unreadable", "restarted"])
+def test_a_limit_that_stands_again_after_a_gap_is_told_with_no_request_waiting(tmp_path, gap):
+    made = lane(tmp_path, f"{WORK}\n{LIMIT}\n")
+    outcomes(made, 60, 200)
+    assert len(told(made, "validator", "FACTORY_POSSIBLE_LIMIT")) == 1
+    if gap == "unreadable":
+        made.tmux.capture_rc = 1
+        made.at(230)
+        made.tmux.capture_rc = 0
+    else:
+        started_again(made)
+    made.at(260)
+    assert len(told(made, "validator", "FACTORY_POSSIBLE_LIMIT")) == 1
+    assert outcomes(made, 390, 420, 900) == {"watching"}
+    for seat in SEATS:
+        assert len(told(made, seat, "FACTORY_POSSIBLE_LIMIT")) == 2
+
+
 def test_a_lane_that_ended_at_its_limit_gives_its_replacement_at_once(tmp_path):
     made = lane(tmp_path, WORK, lane_log=str(tmp_path / "stream.log"))
     (tmp_path / "stream.log").write_text(f"{LIMIT}\n")
@@ -262,8 +337,7 @@ def test_an_over_budget_start_is_not_replayed_once_its_approval_is_gone(tmp_path
 
 
 def configure(tmp_path: Path, text: str) -> dict[str, str]:
-    (tmp_path / "harness.json").write_text(json.dumps(
-        {"schema_version": run_policy.LEGACY_RUN, "run_id": tmp_path.name}))
+    task_record(tmp_path)
     path = tmp_path / "config.toml"
     path.write_text(text)
     return {"FACTORY_CONFIG": str(path), "PATH": "/nowhere"}
@@ -290,6 +364,47 @@ def test_overage_is_approved_by_model_by_agent_or_for_all(tmp_path, entry, agent
     assert next_best.overage_approved(tmp_path, {"agent": agent, "model": model}) is approved
 
 
+def copied(root: Path) -> None:
+    """The record of another run, whose start the operator approved."""
+    record = json.loads((root / next_best.RUN).read_text())
+    record["run"]["run_id"] = "another-run"
+    (root / next_best.RUN).write_text(json.dumps(record))
+
+
+def replaced(root: Path) -> None:
+    """Another run of the same name: the task record is not the one that was approved."""
+    record = json.loads((root / "harness.json").read_text())
+    (root / "harness.json").write_text(json.dumps({**record, "created_at": "later"}))
+
+
+def changed(**fields: object):
+    def change(root: Path) -> None:
+        record = json.loads((root / next_best.RUN).read_text())
+        (root / next_best.RUN).write_text(json.dumps({**record, **fields}))
+    return change
+
+
+@pytest.mark.parametrize("damage", [
+    lambda root: (root / next_best.RUN).unlink(), copied, replaced,
+    lambda root: (root / "harness.json").unlink(), changed(run=None), changed(overage="*"),
+    changed(overage={"*": True}), changed(overage=[True]), changed(next_best="*"),
+    changed(roles={"auditor": CLAUDE}), changed(roles=[]),
+], ids=["lost", "of-another-run", "of-an-earlier-run", "no-task-record", "no-run", "word",
+        "mapping", "not-a-name", "list-of-letters", "unknown-role", "no-roles"])
+def test_a_record_that_is_not_this_runs_or_not_well_formed_approves_nothing(tmp_path, damage):
+    env = configure(tmp_path, "[overage]\napproved = ['*']")
+    next_best.keep(tmp_path, {}, env)
+    assert next_best.overage_approved(tmp_path, CLAUDE, env)
+    damage(tmp_path)
+    assert not next_best.overage_approved(tmp_path, CLAUDE, env)
+    # Starting one seat again is not the operator's approval; starting the run is.
+    next_best.keep(tmp_path, {}, env, whole=False)
+    assert not next_best.overage_approved(tmp_path, CLAUDE, env)
+    configure(tmp_path, "[overage]\napproved = ['*']")
+    next_best.keep(tmp_path, {}, env)
+    assert next_best.overage_approved(tmp_path, CLAUDE, env)
+
+
 def test_overage_approved_after_the_run_started_waits_for_a_resume(tmp_path):
     env = configure(tmp_path, "")
     next_best.keep(tmp_path, {}, env)
@@ -303,6 +418,7 @@ def test_the_runs_own_configuration_wins_over_a_name_that_is_relative_elsewhere(
         tmp_path, monkeypatch):
     (tmp_path / "start").mkdir()
     (tmp_path / "start" / "config.toml").write_text("[overage]\napproved = ['*']\n")
+    task_record(tmp_path)
     monkeypatch.chdir(tmp_path / "start")
     next_best.keep(tmp_path, {}, {"FACTORY_CONFIG": "config.toml"})
     monkeypatch.chdir(tmp_path)

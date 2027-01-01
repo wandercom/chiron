@@ -677,6 +677,7 @@ def _limit_watch(root: Path, doc: dict[str, Any], kickoff: bool, limits: dict[st
         life = seen[0][:-1] if seen else None
         if seen is None:
             limit.unknown()  # neither a limit nor the end of one
+            takeover.standing(root, role, "")
             continue
         if seat["life"] != life:
             # The log is one file for every life of the seat: what an earlier one ended at is
@@ -689,6 +690,7 @@ def _limit_watch(root: Path, doc: dict[str, Any], kickoff: bool, limits: dict[st
         meaning = limit.see(
             notice, hashlib.sha256(seen[1].encode()).hexdigest(),
             bool(notice) and next_best.overage_approved(root, own), time.monotonic())
+        takeover.standing(root, role, limit.standing(time.monotonic()))
         if notice is None or not meaning or takeover.under_way(root):
             continue
         who = f"the {role} ({next_best.spoken(own)})"
@@ -721,25 +723,26 @@ def _limit_watch(root: Path, doc: dict[str, Any], kickoff: bool, limits: dict[st
         if meaning == "possible":
             _notify(f"Run {root.name}: {text}")
 
-    def look(role: str) -> tuple[str, str, str, int]:
+    def look(role: str) -> tuple[str, str, str, int] | None:
         """The seat as it is at this moment, against the limit this watcher has seen stand."""
         seat, seen = limits.get(role, {}), _seat_screen(root, doc, role)
-        nothing = ("wait", "", "", 0)
         if seen is None or not seat or seen[0][:-1] != seat["life"]:
-            return nothing
+            return None
         notice = (next_best.at_limit(seen[1])
                   or lane_watchdog._log_limit({"lane_log": root / f"{role}-lane.log"},
                                               seat["log"]))
-        if notice is None or seat["limit"].get("passed"):
-            return "none", "", "", 0
-        if (seat["limit"].get("screen") != hashlib.sha256(seen[1].encode()).hexdigest()
-                or not next_best.Limit(seat["limit"]).stands(time.monotonic())):
-            return nothing
-        return "limit", notice[0], seen[0][2], seen[0][4]
+        stand = next_best.Limit(seat["limit"]).standing(time.monotonic())
+        if (notice is None or not stand
+                or seat["limit"].get("screen") != hashlib.sha256(seen[1].encode()).hexdigest()):
+            return None
+        return stand, notice[0], seen[0][2], seen[0][4]
 
     if not takeover.under_way(root):
         return ""
     phase: str = takeover.carry_on(root, doc, look)
+    ended = takeover.handoff(root)
+    if phase == "refused" and ended.get("observed") is False:
+        next_best.Limit(limits[ended["role"]]["limit"]).asked_too_early()
     # An exit this watcher caused is not news to the Validator.
     state["exits"] = _size(root / "orchestrator-exits.jsonl")
     return phase

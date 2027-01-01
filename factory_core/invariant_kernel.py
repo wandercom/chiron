@@ -789,7 +789,7 @@ def check_delta_fidelity(delta: CapabilityDelta, facts: SourceFacts) -> Fidelity
     """
     declared = {(f.source, f.target, f.relation) for f in delta.flows}
     observed = {f.key for f in facts.flows}
-    locations = {f.key: f.location for f in facts.flows}
+    locations = {f.key: f.location for f in facts.flows if f.location}
     mismatches: list[FidelityMismatch] = []
     stale: list[FidelityMismatch] = []
     for src, tgt, rel in sorted(observed - declared):
