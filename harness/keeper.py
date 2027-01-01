@@ -512,7 +512,7 @@ class Keeper:
         elif isinstance(exc, StartBlocked):
             self.blocked = True
             if exc.kind in MACHINE:
-                self._once("start-refused", run, reason=exc.kind, **exc.detail)
+                self._once("start-refused", run, **{**exc.detail, "reason": exc.kind})
             else:
                 self._once("sign-in-needed", run)
         else:

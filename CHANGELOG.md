@@ -149,7 +149,8 @@ public API is still pre-1.0.
 ### Fixed
 
 - A refused request for a web address without a scheme (`user:password@host/path?token=...`) no
-  longer leaves its sign-in, query or fragment in the refusal and the recorded need.
+  longer leaves its sign-in, query or fragment in the refusal and the recorded need. An address is
+  cleaned whole before it is cut to length, and one whose parts cannot be told apart is not shown.
 - A keeper whose machine setup refuses every start says `setup-refused` once and claims nothing,
   instead of asking for a sign-in.
 - `factory keeper` no longer leaves a run in `working` when its Validator opened the draft and went

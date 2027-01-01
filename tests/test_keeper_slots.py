@@ -340,7 +340,7 @@ def test_a_machine_whose_setup_refuses_runs_claims_nothing_and_says_so_once(worl
     three_tasks(world)
 
     def refuse() -> None:
-        raise StartBlocked("setup-refused")
+        raise StartBlocked("setup-refused", reason="no agent is set up", agent="codex")
 
     monkeypatch.setattr(world.driver, "check", refuse)
     source = DroppedReplies(world.source())
@@ -351,7 +351,11 @@ def test_a_machine_whose_setup_refuses_runs_claims_nothing_and_says_so_once(worl
 
     assert source.calls == []
     assert [e["kind"] for e in world.events()] == ["start-refused"]
-    assert world.events()[0]["detail"] == {"reason": "setup-refused"}
+    assert world.events()[0]["detail"] == {"reason": "setup-refused", "agent": "codex"}
+
+    monkeypatch.setattr(world.driver, "check", lambda: None)
+    keeper.tick()
+    assert ("claim", "t2") in source.calls, "it goes on without a restart once that is fixed"
 
 
 def test_with_an_unsupported_validator_nothing_is_claimed_and_it_is_said_once(

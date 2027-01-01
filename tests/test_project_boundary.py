@@ -9,6 +9,8 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -448,12 +450,61 @@ def test_a_refusal_on_record_holds_no_sign_in_query_or_request_text(
     ("Bash", {"command": "curl '//me:xyz789@example.invalid/data?token=xyz789'"},
      "//example.invalid/data"),
     ("Bash", {"command": "curl example.invalid/@scope/data"}, "example.invalid/@scope/data"),
+    ("Bash", {"command": "curl --url '//me:xyz789@example.invalid/data'"},
+     "//example.invalid/data"),
+    ("Bash", {"command": "curl --url='//me:xyz789@example.invalid/data'"},
+     "//example.invalid/data"),
+    ("Bash", {"command": "git clone git@example.invalid:owner/repo"}, "example.invalid:owner/repo"),
+    ("Bash", {"command": "ssh build-box"}, "build-box"),
+    ("WebFetch", {"url": "https://me:xy@z789@[2001:db8::1]:8443/data;key=xyz789?a=b"},
+     "https://[2001:db8::1]:8443/data"),
+    ("WebFetch", {"url": "https://example.invalid/data?mail=xyz789@example.invalid"},
+     "https://example.invalid/data"),
 ])
 def test_an_address_without_a_known_scheme_is_named_by_its_place_alone(
         world: dict[str, Path], tool: str, request_input: dict[str, str], place: str) -> None:
     decision = decide(_boundary(world), tool, request_input)
     assert decision.named() == f"network {place}"
     assert "xyz789" not in decision.refusal()
+
+
+@pytest.mark.parametrize("address", [
+    "https://me:" + "xyz789" * 2000 + "@example.invalid/data",
+    "https://me:" + "xyz789" * 2000,
+    "https://me:xyz789?part@example.invalid/data",
+    "https://me:789?xyz789@example.invalid/data",
+    "https://me:xyz789/part@example.invalid/data",
+    "https://me:789/xyz789@example.invalid/data",
+    "https://me:xyz789\\@example.invalid/data",
+    "https://me:xyz 789@example.invalid/data",
+    "https:///me:xyz789@example.invalid/data",
+    "https:/me:xyz789@example.invalid/data",
+    "https//me:xyz789@example.invalid/data",
+    "https://example.invalid/https://me:xyz789@example.invalid/data",
+    "https://example.invalid/https%3A%2F%2Fme%3Axyz789%40example.invalid",
+    "me:xyz789",
+    "me:xyz789@data@1/part",
+    "me@example.invalid:data@xyz789/part",
+])
+@pytest.mark.parametrize("tool", ["WebFetch", "Bash"])
+def test_no_part_of_a_long_or_broken_address_sign_in_reaches_the_reply_or_the_recorded_need(
+        world: dict[str, Path], tool: str, address: str) -> None:
+    request_input = ({"url": address} if tool == "WebFetch"
+                     else {"command": f"curl {shlex.quote(address)}"})
+    refused = _hook(world, "claude", "coder", {
+        "hook_event_name": "PreToolUse", "tool_name": tool, "cwd": str(world["project"]),
+        "tool_input": request_input}).stdout
+    lane_needs.ingest(world["run"], world["tmp"] / "spool.jsonl", lane="coder")
+    recorded = "".join(path.read_text() for path in world["run"].rglob("*") if path.is_file())
+    assert "reaching outside the project (network " in recorded
+    for text in (refused, recorded):
+        assert not re.search("xyz|me:", text)
+
+
+def test_a_socket_in_the_project_is_a_path_however_its_slashes_are_written(
+        world: dict[str, Path]) -> None:
+    command = f"nc -U /{world['project']}/app.sock"
+    assert decide(_boundary(world), "Bash", {"command": command}).allowed
 
 
 def test_a_spool_is_read_only_as_this_lanes_bounded_regular_file(world: dict[str, Path]) -> None:
