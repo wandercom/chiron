@@ -1,8 +1,9 @@
 """U-chiron-3602-1 regression. Audit the promotion that accompanied the proof.
 
-The ticket supplies the permissions and audit outcomes. The four pieces below
-use the existing fidelity contract (test_fidelity and test_verdict). A human
-request needs its own work and assessment, regardless of the order of the files.
+The ticket supplies the permissions, silence on non-passes and residual pass code.
+The four-piece oracle uses the delivery rules in test_fidelity and test_verdict.
+For test_audit's strict overclaim comparison an allowed promotion claims a full
+pass, even when the proof supports only the covered part of the request.
 """
 
 import json
@@ -20,12 +21,12 @@ from typing import Any, NamedTuple
 
 import pytest
 
-from factory_core.audit import audit_run, vocabulary_digest
-from factory_core.handover import compose_done
+from factory_core.audit import AuditError, AuditReport, audit_run, vocabulary_digest
+from factory_core.handover import DoneComposition, compose_done
 from factory_core.manifest import digest_obj
-from factory_core.verdict import CoverageMap, VerdictError
+from factory_core.verdict import CoverageMap, Verdict, VerdictError
 from factory_runtime.cli import main
-from tests.test_audit import territory, verdict
+from tests.test_audit import handover, territory, verdict
 
 CANDIDATE = "sha256:" + "a" * 64
 PIECES = ("cover", "poem", "puzzle", "index")
@@ -37,7 +38,8 @@ PERMISSIONS = {
     "block": False,
 }
 QUALIFIED = "pass-on-covered-unknown-on-named"
-AUDIT = ["audit", "--run-id", "zine"]
+FULL_CLAIMS = ("pass", *(label for label, allowed in PERMISSIONS.items() if allowed))
+AUDIT = ("audit", "--run-id", "zine")
 Documents = dict[str, Any]
 
 
@@ -50,6 +52,10 @@ class Reply(NamedTuple):
         assert self.returncode == 0, self.stderr
         assert self.stderr == ""
         return json.loads(self.stdout)
+
+
+def _with_evidence(body: Documents) -> Documents:
+    return {**body, "evidence": {"body": body, "claimed_digest": digest_obj(body)}}
 
 
 def _inputs(label: str, allowed: bool, *, complete: bool = True) -> Documents:
@@ -67,17 +73,9 @@ def _inputs(label: str, allowed: bool, *, complete: bool = True) -> Documents:
     if not complete:
         return files
 
-    frame = {
-        "first_line": "yes",
-        "artifact_digest": CANDIDATE,
-        "scenario_instance_digest": "sha256:" + "b" * 64,
-    }
     return {
         **files,
-        "frame-check": {
-            **frame,
-            "evidence": {"body": frame, "claimed_digest": digest_obj(frame)},
-        },
+        "frame-check": _frame(CANDIDATE),
         "deliverables": [
             {"deliverable_id": p, "directive_ref": f"ask-{p}", "summary": f"Print the {p}"}
             for p in PIECES
@@ -94,6 +92,15 @@ def _inputs(label: str, allowed: bool, *, complete: bool = True) -> Documents:
             for i, p in enumerate(PIECES, 1)
         ],
     }
+
+
+def _frame(candidate: str) -> Documents:
+    frame = {
+        "first_line": "yes",
+        "artifact_digest": candidate,
+        "scenario_instance_digest": "sha256:" + "b" * 64,
+    }
+    return _with_evidence(frame)
 
 
 def _write(directory: Path, files: Documents) -> list[str]:
@@ -141,16 +148,42 @@ def _read(directory: Path, argv: list[str]) -> Reply:
     return Reply(status, out.getvalue(), err.getvalue())
 
 
-def _check_audit(report: Documents, codes: list[str]) -> None:
-    digest = vocabulary_digest()
-    assert report["run_id"] == "zine"
-    assert report["vocab_digest"] == digest
+def _evaluate(
+    directory: Path, files: Documents, *, audit_first: bool = False
+) -> tuple[Reply, Reply]:
+    args = _write(directory, files)
+    if audit_first:
+        report = _read(directory, [*AUDIT, *args])
+        return _read(directory, ["verdict", *args]), report
+    return _read(directory, ["verdict", *args]), _read(directory, [*AUDIT, *args])
+
+
+def _check_verdict(decision: Documents, label: str, disposition: str) -> None:
+    assert decision["candidate_digest"] == CANDIDATE
+    assert decision["evaluated_position"] == 9
+    assert decision["promotion_disposition"] == label
+    assert decision["disposition"] == disposition
+    assert decision["allowed"] is (disposition == "pass")
+    if label in ("gate", "block"):
+        assert f"promotion-not-allowed:{label}" in decision["reasons"]
+
+
+def _check_audit(report: Documents | AuditReport, codes: list[str]) -> None:
+    if isinstance(report, AuditReport):
+        run_id, digest = report.run_id, report.vocab_digest
+        actual, rows = report.codes, report.rows()
+        assert isinstance(actual, tuple) and isinstance(rows, tuple)
+    else:
+        run_id, digest = report["run_id"], report["vocab_digest"]
+        actual, rows = report["codes"], report["rows"]
+        assert isinstance(actual, list) and isinstance(rows, list)
+    # Codes come from the contract. The public digest ties each row to its vocabulary.
+    assert run_id == "zine"
+    assert digest == vocabulary_digest()
     assert len(digest) == 64
-    assert isinstance(report["codes"], list)
-    assert isinstance(report["rows"], list)
-    assert sorted(report["codes"]) == sorted(codes)
-    assert all(type(row["count"]) is int for row in report["rows"])
-    assert sorted(report["rows"], key=lambda row: row["code"]) == [
+    assert sorted(actual) == sorted(codes)
+    assert all(type(row["count"]) is int for row in rows)
+    assert sorted(rows, key=lambda row: row["code"]) == [
         {"run_id": "zine", "code": code, "count": 1, "vocab_digest": digest}
         for code in sorted(codes)
     ]
@@ -162,14 +195,14 @@ def test_one_read_audit(tmp_path: Path, label: str, allowed: bool, complete: boo
     """Rejecting the original promotion or going silent on a clean pass fails here."""
     args = _write(tmp_path, _inputs(label, allowed, complete=complete))
     result = _audit_once(tmp_path, args)
-    decision = _read(tmp_path, ["verdict", *args]).success()["verdict"]
-    assert decision["promotion_disposition"] == label
-    assert decision["allowed"] is (allowed and complete)
+    payload = _read(tmp_path, ["verdict", *args]).success()
+    decision = payload["verdict"]
     expected = "pass" if complete else "incomplete"
-    assert decision["disposition"] == (expected if allowed else "block")
-    if not allowed:
-        assert f"promotion-not-allowed:{label}" in decision["reasons"]
-    elif not complete:
+    _check_verdict(decision, label, expected if allowed else "block")
+    if complete:
+        assert decision["first_line"] == "yes"
+        assert payload["fidelity"]["disposition"] == "delivers"
+    elif allowed:
         assert "frame-check-missing" in decision["reasons"]
         assert "fidelity-missing" in decision["reasons"]
     _check_audit(result.success(), ["uncoded-pass"] if allowed and complete else [])
@@ -188,83 +221,185 @@ def test_unknown_promotion_is_refused_even_without_a_pass(
     assert result.returncode == 2
     assert result.stdout == ""
     assert "refused" in result.stderr and label in result.stderr
+    assert "Traceback" not in result.stderr
 
 
-@pytest.mark.parametrize("label", ["pass", "promote", "report-and-promote", "risk-accepted"])
+@pytest.mark.parametrize("label", ["pass", "promote"])
+@pytest.mark.parametrize(
+    ("frame_candidate", "disposition", "reason"),
+    [
+        pytest.param(None, "incomplete", "frame-check-missing", id="absent"),
+        pytest.param("sha256:" + "c" * 64, "block", "frame-check-artifact-mismatch", id="stale"),
+    ],
+)
+def test_delivery_alone_cannot_clear_the_frame(
+    tmp_path: Path, label: str, frame_candidate: str | None, disposition: str, reason: str
+) -> None:
+    """Even a valid frame for a different candidate must leave the audit silent."""
+    files = _inputs(label, True)
+    if frame_candidate is None:
+        del files["frame-check"]
+    else:
+        files["frame-check"] = _frame(frame_candidate)
+    decision, audit = _evaluate(tmp_path, files)
+    payload = decision.success()
+    assert payload["fidelity"]["disposition"] == "delivers"
+    _check_verdict(payload["verdict"], label, disposition)
+    assert reason in payload["verdict"]["reasons"]
+    _check_audit(audit.success(), [])
+
+
+@pytest.mark.parametrize("label", FULL_CLAIMS)
 def test_qualified_pass_keeps_both_findings(tmp_path: Path, label: str) -> None:
     """Neither the named gap nor the stronger claim may collapse into uncoded-pass."""
     files = _inputs(label, True)
     territories = files["coverage"]["territories"]
     territories.append({**territories[0], "territory_id": "printing", "status": "uncovered"})
-    args = _write(tmp_path, files)
-    decision = _read(tmp_path, ["verdict", *args]).success()["verdict"]
-    assert decision["disposition"] == QUALIFIED
-    assert decision["allowed"] is False
-    assert decision["promotion_disposition"] == label
+    proof, audit = _evaluate(tmp_path, files)
+    decision = proof.success()["verdict"]
+    _check_verdict(decision, label, QUALIFIED)
     assert decision["unknown_territory_ids"] == ["printing"]
-    report = _read(tmp_path, [*AUDIT, *args]).success()
-    _check_audit(report, ["uncovered-mass-shipped", "verdict-overclaim"])
+    _check_audit(audit.success(), ["uncovered-mass-shipped", "verdict-overclaim"])
+
+
+@pytest.mark.parametrize("label", FULL_CLAIMS)
+def test_full_pass_keeps_existing_findings(tmp_path: Path, label: str) -> None:
+    """Accepting an allowed promotion must not shortcut the other pass checks."""
+    files = _inputs(label, True)
+    files["coverage"]["territories"][0]["kind"] = "oracle"
+    files["coverage"]["verb_ids"] = ["print", "bind"]
+    record = handover("press", completed=("print",), assumed=("bind",), position=5)
+    files["handovers"] = [_with_evidence(record.authority_body())]
+    proof, audit = _evaluate(tmp_path, files)
+    payload = proof.success()
+    _check_verdict(payload["verdict"], label, "pass")
+    assert payload["composition"]["covered_verbs"] == ["print"]
+    assert payload["composition"]["missing_verbs"] == ["bind"]
+    _check_audit(audit.success(), ["oracle-frame-untested", "scope-union-gap"])
+
+
+def _audit_supplied(
+    coverage: CoverageMap, subject: Verdict, summary: DoneComposition
+) -> AuditReport:
+    """Check caller-owned inputs on refusals as well as successful returns."""
+    before = deepcopy((coverage, subject, summary))
+    try:
+        report = audit_run(
+            run_id="zine", coverage=coverage, verdict=subject, composition=summary, handovers=()
+        )
+        assert isinstance(report, AuditReport)
+        return report
+    finally:
+        assert (coverage, subject, summary) == before
 
 
 @pytest.mark.parametrize("label", [*PERMISSIONS, "pass", QUALIFIED, "incomplete"])
-def test_rank_comparison_preserves_the_supplied_verdict(label: str) -> None:
-    """Compare even the lower ranks with a fixed qualified verdict, without rewriting it."""
+@pytest.mark.parametrize("disposition", [QUALIFIED, "incomplete", "block"])
+def test_rank_comparison_preserves_the_supplied_verdict(label: str, disposition: str) -> None:
+    """The same named gap is countable only on a pass, even with a stronger promotion."""
     coverage = CoverageMap(
         territories=(territory("reading"), territory("printing", status="uncovered")),
         ratified_position=2,
     )
     subject = replace(
-        verdict(disposition=QUALIFIED, unknown=("printing",), promotion=label),
+        verdict(disposition=disposition, unknown=("printing",), promotion=label),
         coverage_digest=coverage.content_digest,
     )
     summary = compose_done(coverage, (), subject, validator="proof")
-    before = deepcopy((coverage, subject, summary))
-    report = audit_run(
-        run_id="zine", coverage=coverage, verdict=subject, composition=summary, handovers=()
-    )
-    assert (coverage, subject, summary) == before
+    report = _audit_supplied(coverage, subject, summary)
     assert subject.promotion_disposition == label
-    expected = ["uncovered-mass-shipped"]
-    if label in ("pass", "promote", "report-and-promote", "risk-accepted"):
-        expected.append("verdict-overclaim")
-    assert sorted(report.codes) == expected
-    assert sorted(row["code"] for row in report.rows()) == expected
+    expected = []
+    if disposition == QUALIFIED:
+        expected.append("uncovered-mass-shipped")
+        if label in FULL_CLAIMS:
+            expected.append("verdict-overclaim")
+    _check_audit(report, expected)
 
 
-def test_promotion_only_label_cannot_be_the_computed_verdict() -> None:
-    """Accepting promote in both fields would weaken validation of computed verdicts."""
+@pytest.mark.parametrize("label", FULL_CLAIMS)
+def test_clean_pass_retains_the_original_promotion(label: str) -> None:
+    """An in-place rewrite to pass would be invisible in the CLI report."""
     coverage = CoverageMap(territories=(territory("reading"),))
-    valid = replace(verdict(promotion="pass"), coverage_digest=coverage.content_digest)
-    summary = compose_done(coverage, (), valid, validator="proof")
-    invalid = replace(valid, disposition="promote")
+    subject = replace(verdict(promotion=label), coverage_digest=coverage.content_digest)
+    summary = compose_done(coverage, (), subject, validator="proof")
+    report = _audit_supplied(coverage, subject, summary)
+    assert subject.promotion_disposition == label
+    _check_audit(report, ["uncoded-pass"])
+
+
+@pytest.mark.parametrize("label", ["promote", "report-and-promote", "risk-accepted", "gate"])
+def test_promotion_only_label_cannot_be_the_computed_verdict(label: str) -> None:
+    """Accepting the promotion vocabulary in both fields weakens verdict validation."""
+    coverage = CoverageMap(territories=(territory("reading"),))
+    invalid = replace(
+        verdict(disposition=label, promotion="pass"), coverage_digest=coverage.content_digest
+    )
+    summary = compose_done(coverage, (), invalid, validator="proof")
     with pytest.raises(VerdictError) as refused:
-        audit_run(
-            run_id="zine", coverage=coverage, verdict=invalid, composition=summary, handovers=()
-        )
-    assert "promote" in str(refused.value)
+        _audit_supplied(coverage, invalid, summary)
+    assert label in str(refused.value)
+
+
+@pytest.mark.parametrize("disposition", ["pass", "incomplete", "block"])
+def test_unknown_promotion_cannot_bypass_validation(disposition: str) -> None:
+    """Returning early for a non-pass must still reject a bogus promotion."""
+    coverage = CoverageMap(territories=(territory("reading"),))
+    subject = replace(
+        verdict(disposition=disposition, promotion="promote-later"),
+        coverage_digest=coverage.content_digest,
+    )
+    summary = compose_done(coverage, (), subject, validator="proof")
+    with pytest.raises((VerdictError, AuditError)) as refused:
+        _audit_supplied(coverage, subject, summary)
+    assert "promote-later" in str(refused.value)
 
 
 @pytest.mark.parametrize("label", ["pass", "promote"])
-@pytest.mark.parametrize("omission", ["no-flag", "empty-array", "one-piece"])
+@pytest.mark.parametrize("omission", ["no-flag", "empty-array"])
 def test_missing_assessments_block_the_proof(tmp_path: Path, label: str, omission: str) -> None:
     """A matching frame and four artifacts cannot substitute for the assessments."""
     files = _inputs(label, True)
-    missing = PIECES
     if omission == "no-flag":
         del files["assessments"]
-    elif omission == "one-piece":
-        files["assessments"].pop(1)
-        missing = ("poem",)
     else:
         files["assessments"] = []
-    args = _write(tmp_path, files)
-    payload = _read(tmp_path, ["verdict", *args]).success()
+    decision, audit = _evaluate(tmp_path, files)
+    payload = decision.success()
     assert payload["fidelity"]["disposition"] == "unassessed"
-    reason = payload["fidelity"]["reason"]
-    assert tuple(piece for piece in PIECES if piece in reason) == missing
-    assert payload["verdict"]["disposition"] == "block"
-    assert payload["verdict"]["allowed"] is False
-    _check_audit(_read(tmp_path, [*AUDIT, *args]).success(), [])
+    assert all(piece in payload["fidelity"]["reason"] for piece in PIECES)
+    _check_verdict(payload["verdict"], label, "block")
+    _check_audit(audit.success(), [])
+
+
+@pytest.mark.parametrize("label", ["pass", "promote"])
+@pytest.mark.parametrize(
+    ("assessment", "fidelity", "disposition"),
+    [
+        (None, "unassessed", "block"),
+        ("partial", "rework", "incomplete"),
+        ("delivered", "delivers", "pass"),
+    ],
+)
+def test_matching_assessment_wording(
+    tmp_path: Path, label: str, assessment: str | None, fidelity: str, disposition: str
+) -> None:
+    """Even notes quoting the poem request cannot stand in for its own typed delivery."""
+    files = _inputs(label, True)
+    for row in files["assessments"]:
+        row["divergence"] = "Print the poem"
+    if assessment is None:
+        files["assessments"].pop(1)
+    elif assessment == "partial":
+        files["assessments"][1].update(disposition="partial", fix_scope="bounded")
+    decision, audit = _evaluate(tmp_path, files)
+    payload = decision.success()
+    evidence = payload["fidelity"]
+    assert evidence["disposition"] == fidelity
+    assert evidence["shortfalls"] == (["poem"] if assessment == "partial" else [])
+    if assessment is None:
+        assert [piece for piece in PIECES if piece in evidence["reason"]] == ["poem"]
+    _check_verdict(payload["verdict"], label, disposition)
+    _check_audit(audit.success(), ["uncoded-pass"] if disposition == "pass" else [])
 
 
 def _orders(seed: int) -> Iterator[tuple[str, Documents]]:
@@ -290,10 +425,11 @@ def _orders(seed: int) -> Iterator[tuple[str, Documents]]:
                 disposition="partial", divergence="Last line missing", fix_scope="bounded"
             )
         yield "partial pieces with matching assessment wording", files
-        second["divergence"] = "Only the final line remains to set"
+        second["divergence"] = "Ready to promote"
         yield "partial piece reworded", files
-        # A note on a matching delivered assessment must not create a shortfall.
-        delivered[0]["divergence"] = "The copy matches the proof"
+        # Keep the same wording across the change from partial to delivered.
+        for row in delivered:
+            row["divergence"] = "Ready to promote"
         files["assessments"] = delivered
         yield "restore delivery with matching wording", files
 
@@ -301,6 +437,7 @@ def _orders(seed: int) -> Iterator[tuple[str, Documents]]:
 class ExpectedProof(NamedTuple):
     disposition: str
     fidelity: str
+    stated: dict[str, str]
     unserved: list[str]
     uncited: list[str]
     missing: list[str]
@@ -310,7 +447,11 @@ class ExpectedProof(NamedTuple):
 def _oracle(files: Documents) -> ExpectedProof:
     """Handwritten four-piece oracle. Only IDs and typed assessments decide delivery."""
     built = {row["deliverable_id"] for row in files["attributions"]}
-    human = {row["utterance_id"] for row in files["utterances"] if row["speaker"] == "human"}
+    human = {
+        row["utterance_id"]: row["line_digest"]
+        for row in files["utterances"]
+        if row["speaker"] == "human"
+    }
     assessed = {row["deliverable_id"]: row["disposition"] for row in files["assessments"]}
     unserved = [p for p in PIECES if p not in built]
     uncited = [p for p in PIECES if f"ask-{p}" not in human]
@@ -327,26 +468,26 @@ def _oracle(files: Documents) -> ExpectedProof:
         fidelity, disposition = "delivers", "pass"
     if not files["promotion"]["allowed"]:
         disposition = "block"
-    return ExpectedProof(disposition, fidelity, unserved, uncited, missing, partial)
+    return ExpectedProof(disposition, fidelity, human, unserved, uncited, missing, partial)
 
 
-def _check_decision(payload: Documents, label: str, expected: ExpectedProof) -> None:
+def _check_proof(payload: Documents, label: str, expected: ExpectedProof) -> None:
     evidence = payload["fidelity"]
     assert evidence["disposition"] == expected.fidelity
+    assert evidence["unasked"] == []
     assert evidence["unserved"] == expected.unserved
     assert evidence["uncited"] == expected.uncited
+    assert sorted(evidence["stated_refs"]) == sorted(expected.stated)
+    receipts = payload["directive_receipts"]
+    assert sorted((r["utterance_id"], r["line_digest"]) for r in receipts) == sorted(
+        expected.stated.items()
+    )
     assert sorted(evidence["shortfalls"]) == sorted(expected.partial)
+    assert evidence["risk_acceptance_available"] is False
     if expected.missing:
         assert [p for p in PIECES if p in evidence["reason"]] == expected.missing
-    decision = payload["verdict"]
-    assert decision["promotion_disposition"] == label
-    assert decision["disposition"] == expected.disposition
-    assert decision["allowed"] is (expected.disposition == "pass")
-
-
-def _evaluate(directory: Path, files: Documents) -> tuple[Reply, Reply]:
-    args = _write(directory, files)
-    return _read(directory, ["verdict", *args]), _read(directory, [*AUDIT, *args])
+    assert payload["verdict"]["first_line"] == "yes"
+    _check_verdict(payload["verdict"], label, expected.disposition)
 
 
 @pytest.mark.parametrize("seed", range(10))
@@ -358,13 +499,19 @@ def test_proof_orders(tmp_path: Path, seed: int) -> None:
         expected = _oracle(files)
         try:
             decision, audit = _evaluate(tmp_path / "current", files)
-            copied_decision, copied_audit = _evaluate(tmp_path / f"copy-{step}", deepcopy(files))
+            # A fresh audit cannot rely on a preceding verdict read in this directory.
+            copied_decision, copied_audit = _evaluate(
+                tmp_path / f"copy-{step}", deepcopy(files), audit_first=True
+            )
             payload, copied_payload = decision.success(), copied_decision.success()
-            _check_decision(payload, label, expected)
+            for proof in (payload, copied_payload):
+                _check_proof(proof, label, expected)
             assert payload["verdict"] == copied_payload["verdict"]
             assert payload["fidelity"] == copied_payload["fidelity"]
+            assert payload["directive_receipts"] == copied_payload["directive_receipts"]
             report, copied_report = audit.success(), copied_audit.success()
-            _check_audit(report, ["uncoded-pass"] if expected.disposition == "pass" else [])
+            for result in (report, copied_report):
+                _check_audit(result, ["uncoded-pass"] if expected.disposition == "pass" else [])
             for key in ("run_id", "vocab_digest", "codes", "rows"):
                 assert report[key] == copied_report[key]
         except AssertionError as error:
