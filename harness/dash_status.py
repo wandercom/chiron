@@ -441,7 +441,7 @@ def _recover_orphans(origin_stream, validator_stream, run, seat, occurrence, las
     return occurrence, last
 
 
-def _append_observation(root, run, seat, row, *, dedupe):
+def _append_observation(root, run, seat, row, *, dedupe_against: tuple[str, ...]):
     directory = Path(root) / "dash-status"
     with _ledger(directory, seat, write=True) as stream:
         last = None
@@ -449,7 +449,8 @@ def _append_observation(root, run, seat, row, *, dedupe):
         for line in stream:
             prior = _parse(line, run, seat)
             if prior["source"] == "observed":
-                last = prior["state"]
+                if prior["state"] in dedupe_against:
+                    last = prior["state"]
                 occurrence += 1
         if seat != "validator" and row["state"] in _CROSS_SEAT_DUE:
             row["event_id"] = os.urandom(16).hex()
@@ -460,7 +461,7 @@ def _append_observation(root, run, seat, row, *, dedupe):
                     occurrence, last = _recover_orphans(
                         stream, ordering, run, seat, occurrence, last
                     )
-                    if dedupe and last == row["state"]:
+                    if dedupe_against and last == row["state"]:
                         return None
                     if row["state"] in _CROSS_SEAT_DUE:
                         _mark_cross_seat_due(ordering, run, seat, row, occurrence + 1)
@@ -468,7 +469,7 @@ def _append_observation(root, run, seat, row, *, dedupe):
                 # The origin observation is independent of the ordering ledger.
                 # Do not turn a broken or busy Validator ledger into a lost exit.
                 row["ordering_unavailable"] = True
-        if dedupe and last == row["state"]:
+        if dedupe_against and last == row["state"]:
             return None
         return _append(stream, row)
 
@@ -478,7 +479,7 @@ def record(root, seat, state, summary="", *, delivered, reason=None, source="age
     row = _row(run, seat, state, summary, delivered, reason, source,
                datetime.now(UTC).isoformat())
     if source == "observed":
-        saved = _append_observation(root, run, seat, row, dedupe=False)
+        saved = _append_observation(root, run, seat, row, dedupe_against=())
         assert saved is not None
         return saved
     with _ledger(Path(root) / "dash-status", seat, write=True) as stream:
@@ -489,10 +490,15 @@ def record(root, seat, state, summary="", *, delivered, reason=None, source="age
 
 
 def observe(root, seat, state) -> dict | None:
+    return _observe(root, seat, state, dedupe_against=STATES)
+
+
+def _observe(root, seat, state, *, dedupe_against: tuple[str, ...]) -> dict | None:
     run = _run(root)
     row = _row(run, seat, state, "", False, "not-attempted", "observed",
                datetime.now(UTC).isoformat())
-    return _append_observation(root, run, seat, row, dedupe=True)
+    return _append_observation(root, run, seat, row, dedupe_against=dedupe_against)
+
 
 def status(root) -> dict:
     run = _run(root)
@@ -591,7 +597,10 @@ def host_event(root, slot, note, state):
     """Keep failures visible in the seat log without changing native event handling."""
     seat = re.split(r"[.-]", slot, maxsplit=1)[0]
     try:
-        observe(root, seat, state)
+        # Compaction can repeat SessionStart after a blocker in the same session.
+        # Only a native Validator start needs to look back to the last start or end.
+        native_start = seat == "validator" and state == "started"
+        _observe(root, seat, state, dedupe_against=("started", "ended") if native_start else STATES)
     except (OSError, ValueError, KeyError, TypeError, RecursionError, OverflowError):
         report = dict(type="dash-status-write-failed", seat=seat, error="local ledger unavailable")
         note((json.dumps(report) + "\n").encode())
