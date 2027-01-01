@@ -21,6 +21,7 @@ import sqlite3
 import subprocess
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any, TypeVar
 
@@ -370,37 +371,33 @@ class Evidence:
 
     # --- Kindex --------------------------------------------------------------------------
 
-    @property
-    def kindex_events(self) -> dict[str, list[tuple[str, str]] | None]:
-        """Kindex's own receipts per role: (kind, line). None where it keeps none to read.
+    def kindex_events(self, role: str) -> list[tuple[str, str]] | None:
+        """Kindex's own receipts of one role: (kind, line). None where it keeps none to read.
 
         For each conversation its hooks watch, Kindex keeps in the project's store when a hook
         last ran, when a review finished and when guidance was last handed over. An author's
         store is the one it was launched with; a seat's is the repository's. Where the owner
         turned on Kindex's health record, a seat's receipts there count too.
         """
-        return self.gaps.once("kindex", self._kindex_events)
+        return self.gaps.once(f"kindex {role}", partial(self._kindex_events, role))
 
-    def _kindex_events(self) -> dict[str, list[tuple[str, str]] | None]:
-        found: dict[str, list[tuple[str, str]] | None] = {}
-        for role in AUTHORS:
+    def _kindex_events(self, role: str) -> list[tuple[str, str]] | None:
+        if role in AUTHORS:
             rows = self.launches[role]
             record = rows[-1][0].get("kindex") if rows else None
             store = str(record.get("store") or "") if isinstance(record, dict) else ""
             database = Path(store) / "kindex.db"
-            found[role] = watched(database, None, self._note(database)) if store else None
+            return watched(database, None, self._note(database)) if store else None
         project = Path(str(self.doc.get("repository") or "/"))
-        for role in SEATS:
-            sessions = sorted(self.sessions(role))
-            names = {"supervisor.state.supervisor:" + hashlib.sha256(json.dumps(
-                [str(project.resolve()), agent, session]).encode()).hexdigest()
-                for agent in HOOK_AGENTS for session in sessions}
-            kept = [watched(path, names, self._note(path)) for path in (
-                project / ".kin/local/kindex/kindex.db", project / ".kin/local/kindex.db")]
-            kept.append(self._health(sessions))
-            readable = [rows for rows in kept if rows is not None]
-            found[role] = sum(readable, []) if readable else None
-        return found
+        sessions = sorted(self.sessions(role))
+        names = {"supervisor.state.supervisor:" + hashlib.sha256(json.dumps(
+            [str(project.resolve()), agent, session]).encode()).hexdigest()
+            for agent in HOOK_AGENTS for session in sessions}
+        kept = [watched(path, names, self._note(path)) for path in (
+            project / ".kin/local/kindex/kindex.db", project / ".kin/local/kindex.db")]
+        kept.append(self._health(sessions))
+        readable = [rows for rows in kept if rows is not None]
+        return sum(readable, []) if readable else None
 
     def _health(self, sessions: list[str]) -> list[tuple[str, str]] | None:
         rows = query(self.homes.kindex_health,

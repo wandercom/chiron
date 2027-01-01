@@ -710,18 +710,19 @@ def kindex_guides_all(case: Case) -> Answers:
                 f"{ref}: {guidance.get('missing') or 'no hook command in its launch record'}"]
         proof.append(f"{ref}: hooks {guidance.get('command')}, "
                      f"reviewer {guidance.get('reviewer')}")
-    for role, rows in case.run.kindex_events.items():
-        if rows is None or not case.run.sessions(role):
-            yield UNKNOWN, f"Kindex kept nothing readable of the {role}", proof
-            continue
-        shown = [f"Kindex on the {role}: {rows[-1][1] if rows else 'no receipts'}"]
-        proof = [*shown, *proof]
-        if not any(kind == "hook" for kind, _ in rows):
-            yield lack(case, role), f"no Kindex hook ran for the {role}", proof
-        elif not any(kind == "delivery" or kind == "review" and "completed" in line
-                     for kind, line in rows):
-            yield lack(case, role), (f"Kindex's hooks ran for the {role}, and no review or "
-                                     "guidance followed"), proof
+    for role in ROLES:
+        with case.run.gaps.apart():
+            rows = case.run.kindex_events(role)
+            if rows is None or not case.run.sessions(role):
+                yield UNKNOWN, f"Kindex kept nothing readable of the {role}", proof
+                continue
+            proof = [f"Kindex on the {role}: {rows[-1][1] if rows else 'no receipts'}", *proof]
+            if not any(kind == "hook" for kind, _ in rows):
+                yield lack(case, role), f"no Kindex hook ran for the {role}", proof
+            elif not any(kind == "delivery" or kind == "review" and "completed" in line
+                         for kind, line in rows):
+                yield lack(case, role), (f"Kindex's hooks ran for the {role}, and no review or "
+                                         "guidance followed"), proof
     yield PASS, "its hooks ran, and guidance followed, for all four", proof
 
 

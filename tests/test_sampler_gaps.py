@@ -140,6 +140,18 @@ def test_a_gap_in_one_authors_record_hides_no_break_of_the_other(tmp_path: Path)
     assert "tester" in found.why
 
 
+def test_kindex_records_lost_for_one_role_hide_no_break_of_another(tmp_path: Path) -> None:
+    week = Week(tmp_path)
+    week.kindex["coder"] = []
+    case = week.finish()
+    store = (case.run.worktree("tester") or tmp_path) / ".kin/local/kindex/kindex.db"
+    assert store.is_file()
+    store.write_text("not a database")
+    found = {result.id: result for result in run_all(case)}["kindex-guides-all"]
+    assert found.status == "FAIL", found.why
+    assert "no Kindex hook ran for the coder" in found.why
+
+
 def test_something_missing_breaks_a_rule_only_when_all_was_searched(tmp_path: Path) -> None:
     week = Week(tmp_path)
     week.texts["tester"].append(("drop", 0, "kindex", ""))
