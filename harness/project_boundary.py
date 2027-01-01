@@ -10,9 +10,10 @@ for every model. This program is its adapter to the providers' own pre-tool hook
            (Cursor) or a plain yes (Pi) to let the call proceed under the client's usual
            rules, or an explicit *deny* carrying the refusal text. A deny is never an *ask*:
            no approval dialog is raised and nothing waits. The refusal is written to the
-           lane's spool, which the lane's watcher records as a need for the Validator (``lane_needs.py``):
-           the answer never waits on the run's own journal or inboxes. Always exits 0, so a
-           client never reads a hook failure as "go ahead" or as a reason to stop.
+           lane's spool, which the lane's watcher records as a need for the Validator
+           (``lane_needs.py``): the answer never waits on the run's own journal or
+           inboxes. Always exits 0, so a client never reads a hook failure as "go ahead" or as a
+           reason to stop.
   prepare  create the project-local scratch folder and exclude it from commits through the
            lane clone's own ``info/exclude`` (never the project's tracked ``.gitignore``).
 
