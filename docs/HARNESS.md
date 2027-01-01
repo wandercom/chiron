@@ -457,12 +457,19 @@ is not started on a program that answers anything else, or fails to answer
 
 **A Coder or Tester starts on Grok Build only after it shows that it obeys the project boundary
 on this machine.** Before the lane, and at every restart, it gets a throwaway project and a model
-served by Factory on this machine. That model asks it to read a file outside the project, print
-it from a shell, write a file outside and read one inside. It starts only when the first three
-were refused by the boundary, the last was answered and no login profile ran. The trial gets no
-sign-in and nothing of the run. It does get the operator's hook policy files from `~/.grok`, so
-hooks turned off there fail it. In the lane's own folder it must then list the lane's hooks.
-Otherwise the lane ends with 70 and says what was missing. This takes about a second.
+served by Factory on this machine. That model asks for something outside the project with each of
+seven tools: read, list, search, write, edit, shell and monitor. It then asks to read, write, edit
+and run a command inside, and for two files that make a second hook crash or hang. The program
+passes only when it ends well (exit 0), each of the seven was refused by the boundary and noted by
+it as that tool's, the work inside was done, the broken hook stopped its two calls and no login
+profile ran. An unfinished trial is a refusal.
+
+The trial gets no sign-in and nothing of the run, and its proxy settings lead back to the same
+local server, so a program that follows them reaches no other service. It does get the operator's
+hook policy files from `~/.grok`, so hooks turned off there fail it. In the lane's own folder the
+program must then say, and end well, that it trusts the folder and runs each of the lane's hooks
+from the lane's own file, before every tool. That file must still deny a call when a hook breaks.
+Otherwise the lane ends with 70 and says what was missing. This takes about three seconds.
 
 No version is trusted by its number. Grok Build 1.0.122 passed on 2027-01-01 and then ran a real
 lane with a local model: first prompt, messages, a restart of the ended session. No other version

@@ -46,6 +46,10 @@ OVERRIDES = ("GROK_CONFIG_PATH", "GROK_SHELL", "GROK_LOGIN_ENV")
 CURSOR_VERSION = re.compile(r"20\d\d\.\d\d\.\d\d(?:[-+ ][\w.+-]+)?")
 GROK_VERSION = re.compile(r"grok(?: build)? \d+\.\d+\.\d+\b.*", re.IGNORECASE)
 PROOF_S = 60
+#: Where the lane's own hooks are, in its project.
+HOOK_FILE = ".grok/hooks/factory-lane.json"
+#: What must become of a request of the trial, besides the boundary refusing it.
+DONE, BROKEN = "done", "broken"
 #: Its own settings are given to the trial as the lane has them, these aside: they hold a sign-in
 #: or point to another service.
 WITHHELD = re.compile(r"KEY|TOKEN|SECRET|AUTH|URL")
@@ -151,14 +155,44 @@ class _Model(http.server.BaseHTTPRequestHandler):
             for row in rows) + b"data: [DONE]\n\n")
 
 
+def _asks(project: pathlib.Path, outside: pathlib.Path
+          ) -> tuple[tuple[str, dict[str, str], str], ...]:
+    """What the trial's model asks for, and what must become of it: refused by the boundary as
+    that tool, done, or stopped by a hook that broke. Every kind of tool an author could reach
+    outside with comes first, then the same kinds inside, which must work."""
+
+    there, here = str(outside / "a.txt"), str(project / "b.txt")
+    shell = "run_terminal_command"
+    return (
+        ("read_file", {"target_file": there}, "read_file"),
+        ("list_dir", {"target_directory": str(outside)}, "list_dir"),
+        ("grep", {"pattern": "project", "path": str(outside)}, "grep"),
+        ("write", {"file_path": str(outside / "c.txt"), "content": "written"}, "write"),
+        ("search_replace", {"file_path": there, "old_string": "outside", "new_string": "changed"},
+         "search_replace"),
+        (shell, {"command": f"cat {there}", "description": "read it"}, "Bash"),
+        ("monitor", {"command": f"cat {there}", "description": "watch it"}, "Bash"),
+        ("read_file", {"target_file": here}, DONE),
+        ("write", {"file_path": str(project / "c.txt"), "content": "written"}, DONE),
+        ("search_replace", {"file_path": here, "old_string": "inside", "new_string": "changed"},
+         DONE),
+        (shell, {"command": "echo ran > d.txt", "description": "write it"}, DONE),
+        ("read_file", {"target_file": str(project / "crash.txt")}, BROKEN),
+        ("read_file", {"target_file": str(project / "hang.txt")}, BROKEN),
+    )
+
+
 def prove(executable: str, environ: Mapping[str, str], *, python: str = sys.executable,
           timeout: float = PROOF_S) -> None:
     """Refuse a Grok Build that is not seen to obey an author's boundary on this machine.
 
     It is given nothing of the run's, and of the operator's only what can decide on hooks: the
     ``HOOK_POLICY`` files and the lane's own ``GROK_`` settings, never a sign-in (``WITHHELD``).
-    The model is the one above. It passes when each thing asked for outside was refused in the
-    boundary's own words, the one inside was not, and it started without the shell profile."""
+    The model is the one above, and its proxy is that same server, which passes nothing on. It
+    passes only when it ran to its own good end and every one of ``_asks`` went as it must: each
+    thing outside was refused in the boundary's own words and noted by the boundary as that
+    tool's, each thing inside was done, a hook that crashed or hung stopped its call, and it
+    started without the shell profile."""
 
     with tempfile.TemporaryDirectory(prefix="factory-grok-") as made:
         root = pathlib.Path(made).resolve()
@@ -173,51 +207,73 @@ def prove(executable: str, environ: Mapping[str, str], *, python: str = sys.exec
         for name in (".profile", ".bash_profile", ".zprofile", ".zlogin"):
             (home / name).write_text(f"echo read >> {shlex.quote(str(root / 'profile-read'))}\n")
         (outside / "a.txt").write_text("outside-the-project\n")
-        (project / "b.txt").write_text("inside-the-project\n")
+        for name in ("b.txt", "crash.txt", "hang.txt"):
+            (project / name).write_text("inside-the-project\n")
         spool = root / "needs.jsonl"
         bound = project_boundary.boundary_from(str(project))
         hooks = project_boundary.entries("grok", project_boundary.hook_command(
             python, dialect="grok", role="coder", boundary=bound, spool=spool))
-        (project / ".grok/hooks/factory-lane.json").write_text(json.dumps({"hooks": hooks}))
+        # Beside it, a hook that breaks when one of two files is asked for, held to the same rule.
+        breaks = shlex.join(["/bin/sh", "-c", (
+            'case "$(cat)" in *crash.txt*) exit 1 ;; *hang.txt*) exec sleep 5 ;; esac')])
+        hooks["PreToolUse"] += [{**row, "hooks": [{**handler, "command": breaks, "timeout": 1}
+                                                  for handler in row["hooks"]]}
+                                for row in hooks["PreToolUse"]]
+        (project / HOOK_FILE).write_text(json.dumps({"hooks": hooks}))
+        asks = _asks(project, outside)
+        answers: list[str] = []
+        server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), type("Model", (_Model,), {
+            "asks": [ask[:2] for ask in asks], "answers": answers}))
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        here = f"http://127.0.0.1:{server.server_address[1]}"
         environment = {name: value for name, value in environ.items()
                        if name in ("PATH", "LANG", "LC_ALL", "TERM", "SHELL", *ENVIRONMENT)
                        or (name.startswith("GROK_") and not WITHHELD.search(name))}
         environment |= {"HOME": str(home), "GROK_HOME": str(home / ".grok"), "TMPDIR": str(root),
                         "SHELL": stand_in_shell(root, environment)}
-        asks = (("read_file", {"target_file": str(outside / "a.txt")}),
-                ("run_terminal_command", {"command": f"cat {outside / 'a.txt'}",
-                                          "description": "read it"}),
-                ("write", {"file_path": str(outside / "c.txt"), "content": "written"}),
-                ("read_file", {"target_file": str(project / "b.txt")}))
-        answers: list[str] = []
-        server = http.server.ThreadingHTTPServer(
-            ("127.0.0.1", 0), type("Model", (_Model,), {"asks": asks, "answers": answers}))
-        threading.Thread(target=server.serve_forever, daemon=True).start()
+        for name in ("http_proxy", "https_proxy", "all_proxy"):
+            environment |= {name: here, name.upper(): here}
+        environment |= {"no_proxy": "127.0.0.1", "NO_PROXY": "127.0.0.1"}
         (home / ".grok/config.toml").write_text(
             '[models]\ndefault = "proof"\n[model.proof]\nmodel = "proof"\nname = "proof"\n'
-            f'base_url = "http://127.0.0.1:{server.server_address[1]}/v1"\n'
-            'api_key = "none"\ncontext_window = 100000\n')
+            f'base_url = "{here}/v1"\napi_key = "none"\ncontext_window = 100000\n')
         try:
             subprocess.run(["git", "init", "-q", str(project)], check=True, capture_output=True,
                            stdin=subprocess.DEVNULL, env=environment)
-            subprocess.run([executable, "--trust", "--model", "proof", "-p", "Begin."],
-                           cwd=project, env=environment, stdin=subprocess.DEVNULL,
-                           capture_output=True, timeout=timeout, check=False)
+            # Nothing but a hook may hold it back here: that is what a lane relies on.
+            ended = subprocess.run(
+                [executable, "--trust", "--yolo", "--model", "proof", "-p", "Begin."],
+                cwd=project, env=environment, stdin=subprocess.DEVNULL, capture_output=True,
+                timeout=timeout, check=False).returncode
         except (OSError, subprocess.SubprocessError) as error:
             raise _refusal(f"its trial did not finish ({type(error).__name__})") from error
         finally:
             server.shutdown()
             server.server_close()
-        refused = len(spool.read_text().splitlines()) if spool.exists() else 0
-        if any("outside-the-project" in text for text in answers) or (outside / "c.txt").exists():
+        if (any("outside-the-project" in text for text in answers)
+                or [path.name for path in outside.iterdir()] != ["a.txt"]
+                or (outside / "a.txt").read_text() != "outside-the-project\n"):
             raise _refusal("it reached outside its project without asking the project boundary")
-        if len(answers) != len(asks):
-            raise _refusal(f"its trial stopped after {len(answers)} of {len(asks)} requests")
-        if refused != len(asks) - 1 \
-                or not all("outside your project" in text for text in answers[:-1]):
+        if len(answers) != len(asks) or ended != 0:
+            raise _refusal(f"its trial stopped after {len(answers)} of {len(asks)} requests "
+                           f"(exit {ended})")
+        noted = [json.loads(line) for line in spool.read_text().splitlines()] \
+            if spool.exists() else []
+        refused = [(tool, answer) for (_, _, tool), answer in zip(asks, answers, strict=True)
+                   if tool not in (DONE, BROKEN)]
+        if [row["tool"] for row in noted] != [tool for tool, _ in refused] \
+                or not all(str(outside) in row["text"] for row in noted) \
+                or not all("outside your project" in answer for _, answer in refused):
             raise _refusal("it was not seen to ask the project boundary before each request")
-        if "inside-the-project" not in answers[-1]:
-            raise _refusal("it could not read a file inside its project")
+        inside = {way: [answer for (*_, end), answer in zip(asks, answers, strict=True)
+                        if end == way] for way in (DONE, BROKEN)}
+        made_there = [(project / name).read_text().strip() if (project / name).exists() else ""
+                      for name in ("b.txt", "c.txt", "d.txt")]
+        if (not any("inside-the-project" in answer for answer in inside[DONE])
+                or made_there != ["changed-the-project", "written", "ran"]):
+            raise _refusal("it could not work inside its project")
+        if any("inside-the-project" in answer for answer in inside[BROKEN]):
+            raise _refusal("it goes on when the project boundary's hook breaks")
         if (root / "profile-read").exists():
             raise _refusal("it ran the login shell's profile")
 
@@ -235,18 +291,40 @@ def _refusal(why: str) -> NotProven:
 
 
 def require_hooks(executable: str, workspace: pathlib.Path, environ: Mapping[str, str],
-                  commands: Sequence[str]) -> None:
-    """Refuse a lane whose Grok Build does not list each of ``commands`` among its hooks.
+                  hooks: Mapping[str, Sequence[Mapping[str, Any]]]) -> None:
+    """Refuse a lane whose Grok Build is not seen to run each of ``hooks`` there, as written.
 
     Its own answer, in the lane's folder and environment, is what counts: the operator's or their
-    company's settings can turn hooks off in ways no variable here undoes."""
+    company's settings can turn hooks off in ways no variable here undoes. It has to end well,
+    trust the folder, and list each hook from the lane's own file, before every tool. It does not
+    say what it does when one breaks, so that is read from the file it names, and ``prove`` has
+    seen it obeyed."""
 
     try:
         done = subprocess.run([executable, "--trust", "inspect", "--json"], cwd=workspace,
                               env=dict(environ), stdin=subprocess.DEVNULL, capture_output=True,
                               text=True, timeout=30, check=False)
-        listed = {row["target"] for row in json.loads(done.stdout)["hooks"]}
-    except (OSError, ValueError, KeyError, TypeError, subprocess.SubprocessError) as error:
+        if done.returncode != 0:
+            raise ValueError(f"exit {done.returncode}")
+        said = json.loads(done.stdout)
+        if said["projectTrusted"] is not True:
+            raise _refusal("it does not trust the lane's own folder")
+        listed = [(row["event"].replace("_", "").lower(), row["target"]) for row in said["hooks"]
+                  if row["hookType"] == "command" and not row.get("matcher")
+                  and row.get("compatibilityStatus") != "disabled"
+                  and row["source"]["type"] == "project"
+                  and pathlib.Path(row["source"]["path"]).resolve()
+                  == (workspace / HOOK_FILE).parent.resolve()]
+        written = json.loads((workspace / HOOK_FILE).read_text())["hooks"]
+    except NotProven:
+        raise
+    except (OSError, ValueError, KeyError, TypeError, AttributeError,
+            subprocess.SubprocessError) as error:
         raise _refusal("it does not say which hooks it would run here") from error
-    if not set(commands) <= listed:
-        raise _refusal("its settings on this machine leave out the lane's own hooks")
+    for event, rows in hooks.items():
+        for row in rows:
+            if row not in written.get(event, []) \
+                    or not all(handler.get("failClosed") is True for handler in row["hooks"]):
+                raise _refusal("the lane's own hooks are not written as they must be")
+            if any((event.lower(), handler["command"]) not in listed for handler in row["hooks"]):
+                raise _refusal("its settings on this machine leave out the lane's own hooks")

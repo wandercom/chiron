@@ -1271,10 +1271,7 @@ def run_lane(
                     **(dict(prompt=argv_prompt(prompt, pathlib.Path.cwd()),
                             message_id=launch_message_id) if launch_message_id else {}))
                 if author_bound and grok is not None:
-                    grok_build.require_hooks(
-                        launcher.path, pathlib.Path.cwd(), child_env,
-                        [handler["command"] for rows in grok.values() for row in rows
-                         for handler in row["hooks"]])
+                    grok_build.require_hooks(launcher.path, pathlib.Path.cwd(), child_env, grok)
             else:
                 native_plan = native_session.plan(
                     argv[1:], launcher=launcher, directory=native_dir or log.parent,

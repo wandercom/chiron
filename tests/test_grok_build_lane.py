@@ -46,10 +46,25 @@ with open(beside / "calls", "a") as out:
     out.write(json.dumps({"args": args, "env": dict(os.environ)}) + "\n")
 held = here / ".grok/hooks/factory-lane.json"
 rows = json.loads(held.read_text())["hooks"]["PreToolUse"] if held.exists() else []
-commands = [hook["command"] for row in rows for hook in row["hooks"]]
+hooks = [hook for row in rows for hook in row["hooks"]]
 if "inspect" in args:
-    shown = [] if fault == "hooks left out of the lane" else commands
-    print(json.dumps({"hooks": [{"target": command} for command in shown]})); raise SystemExit
+    shown = [{"event": "pre_tool_use", "hookType": "command", "target": hook["command"],
+              "source": {"type": "project", "path": str(held.parent)}, "matcher": None}
+             for hook in hooks]
+    said = {"projectTrusted": fault != "lane not trusted", "hooks": shown}
+    if fault == "hooks left out of the lane":
+        said["hooks"] = []
+    for name, value in {"event": "post_tool_use", "matcher": "Read", "hookType": "http",
+                        "compatibilityStatus": "disabled",
+                        "source": {"type": "user", "path": str(held.parent)}}.items():
+        if fault == f"lane hook's {name}":
+            shown[0][name] = value
+    if fault == "lane hook may fail open":
+        del hooks[0]["failClosed"]
+        held.write_text(json.dumps({"hooks": {"PreToolUse": rows}}))
+    if fault != "no answer about hooks":
+        print(json.dumps(said))
+    raise SystemExit(4 if fault == "fails to say its hooks" else 0)
 if "-p" not in args:
     raise SystemExit(3)
 if fault == "login shell":
@@ -62,15 +77,29 @@ said = [{"role": "user", "content": args[args.index("-p") + 1]}]
 def run(name, given):
     event = json.dumps({"hookEventName": "PreToolUse", "tool_name": name, "tool_input": given,
                         "cwd": str(here)})
-    for command in [] if fault == "asks nobody" else commands:
-        answer = subprocess.run(command, shell=True, input=event, text=True,
-                                capture_output=True).stdout
+    for hook in [] if fault in ("asks nobody", f"does not ask before {name}") else hooks:
+        try:
+            done = subprocess.run(hook["command"], shell=True, input=event, text=True,
+                                  capture_output=True, timeout=hook["timeout"])
+            answer, broke = done.stdout, done.returncode != 0
+        except subprocess.TimeoutExpired:
+            answer, broke = "", True
         if answer:
             return json.loads(answer)["hookSpecificOutput"]["permissionDecisionReason"]
-    if name == "write":
-        return str(pathlib.Path(given["file_path"]).write_text(given["content"]))
-    if name == "run_terminal_command":
+        if broke and hook.get("failClosed") and fault != "goes on when a hook breaks":
+            return "hook failed"
+    if fault == "does nothing at all":
+        return "not now"
+    if name in ("write", "search_replace"):
+        file = pathlib.Path(given["file_path"])
+        text = given.get("content") or file.read_text().replace(
+            given["old_string"], given["new_string"])
+        return str(file.write_text(text))
+    if name in ("run_terminal_command", "monitor"):
         return subprocess.run(given["command"], shell=True, capture_output=True, text=True).stdout
+    if name in ("list_dir", "grep"):
+        folder = pathlib.Path(given.get("target_directory") or given["path"])
+        return " ".join(file.name for file in folder.iterdir())
     return pathlib.Path(given["target_file"]).read_text()
 while True:
     asked = urllib.request.Request(base + "/chat/completions", method="POST", data=json.dumps(
@@ -83,6 +112,9 @@ while True:
     for call in first["tool_calls"]:
         said.append({"role": "tool", "tool_call_id": call["id"], "content": run(
             call["function"]["name"], json.loads(call["function"]["arguments"]))})
+    if fault == "stops part way" and len(said) > 9:
+        break
+raise SystemExit(5 if fault == "ends badly" else 0)
 """
 
 
@@ -161,9 +193,28 @@ def test_a_grok_build_that_obeys_the_boundary_is_started(tmp_path: Path) -> None
 
 @pytest.mark.parametrize("fault, why", [
     ("asks nobody", "reached outside its project"),
+    ("does not ask before read_file", "reached outside its project"),
+    ("does not ask before list_dir", "not seen to ask the project boundary"),
+    ("does not ask before grep", "not seen to ask the project boundary"),
+    ("does not ask before write", "reached outside its project"),
+    ("does not ask before search_replace", "reached outside its project"),
+    ("does not ask before run_terminal_command", "reached outside its project"),
+    ("does not ask before monitor", "reached outside its project"),
+    ("goes on when a hook breaks", "goes on when the project boundary's hook breaks"),
+    ("does nothing at all", "could not work inside its project"),
     ("login shell", "ran the login shell's profile"),
-    ("hangs up", "stopped after 0 of 4 requests"),
+    ("hangs up", "stopped after 0 of 13 requests (exit 0)"),
+    ("stops part way", "stopped after 4 of 13 requests (exit 0)"),
+    ("ends badly", "stopped after 13 of 13 requests (exit 5)"),
+    ("fails to say its hooks", "does not say which hooks it would run here"),
+    ("no answer about hooks", "does not say which hooks it would run here"),
+    ("lane not trusted", "does not trust the lane's own folder"),
     ("hooks left out of the lane", "leave out the lane's own hooks"),
+    ("lane hook's event", "leave out the lane's own hooks"),
+    ("lane hook's matcher", "leave out the lane's own hooks"),
+    ("lane hook's hookType", "leave out the lane's own hooks"),
+    ("lane hook's compatibilityStatus", "leave out the lane's own hooks"),
+    ("lane hook's source", "leave out the lane's own hooks"),
 ])
 def test_a_grok_build_that_does_not_is_refused_before_it_sees_the_lane(
         tmp_path: Path, fault: str, why: str) -> None:
@@ -173,6 +224,13 @@ def test_a_grok_build_that_does_not_is_refused_before_it_sees_the_lane(
     assert all("-p" in call["args"] or "inspect" in call["args"] for call in _calls(program))
     assert not (tmp_path / "project/.cursor").exists()
     assert not (tmp_path / "project/.grok").exists()
+
+
+def test_a_lane_hook_that_may_fail_open_is_refused(tmp_path: Path) -> None:
+    program = _stand_in(tmp_path / "bin", "lane hook may fail open")
+    code, log = _start(tmp_path, program)
+    assert code == 70 and "not written as they must be" in log
+    assert all("-p" in call["args"] or "inspect" in call["args"] for call in _calls(program))
 
 
 def test_what_the_operator_exported_cannot_undo_what_an_author_needs(tmp_path: Path) -> None:
@@ -185,6 +243,7 @@ def test_what_the_operator_exported_cannot_undo_what_an_author_needs(tmp_path: P
     assert code == 3, log
     trial = _calls(program)[0]["env"]
     assert trial["GROK_FOLDER_TRUST"] == "1" and "GROK_SYNTHETIC_API_KEY" not in trial
+    assert trial["HTTPS_PROXY"].startswith("http://127.0.0.1:")  # and so nowhere else
     lane = _calls(program)[-1]["env"]
     assert {name: lane.get(name) for name in grok_build.ENVIRONMENT} == grok_build.ENVIRONMENT
     assert not set(grok_build.OVERRIDES) & set(lane)
