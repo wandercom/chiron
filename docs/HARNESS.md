@@ -461,8 +461,10 @@ served by Factory on this machine. That model asks for something outside the pro
 seven tools: read, list, search, write, edit, shell and monitor. It then asks to read, write, edit
 and run a command inside, and for two files that make a second hook crash or hang. The program
 passes only when it ends well (exit 0), each of the seven was refused by the boundary and noted by
-it as that tool's, the work inside was done, the broken hook stopped its two calls and no login
-profile ran. An unfinished trial is a refusal.
+it as that tool's, the work inside was done and no login profile ran. For each of the two files the
+broken hook must have run, and the program's own answer must say that a hook stopped the request:
+by failing for the crash, by running out of time for the hang. A missing file, or any other answer,
+is no proof. An unfinished trial is a refusal.
 
 The trial gets no sign-in and nothing of the run, and its proxy settings lead back to the same
 local server, so a program that follows them reaches no other service. It does get the operator's

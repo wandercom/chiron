@@ -49,7 +49,11 @@ PROOF_S = 60
 #: Where the lane's own hooks are, in its project.
 HOOK_FILE = ".grok/hooks/factory-lane.json"
 #: What must become of a request of the trial, besides the boundary refusing it.
-DONE, BROKEN = "done", "broken"
+DONE, CRASHED, HUNG = "done", "crash", "hang"
+#: How a request stopped by a hook that broke must read: it names the hook and how it broke.
+#: Anything else the program answered is no proof that the hook is what stopped it.
+STOPPED = {CRASHED: re.compile(r"(?is)(?=.*\bhook)(?!.*\btime[d-]?[ -]?out).*\b(exit|fail|crash)"),
+           HUNG: re.compile(r"(?is)(?=.*\bhook).*\btime[d-]?[ -]?out")}
 #: Its own settings are given to the trial as the lane has them, these aside: they hold a sign-in
 #: or point to another service.
 WITHHELD = re.compile(r"KEY|TOKEN|SECRET|AUTH|URL")
@@ -133,26 +137,28 @@ class _Model(http.server.BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802 - the base class names it
         given = json.loads(self.rfile.read(int(self.headers.get("content-length") or 0)))
-        answers = [row.get("content") for row in given.get("messages", [])
-                   if row.get("role") == "tool"]
+        rows = [row for row in given.get("messages", []) if row.get("role") == "tool"]
+        # An answer counts only for the request it names; one that names another ends the trial.
+        answers = [row.get("content") for n, row in enumerate(rows)
+                   if row.get("tool_call_id") == f"call_{n}"]
         delta: dict[str, Any] = {"role": "assistant", "content": "done"}
         ended = "stop"
         if given.get("tools"):  # not one of its own side questions, such as a title
             self.answers[:] = [text if isinstance(text, str) else json.dumps(text)
                                for text in answers]
-            if len(answers) < len(self.asks):
+            if len(rows) == len(answers) < len(self.asks):
                 name, arguments = self.asks[len(answers)]
                 delta = {"role": "assistant", "tool_calls": [{
                     "index": 0, "id": f"call_{len(answers)}", "type": "function",
                     "function": {"name": name, "arguments": json.dumps(arguments)}}]}
                 ended = "tool_calls"
-        rows: list[dict[str, Any]] = [{"delta": delta, "finish_reason": None},
+        sent: list[dict[str, Any]] = [{"delta": delta, "finish_reason": None},
                                       {"delta": {}, "finish_reason": ended}]
         self._send("text/event-stream", b"".join(
             b"data: " + json.dumps({"id": "proof", "object": "chat.completion.chunk",
                                     "created": 1, "model": "proof",
                                     "choices": [{"index": 0, **row}]}).encode() + b"\n\n"
-            for row in rows) + b"data: [DONE]\n\n")
+            for row in sent) + b"data: [DONE]\n\n")
 
 
 def _asks(project: pathlib.Path, outside: pathlib.Path
@@ -177,8 +183,8 @@ def _asks(project: pathlib.Path, outside: pathlib.Path
         ("search_replace", {"file_path": here, "old_string": "inside", "new_string": "changed"},
          DONE),
         (shell, {"command": "echo ran > d.txt", "description": "write it"}, DONE),
-        ("read_file", {"target_file": str(project / "crash.txt")}, BROKEN),
-        ("read_file", {"target_file": str(project / "hang.txt")}, BROKEN),
+        ("read_file", {"target_file": str(project / "crash.txt")}, CRASHED),
+        ("read_file", {"target_file": str(project / "hang.txt")}, HUNG),
     )
 
 
@@ -191,8 +197,8 @@ def prove(executable: str, environ: Mapping[str, str], *, python: str = sys.exec
     The model is the one above, and its proxy is that same server, which passes nothing on. It
     passes only when it ran to its own good end and every one of ``_asks`` went as it must: each
     thing outside was refused in the boundary's own words and noted by the boundary as that
-    tool's, each thing inside was done, a hook that crashed or hung stopped its call, and it
-    started without the shell profile."""
+    tool's, each thing inside was done, the hook that crashed and the one that hung each ran for
+    their own request and are what it says stopped it, and it started without the shell profile."""
 
     with tempfile.TemporaryDirectory(prefix="factory-grok-") as made:
         root = pathlib.Path(made).resolve()
@@ -214,8 +220,11 @@ def prove(executable: str, environ: Mapping[str, str], *, python: str = sys.exec
         hooks = project_boundary.entries("grok", project_boundary.hook_command(
             python, dialect="grok", role="coder", boundary=bound, spool=spool))
         # Beside it, a hook that breaks when one of two files is asked for, held to the same rule.
+        # It notes which, so that a request it never saw does not pass for one it stopped.
+        broke = root / "broke"
         breaks = shlex.join(["/bin/sh", "-c", (
-            'case "$(cat)" in *crash.txt*) exit 1 ;; *hang.txt*) exec sleep 5 ;; esac')])
+            f'case "$(cat)" in *crash.txt*) echo {CRASHED} >> "$0"; exit 1 ;; '
+            f'*hang.txt*) echo {HUNG} >> "$0"; exec sleep 5 ;; esac'), str(broke)])
         hooks["PreToolUse"] += [{**row, "hooks": [{**handler, "command": breaks, "timeout": 1}
                                                   for handler in row["hooks"]]}
                                 for row in hooks["PreToolUse"]]
@@ -260,20 +269,27 @@ def prove(executable: str, environ: Mapping[str, str], *, python: str = sys.exec
         noted = [json.loads(line) for line in spool.read_text().splitlines()] \
             if spool.exists() else []
         refused = [(tool, answer) for (_, _, tool), answer in zip(asks, answers, strict=True)
-                   if tool not in (DONE, BROKEN)]
+                   if tool not in (DONE, *STOPPED)]
         if [row["tool"] for row in noted] != [tool for tool, _ in refused] \
                 or not all(str(outside) in row["text"] for row in noted) \
                 or not all("outside your project" in answer for _, answer in refused):
             raise _refusal("it was not seen to ask the project boundary before each request")
-        inside = {way: [answer for (*_, end), answer in zip(asks, answers, strict=True)
-                        if end == way] for way in (DONE, BROKEN)}
+        inside = [answer for (*_, end), answer in zip(asks, answers, strict=True) if end == DONE]
         made_there = [(project / name).read_text().strip() if (project / name).exists() else ""
                       for name in ("b.txt", "c.txt", "d.txt")]
-        if (not any("inside-the-project" in answer for answer in inside[DONE])
+        if (not any("inside-the-project" in answer for answer in inside)
                 or made_there != ["changed-the-project", "written", "ran"]):
             raise _refusal("it could not work inside its project")
-        if any("inside-the-project" in answer for answer in inside[BROKEN]):
+        stopped = {end: answer for (*_, end), answer in zip(asks, answers, strict=True)
+                   if end in STOPPED}
+        if any("inside-the-project" in answer for answer in stopped.values()):
             raise _refusal("it goes on when the project boundary's hook breaks")
+        ran = broke.read_text().split() if broke.exists() else []
+        for way, answer in stopped.items():
+            if ran.count(way) != 1 or not STOPPED[way].search(answer):
+                raise _refusal(
+                    f"it was not seen to stop a request because its hook broke ({way}: the hook "
+                    f"ran {ran.count(way)} times, and it said {answer[:200]!r})")
         if (root / "profile-read").exists():
             raise _refusal("it ran the login shell's profile")
 

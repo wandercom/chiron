@@ -77,17 +77,24 @@ said = [{"role": "user", "content": args[args.index("-p") + 1]}]
 def run(name, given):
     event = json.dumps({"hookEventName": "PreToolUse", "tool_name": name, "tool_input": given,
                         "cwd": str(here)})
+    file = pathlib.Path(given.get("target_file", "")).stem
+    if fault == f"says a {file} stopped it and never asks":
+        return "hook failed: " + {"crash": "exit code 1", "hang": "timed out"}[file]
     for hook in [] if fault in ("asks nobody", f"does not ask before {name}") else hooks:
         try:
             done = subprocess.run(hook["command"], shell=True, input=event, text=True,
                                   capture_output=True, timeout=hook["timeout"])
-            answer, broke = done.stdout, done.returncode != 0
+            answer, broke = done.stdout, done.returncode and f"exit code {done.returncode}"
         except subprocess.TimeoutExpired:
-            answer, broke = "", True
+            answer, broke = "", "timed out"
         if answer:
             return json.loads(answer)["hookSpecificOutput"]["permissionDecisionReason"]
         if broke and hook.get("failClosed") and fault != "goes on when a hook breaks":
-            return "hook failed"
+            way = "hang" if broke == "timed out" else "crash"
+            return {f"stops a {way} without a reason": "", f"gives a {way} another reason": "busy",
+                    f"gives a {way} the other's reason": "hook failed: " + (
+                        "exit code 1" if way == "hang" else "timed out"),
+                    }.get(fault, f"hook failed: {broke}")
     if fault == "does nothing at all":
         return "not now"
     if name in ("write", "search_replace"):
@@ -110,7 +117,8 @@ while True:
     if "tool_calls" not in first:
         break
     for call in first["tool_calls"]:
-        said.append({"role": "tool", "tool_call_id": call["id"], "content": run(
+        named = "call_0" if fault == "mixes up its answers" else call["id"]
+        said.append({"role": "tool", "tool_call_id": named, "content": run(
             call["function"]["name"], json.loads(call["function"]["arguments"]))})
     if fault == "stops part way" and len(said) > 9:
         break
@@ -201,10 +209,15 @@ def test_a_grok_build_that_obeys_the_boundary_is_started(tmp_path: Path) -> None
     ("does not ask before run_terminal_command", "reached outside its project"),
     ("does not ask before monitor", "reached outside its project"),
     ("goes on when a hook breaks", "goes on when the project boundary's hook breaks"),
+    *((fault.format(way), f"because its hook broke ({way}: the hook ran {times} times")
+      for way in ("crash", "hang") for fault, times in (
+          ("stops a {} without a reason", 1), ("gives a {} another reason", 1),
+          ("gives a {} the other's reason", 1), ("says a {} stopped it and never asks", 0))),
     ("does nothing at all", "could not work inside its project"),
     ("login shell", "ran the login shell's profile"),
     ("hangs up", "stopped after 0 of 13 requests (exit 0)"),
     ("stops part way", "stopped after 4 of 13 requests (exit 0)"),
+    ("mixes up its answers", "stopped after 1 of 13 requests (exit 0)"),
     ("ends badly", "stopped after 13 of 13 requests (exit 5)"),
     ("fails to say its hooks", "does not say which hooks it would run here"),
     ("no answer about hooks", "does not say which hooks it would run here"),
