@@ -1195,7 +1195,21 @@ and they are not the same thing:
   Python (`dispatcher.py`, `run_record.py`, `inbox_wake.py`, `git_read.py`),
   `dash_status.py`, `tmux_lane_message.sh`, `status.sh`, `ls`, and Kindex: its reads (typed
   `kin search`, `kin show` and `kin context` too), its session tags, and saving what the seat
-  learned. Changing or removing what is already there asks. Antigravity
+  learned. Changing or removing what is already there asks. The Kindex connection is the one
+  named `kindex`, or those the operator names in `~/.config/factory/config.toml`:
+
+  ```toml
+  [antigravity]
+  kindex = ["kindex-home"]
+  ```
+
+  A name counts only when the operator's own Antigravity lists
+  (`~/.gemini/config/mcp_config.json`, `~/.gemini/antigravity-cli/mcp_config.json`) define it.
+  The repository's `.agents/plugins/` can't add one, and takes one away by defining it
+  differently. Then, or when a list or plugin folder can't be read, its calls ask and the
+  start says why. With `FACTORY_LANE_SANDBOX=off` Antigravity is told to skip its questions,
+  these included, and the seat gets no `--mode`, because one started with both still asked.
+  Antigravity
   rules are literal command prefixes with no wildcard, and each part of a compound command
   is checked separately; git on the run's repositories is read through `git_read.py`, which
   runs only `log`, `show`, `diff`, `status`, `rev-parse`, `merge-base`, `ls-files` and
