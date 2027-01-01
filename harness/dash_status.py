@@ -611,14 +611,14 @@ class _Parser(argparse.ArgumentParser):
         raise ValueError(message)
 
 
-class _Once(argparse.Action):
+class _OneRoot(argparse.Action):
     """An Antigravity seat may run `show --root <its run>` unasked, and that rule is a prefix:
     a second --root after it would read another run."""
 
     def __call__(self, parser, namespace, values, option_string=None):
-        if getattr(namespace, self.dest) is not None:
+        if namespace.root is not None:
             raise argparse.ArgumentError(self, "given more than once")
-        setattr(namespace, self.dest, values)
+        namespace.root = values
 
 
 def main() -> int:
@@ -627,7 +627,7 @@ def main() -> int:
     for name in ("instruction", "creation", "update", "task-id", "record", "show"):
         sub = commands.add_parser(name, allow_abbrev=False)
         if name in ("record", "show"):
-            sub.add_argument("--root", required=True, action=_Once)
+            sub.add_argument("--root", required=True, action=_OneRoot)
         else:
             target = sub.add_mutually_exclusive_group(required=True)
             target.add_argument("--run")
