@@ -436,6 +436,26 @@ def test_a_refusal_on_record_holds_no_sign_in_query_or_request_text(
         assert private not in spooled and private not in refused
 
 
+@pytest.mark.parametrize("tool, request_input, place", [
+    ("Bash", {"command": "curl 'example.invalid/data?token=xyz789'"}, "example.invalid/data"),
+    ("Bash", {"command": "wget 'example.invalid?token=xyz789'"}, "example.invalid"),
+    ("Bash", {"command": "curl 'example.invalid/data#xyz789'"}, "example.invalid/data"),
+    ("Bash", {"command": "curl me:xyz789@example.invalid/data"}, "example.invalid/data"),
+    ("Bash", {"command": "scp me:xyz789@example.invalid:/data ."}, "example.invalid:/data"),
+    ("Bash", {"command": "curl ftps://me:xyz789@example.invalid/data"},
+     "ftps://example.invalid/data"),
+    ("WebFetch", {"url": "example.invalid/data?token=xyz789"}, "example.invalid/data"),
+    ("Bash", {"command": "curl '//me:xyz789@example.invalid/data?token=xyz789'"},
+     "//example.invalid/data"),
+    ("Bash", {"command": "curl example.invalid/@scope/data"}, "example.invalid/@scope/data"),
+])
+def test_an_address_without_a_known_scheme_is_named_by_its_place_alone(
+        world: dict[str, Path], tool: str, request_input: dict[str, str], place: str) -> None:
+    decision = decide(_boundary(world), tool, request_input)
+    assert decision.named() == f"network {place}"
+    assert "xyz789" not in decision.refusal()
+
+
 def test_a_spool_is_read_only_as_this_lanes_bounded_regular_file(world: dict[str, Path]) -> None:
     root, spool = world["run"], world["tmp"] / "spool.jsonl"
     row = {"id": "1", "lane": "tester", "tool": "Bash", "text": "Bash reaching outside",

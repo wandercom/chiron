@@ -17,7 +17,7 @@ from __future__ import annotations
 import pytest
 
 from harness import keeper_driver
-from harness.keeper import FactoryDriver, hold_state
+from harness.keeper import FactoryDriver, StartBlocked, hold_state
 from tests.keeper_support import BROKEN_TASK_FILES, GIB, DroppedReplies, SwitchableSource, World
 
 FLOOR = 5 * GIB
@@ -332,6 +332,26 @@ def test_a_validator_seat_that_cannot_be_woken_and_resumed_refuses_the_start(wor
 
     assert sorted(world.driver.started_names()[2:]) == ["delta", "gamma"]
     assert len(world.events("start-refused")) == 1
+
+
+def test_a_machine_whose_setup_refuses_runs_claims_nothing_and_says_so_once(world, monkeypatch):
+    """Catches a refused setup told as a missing sign-in, which sends the operator to the wrong
+    repair, and one told again for every task or pass."""
+    three_tasks(world)
+
+    def refuse() -> None:
+        raise StartBlocked("setup-refused")
+
+    monkeypatch.setattr(world.driver, "check", refuse)
+    source = DroppedReplies(world.source())
+    keeper = world.keeper(source=source)
+    keeper.tick()
+    world.source().claim("t1", "host-b:keeper", branch="keeper/alpha", lease_seconds=10**6)
+    world.pass_time(keeper, 1000)
+
+    assert source.calls == []
+    assert [e["kind"] for e in world.events()] == ["start-refused"]
+    assert world.events()[0]["detail"] == {"reason": "setup-refused"}
 
 
 def test_with_an_unsupported_validator_nothing_is_claimed_and_it_is_said_once(
