@@ -23,6 +23,7 @@ from factory_runtime.review_scope import ReviewScope
 
 ROOT = "tray.ts"
 EMPTY = b"export {};\n"
+ARCH_FILE_LIMIT = 1024 * 1024  # REVIEW-SCAN, Rechecking the evidence.
 MODULES = (ROOT, "stem.ts", "bud.ts", "leaf.ts")
 IMPORTS = (
     (ROOT, "stem.ts"), (ROOT, "bud.ts"),
@@ -92,7 +93,7 @@ def trimmed(report):
     config = report["architecture"]["scanner"]["config"]
     limit = config.pop("max_file_bytes")
     try:
-        assert limit == 1024 * 1024  # REVIEW-SCAN specifies a 1 MiB architecture limit.
+        assert limit == ARCH_FILE_LIMIT
         assert "max_file_bytes" not in report["architecture"]["scanner"]["config"]
         yield
         assert "max_file_bytes" not in report["architecture"]["scanner"]["config"]
@@ -101,25 +102,35 @@ def trimmed(report):
 
 
 def check_tray(report):
+    subject = snapshot({ROOT: EMPTY})
     native = report["architecture"]
     scanner = native["scanner"]
     assert scanner["config_sha256"] == digest_obj(scanner["config"]).removeprefix("sha256:")
-    assert scanner["config"]["max_file_bytes"] == 1024 * 1024
-    assert not any(native["summary"].values())
+    assert scanner["config"]["max_file_bytes"] == ARCH_FILE_LIMIT
+    assert native["summary"] and not any(native["summary"].values())
     assert report["owner_drift"]["status"] == "no-new-findings"
     graph = report["reachability"]
     assert graph["status"] == "complete"
     assert graph["disposition"] == "report-only"
+    assert graph["paths"] == [ROOT]
+    assert graph["resolver"] == "literal-relative-accepted-arch-lexer"
     assert graph["gained"] == graph["lost"] == []
     for side in ("base", "head"):
-        assert native["snapshots"][side]["scope"]["files_scanned"] == 1
+        scanned = native["snapshots"][side]
         evidence = graph["snapshots"][side]
+        assert scanned["commit"] == evidence["commit"] == subject.commit
+        assert scanned["tree"] == evidence["tree"] == subject.tree
+        assert scanned["scope"]["files_scanned"] == 1
+        assert scanned["scope"]["partial"] == evidence["reasons"] == []
         root, = evidence["entrypoints"]
         node, = evidence["nodes"]
+        assert root["id"]
         assert root["path"] == node["path"] == ROOT
+        assert root["blob"] == node["blob"] == subject.objects[ROOT]
         assert node["status"] == "reachable"
         assert node["witness"] == {"entrypoint_id": root["id"], "edge_id": None}
         assert evidence["edges"] == []
+        assert evidence["edges_digest"] == digest_obj([])
 
 
 @pytest.mark.parametrize("detached", [False, True], ids=["returned", "json-copy"])
@@ -146,6 +157,30 @@ def test_retained_report_keeps_its_configuration_and_digest():
         assert retained == saved
 
 
+def test_replacing_a_limit_cannot_reduce_graph_or_review_coverage():
+    """An intact key with a smaller value can silently turn a complete scan into a gap."""
+    first = tray_report()
+    clean = deepcopy(first)
+    sibling = tray_report()
+    clean_review = deepcopy(review_lenses.architecture(*review_inputs()))
+    scanner = first["architecture"]["scanner"]
+    config = scanner["config"]
+    try:
+        # Even a self-consistent edit is only a change to the caller's older report.
+        config["max_file_bytes"] = 1
+        scanner["config_sha256"] = digest_obj(config).removeprefix("sha256:")
+        repeated = tray_report()
+        review = review_lenses.architecture(*review_inputs())
+        assert repeated["reachability"]["status"] == "complete"
+        assert repeated == sibling == clean
+        assert review == clean_review
+        assert first["architecture"]["scanner"]["config"]["max_file_bytes"] == 1
+    finally:
+        original = clean["architecture"]["scanner"]
+        config["max_file_bytes"] = original["config"]["max_file_bytes"]
+        scanner["config_sha256"] = original["config_sha256"]
+
+
 def test_trim_then_review():
     """A graph edit must not break review coverage or change either native receipt."""
     prior = review_lenses.architecture(*review_inputs())
@@ -155,6 +190,8 @@ def test_trim_then_review():
     assert clean["native"] == {key: native[key] for key in ("schema", "scanner", "digest")}
     with trimmed(report):
         repeated = review_lenses.architecture(*review_inputs())
+        assert repeated["coverage"]["selected_paths"] == 1
+        assert repeated["coverage"]["gaps"]["count"] == 0
         for side in ("base", "head"):
             assert repeated["coverage"][side]["observed"] == 1
         assert repeated == clean
@@ -173,10 +210,12 @@ def test_advisory_scanner_belongs_to_each_report(tmp_path, edit_receipt):
 
     prior = read()
     clean = deepcopy(prior)
-    clean_review = deepcopy(review())
+    prior_review = review()
+    clean_review = deepcopy(prior_review)
     full = read()
     issued = receipt(full)
-    assert issued["digest"] == clean_review["native"]["digest"] == digest_obj(clean)
+    assert full == clean
+    assert issued["digest"] == clean_review["native"]["digest"] == digest_obj(full)
     assert issued["scanner"] == clean_review["native"]["scanner"] == clean["scanner"]
     edited, sibling = (issued, full) if edit_receipt else (full, issued)
     saved = deepcopy(sibling)
@@ -186,10 +225,12 @@ def test_advisory_scanner_belongs_to_each_report(tmp_path, edit_receipt):
     try:
         limits["file_bytes"] = 1
         version.clear()
+        assert edited["scanner"]["limits"]["file_bytes"] == 1
+        assert edited["scanner"]["python"] == []
         assert sibling == saved
         assert prior == clean
         assert read() == clean
-        assert review() == clean_review
+        assert review() == prior_review == clean_review
     finally:
         limits["file_bytes"] = clean["scanner"]["limits"]["file_bytes"]
         version[:] = clean["scanner"]["python"]
@@ -216,9 +257,10 @@ def check_snapshot(evidence, imports):
     assert sorted(node["path"] for node in evidence["nodes"]) == sorted(MODULES)
     assert evidence["edges_digest"] == digest_obj(evidence["edges"])
     edges = {e["id"]: (e["source"]["path"], e["target"]["path"]) for e in evidence["edges"]}
-    assert len(edges) == len(evidence["edges"])
+    assert all(edges) and len(edges) == len(evidence["edges"])
     assert sorted(edges.values()) == sorted(imports)
     root, = evidence["entrypoints"]
+    assert root["id"]
     assert root["path"] == ROOT
     for node in evidence["nodes"]:
         path = node["path"]
@@ -237,6 +279,8 @@ def check_snapshot(evidence, imports):
 
 def check_membership(graph, before, after):
     assert graph["status"] == "complete"
+    assert graph["disposition"] == "report-only"
+    assert sorted(graph["paths"]) == sorted(MODULES)
     assert sorted(graph["gained"]) == sorted(members(after) - members(before))
     assert sorted(graph["lost"]) == sorted(members(before) - members(after))
     check_snapshot(graph["snapshots"]["base"], before)
@@ -250,6 +294,7 @@ def test_staged_membership_matches_batch_after_trimming(seed):
     initial = {(ROOT, "stem.ts"), ("stem.ts", "leaf.ts")}
     current = initial.copy()
     staged = members(initial)
+    scanner = deepcopy(review_lenses.architecture(*review_inputs())["native"]["scanner"])
     for step in range(50):
         before = current.copy()
         edge = rng.choice(IMPORTS)
@@ -262,10 +307,14 @@ def test_staged_membership_matches_batch_after_trimming(seed):
         check_membership(delta, before, current)
         staged.difference_update(delta["lost"])
         staged.update(delta["gained"])
-        scanner = deepcopy(report["architecture"]["scanner"])
+        assert report["architecture"]["scanner"] == scanner
+        staged_digest = report["architecture"]["digest"]
         with trimmed(report):
             direct = scan(modules(initial), modules(current))
             assert direct["architecture"]["scanner"] == scanner
+            # Both scans have the same head. The native digest also binds the base tree.
+            same_digest = staged_digest == direct["architecture"]["digest"]
+            assert same_digest == (before == initial), (seed, step)
             batch = direct["reachability"]
             check_membership(batch, initial, current)
             head = batch["snapshots"]["head"]["nodes"]
