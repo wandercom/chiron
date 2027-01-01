@@ -3,6 +3,7 @@
 import base64
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -54,6 +55,7 @@ INSTALL = {"id": 77, "account": {"login": "Example-Org"}, "repository_selection"
 class Case(unittest.TestCase):
     def setUp(self):
         self.box = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.box, True)
         (self.box / "bin").mkdir()
         (self.box / "home" / "Downloads").mkdir(parents=True)
         for name, text in (("curl", CURL), ("gh", GH)):
@@ -499,14 +501,16 @@ if "POST" in args:
 if args[:2] in (["pr", "view"], ["pr", "list"]):
     fields = args[args.index("--json") + 1].split(",")
     row = {"number": 1, "url": "https://github.com/a/b/pull/1", "state": "OPEN", "isDraft": False,
-           "headRefOid": "abc", "reviewDecision": "", "mergedAt": None, "statusCheckRollup": []}
-    if app and not SAME: row["headRefOid"] = "other"
+           "headRefOid": "a" * 40, "reviewDecision": "", "mergedAt": None, "statusCheckRollup": []}
+    if app and not SAME: row["headRefOid"] = "b" * 40
     row = {f: row[f] for f in fields}
     out = row if args[1] == "view" else [row]
     print(json.dumps(out, sort_keys=True, separators=(",", ":")))
     sys.exit()
 if args[:2] == ["api", "graphql"]:
-    print(json.dumps({"data": {"repository": {"p0": {"statusCheckRollup": None}}}})); sys.exit()
+    head = "a" * 40 if (not app or SAME) else "b" * 40
+    answer = {"p0": {"headRefOid": head, "statusCheckRollup": None}}
+    print(json.dumps({"data": {"repository": answer}})); sys.exit()
 print("usual" if (not app or SAME) else "app")
 """.replace("REFUSE", str(refuse)).replace("SAME", str(same))
             )
@@ -536,7 +540,11 @@ print("usual" if (not app or SAME) else "app")
                 stdout=subprocess.PIPE,
                 text=True,
             )
+            deadline = time.monotonic() + 20
             while not (self.box / "pid").exists() or not (self.box / "pid").read_text():
+                if time.monotonic() > deadline or run.poll() is not None:
+                    run.kill()
+                    self.fail("gh never started under the tool")
                 time.sleep(0.05)
             run.send_signal(number)
             out = run.communicate()[0]
@@ -549,7 +557,7 @@ print("usual" if (not app or SAME) else "app")
 
 
 ROLLUP_GH = r"""#!/usr/bin/env python3
-import json, os, re, sys
+import base64, json, os, re, sys
 box = os.environ["BOX"]
 args = sys.argv[1:]
 token = os.environ.get("GH_TOKEN", "")
@@ -557,10 +565,15 @@ with open(box + "/gh-calls", "a") as f: f.write(json.dumps([args, token]) + "\n"
 world = json.load(open(box + "/world"))
 if "rate_limit" in args: print("4000\t5000"); sys.exit()
 prs = world["prs"]  # number -> list of contexts as GitHub's GraphQL gives them
+def head(n, moved=0):
+    return "%040x" % (int(n) * 1000 + moved)
+def rollup_id(oid):  # what GitHub gives: a node id whose body names the commit
+    body = b"\x93\x00\xce\x01\x02\x03\x04\xda\x00\x28" + oid.encode()
+    return "SCR_" + base64.urlsafe_b64encode(body).decode().rstrip("=")
 def pr_row(n, fields):
     row = {"number": int(n), "url": "https://github.com/example-org/tool/pull/" + n,
            "isDraft": False,
-           "headRefOid": "abc%s" % n, "title": "made-up <&> change"}
+           "headRefOid": head(n), "title": "made-up <&> change"}
     return {f: row[f] for f in fields}
 if args[:2] in (["pr", "view"], ["pr", "list"]):
     fields = next(a.split("=", 1)[1] if a.startswith("--json=") else args[i + 1]
@@ -583,16 +596,30 @@ if args[:2] == ["api", "graphql"]:
         print(json.dumps({"errors": [{"message": "Resource not accessible by integration"}]}))
         sys.exit(0)
     query = next(a[6:] for a in args if a.startswith("query="))
+    done = box + "/graphql-calls"
+    seen = len(open(done).read().splitlines()) if os.path.exists(done) else 0
+    moved = 1 if seen < world.get("head_moves", 0) else 0
+    odd = world.get("odd")
     data = {}
-    asked = (r'(p\d+):pullRequest\(number:(\d+)\)\{statusCheckRollup\{'
+    asked = (r'(p\d+):pullRequest\(number:(\d+)\)\{headRefOid statusCheckRollup\{id\s*'
              r'contexts\(first:100(?:,after:"(\d+)")?\)')
     for alias, n, after in re.findall(asked, query):
         every = prs[n]
         start = int(after or 0)
         page = every[start:start + 100]
-        data[alias] = {"statusCheckRollup": {"contexts": {"nodes": page, "pageInfo": {
-            "hasNextPage": start + 100 < len(every),
-            "endCursor": str(start + 100)}}} if every else None}
+        info = {"hasNextPage": start + 100 < len(every),
+                "endCursor": "0" if odd == "stuck_cursor" else str(start + 100)}
+        contexts = {"nodes": "nope" if odd == "nodes" else page, "pageInfo": info}
+        oid = head(n, 1) if odd == "other_commit" else head(n, moved)
+        rid = "SCR_opaque" if odd == "opaque_id" else rollup_id(oid)
+        rollup = {"id": rid, "contexts": contexts} if every else None
+        if odd == "null_rollup":
+            rollup = None
+        data[alias] = {"headRefOid": head(n, moved), "statusCheckRollup": rollup}
+        if odd == "no_alias":
+            data.pop(alias)
+        if odd == "no_rollup":
+            data[alias].pop("statusCheckRollup")
     with open(box + "/graphql-calls", "a") as f: f.write(json.dumps(sorted(data)) + "\n")
     print(json.dumps({"data": {"repository": data}})); sys.exit()
 print("answer by " + ("app" if token == "ghs_APPTOKEN" else "user"))
@@ -744,23 +771,93 @@ class Rollup(Case):
         )
         self.assertEqual([len(r["statusCheckRollup"]) for r in listed], [100, 100])
 
-    def test_what_it_cannot_match_goes_to_the_usual_sign_in_and_says_which_command(self):
-        for args, world in (
-            (["pr", "view", "5", "--json", "statusCheckRollup", "--jq", ".number"], {}),
-            (["pr", "view", "5", "--json", "statusCheckRollup", "-t", "{{.number}}"], {}),
-            (["pr", "view", "some-branch", "--json", "statusCheckRollup"], {}),
-            (["pr", "view", "5", "--json", "number,statusCheckRollup"], {"graphql_error": True}),
-            (["pr", "list", "--json", "number,statusCheckRollup"], {"app_list_fails": True}),
+    def test_shapes_it_does_not_answer_go_straight_to_gh(self):
+        for args in (
+            ["pr", "view", "5", "--json", "statusCheckRollup", "--jq", ".number"],
+            ["pr", "view", "5", "--json", "statusCheckRollup", "-q.number"],
+            ["pr", "view", "5", "--json", "statusCheckRollup", "-t", "{{.number}}"],
+            ["pr", "view", "5", "--json", "statusCheckRollup", "-t{{.number}}"],
+            ["pr", "view", "5", "--json", "number", "--json", "statusCheckRollup"],
+            ["pr", "view", "5", "--json", "statusCheckRollup", "--comments"],
+            ["pr", "view", "some-branch", "--json", "statusCheckRollup"],
+            ["pr", "list", "--json", "statusCheckRollup", "--jq", ".[].number"],
+        ):
+            with self.subTest(args=args):
+                self.setUp()
+                self.ready()
+                done = self.run_tool("gh", *args)
+                self.assertEqual(done.returncode, 0, done.stderr)
+                self.assertEqual(self.calls(), [[args, ""]])  # gh alone, as the usual sign-in
+                self.assertFalse((self.box / "asked").exists())  # no token was even asked for
+                line = (self.store / "log").read_text().splitlines()[-1]
+                self.assertRegex(
+                    line,
+                    r"^\S+ gh pr (view|list) went to the usual sign-in: a shape the app path",
+                )
+
+    def test_anything_incomplete_or_unexpected_goes_to_the_usual_sign_in(self):
+        many = [dict(RUN, name=f"check {i}") for i in range(230)]
+        for args, prs, world in (
+            (
+                ["pr", "view", "5", "--json", "number,statusCheckRollup"],
+                None,
+                {"graphql_error": True},
+            ),
+            (["pr", "list", "--json", "number,statusCheckRollup"], None, {"app_list_fails": True}),
+            (["pr", "view", "5", "--json", "statusCheckRollup"], None, {"odd": "no_alias"}),
+            (["pr", "view", "5", "--json", "statusCheckRollup"], None, {"odd": "no_rollup"}),
+            (["pr", "view", "5", "--json", "statusCheckRollup"], None, {"odd": "nodes"}),
+            (
+                ["pr", "view", "5", "--json", "statusCheckRollup"],
+                {"5": many},
+                {"odd": "stuck_cursor"},
+            ),
+            (
+                ["pr", "view", "5", "--json", "statusCheckRollup"],
+                {"5": [dict(RUN, __typename="Odd")]},
+                {},
+            ),
+            (["pr", "view", "5", "--json", "statusCheckRollup"], None, {"odd": "other_commit"}),
+            (["pr", "view", "5", "--json", "statusCheckRollup"], None, {"odd": "opaque_id"}),
+            (["pr", "view", "5", "--json", "statusCheckRollup"], None, {"head_moves": 99}),
+            (["pr", "list", "--json", "number,statusCheckRollup"], None, {"head_moves": 99}),
         ):
             with self.subTest(args=args, world=world):
                 self.setUp()
                 self.ready()
-                self.rollup_world({"5": [RUN]}, **world)
+                self.rollup_world(prs or {"5": [RUN]}, **world)
                 done = self.run_tool("gh", *args)
                 self.assertEqual(done.returncode, 0, done.stderr)
                 self.assertEqual(self.calls()[-1][1], "")  # ended on the usual sign-in
+                self.assertNotIn("[]", done.stdout)  # never an empty answer in its place
                 line = (self.store / "log").read_text().splitlines()[-1]
                 self.assertRegex(line, r"^\S+ gh pr (view|list) fell back to the usual sign-in: ")
+
+    def test_a_head_that_moves_once_is_read_again_as_a_whole(self):
+        self.rollup_world({"5": [RUN]}, head_moves=1)
+        Case.ready(self)
+        done = self.run_tool("gh", "pr", "view", "5", "--json", "number,statusCheckRollup")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(json.loads(done.stdout)["statusCheckRollup"], [SHAPED_RUN])
+        self.assertEqual({t for _, t in self.calls()}, {"ghs_APPTOKEN"})
+        views = [a for a, _ in self.calls() if a[:2] == ["pr", "view"]]
+        self.assertEqual(len(views), 2)  # the pull request was read again, not only the checks
+        self.assertFalse((self.store / "log").exists())
+
+    def test_no_checks_at_all_is_an_empty_list(self):
+        self.rollup_world({"5": [RUN]}, odd="null_rollup")
+        Case.ready(self)
+        done = self.run_tool("gh", "pr", "view", "5", "--json", "statusCheckRollup")
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assertEqual(done.stdout, '{"statusCheckRollup":[]}\n')
+
+    def test_graphql_is_asked_of_github_com_by_name(self):
+        self.ready()
+        self.run_tool("gh", "pr", "view", "5", "--json", "statusCheckRollup")
+        asked = [a for a, _ in self.calls() if a[:2] == ["api", "graphql"]]
+        self.assertTrue(asked)
+        for a in asked:
+            self.assertEqual(a[2:4], ["--hostname", "github.com"])
 
     def test_status_shows_rest_and_graphql_apart(self):
         self.ready()

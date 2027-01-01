@@ -383,50 +383,89 @@ def forget(token):
 # `gh pr view` and `gh pr list` fetch statusCheckRollup through the pull request's commits,
 # which an app that may read checks but not contents is refused. The pull request carries the
 # same rollup itself. For those two commands the app's gh reads everything else, this reads
-# the rollup from the pull request, and the two are put together in
-# gh's own shape. Anything it can't do the same way goes to the usual sign-in, as before.
-ROLLUP_QUERY = """query($o:String!,$r:String!%s){repository(owner:$o,name:$r){%s}}"""
-ROLLUP_ONE = """p%d:pullRequest(number:%d){statusCheckRollup{contexts(first:100%s){
-pageInfo{hasNextPage endCursor}
+# the rollup from the pull request, and the two are put together in gh's own shape.
+#
+# Checks decide things about one exact commit, so every part of one answer must describe the
+# same head: the pull request fields, the rollup and each of its pages. The head is asked for
+# in every read and compared; if it moved, the whole answer is read once more, and then it
+# goes to the usual sign-in. Anything incomplete or unexpected goes there too. Only a pull
+# request whose head has no checks at all answers with [].
+#
+# The rollup's commit is a Commit, which GitHub refuses an app without contents on most
+# repositories. The rollup's own id names that commit: it is a node id whose body is
+# [0, repository, commit]. If it ever reads any other way, the answer goes to the usual
+# sign-in; it is never taken on trust.
+ROLLUP_QUERY = """query($o:String!,$r:String!){repository(owner:$o,name:$r){%s}}"""
+ROLLUP_ONE = """p%d:pullRequest(number:%d){headRefOid statusCheckRollup{id
+contexts(first:100%s){pageInfo{hasNextPage endCursor}
 nodes{__typename ... on CheckRun{name status conclusion startedAt completedAt detailsUrl
 checkSuite{workflowRun{workflow{name}}}}
 ... on StatusContext{context state targetUrl createdAt}}}}}"""
 ZERO_TIME = "0001-01-01T00:00:00Z"
 ROLLUP_BATCH = 25
+ROLLUP_TRIES = 2
+KINDS = ("CheckRun", "StatusContext")
+UNSUPPORTED = "unsupported"
+# The only flags a rollup read may carry; each takes one value. Anything else is gh's to read.
+VALUE_FLAGS = {
+    "view": {"-R", "--repo"},
+    "list": {"-R", "--repo", "-L", "--limit", "-s", "--state", "-B", "--base", "-H", "--head"},
+}
 
 
 def rollup_request(args):
-    """The `--json` place and fields of a rollup read this can answer, or None.
+    """What kind of read this is, for the check-results path.
 
-    That is `gh pr view N` or `gh pr list` with statusCheckRollup among the fields and nothing
-    that shapes the output (--jq, --template, --web)."""
+    None: no statusCheckRollup is asked for, so this path has nothing to do.
+    UNSUPPORTED: it is asked for, in a shape this doesn't answer (--jq, --template, --web,
+    a branch or an address, a flag it doesn't know, --json given twice); gh answers it.
+    (place of the fields value, the fields): `gh pr view N` or `gh pr list` it can answer."""
     if tuple(args[:2]) not in (("pr", "view"), ("pr", "list")):
         return None
-    at, fields, numbers = None, None, []
-    i = 2
+    if not any("statusCheckRollup" in a for a in args[2:]):
+        return None
+    kind, at, fields, numbers, i = args[1], None, None, [], 2
     while i < len(args):
         a = args[i]
-        if a == "--json" and i + 1 < len(args):
-            at, fields = i + 1, args[i + 1].split(",")
-            i += 2
-            continue
-        if a.startswith("--json="):
-            at, fields = i, a[len("--json=") :].split(",")
-        elif re.match(r"(-q|--jq|-t|--template|-w|--web)(=|$)", a):
-            return None
-        elif args[1] == "view" and not a.startswith("-") and args[i - 1] not in ("-R", "--repo"):
+        flag, eq, value = a.partition("=")
+        if flag == "--json":
+            if fields is not None:
+                return UNSUPPORTED  # gh adds repeated --json lists together
+            if eq:
+                at, fields = i, value
+            elif i + 1 < len(args):
+                at, fields = i + 1, args[i + 1]
+                i += 1
+            else:
+                return UNSUPPORTED
+        elif flag in VALUE_FLAGS[kind]:
+            if not eq:
+                i += 1
+                if i >= len(args):
+                    return UNSUPPORTED
+        elif a.startswith("-"):
+            return UNSUPPORTED  # --jq, -q.x, --template, -tX, --web, and anything else
+        elif kind == "view":
             numbers.append(a)
+        else:
+            return UNSUPPORTED
         i += 1
-    if fields is None or "statusCheckRollup" not in fields:
-        return None
-    if args[1] == "view" and not (len(numbers) == 1 and re.fullmatch(r"[1-9][0-9]*", numbers[0])):
-        return None  # a branch name or an address: gh works that out, so gh keeps it
+    if fields is None:
+        return UNSUPPORTED
+    fields = fields.split(",")
+    if "statusCheckRollup" not in fields or not all(re.fullmatch(r"[A-Za-z]+", f) for f in fields):
+        return UNSUPPORTED
+    if kind == "view" and not (len(numbers) == 1 and re.fullmatch(r"[1-9][0-9]*", numbers[0])):
+        return UNSUPPORTED  # a branch name or an address: gh works that out, so gh keeps it
     return at, fields
 
 
 def shaped(node):
     """One context in the shape `gh --json statusCheckRollup` prints."""
-    if node.get("__typename") == "CheckRun":
+    kind = node.get("__typename") if isinstance(node, dict) else None
+    if kind not in KINDS:
+        raise Problem("a check result of a kind this doesn't know")
+    if kind == "CheckRun":
         run = ((node.get("checkSuite") or {}).get("workflowRun") or {}).get("workflow") or {}
         return {
             "__typename": "CheckRun",
@@ -439,7 +478,7 @@ def shaped(node):
             "detailsUrl": node.get("detailsUrl") or "",
         }
     return {
-        "__typename": node.get("__typename") or "",
+        "__typename": "StatusContext",
         "context": node.get("context") or "",
         "state": node.get("state") or "",
         "targetUrl": node.get("targetUrl") or "",
@@ -447,23 +486,53 @@ def shaped(node):
     }
 
 
-def rollups(gh, token, owner, name, numbers, every_page):
-    """{number: [contexts]} read from the pull requests themselves, as the app."""
-    got, after = {n: [] for n in numbers}, {n: None for n in numbers}
-    waiting = list(numbers)
+def rollup_commit(node_id):
+    """The commit a rollup's node id names, or None if it doesn't read as one exactly."""
+    if not isinstance(node_id, str) or not node_id.startswith("SCR_"):
+        return None
+    body = node_id[4:]
+    try:
+        raw = base64.urlsafe_b64decode(body + "=" * (-len(body) % 4))
+    except ValueError:
+        return None
+    # msgpack: a list of three, 0, the repository as an unsigned number, 40 characters.
+    m = re.fullmatch(
+        rb"\x93\x00(?:[\x01-\x7f]|\xcc.|\xcd..|\xce....|\xcf.{8})"
+        rb"(?:\xd9\x28|\xda\x00\x28)([0-9a-f]{40})",
+        raw,
+        re.S,
+    )
+    return m.group(1).decode() if m else None
+
+
+class HeadMoved(Problem):
+    """The pull request's head changed while one answer was being read."""
+
+
+def rollups(gh, token, owner, name, heads, every_page):
+    """{number: [contexts]} read from the pull requests themselves, as the app.
+
+    heads: {number: the head the pull request fields were read at}. Every pull request and
+    every page must still be at that head, or HeadMoved is raised."""
+    got = {n: [] for n in heads}
+    after = {n: None for n in heads}
+    waiting = list(heads)
     while waiting:
         batch, waiting = waiting[:ROLLUP_BATCH], waiting[ROLLUP_BATCH:]
         parts = [
             ROLLUP_ONE % (k, n, f',after:"{after[n]}"' if after[n] else "")
             for k, n in enumerate(batch)
         ]
+        query = ROLLUP_QUERY % " ".join(parts)
         code, out, said = ask_as_app(
             gh,
             [
                 "api",
                 "graphql",
+                "--hostname",
+                "github.com",
                 "-f",
-                "query=" + ROLLUP_QUERY % ("", " ".join(parts)),
+                "query=" + query,
                 "-f",
                 "o=" + owner,
                 "-f",
@@ -472,25 +541,44 @@ def rollups(gh, token, owner, name, numbers, every_page):
             token,
         )
         if code:
-            raise Problem(
-                said.decode(errors="replace").strip().splitlines()[-1]
-                if said.strip()
-                else f"exit {code}"
-            )
+            text = said.decode(errors="replace").strip()
+            raise Problem(text.splitlines()[-1] if text else f"exit {code}")
         data = json.loads(out)
-        if data.get("errors"):
+        if not isinstance(data, dict) or data.get("errors"):
+            errors = data.get("errors") if isinstance(data, dict) else None
             raise Problem(
-                "GraphQL: " + "; ".join(e.get("message", "") for e in data["errors"])[:200]
+                "GraphQL: " + "; ".join(str(e.get("message", "")) for e in errors or [])[:200]
             )
-        repo = data["data"]["repository"]
+        repo = (data.get("data") or {}).get("repository")
+        if not isinstance(repo, dict):
+            raise Problem("no repository in the answer")
         for k, n in enumerate(batch):
-            rollup = (repo.get(f"p{k}") or {}).get("statusCheckRollup")
-            if not rollup:
-                continue
-            got[n] += [shaped(x) for x in rollup["contexts"]["nodes"]]
-            page = rollup["contexts"]["pageInfo"]
+            pr = repo.get(f"p{k}")
+            if not isinstance(pr, dict) or "statusCheckRollup" not in pr:
+                raise Problem(f"no answer for pull request {n}")
+            if pr.get("headRefOid") != heads[n]:
+                raise HeadMoved(f"pull request {n} moved while it was read")
+            rollup = pr["statusCheckRollup"]
+            if rollup is None:
+                if after[n]:
+                    raise Problem(f"the check results of {n} went away between pages")
+                continue  # this head has no checks at all: gh prints []
+            commit = rollup_commit(rollup.get("id")) if isinstance(rollup, dict) else None
+            if commit is None:
+                raise Problem(f"the check results of {n} don't say which commit they are for")
+            if commit != heads[n]:
+                raise HeadMoved(f"the check results of {n} are for another commit")
+            contexts = rollup.get("contexts")
+            nodes = contexts.get("nodes") if isinstance(contexts, dict) else None
+            page = contexts.get("pageInfo") if isinstance(contexts, dict) else None
+            if not isinstance(nodes, list) or not isinstance(page, dict):
+                raise Problem(f"the check results of {n} are incomplete")
+            got[n] += [shaped(x) for x in nodes]
             if every_page and page.get("hasNextPage"):
-                after[n] = page["endCursor"]
+                cursor = page.get("endCursor")
+                if not isinstance(cursor, str) or not cursor or cursor == after[n] or not nodes:
+                    raise Problem(f"the pages of {n} don't move on")
+                after[n] = cursor
                 waiting.append(n)
     return got
 
@@ -504,41 +592,51 @@ def gh_json(value):
     return text.replace("\u2028", "\\u2028").replace("\u2029", "\\u2029") + "\n"
 
 
-def run_with_rollup(gh, args, token, found):
-    """Answer a rollup read as the app. Returns (code, out, said) or raises Problem to fall back."""
+PR_URL = re.compile(r"https://github\.com/([^/]+)/([^/]+)/pull/([1-9][0-9]*)")
+
+
+def read_with_rollup(gh, args, token, found):
+    """One coherent answer as the app, or Problem (HeadMoved if a head moved while reading)."""
     at, fields = found
     wanted = [f for f in fields if f != "statusCheckRollup"]
-    asked = list(dict.fromkeys(wanted + ["number", "url"]))
+    added = [f for f in ("number", "url", "headRefOid") if f not in fields]
     first = list(args)
-    first[at] = ("--json=" if first[at].startswith("--json=") else "") + ",".join(asked)
+    joined = ",".join(list(dict.fromkeys(wanted + added)))
+    first[at] = ("--json=" if first[at].startswith("--json=") else "") + joined
     code, out, said = ask_as_app(gh, first, token)
     if code:
-        raise Problem(
-            said.decode(errors="replace").strip().splitlines()[-1]
-            if said.strip()
-            else f"exit {code}"
-        )
+        text = said.decode(errors="replace").strip()
+        raise Problem(text.splitlines()[-1] if text else f"exit {code}")
     answer = json.loads(out)
     rows = answer if isinstance(answer, list) else [answer]
     places = {}
     for row in rows:
-        m = re.fullmatch(r"https://github\.com/([^/]+)/([^/]+)/pull/(\d+)", row.get("url", ""))
-        if not m:
-            raise Problem("a pull request address this doesn't know")
-        places.setdefault((m.group(1), m.group(2)), []).append(int(m.group(3)))
+        m = PR_URL.fullmatch(row.get("url", "") if isinstance(row, dict) else "")
+        head = row.get("headRefOid") if isinstance(row, dict) else None
+        if not m or not isinstance(head, str) or not re.fullmatch(r"[0-9a-f]{40}", head):
+            raise Problem("a pull request this can't place exactly")
+        places.setdefault((m.group(1), m.group(2)), {})[int(m.group(3))] = head
     checks = {}
-    for (owner, name), numbers in places.items():
-        for n, contexts in rollups(gh, token, owner, name, numbers, args[1] == "view").items():
+    for (owner, name), heads in places.items():
+        for n, contexts in rollups(gh, token, owner, name, heads, args[1] == "view").items():
             checks[(owner, name, n)] = contexts
     for row in rows:
-        m = re.fullmatch(r"https://github\.com/([^/]+)/([^/]+)/pull/(\d+)", row["url"])
-        row["statusCheckRollup"] = (
-            checks.get((m.group(1), m.group(2), int(m.group(3)))) or []
-        )  # gh prints [] too
-        for extra in ("number", "url"):
-            if extra not in fields:
-                row.pop(extra, None)
+        m = PR_URL.fullmatch(row["url"])
+        row["statusCheckRollup"] = checks[(m.group(1), m.group(2), int(m.group(3)))]
+        for extra in added:
+            row.pop(extra, None)
     return 0, gh_json(answer).encode(), said
+
+
+def run_with_rollup(gh, args, token, found):
+    """Answer a rollup read as the app, reading it again once if a head moved meanwhile."""
+    for attempt in range(ROLLUP_TRIES):
+        try:
+            return read_with_rollup(gh, args, token, found)
+        except HeadMoved:
+            if attempt + 1 == ROLLUP_TRIES:
+                raise
+    raise Problem("unreachable")
 
 
 def run_gh(args):
@@ -555,16 +653,23 @@ def run_gh(args):
         or sys.stdout.isatty()
     ):
         os.execv(gh, [gh] + args)
+    found = rollup_request(args)
+    if found == UNSUPPORTED:  # a rollup read in a shape this doesn't answer: gh, as before
+        note(
+            "gh {} went to the usual sign-in: a shape the app path doesn't answer".format(
+                " ".join(args[:2])
+            )
+        )
+        os.execv(gh, [gh] + args)
     try:
         token = app_token()
     except (Problem, OSError, ValueError) as why:
         reason = f"no token: {why}"
     else:
-        found = rollup_request(args)
         if found:
             try:
                 code, out, said = run_with_rollup(gh, args, token, found)
-            except (Problem, ValueError, KeyError, TypeError) as why:
+            except (Problem, ValueError, KeyError, TypeError, AttributeError) as why:
                 code, out, said = 1, b"", (f"rollup: {why}").encode()
         else:
             code, out, said = ask_as_app(gh, args, token)
@@ -807,11 +912,11 @@ def same_both_ways(repo):
             continue
         usual = ask(args)
         found = rollup_request(args)
-        if found:  # as `gh` through this tool would answer it
+        if found and found != UNSUPPORTED:  # as `gh` through this tool would answer it
             try:
                 code, out, said = run_with_rollup(gh, args, env["GH_TOKEN"], found)
                 app = (code, out.decode(), said.decode(errors="replace"))
-            except (Problem, ValueError, KeyError, TypeError) as why:
+            except (Problem, ValueError, KeyError, TypeError, AttributeError) as why:
                 app = (1, "", f"rollup: {why}")
         else:
             app = ask(args, env)
