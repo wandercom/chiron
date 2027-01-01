@@ -7,11 +7,14 @@ possible limit on a screen never ends a seat by itself.
 The handoff is one durable record, ``seat-handoff.json``, and each step is on it before it is
 taken, so a watcher that ends half way is followed by one that carries on:
 
-``asked``     bound to the seat's own process. The watcher looks at the seat again under the
-              run's locks: another process, work, or a limit that is gone ends it here, with the
-              seat untouched. So does having nobody who can start: the next choice's run rules,
-              CLI and model are checked before anything is stopped.
-``stopping``  only the recorded processes are ended, and verified gone.
+``asked``     bound to the seat's own process and to the very limit the watcher had confirmed.
+              The watcher looks again under the run's locks: another process, work, a screen it
+              cannot read or a later limit ends the request here, with the seat untouched, and
+              it takes a new one. So does having nobody who can start: the next choice's run
+              rules, CLI and model are checked before anything is stopped.
+``stopping``  only the recorded processes are ended, and verified gone. One that is found while
+              the seat ends is recorded before anything is signalled, so a watcher that follows
+              looks for the same ones, also where their parent is gone by then.
 ``starting``  the seat is started on the new choice, in a new conversation. A choice that does
               not start gives way to the next one.
 ``done``, ``refused`` and ``unresolved`` end it, and both coordinators are told. Only
@@ -43,17 +46,17 @@ run_record = importlib.import_module("harness.run_record")
 Choice = Mapping[str, str]
 HANDOFF = "seat-handoff.json"
 SCHEMA = "factory-seat-handoff/1"
+#: The limits the run's watcher sees standing now, and whose they are: what a request names.
+LIMITS = "seat-limits.json"
 OPEN = ("asked", "stopping", "starting")
 #: How long a seat is given to end on its own before it is ended, and then to be seen gone.
 ASK_S, FORCE_S = 10.0, 10.0
-#: How long a request waits for a limit that can be confirmed before it lapses.
-CONFIRM_WITHIN_S = 10 * 60.0
 #: How often a seat's processes are asked to end before the handoff is given up.
 STOPS = 3
 
-#: What the watcher sees of the seat now: ``limit`` (with the notice, window and pane process),
-#: ``none`` (no limit, or work under it) or ``wait`` (nothing readable, or not long enough yet).
-Look = Callable[[str], tuple[str, str, str, int]]
+#: The limit the watcher sees the seat stand at now: which stand it is, the notice, the window and
+#: the pane's process. None where there is none, or where the seat could not be read.
+Look = Callable[[str], tuple[str, str, str, int] | None]
 
 
 def _lifecycle() -> Any:
@@ -80,6 +83,15 @@ def _keep(root: Path, row: dict[str, Any], **changes: Any) -> None:
     _lifecycle().store(root / HANDOFF, row)
 
 
+def standing(root: Path, role: str, seen: str) -> None:
+    """Keep which limit the watcher sees this seat stand at, or that it sees none (``""``)."""
+    kept = lane_watchdog._load_json(root / LIMITS)
+    worker = run_record._process_worker(root, role) if seen else None
+    entry = {"seen": seen, "worker": worker} if worker else None
+    if kept.get(role) != entry:
+        _lifecycle().store(root / LIMITS, {**kept, role: entry})
+
+
 def _table() -> dict[int, dict[str, Any]]:
     table = lane_watchdog.process_snapshot()
     if table is None:
@@ -93,13 +105,17 @@ def _living(table: dict[int, dict[str, Any]], row: dict[str, Any]) -> bool:
 
 
 def _stop(root: Path, doc: dict[str, Any], row: dict[str, Any]) -> None:
-    """End the recorded seat's own processes and its window, and nothing else of the run."""
-    roots = list(row["processes"])
+    """End the recorded seat's own processes and its window, and nothing else of the run.
+
+    Like a lane's stop this goes by the tree it observes: a process that left the tree between
+    two looks, before it was ever seen, is not known here."""
     begun, asked = time.monotonic(), False
     while True:
         table = _table()
-        roots = lane_watchdog.process_tree(table, roots)
-        living = [process for process in roots if _living(table, process)]
+        known = lane_watchdog.process_tree(table, row["processes"])
+        if len(known) != len(row["processes"]):
+            _keep(root, row, processes=known)  # before a signal can part them from their parent
+        living = [process for process in known if _living(table, process)]
         waited = time.monotonic() - begun
         if not living:
             break
@@ -197,9 +213,16 @@ def ask(root: Path, doc: dict[str, Any], role: str, by: str) -> str:
         left = following(root, role, [own])
         if not left:
             raise ValueError("no other model is left to take the seat over")
+        seen = lane_watchdog._load_json(root / LIMITS).get(role)
+        if not isinstance(seen, dict) or not seen.get("seen") or seen.get("worker") != worker:
+            raise ValueError(
+                f"the run's watcher does not see the {role} stand at a usage limit it has "
+                "confirmed: the seat works, it could not be read, or its notice has not stood "
+                "unchanged for two minutes yet. Look again, and ask then if it is still there")
         _keep(root, {"schema": SCHEMA, "role": role, "phase": "asked", "worker": worker,
-                     "from": own, "by": by, "ts": time.time(), "failed": [], "stops": 0})
-    return (f"asked: the run's watcher looks at the {role} again and, if it is still at its usage "
+                     "seen": seen["seen"], "from": own, "by": by, "ts": time.time(),
+                     "failed": [], "stops": 0})
+    return (f"asked: the run's watcher looks at the {role} again and, if it still stands at this "
             f"limit, starts the seat on {next_best.spoken(left[0])}. Both inboxes are told how it "
             "ended.")
 
@@ -230,19 +253,17 @@ def carry_on(root: Path, doc: dict[str, Any], look: Look) -> str:
 
 def _confirm(root: Path, doc: dict[str, Any], row: dict[str, Any], look: Look) -> None:
     role, own = row["role"], row["from"]
-    seen, shown, window, pane_pid = look(role)
+    seen, shown, window, pane_pid = look(role) or ("", "", "", 0)
     table, worker = _table(), run_record._process_worker(root, role)
     why, choice = held(root, doc, role), None
     if importlib.import_module("harness.inbox_wake").stopped(root):
         why = "the run is stopping"
     elif worker != row["worker"] or worker is None or not _living(table, worker):
         why = "it was started again, or ended, since this was asked"
-    elif seen == "none":
-        why = "it is not at a usage limit now"
-    elif seen == "wait":
-        if time.time() - float(row["ts"]) < CONFIRM_WITHIN_S:
-            return  # the next check looks again
-        why = "its usage limit could not be confirmed"
+    elif not seen or seen != row.get("seen") or pane_pid not in table:
+        row["observed"] = False  # a later limit is told again, and needs a request of its own
+        why = ("it worked, changed or could not be read after this was asked. If it stands at a "
+               "limit again you are told, and can ask again")
     if not why:
         choice, why = _choose(root, doc, role, [own])
     if choice is None:
@@ -250,18 +271,16 @@ def _confirm(root: Path, doc: dict[str, Any], row: dict[str, Any], look: Look) -
         _keep(root, row, phase="refused", why=why)
         return
     wrapper = run_record.read_json(root / f"{role}-process.json").get("wrapper")
-    processes = [row["worker"]]
+    processes = [row["worker"], {"pid": pane_pid, "started": table[pane_pid]["started"]}]
     if isinstance(wrapper, dict):
         processes.append({key: wrapper[key] for key in ("pid", "started")})
-    if pane_pid in table:
-        processes.append({"pid": pane_pid, "started": table[pane_pid]["started"]})
     # Written down first: a resumed handoff never comes back here, and a launch that does not
     # know the model is used up could choose it again.
     next_best.record(root, role, own, shown, by=row["by"])
     # From here the seat belongs to the new choice, whatever ends this process: a resume of the
     # whole run starts it there too.
     _keep(root, row, phase="stopping", to=choice, shown=shown, window=window,
-          processes=processes)
+          processes=lane_watchdog.process_tree(table, processes))
     next_best.move(root, role, choice)
 
 

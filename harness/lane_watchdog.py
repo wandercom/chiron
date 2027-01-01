@@ -1155,9 +1155,16 @@ class LaneWatch:
             return told
         if status not in {None, "watching"}:
             raise LaneWatchError(f"the lane is {status}; it has to be running to be handed on")
+        seen = next_best.Limit(dict(state.get("limit") or {})).standing(now)
+        if not seen:
+            raise LaneWatchError(
+                "the lane does not stand at a usage limit that its watcher has confirmed: it "
+                "works, it could not be read, or its notice has not stood unchanged for two "
+                "minutes yet. Look again, and ask then if it is still there")
         temporary = self._request_path().with_suffix(".tmp")
         temporary.write_text(json.dumps({"schema": "factory-hand-on/1", "by": by,
-                                         "launch": launch["ts"], "ts": _iso(now)}) + "\n",
+                                         "launch": launch["ts"], "seen": seen,
+                                         "ts": _iso(now)}) + "\n",
                              encoding="utf-8")
         temporary.replace(self._request_path())
         return (f"asked: the {self.slot} lane's watcher checks that it is still at its limit, "
@@ -1165,8 +1172,10 @@ class LaneWatch:
 
     def _asked_to_hand_on(self, launch: Mapping[str, Any], state: dict[str, Any],
                           now: float) -> bool:
-        """Whether a seat asked for this launch's role to be handed on and the lane is at its
-        limit at this very check. A lane that is not is left alone, and both seats are told."""
+        """Whether a seat asked for this launch's role to be handed on and the lane still stands
+        at the very limit that was there when it asked. Anything else ends the request: work, a
+        resumed turn, a check that could read nothing, or a later limit, which needs a request
+        of its own. The lane is then left alone and both seats are told."""
         path = self._request_path()
         request = _load_json(path)
         if not request:
@@ -1174,18 +1183,18 @@ class LaneWatch:
         if request.get("launch") != launch["ts"]:
             path.unlink(missing_ok=True)  # it was for an earlier lane in this slot
             return False
-        limit = state.get("limit") or {}
+        limit = _next_best().Limit(state.get("limit") or {})
         why = ""
         if isinstance(launch.get("qualify"), Mapping):
             why = "it is a qualification probe"
         elif self._following(launch, now) is None:
             why = "no other model is left to take it over"
-        elif state.get("evidence", {}).get("pane") is None:
-            return False  # nothing could be read now: the request waits for a check that can
-        elif not limit.get("row") or limit.get("passed"):
+        elif not limit.state.get("row") or limit.state.get("passed"):
             why = "it is not at a usage limit now"
-        elif not _next_best().Limit(limit).stands(now):
-            return False  # a fresh notice: the request waits until it has stood
+        elif not request.get("seen") or limit.standing(now) != request["seen"]:
+            limit.asked_too_early()
+            why = ("it worked, changed or could not be read after this was asked. If it stands "
+                   "at a limit again you are told, and can ask again")
         if why:
             if self._tell_seats(state, f"not-handed-on:{self.slot}:{request.get('ts')}",
                                 f"The {self.slot} lane keeps its role: {why}."):

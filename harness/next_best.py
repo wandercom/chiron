@@ -16,7 +16,8 @@ started with are used, so nothing the operator did not choose is ever introduced
 Paid use past the plan is a separate approval, ``[overage] approved``. Where it is given, a
 limit or a budget is not the end of the model: the role stays and the work carries on. Both the
 list and the approvals are the ones the run was started with (``run-models.json``), and an
-approval counts only while the operator's configuration still gives it.
+approval counts only while the operator's configuration still gives it. That record names its
+run: one that is missing, malformed or another run's approves nothing.
 
 Only a provider's own usage limit counts. A sign-in failure, an outage or a slow answer is
 never one. Factory never turns paid use on at a provider and never changes an account.
@@ -26,12 +27,14 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
+import hashlib
 import importlib
 import json
 import os
 import re
 import sys
 import time
+import uuid
 from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
@@ -78,9 +81,11 @@ def keep(root: Path, choices: Mapping[str, Choice], env: Mapping[str, str] | Non
     """Bind the run to what it was started with: where its configuration is, what may take a
     role over, which models may be used past their plan, and each role's own selection.
 
-    A whole start writes it. Starting one seat again keeps it. Seats are not given
-    ``FACTORY_CONFIG``, and a lane one of them starts must go by the same record."""
-    if not whole and bound(root) is not None:
+    A whole start writes it, which is how an operator renews an approval. Starting one seat
+    again never approves paid use: it keeps the record as it is, readable or not, and gives a
+    run that has none one without an approval. Seats are not given ``FACTORY_CONFIG``, and a
+    lane one of them starts must go by the same record."""
+    if not whole and os.path.lexists(root / RUN):
         return
     given = os.environ if env is None else env
     try:
@@ -91,8 +96,9 @@ def keep(root: Path, choices: Mapping[str, Choice], env: Mapping[str, str] | Non
     before = (bound(root) or {}).get("roles", {})
     record = {
         "schema": RUN_SCHEMA,
+        "run": _identity(root),
         "config": str(Path(named).absolute()) if named else "",
-        "overage": config.get("overage", {}).get("approved", []),
+        "overage": config.get("overage", {}).get("approved", []) if whole else [],
         "next_best": ([_choice(entry) for entry in config["next_best"]]
                       if "next_best" in config else None),
         # A coordinator that was moved keeps the selection the operator gave it.
@@ -111,16 +117,35 @@ def _is_choice(value: object) -> bool:
             and all(isinstance(field, str) for field in value.values()))
 
 
+def _identity(root: Path) -> dict[str, str] | None:
+    """Which run this is: its name and the digest of its task record, which never changes and
+    holds its start and a random value. None where that record is not readable."""
+    try:
+        with open(root / "harness.json", "rb",
+                  opener=lambda p, f: os.open(p, f | getattr(os, "O_NOFOLLOW", 0))) as stream:
+            content = stream.read()
+        if json.loads(content)["run_id"] != root.name:
+            return None
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+    return {"run_id": root.name, "task_record": "sha256:" + hashlib.sha256(content).hexdigest()}
+
+
 def bound(root: Path) -> dict[str, Any] | None:
-    """What the run was started with, or None where that is not on record or not readable. A run
-    without it has no approval and nothing that could take a role over."""
+    """What the run was started with, or None where that is not on record, not readable or not
+    this run's. A run without it has no approval and nothing that could take a role over."""
     try:
         with open(root / RUN, encoding="utf-8",
                   opener=lambda p, f: os.open(p, f | getattr(os, "O_NOFOLLOW", 0))) as stream:
             record = json.load(stream)
-        if (record["schema"] == RUN_SCHEMA and isinstance(record["config"], str)
-                and all(isinstance(entry, str) for entry in record["overage"])
-                and (record["next_best"] is None or all(map(_is_choice, record["next_best"])))
+        overage, following = record["overage"], record["next_best"]
+        if (record["schema"] == RUN_SCHEMA and record["run"] is not None
+                and record["run"] == _identity(root) and isinstance(record["config"], str)
+                and isinstance(overage, list)
+                and all(isinstance(entry, str) for entry in overage)
+                and (following is None or isinstance(following, list)
+                     and all(map(_is_choice, following)))
+                and not record["roles"].keys() - set(model_settings.ROLES)
                 and all(map(_is_choice, record["roles"].values()))):
             return record
     except (OSError, ValueError, KeyError, TypeError, AttributeError):
@@ -312,15 +337,19 @@ def spoken(choice: Mapping[str, str]) -> str:
 
 class Limit:
     """One seat's usage limit across checks. What it says is what its screen looks like, never
-    proof that the provider has stopped the seat."""
+    proof that the provider has stopped the seat.
+
+    ``seen`` names one stand of a limit: from the check that first saw this very screen until
+    work, a change or a check that could read nothing. A request to hand the role on is bound to
+    it, so it can never count for a limit that came after."""
 
     def __init__(self, state: dict[str, Any] | None = None) -> None:
         self.state: dict[str, Any] = {} if state is None else state
 
     def unknown(self) -> None:
         """Nothing was read, or another session's screen was: the wait starts again."""
-        self.state.pop("since", None)
-        self.state.pop("screen", None)
+        for field in ("since", "screen", "seen"):
+            self.state.pop(field, None)
 
     def see(self, notice: Notice | None, screen: str, paid: bool, now: float) -> str:
         """What this check means: ``""``, ``"paid"`` (paid use is approved, and the limit has
@@ -340,10 +369,11 @@ class Limit:
         self.state.update(row=row, below=below)
         if self.state.get("passed"):
             self.unknown()
+            self.state.pop("told", None)  # a notice said again after this is another limit
             return ""
         if self.state.get("screen") != screen or "since" not in self.state:
             # Anything new on the screen is work, or a person: the wait starts again.
-            self.state.update(screen=screen, since=now)
+            self.state.update(screen=screen, since=now, seen=uuid.uuid4().hex)
             return ""
         stood = now - float(self.state["since"])
         told = self.state.get("told", [])
@@ -356,9 +386,16 @@ class Limit:
     def said(self, meaning: str) -> None:
         self.state["told"] = [*self.state.get("told", []), meaning]
 
-    def stands(self, now: float) -> bool:
-        """Whether the last check saw a limit that had stood unchanged for ``CONFIRM_S``."""
-        return "since" in self.state and now - float(self.state["since"]) >= CONFIRM_S
+    def standing(self, now: float) -> str:
+        """Which stand of a limit the last check saw, once it has stood unchanged for
+        ``CONFIRM_S``; an empty string when there is none to hand a role on for."""
+        if "since" not in self.state or now - float(self.state["since"]) < CONFIRM_S:
+            return ""
+        return str(self.state.get("seen") or "")
+
+    def asked_too_early(self) -> None:
+        """A request named an earlier stand and is over: the one there is now is told again."""
+        self.state.pop("told", None)
 
 
 def main() -> int:

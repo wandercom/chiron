@@ -32,6 +32,11 @@ def run(tmp_path, monkeypatch):
         path = binary / name
         path.write_text(f"#!{sys.executable}\nimport sys, time\n"
                         "if {'--version', '--help'} & set(sys.argv): raise SystemExit(1)\n"
+                        f"import os, subprocess\nif os.path.exists({str(tmp_path / 'child')!r}):\n"
+                        # Detached, and deaf to a polite request.
+                        " subprocess.Popen([sys.executable, '-c', 'import signal, time; signal."
+                        "signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(60)'],"
+                        " start_new_session=True)\n"
                         f"print({says!r}, flush=True)\ntime.sleep(300)\n")
         path.chmod(0o755)
     (tmp_path / "home").mkdir()
@@ -81,8 +86,12 @@ def worker(root, role):
 
 
 def alive(identity):
-    row = lane_watchdog.process_snapshot().get(identity["pid"])
-    return row is not None and row["started"] == identity["started"]
+    return seat_takeover._living(lane_watchdog.process_snapshot(), identity)
+
+
+def children(identity):
+    return [{"pid": row["pid"], "started": row["started"]}
+            for row in lane_watchdog.process_snapshot().values() if row["ppid"] == identity["pid"]]
 
 
 def inbox(root, role):
@@ -149,7 +158,8 @@ def test_both_coordinators_can_be_handed_to_one_model_and_the_run_goes_on(run):
 
 
 def test_the_command_a_coordinator_is_told_puts_the_request_on_record(run):
-    root, _ = run(AGY)
+    root, doc = run(AGY)
+    Watcher(root, doc).confirmed()
     asked = subprocess.run(
         [sys.executable, run_record.__file__, "hand-on", "--runs", str(root.parent), "--run",
          root.name, "--slot", "orchestrator", "--from", "validator"],
@@ -171,15 +181,41 @@ def test_a_seat_that_works_again_keeps_its_role(run, monkeypatch):
     assert "keeps its seat" in inbox(root, "validator")
 
 
-def test_an_unreadable_seat_is_left_alone_until_the_request_lapses(run, monkeypatch):
+def test_a_request_never_counts_for_a_limit_that_comes_after_a_gap(run, monkeypatch):
     root, doc = run(AGY)
     watcher = Watcher(root, doc).confirmed()
-    before = worker(root, "orchestrator")
+    before, seen = worker(root, "orchestrator"), run_lifecycle._seat_screen
+    told = inbox(root, "validator").count("FACTORY_SEAT_LIMIT")
     ask(root, doc)
     monkeypatch.setattr(run_lifecycle, "_seat_screen", lambda *args: None)
-    assert watcher.check(3) == "asked" and alive(before)
-    monkeypatch.setattr(seat_takeover, "CONFIRM_WITHIN_S", 0.0)
-    assert watcher.check() == "refused" and alive(before)
+    assert watcher.check() == "refused"
+    with pytest.raises(ValueError, match="does not see"):
+        ask(root, doc)  # nothing is confirmed while the seat cannot be read
+    monkeypatch.setattr(run_lifecycle, "_seat_screen", seen)
+    watcher.check(5)
+    assert alive(before) and next_best.seats(root) == {} and phase(root) == "refused"
+    # The limit that stands now is told again, and takes a request of its own.
+    assert inbox(root, "validator").count("FACTORY_SEAT_LIMIT") == told + 1
+    ask(root, doc)
+    assert watcher.check() == "done" and not alive(before)
+
+
+def test_a_watcher_that_is_new_never_acts_on_what_an_earlier_one_confirmed(run):
+    root, doc = run(AGY)
+    Watcher(root, doc).confirmed()
+    before = worker(root, "orchestrator")
+    ask(root, doc)
+    after = Watcher(root, doc)
+    assert after.check() == "refused"
+    after.check(3)
+    assert alive(before) and next_best.used_up(root) == []
+
+
+def test_a_limit_nobody_confirmed_cannot_be_named(run):
+    root, doc = run(AGY)
+    with pytest.raises(ValueError, match="does not see"):
+        ask(root, doc)
+    assert phase(root) is None and alive(worker(root, "orchestrator"))
 
 
 def test_a_request_for_an_earlier_session_never_touches_the_one_after_it(run):
@@ -265,6 +301,56 @@ def test_a_watcher_that_ends_half_way_is_followed_by_one_that_finishes(
     assert [row["agent"] for row in next_best.used_up(root)] == ["codex"]
 
 
+def test_what_outlives_the_seats_own_process_is_gone_before_another_starts(
+        run, tmp_path, monkeypatch):
+    """The watcher ends right after the seat's own process was asked to, while a detached child
+    of it goes on and takes no notice of the signal."""
+    (tmp_path / "child").touch()
+    root, doc = run(AGY)
+    watcher = Watcher(root, doc).confirmed()
+    before = worker(root, "orchestrator")
+    [child] = children(before)
+    ask(root, doc)
+    signalled, started = lane_watchdog.signal_identity, run_record._start_locked
+
+    def ends(identity, *args):
+        signalled(identity, *args)
+        if identity["pid"] == before["pid"]:
+            raise Ended
+
+    def starts(*args):
+        gone.append(not alive(before) and not alive(child))
+        return started(*args)
+
+    gone = []
+    monkeypatch.setattr(seat_takeover, "ASK_S", 0.5)
+    monkeypatch.setattr(run_record, "_start_locked", starts)
+    monkeypatch.setattr(lane_watchdog, "signal_identity", ends)
+    with pytest.raises(Ended):
+        watcher.check()
+    wait(lambda: not alive(before))
+    assert alive(child) and child in seat_takeover.handoff(root)["processes"]
+    monkeypatch.setattr(lane_watchdog, "signal_identity", signalled)
+    assert Watcher(root, doc).check() == "done" and gone == [True]
+
+
+def test_a_process_found_while_the_seat_ends_is_on_record_before_any_signal(run, monkeypatch):
+    root, doc = run(AGY)
+    watcher = Watcher(root, doc).confirmed()
+    ask(root, doc)
+    tree, late = lane_watchdog.process_tree, {"pid": 2**22 + 1, "started": "late"}
+    monkeypatch.setattr(lane_watchdog, "process_tree", lambda table, known: [
+        *tree(table, known), *([late] if phase(root) == "stopping" and late not in known else [])])
+
+    def first(*args):
+        assert late in seat_takeover.handoff(root)["processes"]
+        raise Ended
+
+    monkeypatch.setattr(lane_watchdog, "signal_identity", first)
+    with pytest.raises(Ended):
+        watcher.check()
+
+
 def test_a_choice_that_does_not_start_gives_way_to_the_next(run, monkeypatch):
     root, doc = run("[[next_best]]\nagent = 'muse'\n" + AGY)
     watcher = Watcher(root, doc).confirmed()
@@ -321,6 +407,7 @@ def test_the_runs_watcher_does_not_retire_a_run_while_it_moves_the_validator(run
 
 def test_a_start_of_the_whole_run_ends_an_open_handoff(run):
     root, doc = run(AGY)
+    Watcher(root, doc).confirmed()
     ask(root, doc)
     seat_takeover.supersede(root)
     assert phase(root) == "superseded" and Watcher(root, doc).check() == ""

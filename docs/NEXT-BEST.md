@@ -46,7 +46,9 @@ approval, and for a metered lane an estimate at the hourly rate declared at laun
 
 The approval belongs to the run it was given for. A run takes the list and the approvals it was
 started with (`run-models.json`); start or resume the whole run to give it new ones. Taking an
-approval out of the configuration ends it at once, for runs under way too.
+approval out of the configuration ends it at once, for runs under way too. The record names its
+run, so one that is lost, damaged or copied from another run approves nothing. Starting a single
+seat again never renews an approval.
 
 A metered lane must still name its cap and hourly rate at launch. A `--wall-cap-minutes` somebody
 sets, and every cap of a qualification probe, still stop a lane whatever is approved. An
@@ -62,9 +64,11 @@ factory hand-on RUN --slot orchestrator     # or validator, coder, tester, coder
 ```
 
 The message about a possible limit gives the exact command. Asking ends nothing by itself. The run
-looks at the seat again and hands it on only if that same session is still at its limit at that
-moment. Work, a new session, or a screen that cannot be read keeps the seat as it is, and both
-coordinators are told.
+looks at the seat again and hands it on only if that same session still stands at the very limit
+that was there when you asked. Work, a new session, a screen that cannot be read or a restarted
+watcher ends the request: the seat stays as it is and both coordinators are told. A limit that
+comes after is told again and takes a request of its own. Asking is refused while Factory sees no
+limit that has stood for two minutes.
 
 | Role | Who makes the move | The conversation |
 |---|---|---|
@@ -74,7 +78,9 @@ coordinators are told.
 | Coder, Tester | the lane's watcher ends the lane, then both coordinators get the launch command and the Validator runs it | a new one, with the lane's clone, commits and files |
 
 A coordinator's replacement is checked before its seat is touched: run rules, CLI and model. The
-old session is seen to be gone before the new one starts. Each step is on record first
+old session is seen to be gone before the new one starts, with every process that was seen under
+it, also one that outlives its parent. A process that detached before it was ever seen is not
+known, as with any lane Factory stops. Each step is on record first
 (`seat-handoff.json`), so a watcher that ends half way is followed by one that carries on, and a
 replacement that does not start gives way to the next one. If none starts, both coordinators and
 the person at the run are told, with the command that starts the seat again.
