@@ -10,11 +10,19 @@ import os
 import random
 import subprocess
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
-from harness.boundary_register import REGISTER_NAME, SCHEMA, contains_token
+from harness.boundary_register import (
+    REGISTER_NAME,
+    SCHEMA,
+    Roots,
+    cite,
+    contains_token,
+    verify_register,
+)
 
 SCRIPT = Path(__file__).resolve().parents[1] / "harness" / "boundary_register.py"
 
@@ -91,6 +99,15 @@ def test_unicode_on_either_side_of_the_boundary(label: str, sep: str, edge: str)
         ("givre.lilas/écru", "givre.lilas", True),
         ("sable/écru", "/écru", True),
         ("grisé:bleu", "grisé:", True),
+        ("", "été", False),
+        ("été", "", False),
+        # A name using both separators can be extended by either one.
+        ("café.été/lin.âpre", "café.été/lin", False),
+        ("doré/café.été/lin", "café.été/lin", False),
+        ("café.été/lin.âpre, café.été/lin.", "café.été/lin", True),
+        # U+FE0F changes the presentation of the punctuation separating the labels.
+        ("gris‼bleu", "bleu", True),
+        ("gris‼\ufe0fbleu", "bleu", True),
     ],
 )
 def test_exact_spelling_and_punctuation(text: str, label: str, expected: bool) -> None:
@@ -209,3 +226,52 @@ def _run_cli(workspace: Path, *args: str) -> subprocess.CompletedProcess[str]:
     )
     assert files() == before
     return result
+
+
+@pytest.mark.parametrize(
+    "subject, observation, present",
+    [
+        ("gris", "Aplat (2,4 mm) — «grisé».", False),
+        ("grisé", "Aplat (2,4 mm) — «grisé».", True),
+        ("gris", "Aplat (2,4 mm) — «grisé».\nDétail — «gris».", True),
+        ("ocre.été", "Nuancier — «brûlé.ocre.été».", False),
+        ("écru", "Nuance‼écru", True),
+        ("écru", "Nuance‼\ufe0fécru", True),
+    ],
+)
+def test_absent_label_in_observation(
+    tmp_path: Path, subject: str, observation: str, present: bool
+) -> None:
+    """An absent entry must flag a whole subject anywhere, never a longer shade alone.
+
+    The absent relation in boundary-identifiers.md reverses the outcome of a
+    match. A false positive would wrongly reject a palette that excludes the shade.
+    """
+    pencil = tmp_path / "pencil.txt"
+    pencil.write_text(subject, encoding="utf-8")
+    source = cite(kind="file", base=tmp_path, path=pencil.name, value=subject)
+    palette = tmp_path / "palette.txt"
+    palette.write_text(f"display\n{observation}\n", encoding="utf-8")
+    record = cite(
+        kind="observation",
+        base=tmp_path,
+        path=palette.name,
+        value="display",
+        command="palette list",
+        now=datetime(2026, 11, 1, 8, tzinfo=UTC),
+    )
+    entry = {
+        "id": "excluded-shade",
+        "kind": "label",
+        "relation": "absent",
+        "description": "The display palette must exclude the reserved pencil shade.",
+        "sides": [
+            {"party": "pencil", "role": "presents", "value": subject, "records": [source]},
+            {"party": "palette", "role": "denies", "value": "display", "records": [record]},
+        ],
+    }
+    register = {"schema": SCHEMA, "entries": [entry]}
+    findings, _ = verify_register(register, Roots(run=tmp_path, target=tmp_path))
+    assert [finding.party for finding in findings] == (["palette"] if present else [])
+    if present:
+        assert subject in findings[0].reason

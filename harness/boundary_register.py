@@ -130,8 +130,14 @@ class Report:
         return not self.findings
 
 
-def _is_token_char(char: str) -> bool:
-    """Keep combining accents with their letters without normalizing the literal."""
+def _is_token_char(text: str, at: int) -> bool:
+    """Keep combining accents in names without turning styled punctuation into a letter."""
+    char = text[at]
+    # A variation selector inherits the boundary of the character it styles.
+    if "\ufe00" <= char <= "\ufe0f" or "\U000e0100" <= char <= "\U000e01ef":
+        if at == 0:
+            return False
+        char = text[at - 1]
     return char.isalpha() or char in "0123456789_-" or unicodedata.category(char).startswith("M")
 
 
@@ -151,18 +157,19 @@ def contains_token(haystack: str, value: str) -> bool:
     if not value:
         return False
     joiners = {char for char in "./" if char in value}
+    starts_token = _is_token_char(value, 0)
+    ends_token = _is_token_char(value, len(value) - 1)
 
     def continues(at: int, step: int) -> bool:
         if not 0 <= at < len(haystack):
             return False
-        char = haystack[at]
-        if _is_token_char(char):
+        if _is_token_char(haystack, at):
             return True
         beyond = at + step
         return (
-            char in joiners
+            haystack[at] in joiners
             and 0 <= beyond < len(haystack)
-            and _is_token_char(haystack[beyond])
+            and _is_token_char(haystack, beyond)
         )
 
     start = 0
@@ -171,8 +178,8 @@ def contains_token(haystack: str, value: str) -> bool:
         if index < 0:
             return False
         end = index + len(value)
-        before = not _is_token_char(value[0]) or not continues(index - 1, -1)
-        after = not _is_token_char(value[-1]) or not continues(end, 1)
+        before = not starts_token or not continues(index - 1, -1)
+        after = not ends_token or not continues(end, 1)
         if before and after:
             return True
         start = index + 1
