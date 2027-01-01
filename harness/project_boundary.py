@@ -216,7 +216,10 @@ def entries(dialect: str, command: str) -> dict[str, list[dict[str, Any]]]:
     handler = {"type": "command", "command": command, "timeout": HOOK_TIMEOUT_S}
     if dialect == "muse":
         return {"PreToolUse": [{"matcher": "*", "hooks": [handler]}]}
-    if dialect in ("claude", "codex", "grok"):
+    if dialect == "grok":
+        # Like Cursor, it lets a call through when its hook fails, unless told not to.
+        return {"PreToolUse": [{"hooks": [{**handler, "failClosed": True}]}]}
+    if dialect in ("claude", "codex"):
         return {"PreToolUse": [{"hooks": [handler]}]}
     raise ValueError(f"no pre-tool hook is known for {dialect}")
 

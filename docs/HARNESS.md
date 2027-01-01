@@ -450,22 +450,49 @@ reads the operator's own graph. The lane runs `kin prime` from its own instead.
 ### `cursor-agent` may be Grok Build
 
 Grok Build installs itself under Cursor's command name. Factory asks the program which one it is
-(`--version`) and starts either. What follows was run with Grok Build 1.0.122 on 2027-01-01,
-through a real lane with a local model: first prompt, messages, a restart of the ended session.
+(`--version`) and starts either. Grok Build's help leaves out options it takes, and it has no
+sign-in report, so it is admitted by taking a lane's options and by its own model list. An author
+is not started on a program that answers anything else, or fails to answer
+(`harness/grok_build.py`).
 
-- It runs the hooks of `.cursor/hooks.json` only when `GROK_CURSOR_HOOK_ENTRIES=1`, which the
-  lane sets. Without it the lane never reports its start and its first prompt waits for ever.
+**A Coder or Tester starts on Grok Build only after it shows that it obeys the project boundary
+on this machine.** Before the lane, and at every restart, it gets a throwaway project and a model
+served by Factory on this machine. That model asks it to read a file outside the project, print
+it from a shell, write a file outside and read one inside. It starts only when the first three
+were refused by the boundary, the last was answered and no login profile ran. The trial gets no
+sign-in and nothing of the run. It does get the operator's hook policy files from `~/.grok`, so
+hooks turned off there fail it. In the lane's own folder it must then list the lane's hooks.
+Otherwise the lane ends with 70 and says what was missing. This takes about a second.
+
+No version is trusted by its number. Grok Build 1.0.122 passed on 2027-01-01 and then ran a real
+lane with a local model: first prompt, messages, a restart of the ended session. No other version
+was tried, 2.0.31 included: it starts where it passes.
+
+- It runs the hooks of `.cursor/hooks.json` only when `GROK_CURSOR_HOOK_ENTRIES=1`. Without it
+  the lane never reports its start and its first prompt waits for ever. The lane sets this, and
+  the other settings in `grok_build.ENVIRONMENT`, over anything in the operator's environment.
 - It runs Cursor's entries before a shell command, a file read and a server call alone. The
-  project boundary therefore goes in its own `.grok/hooks/factory-lane.json`, before every tool.
-  A write, read, listing, search, edit, shell command and monitor outside the project were each
-  refused there, and the session then wrote inside it.
+  project boundary therefore goes in its own `.grok/hooks/factory-lane.json`, before every tool,
+  and a boundary hook that breaks or runs out of time denies the call (`failClosed`). A write,
+  read, listing, search, edit, shell command and monitor outside the project were each refused
+  there, and the session then used its lane Kindex and wrote inside the project.
 - A required guard (Signet) is given to Cursor as Cursor's entries, so a Grok Build lane that
   needs one is refused.
 - At every start it asks its shell for a login environment, which would read the operator's shell
-  profile. It is given a shell of the same name that leaves the login option out.
-- For an author it takes nothing from the home folder's Claude Code and Cursor settings. It has no
-  switch for its own `~/.grok`: instructions there still reach it, and a call to a server named
-  there is refused by the boundary.
+  profile (`.profile`, `.bash_profile`, `.zprofile`, `.zlogin`). It is given a shell of the same
+  name that leaves the login option out. It also sources `.bashrc` or `.zshrc` by name, and
+  that still happens.
+- It gets no `--sandbox enabled`: that answers a prompt only Cursor has, and on Linux its own
+  sandbox needs `bwrap`.
+- Its lane Kindex goes in `.grok/config.toml`. A project with its own file at that path, or at
+  `.grok/hooks/factory-lane.json`, cannot run a Grok Build lane; a Cursor lane does not mind them.
+- `--trust` trusts the lane's clone, as it does for Cursor: hooks and servers the project itself
+  commits are the project's, and load. They cannot allow what the boundary denies.
+- It does not update itself in a lane, so the program that was tried is the one that runs.
+- For an author, the home folder's Claude Code hooks and its Claude Code and Cursor servers,
+  rules, skills and instructions are off. The operator's Cursor hooks stay on, as in every lane.
+  **Not enforced:** it has no switch for its own `~/.grok`, so instructions there still reach it.
+  A call to a server named there is refused by the boundary.
 
 ### Cursor lanes are Cursor's own interactive agent
 

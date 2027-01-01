@@ -382,17 +382,22 @@ BANNED_CURSOR_FLAGS = ("-p", "--print", "--output-format")
 
 
 #: ``cursor-agent`` may be Grok Build, which took over that command's name. It runs Cursor's own
-#: hook entries only when ``GROK_ENVIRONMENT`` asks, and then before a shell command, a file read
-#: and a server call alone. What an author may reach is asked before every one of its tools, and
-#: that it takes from a hook file of its own (run against Grok Build 1.0.122, 2027-01-01).
+#: hook entries only when ``grok_build.ENVIRONMENT`` asks, and then before a shell command, a
+#: file read and a server call alone. What an author may reach is asked before every one of its
+#: tools, and that it takes from a hook file of its own (run against 1.0.122, 2027-01-01).
 GROK_HOOKS = ".grok/hooks/factory-lane.json"
-CURSOR_PROJECT_FILES = (CURSOR_HOOKS, CURSOR_MCP, CURSOR_CLI, GROK_HOOKS)
+#: The lane's own server goes here for it, so that an author's can leave out every server of the
+#: home folder's Cursor settings (``author_config.grok_environment``) and keep this one.
+GROK_CONFIG = ".grok/config.toml"
+CURSOR_PROJECT_FILES = (CURSOR_HOOKS, CURSOR_MCP, CURSOR_CLI)
+GROK_PROJECT_FILES = (GROK_HOOKS, GROK_CONFIG)  # besides Cursor's
 #: Text only a lane's own generated file carries: the observation hook's command, and the
 #: lane server's name. A target project's own Cursor files hold neither.
 _LANE_MARKS = {CURSOR_HOOKS: (b"native_session.py", b"--dialect"),
                CURSOR_MCP: (b"lane-kindex",),
                CURSOR_CLI: (b"Mcp(lane-kindex:",),
-               GROK_HOOKS: (b"project_boundary.py", b"--dialect")}
+               GROK_HOOKS: (b"project_boundary.py", b"--dialect"),
+               GROK_CONFIG: (b"mcp_servers.lane-kindex",)}
 
 
 #: Muse Code runs a project's hooks from this file, beside the operator's own, once the
@@ -420,11 +425,12 @@ CODEX_PROJECT_FILES = (CODEX_HOOKS,)
 _LANE_MARKS[CODEX_HOOKS] = (b"native_session.py", b"--dialect")
 #: The project files a lane of each agent writes into its own clone, and what to call them.
 PROJECT_FILES: Mapping[str, tuple[str, ...]] = {"cursor-agent": CURSOR_PROJECT_FILES,
+                                                "grok-build": GROK_PROJECT_FILES,
                                                 "muse": MUSE_PROJECT_FILES,
                                                 "agy": AGY_PROJECT_FILES,
                                                 "codex-interactive": CODEX_PROJECT_FILES}
-PROJECT_LABEL = {"cursor-agent": "Cursor", "muse": "Muse", "agy": "Antigravity",
-                 "codex-interactive": "Codex"}
+PROJECT_LABEL = {"cursor-agent": "Cursor", "grok-build": "Grok Build", "muse": "Muse",
+                 "agy": "Antigravity", "codex-interactive": "Codex"}
 #: Directories a lane owns outright: anything else in one is the target project's, and the
 #: lane does not add its files beside it.
 PROJECT_OWNED_DIRS: Mapping[str, tuple[str, ...]] = {"agy": (AGY_PLUGIN,)}
@@ -664,61 +670,17 @@ def approve_lane_kindex(executable: str, workspace: pathlib.Path) -> None:
         pass
 
 
-#: For the program behind ``cursor-agent``, whichever it is. The first has Grok Build run the
-#: lane's hooks: without it the lane never reports its start and its first message waits for
-#: ever. The others keep both programs' hooks and commands from a login shell, and so from
-#: reading the operator's shell profile; the lane's own environment already holds its PATH.
-#: Grok Build's own start needs ``grok_shell`` as well.
-GROK_ENVIRONMENT: Mapping[str, str] = {
-    "GROK_CURSOR_HOOK_ENTRIES": "1",
-    "CURSOR_LOGIN_SHELL": "0",
-    "GROK_CONFIG": json.dumps({"toolset": {"bash": {"login_shell_capture": False}}}),
-}
+def _grok_servers(cursor: bytes) -> bytes:
+    """Cursor's server file for the lane, as Grok Build's own project configuration."""
 
-
-#: Started in the shell's place: the same shell, never as a login shell.
-_NO_LOGIN = """#!/bin/sh
-# Written by the Factory for one lane. Grok Build asks its shell for a login environment at every
-# start, which would run the operator's shell profile. The lane already has its environment.
-case "$1" in
-  -lc) shift; set -- -c "$@" ;;
-  -ilc|-lic) shift; set -- -i -c "$@" ;;
-  -l|--login) shift ;;
-esac
-exec {shell} "$@"
-"""
-
-
-def grok_shell(directory: pathlib.Path, environ: Mapping[str, str]) -> str:
-    """A ``SHELL`` for a Grok Build lane that never starts as a login shell.
-
-    Grok Build knows its shell by the file's name and has no option for its own start, so the
-    stand-in keeps the name (run against Grok Build 1.0.122, 2027-01-01). It is written in
-    ``directory``, which is the run's and not the lane's workspace."""
-
-    shell = environ.get("SHELL") or "/bin/bash"
-    if not os.path.isabs(shell) or not os.access(shell, os.X_OK):
-        shell = "/bin/sh"
-    stand_in = directory / "shell" / pathlib.Path(shell).name
-    if pathlib.Path(shell) != stand_in:
-        stand_in.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        text = _NO_LOGIN.replace("{shell}", shlex.quote(shell))
-        if not stand_in.exists() or stand_in.read_text() != text:
-            stand_in.write_text(text)
-        stand_in.chmod(0o700)
-    return str(stand_in)
-
-
-def is_grok_build(executable: str, environ: Mapping[str, str]) -> bool:
-    """Whether this ``cursor-agent`` is Grok Build, by its own ``--version``."""
-
-    try:
-        said = subprocess.run([executable, "--version"], stdin=subprocess.DEVNULL,
-                              capture_output=True, text=True, timeout=20, check=False,
-                              env=dict(environ)).stdout
-    except (OSError, UnicodeDecodeError, subprocess.SubprocessError):
-        return False
-    return said.strip().lower().startswith("grok")
+    lines: list[str] = []
+    for name, server in json.loads(cursor)["mcpServers"].items():
+        # A JSON string is a TOML basic string, and a list of them a TOML array.
+        lines += [f"[mcp_servers.{name}]", f"command = {json.dumps(server['command'])}",
+                  f"args = {json.dumps(server.get('args', []))}", f"[mcp_servers.{name}.env]",
+                  *(f"{json.dumps(key)} = {json.dumps(value)}"
+                    for key, value in server.get("env", {}).items())]
+    return "\n".join([*lines, ""]).encode()
 
 
 def cursor_plan(arguments: Sequence[str], *, executable: str, directory: pathlib.Path,
@@ -804,6 +766,8 @@ def cursor_plan(arguments: Sequence[str], *, executable: str, directory: pathlib
     for source, relative in (("cursor-mcp.json", CURSOR_MCP), ("cursor-cli.json", CURSOR_CLI)):
         if (directory / source).exists():
             files[relative] = (directory / source).read_bytes()
+    if grok is not None and CURSOR_MCP in files:
+        files[GROK_CONFIG] = _grok_servers(files.pop(CURSOR_MCP))
     manifest = directory / f"{slot}-project-files.json"
     install_project_files(workspace, files, manifest)
     install_cursor_commit_hook(workspace)

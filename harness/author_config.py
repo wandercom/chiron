@@ -86,7 +86,9 @@ def grok_environment(environ: Mapping[str, str]) -> dict[str, str]:
     project's ``AGENTS.md`` and ``CLAUDE.md`` are read whatever these say."""
 
     home = pathlib.Path(environ.get("HOME") or pathlib.Path.home())
-    found = {"GROK_CLAUDE_MCPS_ENABLED": "false"}  # the home folder's servers, and no others
+    # No server and no Claude Code hook: the lane's own are in Grok Build's own files.
+    found = {"GROK_CLAUDE_MCPS_ENABLED": "false", "GROK_CURSOR_MCPS_ENABLED": "false",
+             "GROK_CLAUDE_HOOKS_ENABLED": "false"}
     for vendor in ("claude", "cursor"):
         folder = home / f".{vendor}"
         for cell, names in (("AGENTS", ("AGENTS.md", "AGENT.md", "CLAUDE.md", "CLAUDE.local.md")),
