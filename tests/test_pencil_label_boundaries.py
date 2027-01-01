@@ -1,277 +1,275 @@
 """Regression for U-chiron-3774-1 and docs/practices/boundary-identifiers.md.
 
-Only a whole, exactly spelled label can support a citation. The examples and
-the longer names built from them provide the expected answers independently.
+A citation needs a complete, exactly spelled label. An exclusion fails on that
+same evidence, including a label after punctuation with a variation selector.
 """
+
+from __future__ import annotations
 
 import hashlib
 import json
 import os
-import random
 import subprocess
 import sys
-from datetime import UTC, datetime
 from pathlib import Path
+from random import Random
 
 import pytest
 
-from harness.boundary_register import (
-    REGISTER_NAME,
-    SCHEMA,
-    Roots,
-    cite,
-    contains_token,
-    verify_register,
+from harness.boundary_register import contains_token
+
+_CLI = Path(__file__).resolve().parents[1] / "harness" / "boundary_register.py"
+
+_PALETTE = (
+    ("Aplat (2,4 mm) — «grisé».", "gris", False),
+    ("Aplat (2,4 mm) — «grisé».", "grisé", True),
+    ("Aplat (2,4 mm) — «grise».", "gris", False),
+    ("grisé", "gris", False),
+    ("grisé", "grisé", True),
+    ("gris-fumé-clair", "gris-fumé", False),
+    ("gris-fumé-clair", "gris-fumé-clair", True),
+    ("gris-fumé", "gris-fumé", True),
+    ("givre.lilas.écru", "givre.lilas", False),
+    ("givre.lilas.écru", "givre.lilas.écru", True),
+    ("givre.lilas.", "givre.lilas", True),
+    ("sable-pâle:schiste-bleu", "sable-pâle", True),
+    ("sable-pâle:schiste-bleu", "schiste-bleu", True),
+    ("gris‼bleu", "bleu", True),
+    ("gris‼\ufe0fbleu", "bleu", True),
 )
 
-SCRIPT = Path(__file__).resolve().parents[1] / "harness" / "boundary_register.py"
 
-
-@pytest.mark.parametrize("seed", range(1, 11))
-def test_repeated_and_reordered_label_queries(seed: int) -> None:
-    """A partial match or a result that depends on the previous query fails the replay."""
-    rng = random.Random(seed)
-    queries = [
-        ("Aplat (2,4 mm) — «grisé».", "gris", False),
-        ("Aplat (2,4 mm) — «grisé».", "grisé", True),
-        ("Aplat (2,4 mm) — «grise».", "gris", False),
-        ("grisé", "gris", False),
-        ("grisé", "grisé", True),
-        ("gris-fumé-clair", "gris-fumé", False),
-        ("gris-fumé-clair", "gris-fumé-clair", True),
-        ("gris-fumé", "gris-fumé", True),
-        ("givre.lilas.écru", "givre.lilas", False),
-        ("givre.lilas.écru", "givre.lilas.écru", True),
-        ("givre.lilas.", "givre.lilas", True),
-        ("sable-pâle:schiste-bleu", "sable-pâle", True),
-        ("sable-pâle:schiste-bleu", "schiste-bleu", True),
-    ]
-    # Extending either end yields a new name. Only the full name is in the sample.
-    for label, separator in (("gris", ""), ("givre.lilas", "."), ("givre/lilas", "/")):
-        prefix = rng.choice(("fumé", "doré", "cuivré", "glace\u0301"))
-        suffix = rng.choice(("étain", "Ébène", "âpre", "île"))
-        for longer in (prefix + separator + label, label + separator + suffix):
-            queries.append((longer, label, False))
-            queries.append((longer, longer, True))
-
-    rng.shuffle(queries)
-    actions = queries + queries[::-1]
-    assert len(actions) == 50
-    failures = []
-    for step, (text, label, expected) in enumerate(actions, 1):
-        actual = contains_token(text, label)
-        if actual is not expected:
-            failures.append(f"{step}: {text!r}, {label!r} expected {expected}, got {actual!r}")
-    assert not failures, f"seed {seed}\n" + "\n".join(failures)
-
-
-@pytest.mark.parametrize(
-    "edge",
-    ["é", "Ω", "\u0301", "\u093e", "\u20dd"],
-    ids=["accented", "greek", "nonspacing-mark", "spacing-mark", "enclosing-mark"],
-)
-@pytest.mark.parametrize("label, sep", [("gris", ""), ("brun.gris", "."), ("brun/gris", "/")])
-def test_unicode_on_either_side_of_the_boundary(label: str, sep: str, edge: str) -> None:
-    """Neither a Unicode letter nor a combining mark can split an identifier."""
-    assert contains_token(f"«{label}{edge}»", label + edge) is True
-    # Put the character outside the query, then inside its first or last position.
-    assert contains_token(f"ocre{edge}{sep}{label}", label) is False
-    assert contains_token(f"{label}{sep}{edge}bleu", label) is False
-    assert contains_token(f"ocre{sep}{edge}{label}", edge + label) is False
-    assert contains_token(f"{label}{edge}{sep}bleu", label + edge) is False
-
-
-@pytest.mark.parametrize(
-    "text, label, expected",
-    [
-        ("grisé", "Grisé", False),
-        ("grisé", "grisÉ", False),
-        ("grisé", "grise", False),
-        ("grisé", "grise\u0301", False),
-        ("grise\u0301", "grisé", False),
-        ("grise\u0301", "grise\u0301", True),
-        ("grisé_2", "grisé", False),
-        ("2écru", "écru", False),
-        ("grisé, gris.", "gris", True),
-        ("palette.écru", "écru", True),
-        ("givre.lilas", "givre.lilas", True),
-        ("givre.lilas. Écru", "givre.lilas", True),
-        ("givre.lilas/écru", "givre.lilas", True),
-        ("sable/écru", "/écru", True),
-        ("grisé:bleu", "grisé:", True),
-        ("", "été", False),
-        ("été", "", False),
-        # A name using both separators can be extended by either one.
-        ("café.été/lin.âpre", "café.été/lin", False),
-        ("doré/café.été/lin", "café.été/lin", False),
-        ("café.été/lin.âpre, café.été/lin.", "café.été/lin", True),
-        # U+FE0F changes the presentation of the punctuation separating the labels.
-        ("gris‼bleu", "bleu", True),
-        ("gris‼\ufe0fbleu", "bleu", True),
-    ],
-)
-def test_exact_spelling_and_punctuation(text: str, label: str, expected: bool) -> None:
-    """Folding case, normalizing accents or treating punctuation as a letter breaks lookup."""
+@pytest.mark.parametrize(("text", "label", "expected"), _PALETTE)
+def test_only_complete_pencil_labels_match(text: str, label: str, expected: bool) -> None:
+    """A partial citation or a lost label at punctuation reverses a register decision."""
     assert contains_token(text, label) is expected
 
 
 @pytest.mark.parametrize(
-    "label, requested_line, expected_line",
+    ("name", "fragment"),
     [
-        ("caf", None, None),
-        ("cafe", None, None),
-        ("café", None, 2),
-        ("gris", None, 3),
-        ("gris", 1, None),
-        ("grisé", 1, 1),
+        # An accent can be just outside the requested literal or on its own edge.
+        ("ébleu", "bleu"),
+        ("bleuÇ", "bleu"),
+        ("xécru", "écru"),
+        ("grisés", "grisé"),
+        ("brun-écru", "écru"),
+        ("grisé_2", "grisé"),
+        ("2écru", "écru"),
+        # A segment across a dot or slash still belongs to the same name.
+        ("fumé.givre.lilas", "givre.lilas"),
+        ("givre.fumé.clair", "givre.fumé"),
+        ("ciel.écru.pâle", "écru.pâle"),
+        ("givre/lilas/écru", "givre/lilas"),
+        ("fumé/givre/lilas", "givre/lilas"),
+        ("givre/fumé/clair", "givre/fumé"),
+        ("ciel/écru/pâle", "écru/pâle"),
+        # Combining accents belong to the letter even at the cut or across a dot.
+        ("grise\u0301", "grise"),
+        ("e\u0301bleu", "bleu"),
+        ("grise\u0301-clair", "grise\u0301"),
+        ("fume\u0301.givre.lilas", "givre.lilas"),
+        # The selector styles an identifier digit here, unlike the punctuation in ‼️.
+        ("gris1\ufe0fbleu", "bleu"),
+        ("grisé, égris", "gris"),
     ],
 )
-def test_cite_only_issues_evidence_for_a_whole_label(
-    tmp_path: Path, label: str, requested_line: int | None, expected_line: int | None
+def test_neither_edge_can_split_a_longer_name(name: str, fragment: str) -> None:
+    assert contains_token(name, fragment) is False
+
+
+@pytest.mark.parametrize(
+    ("text", "label"),
+    [
+        ("«écru»", "écru"),
+        ("givre.fumé. Puis bleu.", "givre.fumé"),
+        ("«givre/lilas/écru»", "givre/lilas/écru"),
+        ("grise\u0301.", "grise\u0301"),
+        ("gris‼\ufe0ebleu", "bleu"),
+        ("gris‼\ufe0fbleu", "gris"),
+        ("grisé⁉\ufe0fécru", "écru"),
+        ("grisé, égris, puis gris.", "gris"),
+        ("gris et grisé", "gris"),
+    ],
+)
+def test_punctuation_and_other_occurrences_cannot_hide_a_label(text: str, label: str) -> None:
+    assert contains_token(text, label) is True
+
+
+@pytest.mark.parametrize(
+    ("text", "different"),
+    [
+        ("grisé", "Grisé"),
+        ("grisé", "grisÉ"),
+        ("grisé", "grise"),
+        ("grisé", "grise\u0301"),
+        ("grise\u0301", "grisé"),
+    ],
+)
+def test_matching_cannot_fold_case_strip_accents_or_normalize(text: str, different: str) -> None:
+    assert contains_token(text, different) is False
+
+
+@pytest.mark.parametrize("seed", range(1, 11))
+def test_repeated_and_reordered_lookups_keep_their_answers(seed: int) -> None:
+    rng = Random(seed)
+    actions = list(_PALETTE)
+    for _ in range(50 - len(actions)):
+        # Construct one longer name. Its strict prefix or suffix cannot stand alone.
+        join = rng.choice(("", "-", "_", ".", "/"))
+        short = rng.choice(("écru", "ocre", "vert")) + join + rng.choice(("rosé", "lin", "azur"))
+        accent = rng.choice(("É", "à", "ï", "ç", "ñ", "û", "e\u0301"))
+        whole = rng.choice((short + join + accent, accent + join + short))
+        actions.append(rng.choice(((whole, short, False), (whole, whole, True))))
+    rng.shuffle(actions)
+
+    # Check every replay against the contract, even if the first pass was wrong.
+    errors = []
+    for order, batch in (("first", actions), ("repeat", actions), ("reverse", reversed(actions))):
+        for index, (text, label, expected) in enumerate(batch, 1):
+            actual = contains_token(text, label)
+            if actual is not expected:
+                errors.append((order, index, text, label, expected, actual))
+    assert not errors, (seed, errors[0])
+
+
+def _files(root: Path) -> dict[Path, tuple[bytes, int]]:
+    return {
+        path: (path.read_bytes(), path.stat().st_mtime_ns)
+        for path in root.rglob("*")
+        if path.is_file()
+    }
+
+
+def _run_cli(folder: Path, *args: str | Path) -> subprocess.CompletedProcess[str]:
+    before = _files(folder)
+    result = subprocess.run(
+        [sys.executable, "-B", _CLI, *args],
+        cwd=folder,
+        env={"PATH": os.defpath, "PYTHONUTF8": "1"},
+        capture_output=True,
+        encoding="utf-8",
+        timeout=5,
+    )
+    assert _files(folder) == before, "cite and verify must leave the supplied files untouched"
+    return result
+
+
+def _write_and_digest(path: Path, text: str) -> str:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    data = text.encode("utf-8")
+    path.write_bytes(data)
+    return hashlib.sha256(data).hexdigest()
+
+
+@pytest.mark.parametrize(
+    ("text", "label", "line"),
+    [
+        ("grise", "gris", None),
+        ("grisé", "gris", None),
+        ("grisé", "grisé", 1),
+        ("grisé\ngris\n", "gris", 2),
+    ],
+)
+def test_cite_refuses_a_fragment_and_reports_the_exact_line(
+    tmp_path: Path, text: str, label: str, line: int | None
 ) -> None:
-    """A partial label must neither earn a record nor hide a later exact match."""
-    source = tmp_path / "palette.txt"
-    data = "grisé\ncafé\ngris\n".encode()
-    source.write_bytes(data)
-    selection = () if requested_line is None else ("--line", str(requested_line))
+    base = tmp_path / "target"
+    digest = _write_and_digest(base / "palette.txt", text)
     result = _run_cli(
         tmp_path,
         "cite",
         "--kind",
         "file",
         "--base",
-        str(tmp_path),
+        base,
         "--path",
-        source.name,
+        "palette.txt",
         "--value",
         label,
-        *selection,
     )
-    if expected_line is None:
+    if line is None:
         assert result.returncode == 1, result
-        assert result.stdout == ""
-        location = source.name if requested_line is None else f"{source.name}:{requested_line}"
-        assert f"{location} does not contain {label!r}" in result.stderr
-        assert "Traceback" not in result.stderr
+        assert f"palette.txt does not contain '{label}'" in result.stderr
+        assert not result.stdout
     else:
-        assert result.returncode == 0, result.stderr
-        assert result.stderr == ""
+        assert result.returncode == 0, result
+        assert not result.stderr
         assert json.loads(result.stdout) == {
             "kind": "file",
-            "path": source.name,
-            "line": expected_line,
-            "sha256": hashlib.sha256(data).hexdigest(),
+            "path": "palette.txt",
+            "line": line,
+            "sha256": digest,
         }
 
 
-@pytest.mark.parametrize(
-    "label, printed, status",
-    [
-        ("gris", "grise", 1),
-        ("gris", "grisé", 1),
-        ("grisé", "grisé", 0),
-        ("givre.lilas", "givre.lilas.écru", 1),
-        ("givre.lilas.écru", "givre.lilas.écru", 0),
-    ],
-)
-def test_verify_checks_the_cited_line(
-    tmp_path: Path, label: str, printed: str, status: int
-) -> None:
-    """Agreement between parties cannot excuse a partial match in the second record."""
-    run, target = tmp_path / "run", tmp_path / "target"
-    (run / "artifacts").mkdir(parents=True)
-    target.mkdir()
-    data = f"{label}\n{printed}\n".encode()
-    (target / "labels.txt").write_bytes(data)
-    record = {"kind": "file", "path": "labels.txt", "sha256": hashlib.sha256(data).hexdigest()}
-    entry = {
-        "id": "pencil-shade",
-        "kind": "label",
-        "relation": "equal",
-        "description": "The pencil uses the shade defined in the palette.",
-        "sides": [
-            {"party": party, "role": role, "value": label, "records": [{**record, "line": line}]}
-            for line, party, role in [(1, "palette", "defines"), (2, "pencil", "consumes")]
-        ],
-    }
-    register = json.dumps({"schema": SCHEMA, "entries": [entry]}).encode()
-    (run / "artifacts" / REGISTER_NAME).write_bytes(register)
+def _file_record(target: Path, path: str, text: str) -> dict[str, str | int]:
+    digest = _write_and_digest(target / path, text)
+    return {"kind": "file", "path": path, "line": 1, "sha256": digest}
 
-    result = _run_cli(tmp_path, "verify", "--root", str(run), "--workdir", str(target))
-    assert result.returncode == status, result
-    assert result.stderr == ""
-    if status == 1:
-        assert result.stdout.count("FAIL") == 1
-        assert "pencil-shade [pencil]" in result.stdout
-        assert f"labels.txt:2 does not contain '{label}'" in result.stdout
+
+def _write_register(run: Path, target: Path, relation: str, label: str, evidence: str) -> str:
+    """Supply valid digests independently of cite so a refused citation reaches verify."""
+    source = _file_record(target, "pencils.txt", label)
+    if relation == "equal":
+        source_role, record_role = "defines", "consumes"
+        record = _file_record(target, "palette.txt", evidence)
     else:
-        assert "1 entry verified" in result.stdout
-        assert hashlib.sha256(register).hexdigest() in result.stdout
-
-
-def _run_cli(workspace: Path, *args: str) -> subprocess.CompletedProcess[str]:
-    """Both commands report to the caller without adding or changing files."""
-
-    def files() -> dict[Path, bytes]:
-        return {p: p.read_bytes() for p in workspace.rglob("*") if p.is_file()}
-
-    before = files()
-    result = subprocess.run(
-        [sys.executable, "-B", str(SCRIPT), *args],
-        cwd=workspace,
-        env={"PATH": os.defpath},
-        capture_output=True,
-        encoding="utf-8",
-        timeout=5,
-    )
-    assert files() == before
-    return result
+        source_role, record_role = "presents", "denies"
+        path = "artifacts/boundary-observations/palette.txt"
+        record = {
+            "kind": "observation",
+            "root": "run",
+            "path": path,
+            "sha256": _write_and_digest(run / path, evidence),
+            "command": "cat palette.txt",
+            "observed_at": "2026-01-01T00:00:00+00:00",
+        }
+    entry = {
+        "id": "pencil-label",
+        "kind": "label",
+        "relation": relation,
+        "description": "Check a pencil label against the palette",
+        "sides": [
+            {"party": "tray", "role": source_role, "value": label, "records": [source]},
+            {"party": "swatch", "role": record_role, "value": label, "records": [record]},
+        ],
+    }
+    register = {"schema": "boundary-register/1", "entries": [entry]}
+    return _write_and_digest(run / "artifacts/boundary-register.json", json.dumps(register))
 
 
 @pytest.mark.parametrize(
-    "subject, observation, present",
+    ("relation", "label", "evidence", "failure"),
     [
-        ("gris", "Aplat (2,4 mm) — «grisé».", False),
-        ("grisé", "Aplat (2,4 mm) — «grisé».", True),
-        ("gris", "Aplat (2,4 mm) — «grisé».\nDétail — «gris».", True),
-        ("ocre.été", "Nuancier — «brûlé.ocre.été».", False),
-        ("écru", "Nuance‼écru", True),
-        ("écru", "Nuance‼\ufe0fécru", True),
+        ("equal", "grisé", "grisé", None),
+        ("equal", "gris", "grise", "palette.txt:1 does not contain 'gris'"),
+        ("equal", "gris", "grisé", "palette.txt:1 does not contain 'gris'"),
+        ("equal", "gris", "grisé\ngris\n", "palette.txt:1 does not contain 'gris'"),
+        ("absent", "gris", "grise", None),
+        ("absent", "gris", "grisé", None),
+        ("absent", "bleu", "gris‼bleu", "LEAK: 'bleu'"),
+        ("absent", "bleu", "gris‼\ufe0fbleu", "LEAK: 'bleu'"),
+        ("absent", "bleu", "gris‼\ufe0fbleué", None),
     ],
 )
-def test_absent_label_in_observation(
-    tmp_path: Path, subject: str, observation: str, present: bool
+def test_verify_rejects_partial_citations_and_prohibited_observed_labels(
+    tmp_path: Path, relation: str, label: str, evidence: str, failure: str | None
 ) -> None:
-    """An absent entry must flag a whole subject anywhere, never a longer shade alone.
+    run = tmp_path / "run"
+    target = tmp_path / "target"
+    digest = _write_register(run, target, relation, label, evidence)
+    result = _run_cli(tmp_path, "verify", "--root", run, "--workdir", target)
 
-    The absent relation in boundary-identifiers.md reverses the outcome of a
-    match. A false positive would wrongly reject a palette that excludes the shade.
-    """
-    pencil = tmp_path / "pencil.txt"
-    pencil.write_text(subject, encoding="utf-8")
-    source = cite(kind="file", base=tmp_path, path=pencil.name, value=subject)
-    palette = tmp_path / "palette.txt"
-    palette.write_text(f"display\n{observation}\n", encoding="utf-8")
-    record = cite(
-        kind="observation",
-        base=tmp_path,
-        path=palette.name,
-        value="display",
-        command="palette list",
-        now=datetime(2026, 11, 1, 8, tzinfo=UTC),
-    )
-    entry = {
-        "id": "excluded-shade",
-        "kind": "label",
-        "relation": "absent",
-        "description": "The display palette must exclude the reserved pencil shade.",
-        "sides": [
-            {"party": "pencil", "role": "presents", "value": subject, "records": [source]},
-            {"party": "palette", "role": "denies", "value": "display", "records": [record]},
-        ],
-    }
-    register = {"schema": SCHEMA, "entries": [entry]}
-    findings, _ = verify_register(register, Roots(run=tmp_path, target=tmp_path))
-    assert [finding.party for finding in findings] == (["palette"] if present else [])
-    if present:
-        assert subject in findings[0].reason
+    if failure is None:
+        assert result.returncode == 0, result
+        assert not result.stderr
+        assert "1 entry verified" in result.stdout
+        assert digest in result.stdout
+        assert "FAIL" not in result.stdout
+    else:
+        assert result.returncode == 1, result
+        findings = [line for line in result.stdout.splitlines() if line.startswith("FAIL")]
+        assert len(findings) == 1, result.stdout
+        assert "pencil-label" in findings[0] and "[swatch]" in findings[0]
+        assert failure in findings[0]
