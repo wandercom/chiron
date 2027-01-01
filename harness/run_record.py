@@ -794,24 +794,39 @@ AGY_SEAT_SCRIPTS = ("dispatcher.py", "run_record.py", "inbox_wake.py", "tmux_lan
                     "status.sh", "git_read.py", "dash_status.py", "lane_needs.py")
 
 
-def agy_kindex_servers(home: Path) -> list[str]:
-    """What the operator's Antigravity calls its Kindex connections: ``kindex``, and every
-    server in its own list whose name is Kindex's with or without a suffix (``kindex-home``).
+def agy_kindex_servers(home: Path, repository: Path,
+                       authorized: Sequence[str]) -> tuple[list[str], list[str]]:
+    """Which Kindex connections a seat may use without asking, and why any other is left to ask.
 
-    A permission rule names one server, so a connection under any other name asked a person for
-    each read and a seat with nobody at the pane stopped there (a field run). A list that is
-    missing or can't be read adds nothing."""
+    The operator says which they are (``[antigravity] kindex``, `model_settings.kindex`): a name
+    that merely looks like Kindex's gets nothing. Each also has to be one connection in what
+    Antigravity itself will load: the operator's two lists and the plugins of the repository the
+    seat trusts (native_session.AGY_PLUGIN). A list that can't be read, or two that disagree about
+    a name, leave it unknown which server the name reaches, so that name asks."""
 
-    names = {"kindex"}
-    for listed in (".gemini/config/mcp_config.json", ".gemini/antigravity-cli/mcp_config.json"):
+    lists = [home / ".gemini/config/mcp_config.json",
+             home / ".gemini/antigravity-cli/mcp_config.json",
+             *sorted(repository.glob(".agents/plugins/*/mcp_config.json"))]
+    found: dict[str, list[object]] = {}
+    for path in lists:
         try:
-            servers = json.loads((home / listed).read_text(encoding="utf-8"))["mcpServers"]
-        except (OSError, ValueError, KeyError, TypeError):
+            servers = json.loads(path.read_text(encoding="utf-8")).get("mcpServers", {})
+            for name, server in servers.items():
+                found.setdefault(name, []).append(server)
+        except FileNotFoundError:
             continue
-        if isinstance(servers, dict):
-            names |= {name for name in servers
-                      if re.fullmatch(r"(?i)kindex(?:[-_][a-z0-9_-]+)?", name)}
-    return sorted(names)
+        except (OSError, ValueError, AttributeError, RecursionError):
+            return [], [f"{path} can't be read, so every Kindex call asks"]
+    allowed, asks = [], []
+    for name in authorized:
+        entries = found.get(name, [])
+        if not entries:
+            asks.append(f"Antigravity lists no connection named {name}")
+        elif any(entry != entries[0] for entry in entries):
+            asks.append(f"Antigravity's lists disagree about {name}, so its calls ask")
+        else:
+            allowed.append(name)
+    return allowed, asks
 
 
 def agy_seat_settings(repository: str, root: Path, tools: Path, python: str,
@@ -2112,8 +2127,17 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
                 print(f"Factory {run}: the {role} seat is Antigravity's own interactive session, "
                       f"started as before and worked by a person in its window: {why}.")
             else:
+                settings = (importlib.import_module("harness.model_settings") if __package__
+                            else importlib.import_module("model_settings"))
+                following = (importlib.import_module("harness.next_best") if __package__
+                             else importlib.import_module("next_best"))
+                kindex, asks = agy_kindex_servers(
+                    Path.home(), Path(doc["repository"]),
+                    settings.kindex(following.environment(root)))
+                for reason in asks:
+                    print(f"factory: warning: {role} seat: {reason}", file=sys.stderr)
                 seat_settings = agy_seat_settings(doc["repository"], root, tools, sys.executable,
-                                                  agy_kindex_servers(Path.home()))
+                                                  kindex)
                 print(f"Factory {run}: the {role} seat is Antigravity's own interactive session. "
                       "It reads its inbox through its own dispatcher loop; its harness commands "
                       "Kindex, and git reads are allowed for this session only.")

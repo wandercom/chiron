@@ -24,9 +24,11 @@ public API is still pre-1.0.
   [A lane's own Kindex](docs/HARNESS.md#a-lanes-own-kindex).
 - An Antigravity coordinator saves to the operator's Kindex, reads company knowledge through it,
   types `kin search`, and runs `dash_status.py` without asking a person each time.
-- An Antigravity coordinator also uses the operator's Kindex without asking when it is connected
-  under a longer name, like `kindex-home`; before, it waited at a permission question with nobody
-  there to answer. A seat started with `FACTORY_LANE_SANDBOX=off` no longer gets a mode that asks.
+- An Antigravity coordinator uses the operator's Kindex without asking under another name too,
+  like `kindex-home`, once the operator names it in `[antigravity] kindex`; before, it waited at a
+  permission question with nobody there to answer. A name that Antigravity doesn't list, or whose
+  entries disagree, asks, and the start says why. A seat started with `FACTORY_LANE_SANDBOX=off`
+  no longer gets a mode that asks.
 - When a model uses up its plan, the next best one can take its role over so the work goes on,
   even if it already holds another role. Both coordinators are told that a seat looks used up, and
   one of them hands it on with `factory hand-on RUN --slot SLOT`; a screen or log never ends a
