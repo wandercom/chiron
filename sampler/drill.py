@@ -223,21 +223,25 @@ def close(work: Path) -> None:
 
     Each names the drill's directory, which nothing else on the machine has in a command line.
     """
-    def left() -> list[int]:
-        shown = subprocess.run(["ps", "-axww", "-o", "pid=,command="], text=True,
-                               capture_output=True, check=False).stdout
-        return [int(line.split(None, 1)[0]) for line in shown.splitlines()
-                if str(work.resolve()) in line and int(line.split(None, 1)[0]) != os.getpid()]
-
     for signal_number in (0, int(signal.SIGTERM), int(signal.SIGKILL)):
-        for pid in left() if signal_number else []:
+        for pid in left(work) if signal_number else []:
             with contextlib.suppress(ProcessLookupError):
                 os.kill(pid, signal_number)
-        deadline = time.monotonic() + 10
-        while left() and time.monotonic() < deadline:
-            time.sleep(0.2)
-        if not left():
+        if not left(work, 10):
             return
+
+
+def left(work: Path, seconds: float = 0) -> dict[int, str]:
+    """Programs that name this directory and are still there after so long, by process id."""
+    deadline = time.monotonic() + seconds
+    while True:
+        shown = subprocess.run(["ps", "-axww", "-o", "pid=,command="], text=True,
+                               capture_output=True, check=True).stdout
+        rows = [line.split(None, 1) for line in shown.splitlines() if str(work.resolve()) in line]
+        found = {int(row[0]): row[1] for row in rows if int(row[0]) != os.getpid()}
+        if not found or time.monotonic() >= deadline:
+            return found
+        time.sleep(0.2)
 
 
 def assessment(work: Path) -> Path:

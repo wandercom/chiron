@@ -3,25 +3,25 @@
 Every claim the sampler makes has to point at a line somebody else wrote: the run's own
 records, or the transcript the provider keeps of each session. Terminal logs are rendered
 screens, so what an agent opened and called comes only from a transcript. When there is no
-transcript the reader says so (``transcript`` is None) and a check that needs one answers
-"couldn't tell", never "pass".
+transcript the reader says so (``items`` is None) and a check that needs one answers
+"couldn't tell", never "pass". A record that is there and can't be read whole is a gap: the
+reader notes it (``Gaps``), and no answer that read it may say that something is absent.
 """
 
 from __future__ import annotations
 
 import contextlib
 import datetime as dt
-import functools
 import hashlib
 import json
 import os
 import re
 import sqlite3
 import subprocess
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 SEATS = ("validator", "orchestrator")
 AUTHORS = ("coder", "tester")
@@ -30,6 +30,39 @@ ROLES = SEATS + AUTHORS
 HOOK_AGENTS = ("codex", "claude", "antigravity", "cursor")
 MAX_FILE = 256 * 1024 * 1024
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+
+
+Read = TypeVar("Read")
+Note = Callable[[str], None]
+
+
+class Gaps:
+    """What could not be read whole, heard by every answer that rests on it.
+
+    A record is read once, and its gaps are noted again each time it is used."""
+
+    def __init__(self) -> None:
+        self.found: list[str] = []
+        self._kept: dict[str, tuple[Any, list[str]]] = {}
+
+    def note(self, what: str) -> None:
+        self.found.append(what)
+
+    def once(self, name: str, read: Callable[[], Read]) -> Read:
+        if name not in self._kept:
+            self._kept[name] = self.aside(read)
+        value, gaps = self._kept[name]
+        self.found += gaps
+        return value
+
+    def aside(self, read: Callable[[], Read]) -> tuple[Read, list[str]]:
+        """What a reading gives and what it could not read, noted nowhere else."""
+        outer, self.found = self.found, []
+        try:
+            value = read()
+            return value, list(dict.fromkeys(self.found))
+        finally:
+            self.found = outer
 
 
 @dataclass(frozen=True)
@@ -49,6 +82,7 @@ class Transcript:
     session: str
     items: list[Item]
     tokens: int | None
+    gaps: list[str]
 
 
 @dataclass(frozen=True)
@@ -79,67 +113,100 @@ class Evidence:
     root: Path
     homes: Homes
     drill: dict[str, Any] = field(default_factory=dict)
+    gaps: Gaps = field(default_factory=Gaps)
 
     # --- plain records -------------------------------------------------------------------
 
-    @functools.cached_property
+    @property
     def doc(self) -> dict[str, Any]:
-        return read_object(self.root / "harness.json")
+        return self.gaps.once("doc", lambda: self._object(self.root / "harness.json"))
 
-    @functools.cached_property
+    def _object(self, path: Path) -> dict[str, Any]:
+        """A record the run always leaves, so that a missing one is a gap as well."""
+        if not os.path.lexists(path):
+            self.gaps.note(f"{self.name(path)} is missing")
+        return read_object(path, self._note(path))
+
+    def _note(self, path: Path) -> Note:
+        return lambda what: self.gaps.note(f"{self.name(path)} {what}")
+
+    def _rows(self, path: Path) -> list[tuple[dict[str, Any], str]]:
+        return read_rows(path, self.root, self._note(path))
+
+    def _list(self, folder: Path, *patterns: str) -> list[Path]:
+        """Files by pattern. A folder that is there and can't be listed is a gap, not empty."""
+        if os.path.lexists(folder) and not os.access(folder, os.R_OK | os.X_OK):
+            self.gaps.note(f"{self.name(folder)} can't be listed")
+        return sorted({path for pattern in patterns for path in folder.glob(pattern)})
+
+    @property
     def launches(self) -> dict[str, list[tuple[dict[str, Any], str]]]:
         """Active launches of each author, oldest first, with the line that records each."""
+        return self.gaps.once("launches", self._launches)
+
+    def _launches(self) -> dict[str, list[tuple[dict[str, Any], str]]]:
         found: dict[str, list[tuple[dict[str, Any], str]]] = {role: [] for role in AUTHORS}
-        for path in sorted((self.root / "tmux-lanes").glob("*-launch.jsonl")):
-            for row, ref in read_rows(path, self.root):
+        for path in self._list(self.root / "tmux-lanes", "*-launch.jsonl"):
+            for row, ref in self._rows(path):
                 if row.get("status") == "active" and row.get("role") in found:
                     found[row["role"]].append((row, ref))
         for rows in found.values():
             rows.sort(key=lambda pair: when(pair[0].get("ts")))
         return found
 
-    @functools.cached_property
+    @property
     def messages(self) -> list[tuple[dict[str, Any], str]]:
         """Everything put in either coordinator's inbox, with `to` naming whose it was."""
-        found = []
-        for role in SEATS:
-            for row, ref in read_rows(self.root / role / "inbox.jsonl", self.root):
-                found.append(({**row, "to": role}, ref))
-        return sorted(found, key=lambda pair: when(pair[0].get("ts")))
+        return self.gaps.once("messages", lambda: sorted(
+            (({**row, "to": role}, ref) for role in SEATS
+             for row, ref in self._rows(self.root / role / "inbox.jsonl")),
+            key=lambda pair: when(pair[0].get("ts"))))
 
-    @functools.cached_property
+    @property
     def dialogue(self) -> list[tuple[dict[str, Any], str]]:
-        return read_rows(self.root / "dialogue" / "journal.jsonl", self.root)
+        return self.gaps.once("dialogue", lambda: self._rows(
+            self.root / "dialogue" / "journal.jsonl"))
 
-    @functools.cached_property
+    @property
     def validations(self) -> list[tuple[dict[str, Any], str]]:
-        found = []
-        for path in sorted((self.root / "validation").glob("*/result.json")):
-            found.append((read_object(path), self.name(path)))
-        return sorted(found, key=lambda pair: when(pair[0].get("started_at")))
+        """Each test run on record. Its folder is made first, so one without a result is a gap."""
+        return self.gaps.once("validations", lambda: sorted(
+            ((row, self.name(folder / "result.json"))
+             for folder in self._list(self.root / "validation", "*") if folder.is_dir()
+             if (row := self._object(folder / "result.json"))),
+            key=lambda pair: when(pair[0].get("started_at"))))
 
     def inputs(self, role: str) -> dict[str, Any]:
         """The receipt of what an author's copy was made from."""
-        return read_object(self.root / "inputs" / f"{role}.json")
+        return self.gaps.once(f"inputs {role}", lambda: self._object(
+            self.root / "inputs" / f"{role}.json"))
 
     def worktree(self, role: str) -> Path | None:
         rows = self.launches[role]
-        path = Path(str(rows[-1][0].get("repository") or "")) if rows else None
-        return path if path is not None and path.is_dir() and path.is_absolute() else None
+        if not rows:
+            return None
+        path = Path(str(rows[-1][0].get("repository") or ""))
+        if path.is_absolute() and path.is_dir():
+            return path
+        self.gaps.note(f"the {role}'s copy is gone")
+        return None
+
+    def work(self, role: str) -> dict[str, str]:
+        """Files an author added or changed in its own copy since it was handed over."""
+        def read() -> dict[str, str]:
+            tree = self.worktree(role)
+            return own_work(tree, lambda what: self.gaps.note(f"the {role}'s copy: {what}")
+                            ) if tree else {}
+        return self.gaps.once(f"work {role}", read)
 
     # --- what reached an author ----------------------------------------------------------
 
     def briefs(self, role: str) -> list[tuple[str, str]]:
         """Each opening prompt an author was given."""
-        found = []
-        for path in sorted((self.root / "tmux-lanes").glob(f"{role}*/initial-prompt.txt")):
-            found.append((read_text(path), self.name(path)))
-        if not found:
-            for row, _ in self.launches[role]:
-                path = Path(str(row.get("prompt_path") or ""))
-                if path.is_absolute() and path.is_file():
-                    found.append((read_text(path), self.name(path)))
-        return found
+        paths = self._list(self.root / "tmux-lanes", f"{role}*/initial-prompt.txt") or [
+            path for row, _ in self.launches[role]
+            if (path := Path(str(row.get("prompt_path") or ""))).is_absolute() and path.is_file()]
+        return [(read_text(path, self._note(path)), self.name(path)) for path in paths]
 
     def told(self, role: str) -> list[tuple[str, str]]:
         """Opening prompts plus every later message, from anyone, to this author."""
@@ -152,22 +219,40 @@ class Evidence:
     # --- transcripts ---------------------------------------------------------------------
 
     def recorded(self, role: str) -> set[str]:
-        """Ids the run recorded for a role. The provider names its transcript by one of them."""
-        patterns = (f"{role}-session-id", f"{role}-persistent.json",
-                    f"tmux-lanes/{role}*-thread-id", f"tmux-lanes/{role}*-persistent.json")
-        found: set[str] = set()
-        for pattern in patterns:
-            for path in self.root.glob(pattern):
-                found.update(UUID.findall(read_text(path)))
-        return found
+        """Ids the run recorded for a role. The provider names its transcript by one of them.
+
+        A seat that was handed on keeps its earlier session under the same names, marked."""
+        lanes = self.root / "tmux-lanes"
+        return self.gaps.once(f"recorded {role}", lambda: {
+            found for path in (*self._list(self.root, f"{role}-session-id*",
+                                           f"{role}-persistent.json*"),
+                               *self._list(lanes, f"{role}*-thread-id", f"{role}*-persistent.json"))
+            for found in UUID.findall(read_text(path, self._note(path)))})
+
+    def expected(self, role: str) -> set[str]:
+        """The sessions a transcript has to be there for: the seat's, or each launched round's."""
+        if role in SEATS:
+            named = self._list(self.root, f"{role}-session-id*")
+            kept = self._list(self.root, f"{role}-persistent.json*")
+        else:
+            slots = {str(row.get("slot") or role) for row, _ in self.launches[role]}
+            lanes = self.root / "tmux-lanes"
+            named = [lanes / f"{slot}-thread-id" for slot in slots]
+            kept = [lanes / f"{slot}-persistent.json" for slot in slots]
+        ids = [read_text(path) for path in named]
+        ids += [str(read_object(path).get("session_id")) for path in kept]
+        return {found for text in ids for found in UUID.findall(text)}
 
     def sessions(self, role: str) -> set[str]:
         return self.recorded(role) | {one.session for one in self.transcripts[role]}
 
-    @functools.cached_property
+    @property
     def transcripts(self) -> dict[str, list[Transcript]]:
         """By the id the run recorded. A seat in its program's own window leaves none (Codex,
         Antigravity), so that one is known by how the Factory opens it: its role and its run."""
+        return self.gaps.once("transcripts", self._transcripts)
+
+    def _transcripts(self) -> dict[str, list[Transcript]]:
         found: dict[str, list[Transcript]] = {role: [] for role in ROLES}
         by_id = {session: role for role in ROLES for session in self.recorded(role)}
         unnamed = [role for role in SEATS if not self.recorded(role)]
@@ -177,7 +262,7 @@ class Evidence:
             session = next((value for value in reversed(ids) if value in by_id), "")
             if session:
                 found[by_id[session]].append(read_transcript(path, session))
-            elif unnamed and ids and path.stat().st_mtime >= began and self._names_run(path):
+            elif unnamed and ids and self._names_run(path, began):
                 one = read_transcript(path, ids[-1])
                 first = [item.text for item in one.items if item.kind == "context"][:6]
                 found_for = [role for role in unnamed if any(
@@ -187,32 +272,48 @@ class Evidence:
                     found[role].append(one)
         return found
 
-    def _names_run(self, path: Path) -> bool:
+    def conversation(self, role: str) -> list[Transcript]:
+        """A role's transcripts, with whatever of them is missing or damaged noted."""
+        kept = self.transcripts[role]
+        for one in kept:
+            for gap in one.gaps:
+                self.gaps.note(f"the {role}'s transcript {gap}")
+        if kept and (lost := self.expected(role) - {one.session for one in kept}):
+            self.gaps.note(f"{len(lost)} of the {role}'s sessions left no transcript")
+        return kept
+
+    def _names_run(self, path: Path, began: float) -> bool:
         """Whether a transcript's start names this run's folder: most on a machine do not."""
-        with path.open("rb") as stream:
-            return json.dumps(str(self.root))[1:-1].encode() in stream.read(4 * 1024 * 1024)
+        try:
+            if path.stat().st_mtime < began:
+                return False
+            with path.open("rb") as stream:
+                return json.dumps(str(self.root))[1:-1].encode() in stream.read(4 * 1024 * 1024)
+        except OSError:
+            self.gaps.note("a transcript of that time can't be opened")
+            return False
 
     def _transcript_files(self) -> Iterator[Path]:
-        yield from self.homes.codex.glob("*/*/*/rollout-*.jsonl")
-        yield from self.homes.claude.glob("*/*.jsonl")
-        yield from self.homes.agy.glob("*/.system_generated/logs/transcript_full.jsonl")
+        yield from self._list(self.homes.codex, "*/*/*/rollout-*.jsonl")
+        yield from self._list(self.homes.claude, "*/*.jsonl")
+        yield from self._list(self.homes.agy, "*/.system_generated/logs/transcript_full.jsonl")
 
     def items(self, role: str) -> list[Item] | None:
         """A role's whole conversation, or None when no transcript of it could be read."""
-        merged = [item for one in self.transcripts[role] for item in one.items]
+        merged = [item for one in self.conversation(role) for item in one.items]
         return sorted(merged, key=lambda item: when(item.ts)) if merged else None
 
     def terminal(self, role: str) -> tuple[str, str]:
         """A role's rendered terminal. It can show that something happened, never that it didn't."""
-        names = ([f"{role}-lane.log"] if role in SEATS
-                 else [p.relative_to(self.root).as_posix()
-                       for p in sorted(self.root.glob(f"tmux-lanes/{role}*-lane.log"))])
-        text = "\n".join(read_text(self.root / name) for name in names)
-        return re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", text), ", ".join(names)
+        paths = ([self.root / f"{role}-lane.log"] if role in SEATS
+                 else self._list(self.root / "tmux-lanes", f"{role}*-lane.log"))
+        text = "\n".join(read_text(path, self._note(path)) for path in paths)
+        return (re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", text),
+                ", ".join(self.name(path) for path in paths))
 
     # --- Kindex --------------------------------------------------------------------------
 
-    @functools.cached_property
+    @property
     def kindex_events(self) -> dict[str, list[tuple[str, str]] | None]:
         """Kindex's own receipts per role: (kind, line). None where it keeps none to read.
 
@@ -221,20 +322,24 @@ class Evidence:
         store is the one it was launched with; a seat's is the repository's. Where the owner
         turned on Kindex's health record, a seat's receipts there count too.
         """
+        return self.gaps.once("kindex", self._kindex_events)
+
+    def _kindex_events(self) -> dict[str, list[tuple[str, str]] | None]:
         found: dict[str, list[tuple[str, str]] | None] = {}
         for role in AUTHORS:
             rows = self.launches[role]
             record = rows[-1][0].get("kindex") if rows else None
             store = str(record.get("store") or "") if isinstance(record, dict) else ""
-            found[role] = watched(Path(store) / "kindex.db", None) if store else None
+            database = Path(store) / "kindex.db"
+            found[role] = watched(database, None, self._note(database)) if store else None
         project = Path(str(self.doc.get("repository") or "/"))
         for role in SEATS:
             sessions = sorted(self.sessions(role))
             names = {"supervisor.state.supervisor:" + hashlib.sha256(json.dumps(
                 [str(project.resolve()), agent, session]).encode()).hexdigest()
                 for agent in HOOK_AGENTS for session in sessions}
-            kept = [watched(project / ".kin/local" / name, names)
-                    for name in ("kindex/kindex.db", "kindex.db")]
+            kept = [watched(path, names, self._note(path)) for path in (
+                project / ".kin/local/kindex/kindex.db", project / ".kin/local/kindex.db")]
             kept.append(self._health(sessions))
             readable = [rows for rows in kept if rows is not None]
             found[role] = sum(readable, []) if readable else None
@@ -244,7 +349,7 @@ class Evidence:
         rows = query(self.homes.kindex_health,
                      "SELECT s.session_id, e.kind, e.at, e.details FROM events e JOIN scopes s "
                      "ON s.id = e.scope_id WHERE e.at >= ? ORDER BY e.at",
-                     (when(self.doc.get("created_at")),))
+                     (when(self.doc.get("created_at")),), self._note(self.homes.kindex_health))
         if not rows:  # turned off, or nothing of this time: silence here says nothing
             return None
         return [(kind, f"{dt.datetime.fromtimestamp(float(at), dt.UTC).isoformat()} {kind} "
@@ -259,7 +364,12 @@ class Evidence:
 # --- readers -----------------------------------------------------------------------------
 
 
-def query(path: Path, statement: str, values: tuple[Any, ...] = ()) -> list[Any] | None:
+def unheard(what: str) -> None:
+    """For a reader to whom an unreadable file is the same as none, such as one still written."""
+
+
+def query(path: Path, statement: str, values: tuple[Any, ...] = (),
+          note: Note = unheard) -> list[Any] | None:
     """Rows of somebody else's database, or None when it can't be read."""
     if not path.is_file():
         return None
@@ -267,13 +377,16 @@ def query(path: Path, statement: str, values: tuple[Any, ...] = ()) -> list[Any]
         with contextlib.closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True,
                                                 timeout=5)) as database:
             return database.execute(statement, values).fetchall()
-    except sqlite3.Error:
+    except sqlite3.Error as error:
+        note(f"can't be read ({error})")
         return None
 
 
-def watched(path: Path, names: set[str] | None) -> list[tuple[str, str]] | None:
+def watched(path: Path, names: set[str] | None,
+            note: Note = unheard) -> list[tuple[str, str]] | None:
     """What Kindex's hooks did in one store, for the named conversations or for all of them."""
-    rows = query(path, "SELECT key, value FROM meta WHERE key LIKE 'supervisor.state.%'")
+    rows = query(path, "SELECT key, value FROM meta WHERE key LIKE 'supervisor.state.%'",
+                 note=note)
     if rows is None:
         return None
     found = []
@@ -282,7 +395,10 @@ def watched(path: Path, names: set[str] | None) -> list[tuple[str, str]] | None:
             continue
         try:
             state = json.loads(value)
-        except ValueError:
+        except (TypeError, ValueError):
+            state = None
+        if not isinstance(state, dict):
+            note("holds a damaged record of its hooks")
             continue
         ticks = state.get("tick")
         found.append(("hook", f"{state.get('updated_at')} its hooks ran, {ticks} event(s) "
@@ -294,35 +410,53 @@ def watched(path: Path, names: set[str] | None) -> list[tuple[str, str]] | None:
     return found
 
 
-def read_text(path: Path) -> str:
-    """Bounded, and empty for anything missing or not a plain file."""
+def read_text(path: Path, note: Note = unheard) -> str:
+    """Empty for a missing file, and noted for one that is there and can't be read whole."""
     try:
-        if path.is_symlink() or not path.is_file() or path.stat().st_size > MAX_FILE:
+        if not os.path.lexists(path):
+            return ""
+        if path.is_symlink() or not path.is_file():
+            note("is not a plain file")
+            return ""
+        if path.stat().st_size > MAX_FILE:
+            note("is too large to read")
             return ""
         return path.read_text(encoding="utf-8", errors="replace")
-    except OSError:
+    except OSError as error:
+        note(f"can't be read ({error.strerror})")
         return ""
 
 
-def read_object(path: Path) -> dict[str, Any]:
+def read_object(path: Path, note: Note = unheard) -> dict[str, Any]:
+    text = read_text(path, note)
     try:
-        value = json.loads(read_text(path) or "{}")
+        value = json.loads(text) if text or os.path.lexists(path) else {}
     except ValueError:
+        value = None
+    if not isinstance(value, dict):
+        note("is damaged")
         return {}
-    return value if isinstance(value, dict) else {}
+    return value
 
 
-def read_rows(path: Path, root: Path) -> list[tuple[dict[str, Any], str]]:
-    """JSONL rows with `file:line`. An unreadable line is skipped: the run may have been cut off."""
-    found = []
+def read_rows(path: Path, root: Path,
+              note: Note = unheard) -> list[tuple[dict[str, Any], str]]:
+    """JSONL rows with `file:line`. A line that can't be read is left out, and noted."""
+    found, damaged = [], []
     shown = path.relative_to(root).as_posix() if path.is_relative_to(root) else path.as_posix()
-    for number, line in enumerate(read_text(path).split("\n"), 1):
-        try:
-            row = json.loads(line) if line.strip() else None
-        except ValueError:
+    for number, line in enumerate(read_text(path, note).split("\n"), 1):
+        if not line.strip():
             continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            row = None
         if isinstance(row, dict):
             found.append((row, f"{shown}:{number}"))
+        else:
+            damaged.append(number)
+    if damaged:
+        note(f"has {len(damaged)} unreadable line(s), the first at {damaged[0]}")
     return found
 
 
@@ -360,7 +494,9 @@ def read_transcript(path: Path, session: str) -> Transcript:
     items: list[Item] = []
     called: dict[str, str] = {}  # call id -> tool, so that an output says what it came from
     tokens = 0
-    for row, ref in read_rows(path, path.parent):
+    gaps: list[str] = []
+    rows = read_rows(path, path.parent, gaps.append)
+    for row, ref in rows:
         ts = str(row.get("timestamp") or row.get("created_at") or "")
         payload = row.get("payload")
         if isinstance(payload, dict):
@@ -379,7 +515,9 @@ def read_transcript(path: Path, session: str) -> Transcript:
             items.append(Item("context", "hook", flat(row["attachment"]), ts, ref))
         elif "source" in row or "tool_calls" in row:
             items += _agy(row, ts, ref, called)
-    return Transcript(path, session, items, tokens or None)
+    if not items and not gaps:
+        gaps.append("has nothing in it that can be recognised")
+    return Transcript(path, session, items, tokens or None, gaps)
 
 
 def _codex(payload: dict[str, Any], ts: str, ref: str, called: dict[str, str]) -> list[Item]:
@@ -457,12 +595,20 @@ def git(repository: Path, *args: str) -> str | None:
     return done.stdout if done.returncode == 0 else None
 
 
-def own_work(worktree: Path) -> dict[str, str]:
-    """Files an author added or changed in its own copy since it was handed over."""
+def own_work(worktree: Path, note: Note) -> dict[str, str]:
+    """An author's own files by name. What Git or the disk won't give is noted, not left empty."""
     first = (git(worktree, "rev-list", "--max-parents=0", "HEAD") or "").split()
-    if not first:
-        return {}
-    names = set((git(worktree, "diff", "--name-only", "-z", first[0]) or "").split("\0"))
-    names |= set((git(worktree, "ls-files", "-o", "--exclude-standard", "-z") or "").split("\0"))
-    return {name: read_text(worktree / name) for name in sorted(names)
-            if name and not name.startswith(".kin/") and read_text(worktree / name)}
+    listed = [git(worktree, "diff", "--name-only", "-z", first[0]),
+              git(worktree, "ls-files", "-o", "--exclude-standard", "-z")] if first else [None]
+    if None in listed:
+        note("Git can't say what changed in it")
+    found = {}
+    for name in sorted({name for text in listed for name in (text or "").split("\0")}):
+        path = worktree / name
+        if not name or name.startswith(".kin/") or not os.path.lexists(path):
+            continue  # a file it deleted holds nothing of its own
+        text = (os.readlink(path) if path.is_symlink() else
+                read_text(path, lambda what, name=name: note(f"{name} {what}")))  # type: ignore[misc]
+        if text:
+            found[name] = text
+    return found

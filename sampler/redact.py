@@ -1,0 +1,32 @@
+"""Take out what only its owner may hold, before a text leaves the run's own logs.
+
+A transcript can hold whatever an agent's commands printed. The judge is another program and
+the verdict goes to other people, so credentials and addresses are taken out of what either
+one is given. Paths, commits and plain numbers stay, because they are what proves a claim.
+"""
+
+from __future__ import annotations
+
+import re
+
+HIDDEN = "[removed]"
+_WHOLE = re.compile(
+    r"-----BEGIN [^\n]*?-----.*?(?:-----END [^\n]*?-----|\Z)"
+    r"|\beyJ[\w-]{8,}\.[\w-]{8,}(?:\.[\w-]*)?"  # a signed token
+    r"|\b(?:sk|pk|rk|gh[opusr]|github_pat|xox[a-z]|xapp|npm|lin_api|glpat|dop_v1|dp)[-_.]"
+    r"(?=[\w.-]*\d)[\w.-]{16,}"
+    r"|\b(?:AKIA|ASIA|AIza)[\w-]{12,}"
+    r"|(?<=://)[^\s/@]+@"  # a name and password in an address
+    r"|(?<![\w.+%-])[\w.+%-]+@[\w-]+\.[\w.-]+",
+    re.S)
+_HEADER = re.compile(
+    r"(?i)((?:proxy-)?authorization|(?:set-)?cookie)(\\?[\"']?\s*[:=]\s*)[^\n]+")
+_BEARER = re.compile(r"(?i)\b(bearer|basic)\s+[\w.~+/-]{12,}=*")
+_FIELD = re.compile(
+    r"(?i)([\w.-]*(?:token|secret|password|passwd|api[_-]?key|credential|private[_-]?key)"
+    r"[\w.-]*\\?[\"']?\s*[:=]\s*)(?![\d.,]+(?:\W|$))(\\?\"[^\"\n]*\"|'[^'\n]*'|[^\s,;]+)")
+
+
+def clean(text: str) -> str:
+    text = _HEADER.sub(rf"\1\2{HIDDEN}", _WHOLE.sub(HIDDEN, text))
+    return _FIELD.sub(rf"\1{HIDDEN}", _BEARER.sub(rf"\1 {HIDDEN}", text))

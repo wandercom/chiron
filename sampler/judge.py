@@ -16,6 +16,8 @@ import tempfile
 from collections.abc import Callable
 from dataclasses import dataclass
 
+from sampler.redact import clean
+
 #: Reads standard input, works in an empty directory, prints an answer. Any CLI will do.
 DEFAULT = "codex exec --sandbox read-only --skip-git-repo-check -"
 LIMIT_SECONDS = 600
@@ -114,7 +116,7 @@ class Judge:
         self.asked = 0
 
     def ask(self, name: str, text: str) -> Answer:
-        question = QUESTIONS[name]
+        question, text = QUESTIONS[name], clean(text)
         if not text.strip():
             return Answer(None, "", "there was nothing to read")
         if len(text) > MAX_TEXT:

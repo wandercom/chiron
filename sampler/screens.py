@@ -16,6 +16,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from sampler.evidence import SEATS, read_object
+from sampler.redact import clean
 
 seat_attention = importlib.import_module("harness.seat_attention")
 
@@ -60,7 +61,7 @@ class Screens:
             self.folder.mkdir(exist_ok=True)
             stamp = dt.datetime.now(dt.UTC).isoformat(timespec="seconds")
             with (self.folder / f"{name.replace('/', '_')}.txt").open("a") as out:
-                out.write(f"===== {stamp}\n{text}\n")
+                out.write(f"===== {stamp}\n{clean(text)}\n")
         same = before is not None and before.text == text
         standing = before is not None and bool(rows) and before.asks == rows
         self.windows[name] = Window(
@@ -74,10 +75,14 @@ class Screens:
             for name, window in self.windows.items() if name in SEATS and window.kinds)
 
     def still(self, now: float) -> bool:
-        """Whether nothing has moved on any screen, or the Validator stands at a question."""
-        validator = self.windows.get("validator")
-        if validator and validator.kinds and now - validator.asked >= STILL_SECONDS:
-            return True
+        """Whether nothing has moved on any screen, or a coordinator stands at a question.
+
+        The Validator can go on without the Orchestrator once it has launched an author."""
+        under_way = any(self.root.glob("tmux-lanes/*-launch.jsonl"))
+        for name in SEATS[:1] if under_way else SEATS:
+            window = self.windows.get(name)
+            if window and window.kinds and now - window.asked >= STILL_SECONDS:
+                return True
         return bool(self.windows) and all(
             now - window.since >= STILL_SECONDS for window in self.windows.values())
 

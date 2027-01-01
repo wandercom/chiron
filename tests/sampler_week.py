@@ -17,6 +17,7 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 
+from factory_runtime.isolation import IsolatedProcessResult
 from sampler.checks import Case, Result, run_all
 from sampler.evidence import Evidence, Homes
 from sampler.judge import Judge
@@ -141,7 +142,7 @@ class Week:
         judge = self.folder / "judge.py"
         judge.write_text(JUDGE)
         return Case(Evidence(self.root, self.homes, self.drill), self.sample,
-                    Product.of(self.repository, self.base), Judge(f"{sys.executable} {judge}"))
+                    Product(self.repository, self.base), Judge(f"{sys.executable} {judge}"))
 
     def check(self) -> dict[str, Result]:
         return {result.id: result for result in run_all(self.finish())}
@@ -282,6 +283,14 @@ def write(path: Path, text: str) -> None:
 
 def rows(path: Path, values: list[dict]) -> None:
     write(path, "".join(json.dumps(value) + "\n" for value in values))
+
+
+def unconfined(root: Path, args: list[str], stdin: str = "") -> IsolatedProcessResult:
+    """Runs this file's own code without the boundary that only macOS has. The boundary itself
+    is tested in ``test_sampler_boundary``."""
+    done = subprocess.run([sys.executable, *args], cwd=root, input=stdin.encode(),
+                          capture_output=True, env={**os.environ, "PYTHONPATH": str(root)})
+    return IsolatedProcessResult((), done.returncode, done.stdout.decode(), done.stderr.decode())
 
 
 Break = Callable[[Week], None]

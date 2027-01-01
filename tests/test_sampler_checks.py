@@ -7,9 +7,15 @@ from pathlib import Path
 
 import pytest
 
+from sampler import product
 from sampler.checks import CHECKS, run_all
 from sampler.evidence import Evidence
-from tests.sampler_week import IDS, Break, Week, at
+from tests.sampler_week import IDS, Break, Week, at, unconfined
+
+
+@pytest.fixture(autouse=True)
+def run_without_the_macos_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(product, "confined", unconfined)
 
 
 def test_a_run_that_kept_every_rule_passes_every_check(tmp_path: Path) -> None:

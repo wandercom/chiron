@@ -13,9 +13,14 @@ from pathlib import Path
 
 import pytest
 
-from sampler import drill, weekly
+from sampler import drill, product, weekly
 from sampler.screens import Screens, capture
-from tests.sampler_week import FACTORY, JUDGE, Week, write
+from tests.sampler_week import FACTORY, JUDGE, Week, unconfined, write
+
+
+@pytest.fixture(autouse=True)
+def run_without_the_macos_boundary(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(product, "confined", unconfined)
 
 
 def kept(home: Path, name: str, break_it: bool) -> Path:
@@ -83,6 +88,22 @@ def test_a_run_nobody_answers_is_ended_and_says_what_it_waits_at(tmp_path: Path)
     kept = (tmp_path / "screens/validator.txt").read_text()
     assert kept.count("Trust this folder?") == 1, "kept when it changes, not at each look"
 
+
+ASKS = "Requesting permission for: python dash_status.py show\n\nRun this command?\n> 1. Yes\n"
+
+
+@pytest.mark.parametrize("launched", [False, True])
+def test_an_orchestrator_at_a_question_holds_a_run_only_until_an_author_is_launched(
+    tmp_path: Path, launched: bool
+) -> None:
+    if launched:
+        write(tmp_path / "tmux-lanes/coder-launch.jsonl", "{}\n")
+    screens = Screens(tmp_path, tmp_path / "screens")
+    for minute in range(0, 31, 5):
+        screens.seen("orchestrator", ASKS, minute * 60)
+        screens.seen("validator", f"Loading ({minute}m)", minute * 60)
+    assert screens.still(30 * 60) is not launched
+    assert screens.waiting().startswith("the orchestrator waited at a question")
 
 def test_a_run_that_moves_is_left_alone(tmp_path: Path) -> None:
     screens = Screens(tmp_path, tmp_path / "screens")

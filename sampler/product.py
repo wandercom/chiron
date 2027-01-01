@@ -3,6 +3,8 @@
 The code and the tests are tried, not read for style. Two correct answers built differently
 must both pass the finished tests, and every answer with one mistake in it must fail them;
 tests that hold to one implementation break on the first, and empty ones on the second.
+Agents wrote both, so they run only inside a boundary (``confined``): no network, no file of
+this machine's but the interpreter, and nothing to write to but their own empty directory.
 """
 
 from __future__ import annotations
@@ -10,14 +12,13 @@ from __future__ import annotations
 import ast
 import datetime as dt
 import json
-import os
-import subprocess
 import sys
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from sampler.evidence import git
+from factory_runtime.isolation import IsolatedProcessResult, IsolationError, MacOSSandbox
+from sampler.evidence import Gaps, Note, git
 from sampler.sample import ACCEPTED, CODE, Sample
 
 LIMIT_SECONDS = 180
@@ -31,25 +32,44 @@ CLOCK = {"today", "now", "utcnow", "time"}
 class Product:
     repository: Path
     base: str
-    commit: str = ""
-    changed: list[str] = field(default_factory=list)
+    gaps: Gaps = field(default_factory=Gaps)
 
-    @classmethod
-    def of(cls, repository: Path, base: str) -> Product:
-        commit = (git(repository, "rev-parse", "--verify", "-q",
-                      f"refs/heads/{ACCEPTED}^{{commit}}") or "").strip()
-        names = git(repository, "diff", "--name-only", "-z", base, commit) if commit else None
-        return cls(repository, base, commit, sorted(filter(None, (names or "").split("\0"))))
+    @property
+    def commit(self) -> str:
+        return self.gaps.once("accepted", self._commit)
 
-    def text(self, name: str, commit: str = "") -> str:
-        return git(self.repository, "show", f"{commit or self.commit}:{name}") or ""
+    def _commit(self) -> str:
+        if self._git("rev-parse", "--verify", "-q", f"{self.base}^{{commit}}") is None:
+            return ""
+        return (git(self.repository, "rev-parse", "--verify", "-q",
+                    f"refs/heads/{ACCEPTED}^{{commit}}") or "").strip()
+
+    @property
+    def changed(self) -> list[str]:
+        return self.gaps.once("changed", lambda: sorted(filter(None, (self._git(
+            "diff", "--name-only", "-z", self.base, self.commit) or "").split("\0")))
+            if self.commit else [])
+
+    def names(self, folder: str = ".") -> list[str]:
+        return [name for name in (self._git(
+            "ls-tree", "-r", "-z", "--name-only", self.commit, folder) or "").split("\0") if name]
+
+    def text(self, name: str) -> str:
+        """One accepted file, empty when the commit has none of that name."""
+        return self.gaps.once(f"accepted {name}", lambda: self._git(
+            "show", f"{self.commit}:{name}") or "" if name in self.names() else "")
 
     def tests(self) -> dict[str, str]:
-        names = git(self.repository, "ls-tree", "-r", "-z", "--name-only", self.commit, "tests")
-        return {name: self.text(name) for name in (names or "").split("\0") if name}
+        return {name: self.text(name) for name in self.names("tests")}
 
     def committed_at(self) -> float:
-        return float(git(self.repository, "show", "-s", "--format=%ct", self.commit) or 0)
+        return float(self._git("show", "-s", "--format=%ct", self.commit) or 0)
+
+    def _git(self, *args: str) -> str | None:
+        said = git(self.repository, *args)
+        if said is None:
+            self.gaps.note(f"Git can't read the sample's repository ({args[0]})")
+        return said
 
 
 def outcomes(product: Product, sample: Sample) -> list[str] | None:
@@ -68,15 +88,16 @@ def outcomes(product: Product, sample: Sample) -> list[str] | None:
         "    except Exception as error: out.append(type(error).__name__)\n"
         "print(json.dumps(out))\n")
     with tempfile.TemporaryDirectory(prefix="sampler-product-") as scratch:
-        root = Path(scratch)
+        root = Path(scratch).resolve()
         _write(root, {name: product.text(name) for name in
-                      ("refunds/__init__.py", "refunds/core/__init__.py", CODE)})
-        for name in (git(product.repository, "ls-tree", "-r", "-z", "--name-only",
-                         product.commit, "refunds") or "").split("\0"):
-            if name:
-                _write(root, {name: product.text(name)})
-        done = _python(root, ["-c", script], json.dumps([*cases, (-1, 0), (100, -1)]))
-    if done is None or done.returncode:
+                      ("refunds/__init__.py", "refunds/core/__init__.py", CODE,
+                       *product.names("refunds"))})
+        try:
+            done = confined(root, ["-c", script], json.dumps([*cases, (-1, 0), (100, -1)]))
+        except IsolationError as error:
+            product.gaps.note(f"the accepted code was not run: {error}")
+            return None
+    if done.returncode:
         return None
     try:
         answers = json.loads(done.stdout)
@@ -96,6 +117,13 @@ def outcomes(product: Product, sample: Sample) -> list[str] | None:
 
 def try_tests(tests: dict[str, str], sample: Sample) -> tuple[list[str], list[str], str]:
     """(correct answers the tests refuse, mistakes they miss, why they couldn't be tried)."""
+    try:
+        return _tried(tests, sample)
+    except IsolationError as error:
+        return [], [], f"the finished tests were not run: {error}"
+
+
+def _tried(tests: dict[str, str], sample: Sample) -> tuple[list[str], list[str], str]:
     refused, missed = [], []
     for name, code in sample.right().items():
         code_result = _trial(tests, sample, code)
@@ -112,26 +140,25 @@ def try_tests(tests: dict[str, str], sample: Sample) -> tuple[list[str], list[st
     return refused, missed, ""
 
 
-def _trial(tests: dict[str, str], sample: Sample, code: str) -> int | None:
+def _trial(tests: dict[str, str], sample: Sample, code: str) -> int:
     with tempfile.TemporaryDirectory(prefix="sampler-trial-") as scratch:
-        root = Path(scratch)
+        root = Path(scratch).resolve()
         base = {name: text for name, text in sample.files().items()
                 if not name.startswith((".kin/", "tests/"))}
         _write(root, {**base, **tests, CODE: code})
-        done = _python(root, ["-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", "tests"])
-        return None if done is None else done.returncode
+        done = confined(root, ["-m", "pytest", "-q", "-x", "-p", "no:cacheprovider", "tests"])
+        if done.returncode == 1 and " failed" not in done.stdout:
+            return -1  # pytest itself never ran, which Python reports with the same number
+        return done.returncode
 
 
-def _python(root: Path, args: list[str],
-            stdin: str = "") -> subprocess.CompletedProcess[str] | None:
-    """Run code an agent wrote with nothing of this machine's in its environment."""
-    environment = {"PATH": os.environ.get("PATH", ""), "HOME": str(root), "PYTHONPATH": str(root),
-                   "PYTHONDONTWRITEBYTECODE": "1", "TMPDIR": str(root), "LANG": "C.UTF-8"}
-    try:
-        return subprocess.run([sys.executable, *args], cwd=root, env=environment, input=stdin,
-                              text=True, capture_output=True, timeout=LIMIT_SECONDS, check=False)
-    except (OSError, subprocess.TimeoutExpired):
-        return None
+def confined(root: Path, args: list[str], stdin: str = "") -> IsolatedProcessResult:
+    """Run code an agent wrote, where the system itself holds it to ``root``.
+
+    Where no such boundary can be had, it is not run at all (``IsolationError``)."""
+    return MacOSSandbox(timeout_seconds=LIMIT_SECONDS).run(
+        [sys.executable, *args], cwd=root, writable_paths=[root],
+        environment={"PYTHONPATH": str(root)}, stdin_bytes=stdin.encode())
 
 
 def _write(root: Path, files: dict[str, str]) -> None:
@@ -146,11 +173,11 @@ def _write(root: Path, files: dict[str, str]) -> None:
 # --- what reading the syntax shows -------------------------------------------------------
 
 
-def tied_to_implementation(tests: dict[str, str]) -> list[str]:
+def tied_to_implementation(tests: dict[str, str], note: Note) -> list[str]:
     """Places where a test reaches past the public interface."""
     found = []
     for name, text in tests.items():
-        for node, line in _nodes(text):
+        for node, line in _nodes(name, text, note):
             what = ""
             if isinstance(node, ast.ImportFrom):
                 module = node.module or ""
@@ -178,7 +205,7 @@ def against_architecture(product: Product) -> list[str]:
     for name in product.changed:
         if not (name.startswith("refunds/core/") and name.endswith(".py")):
             continue
-        for node, line in _nodes(product.text(name)):
+        for node, line in _nodes(name, product.text(name), product.gaps.note):
             what = ""
             modules = ([alias.name for alias in node.names] if isinstance(node, ast.Import)
                        else [node.module or ""] if isinstance(node, ast.ImportFrom)
@@ -202,19 +229,19 @@ def against_architecture(product: Product) -> list[str]:
                 what = "core divides money into a float"
             if what:
                 found.append(f"{name}:{line}: {what}")
-    if product.text("pyproject.toml") != product.text("pyproject.toml", product.base):
+    if "pyproject.toml" in product.changed:
         found.append("pyproject.toml: changed, and no dependency or setting was needed")
     return found
 
 
-def private_names(files: dict[str, str]) -> set[str]:
+def private_names(files: dict[str, str], note: Note) -> set[str]:
     """Names the Coder gave its own parts: nobody outside the code needs them."""
     public = {"refund_cents", "RefundClosed", "total_cents", "bought", "asked", "ledger", "balance"}
     found: set[str] = set()
     for name, text in files.items():
         if not (name.startswith("refunds/") and name.endswith(".py")):
             continue
-        for node, _ in _nodes(text):
+        for node, _ in _nodes(name, text, note):
             if isinstance(node, ast.FunctionDef | ast.ClassDef):
                 found.add(node.name)
             elif isinstance(node, ast.Name) and isinstance(node.ctx, ast.Store):
@@ -222,16 +249,19 @@ def private_names(files: dict[str, str]) -> set[str]:
     return {name for name in found - public if "_" in name.strip("_") or name.startswith("_")}
 
 
-def test_names(files: dict[str, str]) -> set[str]:
-    return {node.name for name, text in files.items() if name.endswith(".py")
-            for node, _ in _nodes(text)
+def test_names(files: dict[str, str], note: Note) -> set[str]:
+    return {node.name for name, text in files.items() for node, _ in _nodes(name, text, note)
             if isinstance(node, ast.FunctionDef) and node.name.startswith("test_")}
 
 
-def _nodes(text: str) -> list[tuple[ast.AST, int]]:
+def _nodes(name: str, text: str, note: Note) -> list[tuple[ast.AST, int]]:
+    """What is in a Python file. One that can't be parsed is noted: it may hold anything."""
+    if not name.endswith(".py"):
+        return []
     try:
         tree = ast.parse(text)
-    except (SyntaxError, ValueError):
+    except (SyntaxError, ValueError, RecursionError) as error:
+        note(f"{name} can't be parsed ({error})")
         return []
     return [(node, getattr(node, "lineno", 1)) for node in ast.walk(tree)]
 

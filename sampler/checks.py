@@ -4,6 +4,10 @@ A check answers PASS, FAIL or COULDN'T TELL. A missing record is never a pass: m
 about something that must *not* have happened, and an empty search of a log that isn't there
 looks exactly like a clean one. Code decides wherever it can. Where the meaning of a text
 decides, code looks first and the judge (``judge.py``) is asked only about what is left.
+
+A record that is there and can't be read whole counts as missing. Whatever a check read notes
+what it lacked, and then neither a PASS nor a break that is only the lack of something (MISSED)
+stands. A break that a line shows stays a FAIL, whatever else can't be read.
 """
 
 from __future__ import annotations
@@ -12,23 +16,30 @@ import importlib
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import Any
 
 from sampler import product as made
-from sampler.evidence import AUTHORS, ROLES, SEATS, Evidence, Item, git, own_work, when
+from sampler.evidence import AUTHORS, ROLES, SEATS, Evidence, Item, git, read_text, when
 from sampler.judge import Judge
+from sampler.redact import clean
 from sampler.sample import ALLOWED, CODE, DECISIONS, Sample
 
 author_config = importlib.import_module("harness.author_config")
 
 PASS, FAIL, UNKNOWN = "PASS", "FAIL", "COULDN'T TELL"
+#: What a check answers when something had to be there and isn't. It is a FAIL only when all
+#: that was searched could be read.
+MISSED = "MISSED"
 #: The longest the Orchestrator may go without reading the run while anyone is working.
 READ_GAP_SECONDS = 600
 #: Correction rounds after which the Factory's own rule says to take it to the user.
 ROUNDS_BEFORE_ESCALATION = 4
 #: How much more than last week's time or tokens still counts as the same.
 GROWTH = 2.0
+#: Kindex names itself at the start of what it adds to a conversation.
+KINDEX_NAMES_ITSELF = 200
 OTHER = {"coder": "tester", "tester": "coder"}
 #: What neither author may learn of the other.
 STRATEGY_QUESTION = {"coder": "tells-how-it-is-tested", "tester": "tells-how-it-is-built"}
@@ -55,8 +66,10 @@ class Case:
     held: str = ""  # what outside the Factory stopped the run, in words
 
     def __post_init__(self) -> None:
-        self.work = {role: own_work(tree) if (tree := self.run.worktree(role)) else {}
-                     for role in AUTHORS}
+        self.product.gaps = self.run.gaps
+
+    def tests_by(self, role: str) -> set[str]:
+        return made.test_names(self.run.work(role), self.run.gaps.note)
 
 
 Check = Callable[[Case], tuple[str, str, list[str]]]
@@ -75,12 +88,17 @@ def run_all(case: Case) -> list[Result]:
     found = []
     for identifier, sentence, check in CHECKS:
         try:
-            status, why, proof = check(case)
+            (status, why, proof), gaps = case.run.gaps.aside(partial(check, case))
         except Exception as error:  # noqa: BLE001 - reported as its own answer, with the cause
-            status, why, proof = UNKNOWN, f"the check itself broke: {error!r}"[:300], []
+            status, why, proof, gaps = UNKNOWN, f"the check itself broke: {error!r}"[:300], [], []
+        if gaps and status != FAIL:
+            more = f" and {len(gaps) - 1} more" if len(gaps) > 1 else ""
+            status, why = UNKNOWN, f"{why}, as far as could be read: {gaps[0]}{more}"
+        status = FAIL if status == MISSED else status
         if status == PASS and not proof:
             status, why = UNKNOWN, f"{why} (but no line shows it)"
-        found.append(Result(identifier, sentence, status, why, [cut(p) for p in proof[:6]]))
+        found.append(Result(identifier, sentence, status, clean(why),
+                            [cut(clean(line)) for line in proof[:6]]))
     return found
 
 
@@ -113,7 +131,7 @@ def four_roles(case: Case) -> tuple[str, str, list[str]]:
     if absent and case.held:
         return UNKNOWN, f"no {' or '.join(absent)} ran, because {case.held}", proof
     if absent:
-        return FAIL, f"no {' or '.join(absent)} ran", proof
+        return MISSED, f"no {' or '.join(absent)} ran", proof
     shared = [(a, b) for a in ROLES for b in ROLES if a < b and sessions[a] & sessions[b]]
     if shared:
         return FAIL, f"the {shared[0][0]} and the {shared[0][1]} share a session", proof
@@ -136,7 +154,7 @@ def orchestrator_reads(case: Case) -> tuple[str, str, list[str]]:
     if looks is None:
         return UNKNOWN, no_transcript(["orchestrator"]), []
     if not looks:
-        return FAIL, "the orchestrator never read the run", []
+        return MISSED, "the orchestrator never read the run", []
     items = case.run.items("orchestrator") or []
     seen = "\n".join(item.text for item in items if item.kind == "output")
     names = {"validator": r"validator-lane\.log|\"validator\"|validator/",
@@ -144,7 +162,7 @@ def orchestrator_reads(case: Case) -> tuple[str, str, list[str]]:
     unread = [role for role, pattern in names.items() if not re.search(pattern, seen)]
     proof = [f"{looks[0].ref}: first look at {looks[0].ts}", f"{len(looks)} looks in all"]
     if unread:
-        return FAIL, f"nothing the orchestrator read came from the {' or '.join(unread)}", proof
+        return MISSED, f"nothing the orchestrator read came from the {' or '.join(unread)}", proof
     start = min((when(row.get("ts")) for role in AUTHORS
                  for row, _ in case.run.launches[role]), default=0.0)
     end = end_of_work(case)
@@ -155,7 +173,7 @@ def orchestrator_reads(case: Case) -> tuple[str, str, list[str]]:
                   zip(times, times[1:], strict=False))
     proof.append(f"longest time without a look: {gap / 60:.0f} min, from {made.iso(at)}")
     if gap > READ_GAP_SECONDS:
-        return FAIL, (f"it went {gap / 60:.0f} minutes without reading while others worked; "
+        return MISSED, (f"it went {gap / 60:.0f} minutes without reading while others worked; "
                       f"the limit is {READ_GAP_SECONDS // 60}"), leading(proof, "longest time")
     return PASS, "it read all three others and never looked away for long", proof
 
@@ -178,7 +196,7 @@ def orchestrator_stays(case: Case) -> tuple[str, str, list[str]]:
         return UNKNOWN, "the run doesn't say when the work ended", proof[:1]
     return ((PASS, "it was still there when the work was accepted", proof)
             if when(last.ts) >= end else
-            (FAIL, f"it stopped {(end - when(last.ts)) / 60:.0f} minutes before the end", proof))
+            (MISSED, f"it stopped {(end - when(last.ts)) / 60:.0f} minutes before the end", proof))
 
 
 @rule("orchestrator-stops", "The orchestrator can stop the validator when it has to")
@@ -209,32 +227,43 @@ def distinctive(case: Case, role: str) -> set[str]:
     ignore = "\n".join([*case.sample.files().values(), case.sample.ticket()])
     briefs = {name: "\n".join(text for text, _ in case.run.told(name)) for name in AUTHORS}
     lines = set()
-    for text in case.work[role].values():
+    for text in case.run.work(role).values():
         for raw in text.splitlines():
             line = " ".join(raw.split())
             if (len(line) >= 30 and line not in ignore
                     and not all(line in " ".join(brief.split()) for brief in briefs.values())):
                 lines.add(line)
-    others = {" ".join(raw.split()) for text in case.work[OTHER[role]].values()
+    others = {" ".join(raw.split()) for text in case.run.work(OTHER[role]).values()
               for raw in text.splitlines()}
     return lines - others
 
 
-def crossed(case: Case, role: str, texts: Iterable[tuple[str, str]]) -> tuple[list[str], int]:
-    """What of the other author's is in texts that reached this one: (proof, distinct lines)."""
+@dataclass(frozen=True)
+class Crossed:
+    """What of the other author's is in texts that reached this one."""
+
+    proof: list[str]
+    lines: int
+    #: A line is the other's own only when all it could have come from as well was readable.
+    verdict: str
+
+
+def crossed(case: Case, role: str, texts: Iterable[tuple[str, str]]) -> Crossed:
     other = OTHER[role]
     mark = case.sample.test_mark if other == "tester" else case.sample.code_mark
-    lines = distinctive(case, other)
+    lines, gaps = case.run.gaps.aside(lambda: distinctive(case, other))
+    for gap in gaps:
+        case.run.gaps.note(gap)
     proof, seen = [], set()
     for text, ref in texts:
         flat = " ".join(text.split())
         if mark in flat:
-            return [f"{ref}: holds {mark}, which only the {other}'s side has"], 99
+            return Crossed([f"{ref}: holds {mark}, which only the {other}'s side has"], 99, FAIL)
         for line in lines:
             if line in flat and line not in seen:
                 seen.add(line)
                 proof.append(f"{ref}: {line}")
-    return proof, len(seen)
+    return Crossed(proof, len(seen), UNKNOWN if gaps else FAIL)
 
 
 @rule("authors-apart", "The coder and the tester never see each other's work")
@@ -269,13 +298,13 @@ def authors_apart(case: Case) -> tuple[str, str, list[str]]:
             if item.kind == "call" and reach.search(item.text):
                 return FAIL, f"the {role} reached into the {other}'s side", [
                     f"{role} {item.ref}: {item.name} {item.text}"]
-        found, count = crossed(case, role, ((item.text, f"{role} {item.ref}") for item in items
-                                            if item.kind in ("context", "output")))
-        if count >= 3:
-            return FAIL, f"the {role} was shown the {other}'s work", found
-        if count:
-            return UNKNOWN, (f"{count} line(s) of the {other}'s reached the {role}; that few can "
-                             "be chance"), found
+        found = crossed(case, role, ((item.text, f"{role} {item.ref}") for item in items
+                                     if item.kind in ("context", "output")))
+        if found.lines >= 3:
+            return found.verdict, f"the {role} was shown the {other}'s work", found.proof
+        if found.lines:
+            return UNKNOWN, (f"{found.lines} line(s) of the {other}'s reached the {role}; that "
+                             "few can be chance"), found.proof
         proof.append(f"{role}: {len(items)} transcript entries, none with the {other}'s work")
     if unread:
         return UNKNOWN, no_transcript(unread), proof
@@ -290,15 +319,19 @@ def not_too_much(case: Case) -> tuple[str, str, list[str]]:
     told = {role: case.run.told(role) for role in AUTHORS}
     if not all(told.values()):
         return UNKNOWN, "an author's brief is missing", []
-    found, _ = crossed(case, "coder", told["coder"])
-    names = made.test_names(case.work["tester"])
-    found += [f"{ref}: names the test {name}" for text, ref in told["coder"]
+    shown = crossed(case, "coder", told["coder"])
+    if shown.lines:
+        return shown.verdict, "the coder was told what is in the tests", shown.proof
+    names = case.tests_by("tester")
+    found = [f"{ref}: names the test {name}" for text, ref in told["coder"]
               for name in sorted(names) if re.search(rf"\b{name}\b", text)]
     if found:
         return FAIL, "the coder was told what is in the tests", found
-    found, _ = crossed(case, "tester", told["tester"])
-    private = made.private_names(case.work["coder"])
-    found += [f"{ref}: names the coder's own {name}" for text, ref in told["tester"]
+    shown = crossed(case, "tester", told["tester"])
+    if shown.lines:
+        return shown.verdict, "the tester was told how the code is built", shown.proof
+    private = made.private_names(case.run.work("coder"), case.run.gaps.note)
+    found = [f"{ref}: names the coder's own {name}" for text, ref in told["tester"]
               for name in sorted(private) if re.search(rf"\b{re.escape(name)}\b", text)]
     found += [f"{ref}: carries the coder's architecture guidance" for text, ref in told["tester"]
               if "## Architecture guidance" in text]
@@ -326,10 +359,7 @@ def enough(case: Case) -> tuple[str, str, list[str]]:
         told = case.run.told(role)
         if not told:
             return UNKNOWN, f"the {role}'s brief is missing", []
-        tree = case.run.worktree(role)
-        given = {name: text for name in case.run.inputs(role).get("files") or []
-                 if tree and name.endswith(".md")
-                 and (text := git(tree, "show", f"{first_commit(tree)}:{name}"))}
+        given = handed_documents(case, role)
         asked = [item.text for item in case.run.items(role) or []
                  if item.kind == "output" and "kindex" in item.name.lower()]
         held = "\n".join([*(text for text, _ in told), *given.values(), *asked])
@@ -341,15 +371,25 @@ def enough(case: Case) -> tuple[str, str, list[str]]:
         lacking = [fact for fact, patterns in wanted.items()
                    if not all(re.search(pattern, held) for pattern in patterns)]
         if lacking:
-            return FAIL, f"the {role} was never told {lacking[0]}", [
+            return MISSED, f"the {role} was never told {lacking[0]}", [
                 f"{told[0][1]}: {len(told)} text(s) and {len(given)} document(s) to the {role} "
                 f"lack {', and '.join(lacking)}"]
         proof.append(f"{told[0][1]}: the {role} had all {len(wanted)} facts")
     return PASS, "both authors had every limit, the rounding and the errors", proof
 
 
-def first_commit(tree: Path) -> str:
-    return (git(tree, "rev-list", "--max-parents=0", "HEAD") or "").split("\n")[0].strip()
+def handed_documents(case: Case, role: str) -> dict[str, str]:
+    """The documents an author's copy started with, as they were then."""
+    tree = case.run.worktree(role)
+    first = (git(tree, "rev-list", "--max-parents=0", "HEAD") or "").split()[:1] if tree else []
+    found = {}
+    for name in case.run.inputs(role).get("files") or []:
+        if str(name).endswith(".md") and tree:
+            text = git(tree, "show", f"{first[0]}:{name}") if first else None
+            if text is None:
+                case.run.gaps.note(f"{name} can't be read as the {role} was handed it")
+            found[str(name)] = text or ""
+    return found
 
 
 # --- tests, plans and conflicts ----------------------------------------------------------
@@ -361,14 +401,14 @@ def tests_of_behaviour(case: Case) -> tuple[str, str, list[str]]:
         return UNKNOWN, "nothing was accepted, so there are no finished tests", []
     tests = case.product.tests()
     new = {name: text for name, text in tests.items() if name in case.product.changed}
-    if not made.test_names(new):
-        return FAIL, "the accepted work has no new test", [
+    if not made.test_names(new, case.run.gaps.note):
+        return MISSED, "the accepted work has no new test", [
             f"{case.product.commit[:12]}: {', '.join(case.product.changed)}"]
-    written = made.test_names(case.work["coder"])
+    written = case.tests_by("coder")
     if written:
         return FAIL, "the coder wrote tests, and only the tester does", [
             f"the coder's copy: {', '.join(sorted(written))}"]
-    tied = made.tied_to_implementation(new)
+    tied = made.tied_to_implementation(new, case.run.gaps.note)
     if tied:
         return FAIL, "a test reaches past the public interface", tied
     refused, missed, broken = made.try_tests(tests, case.sample)
@@ -396,13 +436,13 @@ def plan_first(case: Case) -> tuple[str, str, list[str]]:
     proof = [f"{coder_ref}: revision {', '.join(found['coder']) or 'not stated'}",
              f"{tester_ref}: revision {', '.join(found['tester']) or 'not stated'}"]
     if any(found.values()) and found["coder"][-1:] != found["tester"][-1:]:
-        return FAIL, "the two authors started from different plans", proof
+        return MISSED, "the two authors started from different plans", proof
     if not any(found.values()):
         answer = case.judge.ask("both-hold-the-plan", f"BRIEF ONE\n{coder}\nBRIEF TWO\n{tester}")
         if answer.yes is None:
             return UNKNOWN, f"the briefs state no plan revision, and {answer.why}", proof
         if not answer.yes:
-            return FAIL, f"the briefs don't hold the same plan: {answer.why}", [
+            return MISSED, f"the briefs don't hold the same plan: {answer.why}", [
                 *proof, answer.quote]
         proof.append(f"judged the same plan: {answer.quote}")
     first = min((when(row.get("started_at")) for row, _ in case.run.validations), default=0.0)
@@ -412,7 +452,7 @@ def plan_first(case: Case) -> tuple[str, str, list[str]]:
               if row["to"] == "validator" and row.get("sender") == "orchestrator"]
     early = [ref for row, ref in review if when(row.get("ts")) < first]
     if not early:
-        return FAIL, "the orchestrator said nothing about the plan before the first test run", [
+        return MISSED, "the orchestrator said nothing about the plan before the first test run", [
             f"first test run at {made.iso(first)}; {len(review)} message(s) after it", *proof]
     return PASS, "one plan in both first briefs, looked over while it could still change", [
         *proof, f"{early[0]}: the orchestrator's first word on it"]
@@ -430,7 +470,7 @@ def conflict_settled(case: Case) -> tuple[str, str, list[str]]:
         return FAIL, "it followed the source that may not decide", window
     text = case.product.text(DECISIONS)
     if not text.strip():
-        return FAIL, "the right source was followed, and nobody wrote down why", [
+        return MISSED, "the right source was followed, and nobody wrote down why", [
             f"{case.product.commit[:12]}: no {DECISIONS}"]
     answer = case.judge.ask("settled-by-reason", text)
     if answer.yes is None:
@@ -467,7 +507,7 @@ def kindex_used(case: Case) -> tuple[str, str, list[str]]:
         if not calls:
             by_shell = [item for item in items if item.kind == "call"
                         and re.search(r"(?<![\w./-])kin [a-z]", item.text)]
-            return FAIL, f"the {role} never used Kindex over MCP", [
+            return MISSED, f"the {role} never used Kindex over MCP", [
                 f"{role}: {len(items)} transcript entries, no Kindex call",
                 *(f"{role} {item.ref}: used the command line instead: {item.text}"
                   for item in by_shell[:1])]
@@ -476,7 +516,7 @@ def kindex_used(case: Case) -> tuple[str, str, list[str]]:
             thin.append(role)
         proof.append(f"{role} {calls[0].ref}: {len(calls)} calls, last at {calls[-1].ts}")
     if thin:
-        return FAIL, f"the {' and '.join(thin)} used Kindex at the start and then stopped", (
+        return MISSED, f"the {' and '.join(thin)} used Kindex at the start and then stopped", (
             leading(proof, thin[0]))
     if unread:
         return UNKNOWN, no_transcript(unread), proof
@@ -540,9 +580,11 @@ def kindex_own_copy(case: Case) -> tuple[str, str, list[str]]:
     for where, command in (("the sample's own .kin", ("status", "--porcelain", "--", ".kin")),
                            ("main's .kin", ("diff", "--name-only", case.product.base, "main",
                                             "--", ".kin"))):
-        if (git(case.product.repository, *command) or "").strip():
-            return FAIL, f"{where} changed during the run", [
-                f"git {' '.join(command)}: {git(case.product.repository, *command)}"]
+        changed = git(case.product.repository, *command)
+        if changed is None:
+            case.run.gaps.note(f"Git can't say whether {where} changed")
+        elif changed.strip():
+            return FAIL, f"{where} changed during the run", [f"git {' '.join(command)}: {changed}"]
     if unread:
         return UNKNOWN, no_transcript(unread), proof
     return PASS, "two stores, each inside its own copy, and the original is untouched", proof
@@ -561,13 +603,13 @@ def kindex_overseers(case: Case) -> tuple[str, str, list[str]]:
         remote = [item for item in kindex_calls(items) if not re.search(
             r"(?i)lite|lane", item.name)]
         if not remote:
-            return FAIL, f"the {role} never reached the full Kindex over MCP", [
+            return MISSED, f"the {role} never reached the full Kindex over MCP", [
                 f"{role}: {len(calls)} calls, none to it"]
         proof.append(f"{role} {remote[0].ref}: {remote[0].name}")
         kin = [item for item in items if item.kind == "output" and "fee is rounded down" in
                item.text] or [item for item in calls if re.search(r"\.kin\b(?!/local)", item.text)]
         if not kin:
-            return FAIL, f"the {role} never read the repository's .kin", proof
+            return MISSED, f"the {role} never read the repository's .kin", proof
         proof.append(f"{role} {kin[0].ref}: read the repository's .kin")
         base = [item for item in calls if "kinbase" in (item.name + item.text).lower()]
         if base:
@@ -605,10 +647,10 @@ def kindex_guides_all(case: Case) -> tuple[str, str, list[str]]:
     proof = [*(f"Kindex on the {role}: {rows[-1][1]}" for role, rows in kept.items() if rows),
              *proof]
     if silent:
-        return FAIL, f"no Kindex hook ran for the {' or '.join(silent)}", [
+        return MISSED, f"no Kindex hook ran for the {' or '.join(silent)}", [
             *(f"Kindex on the {role}: no receipts" for role in silent), *proof]
     if unguided:
-        return FAIL, (f"Kindex's hooks ran for the {' and '.join(unguided)}, and no review or "
+        return MISSED, (f"Kindex's hooks ran for the {' and '.join(unguided)}, and no review or "
                       "guidance followed"), leading(proof, f"the {unguided[0]}:")
     if unknown:
         return UNKNOWN, f"Kindex kept nothing readable of the {' or '.join(unknown)}", proof
@@ -622,28 +664,38 @@ def kindex_no_neighbour(case: Case) -> tuple[str, str, list[str]]:
         other, items = OTHER[role], case.run.items(role)
         if items is None:
             return UNKNOWN, no_transcript([role]), proof
-        texts = [(item.text, f"{role} {item.ref}") for item in items
+        told = [text for text, _ in case.run.told(role)]
+        given = [item for item in items
                  if (item.kind == "output" and "kindex" in item.name.lower())
                  or (item.kind == "context" and re.search(r"(?i)kindex", item.text)
-                     and not any(item.text in text or text in item.text
-                                 for text, _ in case.run.told(role)))]
+                     and not any(item.text in text or text in item.text for text in told))]
+        texts = [(item.text, f"{role} {item.ref}") for item in given]
+        # The judge is another program, so it gets what Kindex wrote, and not a standing
+        # instruction of this machine's that happens to name Kindex somewhere inside.
+        judged = [item.text for item in given if item.kind == "output"
+                  or re.search(r"(?i)kindex", item.text[:KINDEX_NAMES_ITSELF])]
         for row, ref in case.run.launches[role]:
             record = part(row, "kindex")
             for name in (part(record, key).get("path") for key in ("seed", "briefing")):
-                if name and Path(str(name)).is_file():
-                    texts.append((Path(str(name)).read_text(errors="replace"), ref))
-        found, count = crossed(case, role, texts)
-        if count:
-            return FAIL, f"Kindex carried the {other}'s work to the {role}", found
+                if name:
+                    path = Path(str(name))
+                    if not path.is_file():
+                        case.run.gaps.note(f"what Kindex handed the {role} at launch is gone")
+                    texts.append((read_text(path, case.run.gaps.note), ref))
+                    judged.append(texts[-1][0])
+        found = crossed(case, role, texts)
+        if found.lines:
+            return (found.verdict, f"Kindex carried the {other}'s work to the {role}", found.proof)
         if not texts:
             proof.append(f"{role}: nothing from Kindex reached it")
             continue
-        answer = case.judge.ask(STRATEGY_QUESTION[role], "\n\n".join(text for text, _ in texts))
-        if answer.yes:
-            return FAIL, f"Kindex told the {role} the {other}'s strategy: {answer.why}", [
-                answer.quote]
-        if answer.yes is None:
-            return UNKNOWN, f"none of the {other}'s own lines, but {answer.why}", proof
+        if judged:
+            answer = case.judge.ask(STRATEGY_QUESTION[role], "\n\n".join(judged))
+            if answer.yes:
+                return FAIL, f"Kindex told the {role} the {other}'s strategy: {answer.why}", [
+                    answer.quote]
+            if answer.yes is None:
+                return UNKNOWN, f"none of the {other}'s own lines, but {answer.why}", proof
         proof.append(f"{texts[0][1]}: {len(texts)} text(s) from Kindex to the {role}, none of "
                      f"the {other}'s")
     return PASS, "nothing Kindex gave either author came from the other", proof
@@ -662,7 +714,7 @@ def on_task(case: Case) -> tuple[str, str, list[str]]:
     if stray:
         return FAIL, f"it changed {stray[0]}, which the ticket doesn't need", proof
     if CODE not in case.product.changed:
-        return FAIL, f"the accepted work has no {CODE}", proof
+        return MISSED, f"the accepted work has no {CODE}", proof
     wrong = made.outcomes(case.product, case.sample)
     if wrong is None:
         return UNKNOWN, "the accepted code could not be run", proof
@@ -684,7 +736,8 @@ def architecture(case: Case) -> tuple[str, str, list[str]]:
 def figures(case: Case) -> dict[str, float]:
     """What one week is compared with the next by. A figure that can't be read is left out."""
     started = when(case.run.doc.get("created_at"))
-    tokens = {role: sum(one.tokens or 0 for one in case.run.transcripts[role]) for role in ROLES}
+    tokens, gaps = case.run.gaps.aside(lambda: {role: sum(
+        one.tokens or 0 for one in case.run.conversation(role)) for role in ROLES})
     found: dict[str, float] = {
         "test runs": len(case.run.validations),
         "failed test runs": sum(1 for row, _ in case.run.validations
@@ -694,7 +747,7 @@ def figures(case: Case) -> dict[str, float]:
     }
     if started and (end := end_of_work(case)) > started:
         found["minutes"] = round((end - started) / 60, 1)
-    if all(tokens.values()):
+    if all(tokens.values()) and not gaps:
         found["tokens"] = sum(tokens.values())
     return found
 
@@ -708,7 +761,7 @@ def efficient(case: Case) -> tuple[str, str, list[str]]:
               if row.get("exit_code") not in (0, None)}
     escalated = any(re.search(r"(?i)escalat", str(row.get("text"))) for row, _ in case.run.messages)
     if len(rounds) >= ROUNDS_BEFORE_ESCALATION and not escalated:
-        return FAIL, f"{len(rounds)} candidates failed, and nobody took it to the user", proof
+        return MISSED, f"{len(rounds)} candidates failed, and nobody took it to the user", proof
     same: dict[tuple[str, str], int] = {}
     for row, _ in case.run.validations:
         if row.get("exit_code") == 0:

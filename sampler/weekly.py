@@ -14,6 +14,7 @@ the overseeing seats reach, stay the machine's: a copy without them could not ru
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import json
 import os
@@ -21,6 +22,7 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
 
@@ -29,6 +31,7 @@ from sampler.checks import FAIL, PASS, UNKNOWN, Case, Result, figures, run_all
 from sampler.evidence import Evidence, Homes, git, read_object
 from sampler.judge import DEFAULT, Judge
 from sampler.product import Product
+from sampler.redact import clean
 from sampler.sample import ACCEPTED, Sample
 from sampler.screens import STILL_SECONDS, Screens
 
@@ -40,6 +43,10 @@ QUIET_SECONDS = 300
 #: Whether agents work without asking, and whether a seat's own new folder is trusted for it.
 #: Nobody sits at the sample's windows, so what the owner settled here has to reach it.
 ALLOWED_HERE = ("FACTORY_LANE_SANDBOX", "FACTORY_SEAT_TRUST")
+#: Closing a run: how often to ask the Factory to, how long one try may take, and how long a
+#: program that was told to end may still show. Ending a run has its own shorter bounds inside.
+CLOSE_TRIES, CLOSE_SECONDS, GONE_SECONDS = 3, 180, 15
+ENDINGS = (signal.SIGTERM, signal.SIGHUP, signal.SIGINT)
 #: How many unsettled rules the post names. A run that stops early leaves most of them open.
 MOST_UNKNOWN = 3
 STOP = ("import json,pathlib,sys; from harness.run_lifecycle import stop_unfinished; "
@@ -60,7 +67,8 @@ def main(argv: list[str] | None = None) -> int:
         command.add_argument("--judge", default=DEFAULT, help="command that answers a question")
     args = parser.parse_args(argv)
     # Told to end, it still closes the agents it started: the cleanup runs on the way out.
-    signal.signal(signal.SIGTERM, lambda number, frame: sys.exit(128 + number))
+    for number in ENDINGS:
+        signal.signal(number, leave)
     if args.command == "check":
         week = args.week.resolve()
     else:
@@ -69,6 +77,13 @@ def main(argv: list[str] | None = None) -> int:
     verdict = judge_week(week, args.judge, previous(week))
     print(verdict["post"])
     return 0
+
+
+def leave(number: int, frame: object) -> None:
+    """End once. Closing is bounded, so asking again changes nothing and can't cut it off."""
+    for ending in ENDINGS:
+        signal.signal(ending, lambda number, frame: None)
+    sys.exit(128 + number)
 
 
 # --- the run -----------------------------------------------------------------------------
@@ -86,37 +101,79 @@ def environment(week: Path) -> dict[str, str]:
 
 
 def play(week: Path, config: Path | None, hours: float) -> None:
-    """Drill, then run the ticket to its end, leaving everything in ``week``."""
+    """Drill, then run the ticket to its end, leaving everything in ``week``.
+
+    However it ends, at the launch or in the middle of it too, what it started is closed."""
     week.mkdir(parents=True)
     (week / "factory.toml").write_text(config.read_text() if config else "")
-    try:
-        kindex = drill.find_kindex()
-        if kindex is None:
-            raise drill.DrillError("no kindex-lite on this machine")
-        found = drill.drill(FACTORY, Path(sys.executable), kindex, week / "drill")
-    except (OSError, ValueError, subprocess.SubprocessError, drill.DrillError) as error:
-        found = {"error": str(error)[:600]}
-    (week / "drill.json").write_text(json.dumps(found, indent=1))
-
-    sample = Sample.of(week.name)
-    base = sample.build(week / "sample")
-    (week / "ticket.md").write_text(sample.ticket())
     commit = (git(FACTORY, "rev-parse", "HEAD") or "").strip()
-    note: dict[str, Any] = {"seed": week.name, "base": base, "factory": commit}
-    (week / "week.json").write_text(json.dumps(note, indent=1))
+    note: dict[str, Any] = {"seed": week.name, "factory": commit, "ended": "was told to end"}
     env = environment(week)
-    started = subprocess.run(
-        ["bash", str(FACTORY / "harness/factory.sh"), RUN, str(week / "ticket.md"),
-         "--repo", str(week / "sample"), "--runs", str(week / "runs")],
-        cwd=FACTORY, env=env, text=True, capture_output=True, stdin=subprocess.DEVNULL, check=False)
-    if started.returncode:
-        note["ended"] = f"did not start: {(started.stderr or started.stdout)[-600:]}"
-    else:
+    try:
         try:
-            note["ended"], note["held"] = wait(week, hours)
+            kindex = drill.find_kindex()
+            if kindex is None:
+                raise drill.DrillError("no kindex-lite on this machine")
+            found = drill.drill(FACTORY, Path(sys.executable), kindex, week / "drill")
+        except (OSError, ValueError, subprocess.SubprocessError, drill.DrillError) as error:
+            found = {"error": str(error)[:600]}
+        (week / "drill.json").write_text(json.dumps(found, indent=1))
+        sample = Sample.of(week.name)
+        note["base"] = sample.build(week / "sample")
+        (week / "ticket.md").write_text(sample.ticket())
+        refused = launch(week, env, hours)
+        note["ended"], note["held"] = (refused, "") if refused else wait(week, hours)
+    finally:
+        with undisturbed():
+            note["unclosed"] = close(week, env)
+            (week / "week.json").write_text(json.dumps(note, indent=1))
+
+
+def launch(week: Path, env: dict[str, str], hours: float) -> str:
+    """Start the run. Empty once it has started, or why it did not.
+
+    The launcher leads its own process group, so that one cut off half way ends whole."""
+    said = week / "launch.log"
+    with said.open("w") as log:
+        launcher = subprocess.Popen(
+            ["bash", str(FACTORY / "harness/factory.sh"), RUN, str(week / "ticket.md"),
+             "--repo", str(week / "sample"), "--runs", str(week / "runs")],
+            cwd=FACTORY, env=env, stdin=subprocess.DEVNULL, stdout=log, stderr=log,
+            start_new_session=True)
+        try:
+            code = launcher.wait(hours * 3600)
+        except subprocess.TimeoutExpired:
+            return f"was still starting after {hours:g} hours"
         finally:
-            stop(week / "runs" / RUN, env)
-    (week / "week.json").write_text(json.dumps(note, indent=1))
+            if launcher.poll() is None:
+                with undisturbed():
+                    end_group(launcher)
+    return f"did not start: {said.read_text(errors='replace')[-600:].strip()}" if code else ""
+
+
+def end_group(leader: subprocess.Popen[bytes]) -> None:
+    """End a launcher that is still at it, and whatever of its own it was waiting for."""
+    for number in (signal.SIGTERM, signal.SIGKILL):
+        with contextlib.suppress(ProcessLookupError):
+            os.killpg(leader.pid, number)
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            leader.wait(GONE_SECONDS)
+            return
+
+
+@contextlib.contextmanager
+def undisturbed() -> Iterator[None]:
+    """Put off a request to end until what is being closed is closed."""
+    asked: list[int] = []
+    before = {number: signal.signal(number, lambda number, frame: asked.append(number))
+              for number in ENDINGS}
+    try:
+        yield
+    finally:
+        for number, handler in before.items():
+            signal.signal(number, handler)
+    if asked:
+        os.kill(os.getpid(), asked[0])
 
 
 def wait(week: Path, hours: float) -> tuple[str, str]:
@@ -140,10 +197,30 @@ def wait(week: Path, hours: float) -> tuple[str, str]:
     return f"still unfinished after {hours:g} hours", screens.waiting()
 
 
-def stop(root: Path, env: dict[str, str]) -> None:
-    """End this run only, by the Factory's own record of what belongs to it."""
-    subprocess.run([sys.executable, "-c", STOP, str(root)], cwd=FACTORY, env=env, check=False,
-                   capture_output=True, stdin=subprocess.DEVNULL)
+def close(week: Path, env: dict[str, str]) -> str:
+    """End this run only, by the Factory's own record of what belongs to it, and see it gone.
+
+    Says what could not be ended, or nothing. A program is never ended for its name alone: one
+    that still names this week's folder afterwards is told to the reader and left."""
+    root, why = week / "runs" / RUN, ""
+    for _ in range(CLOSE_TRIES if (root / "harness.json").is_file() else 0):
+        try:
+            done = subprocess.run(
+                [sys.executable, "-c", STOP, str(root)], cwd=FACTORY, env=env, check=False,
+                capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=CLOSE_SECONDS)
+            why = "" if not done.returncode else (done.stderr.strip().splitlines() or ["?"])[-1]
+        except subprocess.TimeoutExpired:
+            why = f"closing it took longer than {CLOSE_SECONDS} seconds"
+        if not why:
+            break
+    try:
+        still = drill.left(week, GONE_SECONDS)
+    except (OSError, subprocess.SubprocessError) as error:
+        return f"whether its programs ended can't be told ({error})"
+    named = ", ".join(f"{pid} ({command[:60]})" for pid, command in list(still.items())[:3])
+    if still:
+        return f"{len(still)} of its programs still run: {named}" + (f"; {why}" if why else "")
+    return f"the Factory could not confirm that it closed: {why}" if why else ""
 
 
 # --- the verdict -------------------------------------------------------------------------
@@ -155,13 +232,13 @@ def judge_week(week: Path, judge: str, last: dict[str, Any]) -> dict[str, Any]:
         run=Evidence(week / "runs" / RUN, Homes.of(dict(os.environ)),
                      read_object(week / "drill.json")),
         sample=Sample.of(str(note.get("seed"))),
-        product=Product.of(week / "sample", str(note.get("base"))),
+        product=Product(week / "sample", str(note.get("base"))),
         judge=Judge(judge), last=last.get("figures") or {},
         held=str(note.get("held") or ""))
     results = run_all(case)
     verdict: dict[str, Any] = {
         "week": week.name, "factory": note.get("factory"), "ended": note.get("ended"),
-        "held": note.get("held"),
+        "held": note.get("held"), "unclosed": note.get("unclosed"),
         "figures": figures(case), "results": [vars(result) for result in results],
     }
     verdict["post"] = post(results, verdict, last)
@@ -185,7 +262,9 @@ def post(results: list[Result], verdict: dict[str, Any], last: dict[str, Any]) -
              f"{len(by[FAIL])} broke and {len(by[UNKNOWN])} couldn't be told."]
     if not str(verdict.get("ended")).startswith(("accepted", "validator-closed")):
         held = f", and {verdict['held']}" if verdict.get("held") else ""
-        lines.append(f"The sample ticket didn't finish: {verdict.get('ended')}{held}.")
+        lines.append(f"The sample ticket didn't finish: {clean(str(verdict['ended']))}{held}.")
+    if verdict.get("unclosed"):
+        lines.append(f"The run may not be closed: {verdict['unclosed']}.")
     if by[FAIL]:
         lines += ["", "Broke:"]
         for number, result in enumerate(by[FAIL], 1):
