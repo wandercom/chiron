@@ -276,7 +276,7 @@ def _run_cli(tmp_path, payload, *, repeat=False):
     path.write_bytes(payload)
     # Make a same-byte rewrite visible even on a filesystem with coarse timestamps.
     os.utime(path, (1, 1))
-    before = path.stat().st_mtime_ns
+    original_mtime = path.stat().st_mtime_ns
     args = ["--fixture", path.name]
     if repeat:
         args.append(f"--fixture={path.name}")
@@ -305,8 +305,17 @@ def _run_cli(tmp_path, payload, *, repeat=False):
     )
     assert set(tmp_path.iterdir()) == {path, source}
     assert path.read_bytes() == payload
-    assert path.stat().st_mtime_ns == before
+    assert path.stat().st_mtime_ns == original_mtime
     return result
+
+
+def _report_object(pairs):
+    # A later copy of a receipt or evidence field must not hide a conflicting value.
+    record = {}
+    for name, value in pairs:
+        assert name not in record, f"duplicate report member {name!r}"
+        record[name] = value
+    return record
 
 
 def test_cli_matches_complete_rejection_report_without_writing(tmp_path):
@@ -316,7 +325,7 @@ def test_cli_matches_complete_rejection_report_without_writing(tmp_path):
     result = _run_cli(tmp_path, json.dumps(fixture).encode())
     assert result.returncode == 0, result.stderr
     assert result.stderr == b""
-    report = json.loads(result.stdout)
+    report = json.loads(result.stdout, object_pairs_hook=_report_object)
     assert report == expected
     # Python equates False with 0, but the receipt also binds the JSON types.
     assert _verifies(report, "receipt_digest")
@@ -325,7 +334,8 @@ def test_cli_matches_complete_rejection_report_without_writing(tmp_path):
 @pytest.mark.parametrize("fault", ["malformed-json", "v1", "unknown-mode", "repeated-fixture"])
 def test_cli_refusals_exit_two_without_writing(tmp_path, fault):
     """A generic nonzero exit or a touched fixture would evade the other refusal checks."""
-    fixture = _bot_case()
+    # Start with the successful CLI input so only the selected fault can cause refusal.
+    fixture, *_ = _mixed_case()
     if fault == "v1":
         fixture["mode"] = "arch-feedback-fixture-v1"
     elif fault == "unknown-mode":
