@@ -347,8 +347,9 @@ class Limit:
         self.state: dict[str, Any] = {} if state is None else state
 
     def unknown(self) -> None:
-        """Nothing was read, or another session's screen was: the wait starts again."""
-        for field in ("since", "screen", "seen"):
+        """Nothing was read, or another watcher reads now: the wait starts again, and a limit
+        that then stands is told again, whether or not a request was waiting."""
+        for field in ("since", "screen", "seen", "told"):
             self.state.pop(field, None)
 
     def see(self, notice: Notice | None, screen: str, paid: bool, now: float) -> str:
@@ -368,8 +369,7 @@ class Limit:
             self.state.pop("passed", None)
         self.state.update(row=row, below=below)
         if self.state.get("passed"):
-            self.unknown()
-            self.state.pop("told", None)  # a notice said again after this is another limit
+            self.unknown()  # a notice said again after this is another limit
             return ""
         if self.state.get("screen") != screen or "since" not in self.state:
             # Anything new on the screen is work, or a person: the wait starts again.

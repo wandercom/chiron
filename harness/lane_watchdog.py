@@ -1096,7 +1096,8 @@ class LaneWatch:
                       f"`{self._hand_on_command()}`. {next_best.spoken(following)} takes it over, "
                       "even if it already holds another role. If it is working, do nothing.")
         return self._tell_seats(
-            state, f"possible-limit:{self.slot}:{state.get('lives')}",
+            state, f"possible-limit:{self.slot}:{state.get('lives')}:"
+                   f"{(state.get('limit') or {}).get('seen', '')}",
             f"FACTORY_POSSIBLE_LIMIT: {who} seems to have used up its plan. Its own output ends "
             f"at: {shown[:300]!r}. That is what the screen or log says, not a report from the "
             f"provider, so the lane keeps its role. {way_on}")
@@ -1193,8 +1194,8 @@ class LaneWatch:
             why = "it is not at a usage limit now"
         elif not request.get("seen") or limit.standing(now) != request["seen"]:
             limit.asked_too_early()
-            why = ("it worked, changed or could not be read after this was asked. If it stands "
-                   "at a limit again you are told, and can ask again")
+            why = ("it worked, changed or could not be read after this was asked, or its watcher "
+                   "was restarted. If it stands at a limit again you are told, and can ask again")
         if why:
             if self._tell_seats(state, f"not-handed-on:{self.slot}:{request.get('ts')}",
                                 f"The {self.slot} lane keeps its role: {why}."):
@@ -1808,6 +1809,12 @@ class LaneWatch:
         if prior.get("status") == "stopping" and new_life:
             raise LaneWatchError("cannot resume a lane whose requested stop is unverified")
         if prior.get("status") in {"watching", "paused", "wrapping", "stopping"} and not new_life:
+            if prior["status"] != "stopping" and prior.get("limit"):
+                # What an earlier watcher saw stand is not seen now: this one confirms a limit
+                # for itself, and a request bound to the earlier sight is over. A stop that is
+                # already on record goes on.
+                _next_best().Limit(prior["limit"]).unknown()
+                self._write_state(prior)
             return prior
         # A turn resumed after this watcher's own pause or wrap-up continues the same work: the
         # stall window carries on from where it stood, with no fresh read allowance.

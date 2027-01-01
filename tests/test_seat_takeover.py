@@ -194,8 +194,9 @@ def test_a_request_never_counts_for_a_limit_that_comes_after_a_gap(run, monkeypa
     monkeypatch.setattr(run_lifecycle, "_seat_screen", seen)
     watcher.check(5)
     assert alive(before) and next_best.seats(root) == {} and phase(root) == "refused"
-    # The limit that stands now is told again, and takes a request of its own.
-    assert inbox(root, "validator").count("FACTORY_SEAT_LIMIT") == told + 1
+    # The limit that stands now is told again for each seat the gap covered, with a request
+    # waiting or none, and takes a request of its own.
+    assert inbox(root, "validator").count("FACTORY_SEAT_LIMIT") == told + 2
     ask(root, doc)
     assert watcher.check() == "done" and not alive(before)
 

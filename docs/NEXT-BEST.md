@@ -67,7 +67,8 @@ The message about a possible limit gives the exact command. Asking ends nothing 
 looks at the seat again and hands it on only if that same session still stands at the very limit
 that was there when you asked. Work, a new session, a screen that cannot be read or a restarted
 watcher ends the request: the seat stays as it is and both coordinators are told. A limit that
-comes after is told again and takes a request of its own. Asking is refused while Factory sees no
+stands after any of these is told again, whether or not a request was waiting, and takes a request
+of its own. A stop that is already on record goes on after a restart. Asking is refused while Factory sees no
 limit that has stood for two minutes.
 
 | Role | Who makes the move | The conversation |

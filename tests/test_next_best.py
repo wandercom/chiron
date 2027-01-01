@@ -31,6 +31,12 @@ def lane(tmp_path: Path, screen: str, following=(CLAUDE,), **row) -> Lane:
     return made
 
 
+def started_again(made: Lane) -> None:
+    """Another watcher over the lane's files, as its process starts (``LaneWatch.run``)."""
+    made.restart()
+    made.watch.arm()
+
+
 def outcomes(made: Lane, *seconds: float) -> set[str]:
     return {made.at(second) for second in seconds}
 
@@ -198,6 +204,53 @@ def test_a_request_never_counts_for_a_limit_that_comes_after(tmp_path, gap):
     assert len(told(made, "validator", "FACTORY_POSSIBLE_LIMIT")) == 2
     made.watch.hand_on("validator")
     assert "used-up" in outcomes(made, 930, 960)
+
+
+def test_a_restarted_lane_watcher_confirms_the_limit_for_itself(tmp_path):
+    made = lane(tmp_path, f"{WORK}\n{LIMIT}\n")
+    outcomes(made, 60, 200)
+    made.watch.hand_on("validator")
+    started_again(made)
+    with pytest.raises(lane_watchdog.LaneWatchError, match="does not stand at a usage limit"):
+        made.watch.hand_on("validator")
+    assert outcomes(made, 210, 240, 300, 340, 600) == {"watching"} and made.stops == []
+    assert len(told(made, "validator", "its watcher was restarted")) == 1
+    # It stands for the new watcher too, which tells it and takes a request of its own.
+    assert len(told(made, "validator", "FACTORY_POSSIBLE_LIMIT")) == 2
+    made.watch.hand_on("validator")
+    assert "used-up" in outcomes(made, 630, 660)
+
+
+def test_a_restart_does_not_undo_a_stop_that_was_already_decided(tmp_path):
+    made = lane(tmp_path, f"{WORK}\n{LIMIT}\n")
+    made._stop = lambda target: made.stops.append(target) or "asked"  # its end is not seen yet
+    made.restart()
+    outcomes(made, 60, 200)
+    made.watch.hand_on("validator")
+    made.at(230)
+    assert made.stops == [TARGET] and told(made, "validator", "FACTORY_ROLE_HANDED_ON") == []
+    started_again(made)
+    made.tmux.dead = True
+    assert "used-up" in outcomes(made, 260, 290)
+    assert len(told(made, "validator", "FACTORY_ROLE_HANDED_ON")) == 1
+
+
+@pytest.mark.parametrize("gap", ["unreadable", "restarted"])
+def test_a_limit_that_stands_again_after_a_gap_is_told_with_no_request_waiting(tmp_path, gap):
+    made = lane(tmp_path, f"{WORK}\n{LIMIT}\n")
+    outcomes(made, 60, 200)
+    assert len(told(made, "validator", "FACTORY_POSSIBLE_LIMIT")) == 1
+    if gap == "unreadable":
+        made.tmux.capture_rc = 1
+        made.at(230)
+        made.tmux.capture_rc = 0
+    else:
+        started_again(made)
+    made.at(260)
+    assert len(told(made, "validator", "FACTORY_POSSIBLE_LIMIT")) == 1
+    assert outcomes(made, 390, 420, 900) == {"watching"}
+    for seat in SEATS:
+        assert len(told(made, seat, "FACTORY_POSSIBLE_LIMIT")) == 2
 
 
 def test_a_lane_that_ended_at_its_limit_gives_its_replacement_at_once(tmp_path):
