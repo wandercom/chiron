@@ -1,0 +1,177 @@
+"""U-chiron-3761-1 regression. Only a worksheet's selector chooses its thresholds."""
+
+from random import Random
+
+import pytest
+
+from factory_core.comprehensiveness import (
+    ComprehensivenessGate,
+    ConditionalSpec,
+    SubstanceRequirement,
+    SubstanceSpec,
+)
+
+
+def _worksheet_gate(*conditions: ConditionalSpec) -> ComprehensivenessGate:
+    return ComprehensivenessGate.from_requirements(
+        [
+            SubstanceRequirement(field, field, conditional_specs=conditions)
+            for field in ("wing", "tail")
+        ]
+    )
+
+
+@pytest.mark.parametrize(("first", "second"), [(1, 2), ("1", "2")], ids=["numeric", "text"])
+def test_paired_worksheets(first: int | str, second: int | str) -> None:
+    """Done 1–2. Falling back for category 2 would accept both two-token rows."""
+    gate = _worksheet_gate(
+        ConditionalSpec("kind", "1", SubstanceSpec(min_tokens=2)),
+        ConditionalSpec("kind", "2", SubstanceSpec(min_tokens=3)),
+    )
+    a = {"kind": first, "wing": "Fold wing", "tail": "Lock tab"}
+    b = dict(a, kind=second)
+    expected = [
+        {"verdict": "comprehensive", "gaps": []},
+        {
+            "verdict": "needs_info",
+            "gaps": [{"rule_id": "wing", "detail": ""}, {"rule_id": "tail", "detail": ""}],
+        },
+    ]
+    assert [gate.evaluate(row).to_dict() for row in (a, b)] == expected
+    assert [gate.evaluate(row).to_dict() for row in (b, a)] == expected[::-1]
+
+
+@pytest.mark.parametrize(
+    ("label", "kind"),
+    [
+        ("0", 0),
+        ("0", "0"),
+        ("0.0", 0.0),
+        ("0.0", " 0.0 "),
+        ("-7", -7),
+        ("-7", "-7"),
+        ("2.5", 2.5),
+        ("2.5", "\t2.5 "),
+        ("groß", " GROSS\t"),
+        ("GROSS", " groß "),
+    ],
+    ids=repr,
+)
+def test_first_normalized_match_and_reversed_gap_order(label: str, kind: int | float | str) -> None:
+    """Done 1–2. Taking the weakest or strongest match moves the three-token boundary."""
+    conditions = (
+        ConditionalSpec("category", f" {label} ", SubstanceSpec(min_tokens=3)),
+        ConditionalSpec("category", label, SubstanceSpec(min_tokens=2)),
+        ConditionalSpec("category", f"\t{label}", SubstanceSpec(min_tokens=4)),
+    )
+    gate = ComprehensivenessGate.from_requirements(
+        [
+            SubstanceRequirement("lock", "tail", detail="Tab", conditional_specs=conditions),
+            SubstanceRequirement("fold", "wing", detail="Crease", conditional_specs=conditions),
+        ]
+    )
+    row = {"category": kind, "wing": "Fold wing", "tail": "Lock tab"}
+    assert gate.evaluate(row).to_dict() == {
+        "verdict": "needs_info",
+        "gaps": [{"rule_id": "lock", "detail": "Tab"}, {"rule_id": "fold", "detail": "Crease"}],
+    }
+    assert gate.evaluate(dict(row, tail="Lock the tab")).to_dict() == {
+        "verdict": "needs_info",
+        "gaps": [{"rule_id": "fold", "detail": "Crease"}],
+    }
+
+
+@pytest.mark.parametrize(
+    "selector",
+    [{}, {"kind": 8}, {"kind": "02"}, {"kind": 2.0}, {"kind": True}, {"kind": False}],
+    ids=["missing", "unlisted", "leading-zero", "decimal", "true", "false"],
+)
+def test_unmatched_and_boolean_selectors_use_base_spec(selector: dict[str, object]) -> None:
+    """Done 1. Parsing numbers or converting booleans to text would require three tokens."""
+    conditions = tuple(
+        ConditionalSpec("kind", label, SubstanceSpec(min_tokens=3))
+        for label in ("0", "1", "2", "true", "false")
+    )
+    gate = ComprehensivenessGate.from_requirements(
+        [
+            SubstanceRequirement(
+                field, field, spec=SubstanceSpec(min_tokens=2), conditional_specs=conditions
+            )
+            for field in ("wing", "tail")
+        ]
+    )
+    row = {**selector, "wing": "Fold", "tail": "Lock tab"}
+    assert gate.evaluate(row).to_dict() == {
+        "verdict": "needs_info",
+        "gaps": [{"rule_id": "wing", "detail": ""}],
+    }
+
+
+@pytest.mark.parametrize("description", [123456, 2.5, True, ["Fold", "wing"], None])
+def test_non_string_descriptions_are_rejected(description: object) -> None:
+    """Done 1. Stringifying the whole submission could turn invalid descriptions into words."""
+    gate = _worksheet_gate(ConditionalSpec("kind", "0", SubstanceSpec(min_chars=1, min_tokens=1)))
+    row = {"kind": 0, "wing": description, "tail": "Latch"}
+    assert gate.evaluate(row).to_dict() == {
+        "verdict": "needs_info",
+        "gaps": [{"rule_id": "wing", "detail": ""}],
+    }
+
+
+@pytest.mark.parametrize("seed", range(10))
+def test_worksheet_orders(seed: int) -> None:
+    """Done 1–3. Reusing a prior category or counting an optional note would change a gap."""
+    gate = _worksheet_gate(
+        ConditionalSpec("kind", "0", SubstanceSpec(min_chars=5, min_tokens=1)),
+        ConditionalSpec("kind", "1", SubstanceSpec(min_tokens=2)),
+        ConditionalSpec("kind", "2", SubstanceSpec(min_tokens=3)),
+    )
+    worksheets = _worksheet_cases()
+    Random(seed).shuffle(worksheets)
+
+    # Check all 25 rows twice, even if an early mismatch would hide the reverse replay.
+    mismatches = []
+    for action, (row, expected) in enumerate(worksheets + worksheets[::-1], start=1):
+        actual = gate.evaluate(row).to_dict()
+        if actual != expected:
+            mismatches.append(f"{action=} {row=} {expected=} {actual=}")
+    assert not mismatches, f"{seed=} {len(mismatches)} mismatches, first {mismatches[0]}"
+
+
+def _worksheet_cases() -> list[tuple[dict[str, object], dict[str, object]]]:
+    complete = {"verdict": "comprehensive", "gaps": []}
+    wing = {"verdict": "needs_info", "gaps": [{"rule_id": "wing", "detail": ""}]}
+    tail = {"verdict": "needs_info", "gaps": [{"rule_id": "tail", "detail": ""}]}
+    both = {
+        "verdict": "needs_info",
+        "gaps": [{"rule_id": "wing", "detail": ""}, {"rule_id": "tail", "detail": ""}],
+    }
+    # Hand-counted limits. For zero, Fold and Lock have four characters and Latch has five.
+    # For one and two, the phrases straddle the two- and three-token minima respectively.
+    return [
+        ({"kind": 0, "wing": "Fold", "tail": "Lock"}, both),
+        ({"kind": "0", "wing": "Fold", "tail": "Lock"}, both),
+        ({"kind": " 0 ", "wing": "Fold", "tail": "Latch"}, wing),
+        ({"kind": 0, "wing": "Fold", "tail": "Latch", "note": "Ready"}, wing),
+        ({"kind": 0, "wing": "Crease", "tail": "Lock"}, tail),
+        ({"kind": 0, "wing": "Crease", "tail": "Latch"}, complete),
+        ({"kind": 0, "wing": 123456, "tail": "Latch"}, wing),
+        ({"kind": 1, "wing": "Fold", "tail": "Lock tab"}, wing),
+        ({"kind": "1", "wing": "Fold", "tail": "Lock tab"}, wing),
+        ({"kind": 1, "wing": "Fold wing", "tail": "Lock"}, tail),
+        ({"kind": " 1 ", "wing": "Fold", "tail": "Lock"}, both),
+        ({"kind": 1, "wing": "Fold wing", "tail": "Lock tab"}, complete),
+        ({"kind": 1, "wing": "Fold wing", "tail": "Lock tab", "note": ""}, complete),
+        ({"kind": 1, "wing": "Fold the wing", "tail": ["Lock", "tab"]}, tail),
+        ({"kind": 2, "wing": "Fold wing", "tail": "Lock tab"}, both),
+        ({"kind": "2", "wing": "Fold wing", "tail": "Lock tab"}, both),
+        ({"kind": 2, "wing": "Fold wing", "tail": "Lock tab", "note": "Fold the wing"}, both),
+        ({"kind": 2, "wing": "Fold wing", "tail": "Lock the tab"}, wing),
+        ({"kind": " 2 ", "wing": "Fold the wing", "tail": "Lock tab"}, tail),
+        ({"kind": 2, "wing": "Fold the wing", "tail": "Lock the tab"}, complete),
+        ({"kind": 2, "wing": "Fold the wing", "tail": "Lock the tab", "note": "Ready"}, complete),
+        ({"kind": 2, "wing": None, "tail": "Lock the rear tab"}, wing),
+        ({"kind": 2, "tail": "Lock tab", "wing": "Fold wing"}, both),
+        ({"kind": 9, "wing": "Fold wing", "tail": "Lock tab"}, complete),
+        ({"wing": "Fold wing", "tail": "Lock tab"}, complete),
+    ]
