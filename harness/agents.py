@@ -571,7 +571,8 @@ CURSOR_LANE_SERVER = LANE_SERVER
 class CursorAgent(Harness):
     """Cursor's agent CLI, interactive (Grok and the other models Cursor serves): the
     operator's own sign-in, rules, hooks and MCP servers, all untouched and all still loaded.
-    The model name carries the reasoning effort (``grok-4.7-xhigh``).
+    The model name carries the reasoning effort (``grok-4.7-xhigh``). The command may be Grok
+    Build, which installs itself under this name: see ``grok_build.py``.
 
     The lane's hooks and its Kindex reach it the one lane-scoped way Cursor offers: the
     project files ``.cursor/hooks.json`` and ``.cursor/mcp.json`` in the lane's own clone,
@@ -903,9 +904,10 @@ HARNESSES: Mapping[str, Harness] = {
         protocol_note=(
             f"- Your Kindex is the MCP server named {CURSOR_LANE_SERVER}. It is this lane's own. "
             "Do not call the\n  server named kindex: it is not this lane's memory. The files "
-            ".cursor/hooks.json,\n  .cursor/mcp.json and .cursor/cli.json are this lane's "
-            "runtime configuration, not the work:\n  do not edit them, and never add them to "
-            "a commit (not with git add -f either).\n"),
+            ".cursor/hooks.json,\n  .cursor/mcp.json and .cursor/cli.json (and "
+            ".grok/config.toml and .grok/hooks/factory-lane.json\n  where they are) are this "
+            "lane's runtime configuration, not the work:\n  do not edit them, and never add "
+            "them to a commit (not with git add -f either).\n"),
         start_requires=(
             "The lane's clone is trusted with --trust, so Cursor asks no workspace question. "
             "The Factory adds two project rules in the clone's .cursor/cli.json: "

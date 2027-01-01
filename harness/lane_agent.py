@@ -79,6 +79,7 @@ if __name__ == "__main__":
 
 import agents  # noqa: E402  (harness/agents.py, the harness registry)
 import agy_billing  # noqa: E402
+import dash_status  # noqa: E402
 import machine_invocation  # noqa: E402
 import model_settings  # noqa: E402
 import validator_boundary  # noqa: E402
@@ -474,13 +475,19 @@ def _status(argv: Sequence[str], *, timeout: float, runner: Runner, remediation:
 
 
 
+GROK_CATALOG_ROW = re.compile(r"\s+[-*] (\S+)(?: \(default\))?")
+
+
 def native_catalog_ids(name: str, result: subprocess.CompletedProcess[str]) -> set[str]:
     if name == "agy":
         return {line.split("\t", 1)[0].strip() for line in result.stdout.splitlines()
                 if "\t" in line}
     if name == "cursor-agent":
-        return {line.split(" - ", 1)[0].strip() for line in result.stdout.splitlines()
-                if " - " in line}
+        # Cursor lists `<id> - <name>`; Grok Build under that name lists `  - <id>`.
+        listed = (GROK_CATALOG_ROW.fullmatch(line) or line.split(" - ", 1)
+                  for line in result.stdout.splitlines())
+        return {row[1] if isinstance(row, re.Match) else row[0].strip() for row in listed
+                if isinstance(row, re.Match) or len(row) == 2}
     raise ValueError(f"no native catalog parser for {name}")
 
 
@@ -618,7 +625,19 @@ def preflight(
             timeout=timeout, runner=runner, remediation=remediation, label="Codex",
         )
         if result.returncode != 0:
-            said = (result.stdout + result.stderr).strip().splitlines()
+            # What it printed goes into the run's record: one line, without anything secret.
+            said = [dash_status.scrub(line[:1000]) for line in
+                    (result.stdout + result.stderr).strip().splitlines()[:20]]
+            if "not logged in" not in " ".join(said).lower():
+                # A wrapper in front of Codex that refuses it, or a Codex that cannot start,
+                # says nothing about the sign-in: a new one would not help.
+                raise PreflightRefused(
+                    f"`{chosen.executable} login status` ended with {result.returncode} without "
+                    f"saying whether Codex is signed in for CODEX_HOME={home}"
+                    + (f" ({said[0][:200]})" if said else ""),
+                    f"do what that message says, or run `{chosen.executable} login status` "
+                    "yourself to see it",
+                )
             raise PreflightRefused(
                 f"Codex is not signed in for CODEX_HOME={home}"
                 + (f" ({said[0][:120]})" if said else ""),
@@ -641,6 +660,18 @@ def preflight(
         except json.JSONDecodeError:
             document = None
         if not isinstance(document, dict) or result.returncode != 0:
+            import grok_build
+
+            if grok_build.identify(chosen.executable, environ) == "grok":
+                # Grok Build has no such report: its model list says whether it is signed in.
+                listed = probe_native_catalog(name, chosen.executable, environ=environ, cwd=cwd,
+                                              timeout=timeout, runner=runner)
+                if listed.returncode or "not authenticated" in listed.stdout + listed.stderr:
+                    raise PreflightRefused("cursor-agent is Grok Build and is not signed in",
+                                           "cursor-agent login (once, as this user)")
+                if model:
+                    require_catalog_model(name, model, listed)
+                return "grok-build-models"
             raise PreflightRefused(
                 "cursor-agent status did not report a readable sign-in state", remediation
             )
@@ -1152,6 +1183,24 @@ def run_lane(
             lane_role = slot.split(".", 1)[0]
             author_bound = None
             pre_tool = None
+            grok: dict[str, list[dict[str, Any]]] | None = None
+            if dialect == "cursor":
+                # Grok Build answers as `cursor-agent` once it is installed over Cursor's CLI.
+                # What either needs here wins over the operator's own environment.
+                import grok_build
+
+                for variable in grok_build.OVERRIDES:
+                    child_env.pop(variable, None)
+                child_env.update(grok_build.ENVIRONMENT)
+                program = grok_build.identify(launcher.path, child_env)
+                if not program and project_boundary.is_author(lane_role):
+                    raise grok_build.NotProven(
+                        "`cursor-agent --version` names neither Cursor's CLI nor Grok Build, "
+                        "and what would hold it to its project is unknown")
+                if program == "grok":
+                    grok = {}
+                    child_env["SHELL"] = grok_build.stand_in_shell(
+                        native_dir or log.parent, child_env)
             if project_boundary.is_author(lane_role):
                 bound = project_boundary.lane_boundary(
                     pathlib.Path.cwd(), run_root, child_env,
@@ -1162,12 +1211,17 @@ def run_lane(
                                 "servers": list(bound.lane_servers),
                                 "spool": str(spool)}
                 if dialect in ("claude", "codex", "cursor"):
+                    asks = "grok" if grok is not None else dialect
+                    held = project_boundary.entries(asks, project_boundary.hook_command(
+                        sys.executable, dialect=asks, role=lane_role, boundary=bound,
+                        spool=spool))
+                    if grok is not None:
+                        grok, held = held, {}
+                        child_env.update(author_config.grok_environment(child_env))
+                        grok_build.prove(launcher.path, child_env)
                     # Its own Kindex's guidance comes after the boundary at every event.
                     pre_tool = lane_guidance.merged(
-                        project_boundary.entries(dialect, project_boundary.hook_command(
-                            sys.executable, dialect=dialect, role=lane_role, boundary=bound,
-                            spool=spool)),
-                        lane_guidance.entries(dialect, guidance) if guidance else {})
+                        held, lane_guidance.entries(dialect, guidance) if guidance else {})
             if chosen is not None and chosen.dialect in ("muse", "agy"):
                 # Muse and Antigravity are hosted through their own session servers
                 # (protocol_host): no terminal UI is driven and nothing is written into the
@@ -1213,9 +1267,11 @@ def run_lane(
                 native_plan = native_session.cursor_plan(
                     argv[1:], executable=launcher.path, directory=native_dir or log.parent,
                     slot=slot, workspace=pathlib.Path.cwd(), python=sys.executable,
-                    pre_tool=pre_tool,
+                    pre_tool=pre_tool, grok=grok,
                     **(dict(prompt=argv_prompt(prompt, pathlib.Path.cwd()),
                             message_id=launch_message_id) if launch_message_id else {}))
+                if author_bound and grok is not None:
+                    grok_build.require_hooks(launcher.path, pathlib.Path.cwd(), child_env, grok)
             else:
                 native_plan = native_session.plan(
                     argv[1:], launcher=launcher, directory=native_dir or log.parent,

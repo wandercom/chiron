@@ -182,15 +182,15 @@ Factory records the directory and the resolved wrapper paths for the run. Those
 entries take precedence over PATH for coordinator startup and the author lane's
 checks, start, message delivery and resume. A `claude` entry also takes precedence
 over `FACTORY_CLAUDE_LAUNCHER` for that run. Unlisted commands use the usual
-lookup. A historical recorded bare `agent` binding can be checked for unchanged integrity
-only; new bindings reject it, and a Cursor start or restart cannot substitute an
-ambient dedicated executable for that old alias. Use a separate directory and new
-run with dedicated `cursor-agent` instead. Adding,
-removing, or retargeting an executable entry makes dependent operations fail,
-and the refusal names each changed entry. A link is recorded by the file it
-resolves to, so link to a stable path: a link into a versioned install directory
-changes when that install is upgraded. Factory checks paths against accidental
-configuration changes. Keep the wrapper contents stable for the lifetime of a run.
+lookup. A historical recorded bare `agent` binding can be checked for unchanged
+integrity only; a new run leaves an entry named `agent` alone and starts no role through
+it, and a Cursor start or restart cannot substitute an ambient dedicated executable for
+that old alias. Use a separate directory and new run with dedicated `cursor-agent`
+instead. Adding, removing, or retargeting an executable entry makes dependent operations
+fail, and the refusal names each changed entry. A link is recorded by the file it
+resolves to, so link to a stable path: a link into a versioned install directory changes
+when that install is upgraded. Factory checks paths against accidental configuration
+changes. Keep the wrapper contents stable for the lifetime of a run.
 
 ### Packaged runtime paths
 
