@@ -339,10 +339,12 @@ One lane-only exception: a Claude lane disables the operator's Kindex plugin
 graph, and runs `kin prime` from its scoped lane Kindex instead (`harness/agents.py`).
 
 - **Launcher.** A `claude` entry in the run's `FACTORY_AGENT_BIN` selects the executable.
-  Otherwise `FACTORY_CLAUDE_LAUNCHER` names the command. Unset, it is `cl` when the
-  operator's login shell defines it, otherwise the `claude` executable. A shell function is
-  run by the login shell (`$SHELL -l -c`), which sources the operator's profile itself. The
-  API-billing variables are unset immediately before the launcher runs; none is ever set.
+  Otherwise `FACTORY_CLAUDE_LAUNCHER` names the command. Unset, it is the `cl`
+  executable when `PATH` has one, otherwise `claude`. A launcher is always an executable. A
+  function or alias from a shell start-up file is not used: no run starts a login shell or
+  reads `~/.profile`, `~/.bash_profile` or any other start-up file, whose other contents are
+  the operator's own. To keep such a launcher, put a script of that name on `PATH`. The
+  API-billing variables are removed from the environment; none is ever set.
 - **Certificates (opt-in).** Seats and lanes start from a rebuilt environment that drops
   certificate settings. With `FACTORY_PASS_CA_CERTS=1` exported before the run starts,
   `NIX_SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `SSL_CERT_DIR`,
@@ -360,9 +362,7 @@ graph, and runs `kin prime` from its scoped lane Kindex instead (`harness/agents
   permissive flags, and stays permissive) and their Claude Code settings. An operator who
   wants the permissive mode from the `claude` executable selects it explicitly with
   `FACTORY_LANE_SANDBOX=off`, and the Factory then passes Claude Code's own
-  `--dangerously-skip-permissions`. Nothing is passed over a launcher that is the
-  operator's own shell function, even then: the function is the more specific choice. A
-  lane launch prints which of these applies. A session whose settings make it ask leaves
+  `--dangerously-skip-permissions`. A lane launch prints which of these applies. A session whose settings make it ask leaves
   the question in its window; from the Factory's side it stays `prompt-observed`, or
   `asking-operator` when Claude Code reports the question.
 - **Messages** are typed into that terminal, to the exact process the wrapper started,

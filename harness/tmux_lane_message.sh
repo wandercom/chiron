@@ -822,7 +822,6 @@ SAFE_TERM="${TERM:-xterm-256color}"
 SAFE_SHELL="${SHELL:-/bin/bash}"
 # The generated lane commands are quoted for Bash, and tmux hands a one-string command to
 # its default-shell. Start them as "$LANE_BASH" -c <command>, on the Bash running this script.
-# SAFE_SHELL stays the operator's login shell: the lane resolves their Claude launcher in it.
 LANE_BASH="$BASH"
 SAFE_LANG="${LANG:-en_US.UTF-8}"
 SAFE_CODEX_HOME="${CODEX_HOME:-$SAFE_HOME/.codex}"

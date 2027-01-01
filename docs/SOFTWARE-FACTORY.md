@@ -314,20 +314,11 @@ results or a fixed unavailability reason. There is no background worker, automat
 new acceptance gate. A crash before persistence can lose an observation; no exactly-once claim
 is made. `TYPESAFE_API_KEY` and the existing `JMC_JEV_API_KEY` alias are supported in the invoking
 environment; absent credentials or provider failures are reported as unavailable. Resident
-coordinator environments intentionally omit these keys. With explicit user authorization,
-`[system_one] profile = true` in the normal Factory configuration, or
-`FACTORY_SYSTEM_ONE_PROFILE=1` at run creation, retains that non-secret permission in the run.
-An explicit `0` overrides configuration at creation. Startup, resume and checkpoints use the
-retained choice, so an unrelated later shell cannot silently grant profile access. The flag
-alone reaches coordinators; credentials do not. If no direct provider key is present, the existing short-lived HTTP child sources
-`~/.profile` with startup output suppressed and profile input disconnected from the request.
-It selects only the System One key, clears unrelated environment variables, and returns only
-validated model/probability fields; no credential returns to the coordinator or enters author
-or candidate environments. The eight-second request deadline includes profile loading, followed
-by at most one second of cleanup of this invocation's own process group. An unreadable profile
-or missing key is explicit unavailability. The default remains no profile loading; no broker,
-worker, profile edit or machine-wide setting is introduced. Candidate test commands do not
-inherit either the provider key or this flag.
+coordinator environments intentionally omit these keys, so their own checks report
+`missing-key`. No run reads `~/.profile` or any other shell start-up file to find one. The
+short-lived HTTP child holds the key alone, clears unrelated environment variables, and returns
+only validated model/probability fields within eight seconds. Candidate test commands do not
+inherit the provider key.
 
 The ordinary authorized PR command is `run_record.py pr --runs RUNS --run RUN --repo REPO
 --commit SHA --operation create --github-repo OWNER/REPO --head BRANCH --title TITLE --body-file BODY`, or

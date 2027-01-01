@@ -553,7 +553,7 @@ def plan(arguments: Sequence[str], *, dialect: str, executable: str,
     name = pathlib.Path(executable).name
     return native_session.Plan(
         tuple(command), settings["resume"], resumed, journal,
-        native_session.Launcher(name, "executable", path=executable), offset, None, launched)
+        native_session.Launcher(name, executable), offset, None, launched)
 
 
 def queue(python: str, record: pathlib.Path, session: str, text: str) -> list[str]:

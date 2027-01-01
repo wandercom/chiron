@@ -253,7 +253,7 @@ def test_every_hooked_client_gets_the_boundary_before_its_tools(world: dict[str,
     assert "project_boundary.py" in hooks["PreToolUse"][0]["hooks"][0]["command"]
     assert plan.manifest is not None
     claude = native_session.plan(
-        [], launcher=native_session.Launcher("claude", "executable", path="/bin/true"),
+        [], launcher=native_session.Launcher("claude", "/bin/true"),
         directory=world["tmp"] / "native-claude", slot="tester", name="run-tester",
         pre_tool=project_boundary.entries("claude", command))
     settings_path = Path(claude.argv[claude.argv.index("--settings") + 1])

@@ -674,12 +674,6 @@ def preflight(
             # is refused there with its fix, and never answered for from another PATH.
             launcher = None
         program = launcher.path if launcher is not None else chosen.executable
-        if launcher is not None and launcher.via in {"login-shell", "login-shell-executable"}:
-            # The operator's own function decides the account and configuration the session
-            # runs with. Asking a bare `claude` about its sign-in would answer for a different
-            # start than the one about to happen, and could refuse a launcher that works. The
-            # session shows its own sign-in state; until it reports started it is "starting".
-            return f"claude-launcher:{launcher.name}:sign-in-not-checked"
         remediation = "claude auth login   (once, as this user, with the Claude subscription)"
         # In the environment the lane will run in, not whatever this process inherited:
         # another PATH or profile could answer for a different program or account.
@@ -1145,7 +1139,7 @@ def run_lane(
                 raise ValueError(f"{argv[0]} is not on PATH")
             else:
                 # claude-ollama talks only to the loopback server its own variables name.
-                launcher = native_session.Launcher(argv[0], "executable", path=found)
+                launcher = native_session.Launcher(argv[0], found)
             # A Coder or Tester is held to its own project in every provider: the same
             # decision, given to each as its own pre-tool hook or permission answer
             # (harness/project_boundary.py). Its scratch folder is made in the project and

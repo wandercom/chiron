@@ -768,7 +768,6 @@ PY
   SAFE_SHELL="${SHELL:-/bin/bash}"
   # The generated lane commands are quoted for Bash, and tmux hands a one-string command to
   # its default-shell. Start them as "$LANE_BASH" -c <command>, on the Bash running this script.
-  # SAFE_SHELL stays the operator's login shell: the lane resolves their Claude launcher in it.
   LANE_BASH="$BASH"
   SAFE_LANG="${LANG:-en_US.UTF-8}"
   SAFE_CODEX_HOME="${CODEX_HOME:-$SAFE_HOME/.codex}"
@@ -1482,9 +1481,7 @@ PY
         refuse 70 "the agent registry could not prepare $AGENT's lane home"
       case "$AGENT" in claude|claude-ollama)
         # No permission mode is imposed on Claude Code. FACTORY_LANE_SANDBOX=off is the
-        # configuration that adds its native permissive flag, retained with the turn. A
-        # launcher that is a shell function carries its own flags, and the wrapper passes
-        # no permission argument over it.
+        # configuration that adds its native permissive flag, retained with the turn.
         if [ "${FACTORY_LANE_SANDBOX:-on}" = off ]; then
           printf '%s\0' '--dangerously-skip-permissions' >> "$SETUP_OUT"
         fi ;;
@@ -1630,7 +1627,7 @@ PY
   [ -z "$START_REQUIRES" ] || echo "tmux-lane: this start asks you: $START_REQUIRES"
   case "$AGENT" in claude|claude-ollama)
     if [ "${FACTORY_LANE_SANDBOX:-on}" = off ]; then
-      echo "tmux-lane: permissions: you selected FACTORY_LANE_SANDBOX=off, so Claude Code is given --dangerously-skip-permissions (not when your launcher is your own shell function, which decides for itself)."
+      echo "tmux-lane: permissions: you selected FACTORY_LANE_SANDBOX=off, so Claude Code is given --dangerously-skip-permissions."
     else
       echo "tmux-lane: permissions: yours. The Factory passes Claude Code no permission mode; your launcher and your Claude Code settings decide what this lane may do without asking. If they ask, the question waits in the lane's window."
     fi ;;

@@ -133,7 +133,7 @@ def _generated(name: str, base: bytes | None, sides: list[bytes | None]) -> byte
         return None
     with tempfile.TemporaryDirectory(prefix="factory-kin-") as temporary:
         files = [Path(temporary) / part for part in ("base", "ours", "theirs")]
-        for path, content in zip(files, (base, *sides)):
+        for path, content in zip(files, (base, *sides), strict=True):
             path.write_bytes(content or b"")
         done = subprocess.run([kin, "merge-kin", *files, name], capture_output=True, timeout=120,
                               cwd=temporary, env={"HOME": temporary, "PATH": "/usr/bin:/bin"})
@@ -155,7 +155,7 @@ def combine(base: Files, coder: Files, tester: Files) -> tuple[Files, list[str],
             except (ValueError, KeyError, TypeError, AttributeError) as error:
                 conflicts.append(f"{name}: {error}")
                 continue
-            added = {role: added[role] + count for role, count in zip(AUTHORS, counts)}
+            added = {role: added[role] + count for role, count in zip(AUTHORS, counts, strict=True)}
             if not result.strip() and None in sides:
                 result = None
         elif sides[0] == sides[1] or sides[1] == before:

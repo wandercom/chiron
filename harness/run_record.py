@@ -240,9 +240,6 @@ def create(
 
     from factory_runtime.version import build_identity
 
-    settings = (importlib.import_module("harness.model_settings") if __package__
-                else importlib.import_module("model_settings"))
-
     # Freeze the namespace before starting a server so cleanup can prove absence
     # even if the caller later changes TMUX_TMPDIR.
     socket_dir = Path(os.environ.get("TMUX_TMPDIR") or "/tmp").resolve()
@@ -251,7 +248,6 @@ def create(
         dash_instruction=dash_status.SCHEMA,
         dash_reporting_instance=secrets.token_hex(24),
         factory_version=build_identity(),
-        system_one_profile=settings.system_one_profile(),
         run_rules=rules_digest,
         schema_version=SCHEMA,
         run_id=run,
@@ -441,24 +437,12 @@ def fetch_pr(url: str) -> dict:
     return pr
 
 
-def profile_for_run(doc: dict) -> bool:
-    """New runs retain consent; old records keep their explicit invocation behavior."""
-    value = doc.get("system_one_profile", os.environ.get("FACTORY_SYSTEM_ONE_PROFILE") == "1")
-    if not isinstance(value, bool):
-        raise ValueError("invalid retained System One profile permission")
-    return value
-
-
-def system_one_review(report: dict, root: Path | None = None) -> dict:
+def system_one_review(report: dict) -> dict:
     import importlib
 
     screen = (importlib.import_module("harness.jev_screen") if __package__
               else importlib.import_module("jev_screen"))
-    if root is None:
-        return screen.builder_review(report)
-    doc = read_json(root / "harness.json")
-    return screen.builder_review(
-        report, call=lambda payload: screen.request(payload, profile=profile_for_run(doc)))
+    return screen.builder_review(report)
 
 
 def retain_provenance(root: Path, report: dict) -> Path:
@@ -470,7 +454,7 @@ def retain_provenance(root: Path, report: dict) -> Path:
     directory.mkdir(mode=0o700, exist_ok=True)
     path = directory / f"{uuid.uuid4().hex}.json"
     report.setdefault("pr_verification", "not-checked")
-    report["system_one"] = system_one_review(report, root)
+    report["system_one"] = system_one_review(report)
     report = dict(report, observed_at=dt.datetime.now(dt.UTC).isoformat())
     temporary = path.with_suffix(".tmp")
     try:
@@ -1659,9 +1643,6 @@ def _coordinator_seat_env(root: Path, doc: dict, resources: Path,
         env["FACTORY_CLAUDE_LAUNCHER"] = "claude"
     if socket_directory:
         env["TMUX_TMPDIR"] = socket_directory
-    # Permission to source the profile reaches the trusted HTTP child; no key reaches seats.
-    if profile_for_run(doc):
-        env["FACTORY_SYSTEM_ONE_PROFILE"] = "1"
     # Reuse the adapter's credential declarations. Plan mode never inherits API keys.
     adapter = agents.harness("codex" if agent == "ollama" else agent)
     for key in adapter.api_env:
@@ -1687,10 +1668,9 @@ def _coordinator_seat_env(root: Path, doc: dict, resources: Path,
 
 
 def _coordinator_launcher(program: str, agent_bin: str, custom_claude: bool,
-                          cwd: Path, remaining: Callable[[], float],
-                          probe_cache: dict[tuple, str], *,
+                          cwd: Path, remaining: Callable[[], float], *,
                           seat_env: dict[str, str] | None = None) -> tuple[str, ...]:
-    """Discover a launcher in its seat context, once per equivalent login-shell probe."""
+    """Choose a launcher in its seat context."""
     native = (importlib.import_module("harness.native_session") if __package__
               else importlib.import_module("native_session"))
     # Direct callers may supply a minimal fixture context; production always
@@ -1709,16 +1689,11 @@ def _coordinator_launcher(program: str, agent_bin: str, custom_claude: bool,
             env["PATH"] = os.pathsep.join((agent_bin, env.get("PATH", os.defpath)))
         if custom_claude:
             env["FACTORY_CLAUDE_LAUNCHER"] = "claude"
-    timeout = min(30.0, remaining())
-    if timeout <= 0:
-        raise ValueError("expired prelaunch proof")
-    launcher = native.resolve_launcher(env, executable=program, cwd=cwd,
-                                       timeout=timeout, shell_kinds=probe_cache)
+    launcher = native.resolve_launcher(env, executable=program, cwd=cwd)
     if remaining() <= 0:
         raise ValueError("expired prelaunch proof")
     # Bind the inputs even when a different environment would resolve to the
-    # same path. Rechecks still resolve PATH/executable/symlink locally, but
-    # cannot repeatedly source a profile for the same frozen selection.
+    # same path.
     context = hashlib.sha256(json.dumps([str(cwd), env], sort_keys=True).encode()).hexdigest()
     return (*launcher.pin(), context)
 
@@ -1802,14 +1777,14 @@ def _coordinator_readiness(
         )
         program = argv[0]
         if agent == "claude":
-            # An explicit launcher or the default cl function may work without
+            # An explicit launcher or the operator's `cl` may work without
             # an independently discoverable claude program.
             try:
                 path = _coordinator_executable(role, program, agent_bin, doc)
             except ValueError:
                 path = program
             launchers[role] = _coordinator_launcher(
-                path, agent_bin, custom_claude, Path(doc["repository"]), remaining, probe_cache,
+                path, agent_bin, custom_claude, Path(doc["repository"]), remaining,
                 seat_env=_coordinator_seat_env(
                     root, doc, resources, choices, agent, agent_bin, custom_claude,
                 ),

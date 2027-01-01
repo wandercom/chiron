@@ -188,15 +188,15 @@ _NEXT_ROUND = ("once this round has ended, the lane's next round is launched wit
 #: showing it. Never advice that does not clear that kind.
 DIALOG_STEPS = {
     # tmux_lane.sh adds --dangerously-skip-permissions to Claude Code only for
-    # FACTORY_LANE_SANDBOX=off; a launcher that is the operator's shell function adds its own.
+    # FACTORY_LANE_SANDBOX=off; the operator's own launcher may add it too.
     # "No, exit" ends Claude Code (its BypassPermissionsModeDialog, 2.1.336).
     "bypass_permissions": (
         "It is Claude Code's confirmation of --dangerously-skip-permissions, which the launcher "
         "passes only for FACTORY_LANE_SANDBOX=off. A person at the run must accept it, or "
         "choose 'No, exit', which ends the lane, in the lane's window. To not show it again, "
         f"{_NEXT_ROUND}, with FACTORY_LANE_SANDBOX on (unset): the agent then asks its own "
-        "permission questions instead. If the lane's launcher is the operator's own shell "
-        "function, it chooses its own flags and this does not apply."),
+        "permission questions instead. If the operator's own launcher passes that flag itself, "
+        "this does not apply."),
     # seat_trust.py, applied by lane_agent.py to Claude Code and Codex lanes.
     "folder_trust": (
         f"{_PERSON_AT_RUN} For a Claude Code or Codex lane, so its next round does not ask, "

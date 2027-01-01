@@ -236,7 +236,7 @@ def retain_result(root: Path, result_root: Path, result: dict[str, Any]) -> None
             result["builder_provenance"] = dict(status="unknown", findings=[str(error)])
     provenance = result.setdefault("builder_provenance", dict(status="unknown", findings=[]))
     provenance.setdefault("pr_verification", "not-checked")
-    provenance["system_one"] = _record.system_one_review(provenance, root)
+    provenance["system_one"] = _record.system_one_review(provenance)
     path = result_root / "result.json"
     write_new(path, (json.dumps(result, indent=2) + "\n").encode())
     candidate = result.get("candidate", {}).get("commit", result["requested_commit"])
