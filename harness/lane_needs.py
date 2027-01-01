@@ -87,7 +87,9 @@ def _text(value: object, label: str) -> str:
         raise NeedsError(f"{label} must be non-empty text")
     raw = value.encode("utf-8")
     if len(raw) > MAX_TEXT:
-        return raw[:MAX_TEXT - 40].decode("utf-8", errors="ignore") + "\n[truncated]"
+        notice = "\n[truncated]"
+        prefix_bytes = MAX_TEXT - len(notice.encode("utf-8"))
+        return raw[:prefix_bytes].decode("utf-8", errors="ignore") + notice
     return value
 
 
