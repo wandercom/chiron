@@ -240,9 +240,6 @@ def create(
 
     from factory_runtime.version import build_identity
 
-    settings = (importlib.import_module("harness.model_settings") if __package__
-                else importlib.import_module("model_settings"))
-
     # Freeze the namespace before starting a server so cleanup can prove absence
     # even if the caller later changes TMUX_TMPDIR.
     socket_dir = Path(os.environ.get("TMUX_TMPDIR") or "/tmp").resolve()
@@ -251,7 +248,6 @@ def create(
         dash_instruction=dash_status.SCHEMA,
         dash_reporting_instance=secrets.token_hex(24),
         factory_version=build_identity(),
-        system_one_profile=settings.system_one_profile(),
         run_rules=rules_digest,
         schema_version=SCHEMA,
         run_id=run,
@@ -441,24 +437,12 @@ def fetch_pr(url: str) -> dict:
     return pr
 
 
-def profile_for_run(doc: dict) -> bool:
-    """New runs retain consent; old records keep their explicit invocation behavior."""
-    value = doc.get("system_one_profile", os.environ.get("FACTORY_SYSTEM_ONE_PROFILE") == "1")
-    if not isinstance(value, bool):
-        raise ValueError("invalid retained System One profile permission")
-    return value
-
-
-def system_one_review(report: dict, root: Path | None = None) -> dict:
+def system_one_review(report: dict) -> dict:
     import importlib
 
     screen = (importlib.import_module("harness.jev_screen") if __package__
               else importlib.import_module("jev_screen"))
-    if root is None:
-        return screen.builder_review(report)
-    doc = read_json(root / "harness.json")
-    return screen.builder_review(
-        report, call=lambda payload: screen.request(payload, profile=profile_for_run(doc)))
+    return screen.builder_review(report)
 
 
 def retain_provenance(root: Path, report: dict) -> Path:
@@ -470,7 +454,7 @@ def retain_provenance(root: Path, report: dict) -> Path:
     directory.mkdir(mode=0o700, exist_ok=True)
     path = directory / f"{uuid.uuid4().hex}.json"
     report.setdefault("pr_verification", "not-checked")
-    report["system_one"] = system_one_review(report, root)
+    report["system_one"] = system_one_review(report)
     report = dict(report, observed_at=dt.datetime.now(dt.UTC).isoformat())
     temporary = path.with_suffix(".tmp")
     try:
@@ -792,14 +776,18 @@ def _holds(rows: bytes, sender: str, text: str, digest: str | None = None) -> bo
 
 
 #: The Kindex tools a coordinator calls (observed on Antigravity seats in two runs, each asking
-#: a person every time; `status` in the d07-kit run): reads and its own session tag. Other
-#: writes still ask.
-AGY_SEAT_KINDEX_TOOLS = ("search", "show", "context", "list_nodes", "watch_list", "status",
+#: a person every time; `status` in the d07-kit run): reads, Kindex's own reads of company
+#: knowledge, its session tag, and saving what it learned. Changing or removing what is
+#: already there still asks.
+AGY_SEAT_KINDEX_TOOLS = ("search", "show", "context", "ask", "list_nodes", "watch_list", "status",
+                         "kinbase_status", "kinbase_explain", "add", "learn",
                          "tag_start", "tag_update", "tag_resume")
+#: The same reads as typed commands (an Antigravity Orchestrator typed `kin search`).
+AGY_SEAT_KINDEX_COMMANDS = ("search", "show", "context")
 #: The harness programs a coordinator runs (prompts/orchestrate.md, the dispatcher loop and
 #: inbox_wake stop in the start prompt, status.sh in the field runs).
 AGY_SEAT_SCRIPTS = ("dispatcher.py", "run_record.py", "inbox_wake.py", "tmux_lane_message.sh",
-                    "status.sh", "git_read.py")
+                    "status.sh", "git_read.py", "dash_status.py", "lane_needs.py")
 
 
 def agy_seat_settings(repository: str, root: Path, tools: Path, python: str) -> str:
@@ -813,6 +801,7 @@ def agy_seat_settings(repository: str, root: Path, tools: Path, python: str) -> 
     folders and reads outside the workspace (Factory's prompts, the lane clones it reviews)."""
 
     allow = [f"mcp(kindex/{tool})" for tool in AGY_SEAT_KINDEX_TOOLS] + ["command(ls)"]
+    allow += [f"command(kin {name})" for name in AGY_SEAT_KINDEX_COMMANDS]
     for script in AGY_SEAT_SCRIPTS:
         path = tools / script
         # The model sometimes writes `python3 <script>` instead of the full interpreter path,
@@ -1582,7 +1571,10 @@ def _coordinator_choices(root: Path) -> dict[str, dict[str, str]]:
         # Each coordinator's own last start speaks for it, and the newest for the other roles.
         return {**started[-1]["choices"],
                 **{row["role"]: row["choices"][row["role"]] for row in started}}
-    return {role: settings.resolve(role) for role in settings.ROLES}
+    # A coordinator whose model used up its plan stays on what took over, for the whole run.
+    next_best = (importlib.import_module("harness.next_best") if __package__
+                 else importlib.import_module("next_best"))
+    return {**{role: settings.resolve(role) for role in settings.ROLES}, **next_best.seats(root)}
 
 
 def coordinator_executable_on_path(
@@ -1638,7 +1630,9 @@ def _coordinator_seat_env(root: Path, doc: dict, resources: Path,
         # FACTORY_OPERATOR_PATH reaches the Validator's endgame checks, never the seat's PATH.
         for key in ("HOME", "USER", "PATH", "TMPDIR", "TMUX_TMPDIR", "TERM", "SHELL", "LANG",
                     "CODEX_HOME", "CLAUDE_CONFIG_DIR", "FACTORY_CLAUDE_LAUNCHER",
-                    "FACTORY_OPERATOR_PATH")
+                    "FACTORY_OPERATOR_PATH",
+                    # What the operator chose for the lanes this seat will start.
+                    "FACTORY_LANE_GUIDANCE", "FACTORY_READABLE_ROOTS")
         if key in os.environ
     }
     # Certificate-trust paths (e.g. a TLS-inspecting network's CA bundle), opt-in only.
@@ -1656,9 +1650,6 @@ def _coordinator_seat_env(root: Path, doc: dict, resources: Path,
         env["FACTORY_CLAUDE_LAUNCHER"] = "claude"
     if socket_directory:
         env["TMUX_TMPDIR"] = socket_directory
-    # Permission to source the profile reaches the trusted HTTP child; no key reaches seats.
-    if profile_for_run(doc):
-        env["FACTORY_SYSTEM_ONE_PROFILE"] = "1"
     # Reuse the adapter's credential declarations. Plan mode never inherits API keys.
     adapter = agents.harness("codex" if agent == "ollama" else agent)
     for key in adapter.api_env:
@@ -1684,10 +1675,9 @@ def _coordinator_seat_env(root: Path, doc: dict, resources: Path,
 
 
 def _coordinator_launcher(program: str, agent_bin: str, custom_claude: bool,
-                          cwd: Path, remaining: Callable[[], float],
-                          probe_cache: dict[tuple, str], *,
+                          cwd: Path, remaining: Callable[[], float], *,
                           seat_env: dict[str, str] | None = None) -> tuple[str, ...]:
-    """Discover a launcher in its seat context, once per equivalent login-shell probe."""
+    """Choose a launcher in its seat context."""
     native = (importlib.import_module("harness.native_session") if __package__
               else importlib.import_module("native_session"))
     # Direct callers may supply a minimal fixture context; production always
@@ -1706,16 +1696,11 @@ def _coordinator_launcher(program: str, agent_bin: str, custom_claude: bool,
             env["PATH"] = os.pathsep.join((agent_bin, env.get("PATH", os.defpath)))
         if custom_claude:
             env["FACTORY_CLAUDE_LAUNCHER"] = "claude"
-    timeout = min(30.0, remaining())
-    if timeout <= 0:
-        raise ValueError("expired prelaunch proof")
-    launcher = native.resolve_launcher(env, executable=program, cwd=cwd,
-                                       timeout=timeout, shell_kinds=probe_cache)
+    launcher = native.resolve_launcher(env, executable=program, cwd=cwd)
     if remaining() <= 0:
         raise ValueError("expired prelaunch proof")
     # Bind the inputs even when a different environment would resolve to the
-    # same path. Rechecks still resolve PATH/executable/symlink locally, but
-    # cannot repeatedly source a profile for the same frozen selection.
+    # same path.
     context = hashlib.sha256(json.dumps([str(cwd), env], sort_keys=True).encode()).hexdigest()
     return (*launcher.pin(), context)
 
@@ -1799,14 +1784,14 @@ def _coordinator_readiness(
         )
         program = argv[0]
         if agent == "claude":
-            # An explicit launcher or the default cl function may work without
+            # An explicit launcher or the operator's `cl` may work without
             # an independently discoverable claude program.
             try:
                 path = _coordinator_executable(role, program, agent_bin, doc)
             except ValueError:
                 path = program
             launchers[role] = _coordinator_launcher(
-                path, agent_bin, custom_claude, Path(doc["repository"]), remaining, probe_cache,
+                path, agent_bin, custom_claude, Path(doc["repository"]), remaining,
                 seat_env=_coordinator_seat_env(
                     root, doc, resources, choices, agent, agent_bin, custom_claude,
                 ),
@@ -2000,7 +1985,7 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
     socket_env = ["env", f"TMUX_TMPDIR={socket_directory}"] if socket_directory else []
     retry = shlex.join([sys.executable, str(tools / "run_record.py"), "start",
                         "--runs", str(root.parent), "--run", run,
-                        *(["--seat", only] if only else [])])
+                        *(["--seat", only] if only == "orchestrator" else [])])
     if only:
         _require_restart_window(tmux, run, only, tmux_env, root.parent)
     elif dispatch is not None:
@@ -2040,6 +2025,10 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
         else:
             telemetry.close_abandoned(root)
     choices = readiness.choices if readiness else _coordinator_choices(root)
+    if not only:
+        importlib.import_module("harness.seat_takeover").supersede(root)
+    (importlib.import_module("harness.next_best") if __package__
+     else importlib.import_module("next_best")).keep(root, choices, whole=not only)
     selected = {role: choices[role]["agent"] for role in ("validator", "orchestrator")}
     # The task record stays immutable; startup records the actual selected adapter separately.
     lifecycle = importlib.import_module("harness.run_lifecycle")
@@ -2096,7 +2085,7 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
                 seat_settings = agy_seat_settings(doc["repository"], root, tools, sys.executable)
                 print(f"Factory {run}: the {role} seat is Antigravity's own interactive session. "
                       "It reads its inbox through its own dispatcher loop; its harness commands "
-                      "and read-only Kindex and git reads are allowed for this session only.")
+                      "Kindex, and git reads are allowed for this session only.")
         if native_stream:
             extra = ["--add-dir", str(root)]
             if os.environ.get("FACTORY_LANE_SANDBOX", "on") == "off":
@@ -2227,6 +2216,14 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
             # A kickoff Validator's human is told through the desktop session.
             "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR",
             "FACTORY_ATTACH_VIA_CLI",  # which command its notices name (operator_command)
+            # What a seat is started with: the watcher starts one again when its model has used
+            # up its plan (seat_takeover.py).
+            "FACTORY_CONFIG", "TERM", "SHELL", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
+            "FACTORY_CLAUDE_LAUNCHER", "FACTORY_OPERATOR_PATH", "FACTORY_SEAT_TRUST",
+            "FACTORY_PASS_CA_CERTS", "FACTORY_LANE_SANDBOX", "FACTORY_SEAT_BILLING",
+            "FACTORY_LANE_GUIDANCE", "FACTORY_READABLE_ROOTS",
+            *(f"FACTORY_{role}_{field}" for role in ("VALIDATOR", "ORCHESTRATOR", "CODER", "TESTER")
+              for field in ("AGENT", "MODEL", "EFFORT")),
         ) if key in os.environ}
         lifecycle_env.update(FACTORY_TMUX=tmux[0], PYTHONPATH=str(home))
         fd = os.open(root / "lifecycle.log", os.O_CREAT | os.O_APPEND | os.O_WRONLY
@@ -2349,7 +2346,9 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
                                 "-n", "inbox-wake", "-c", doc['repository'], wake],
                                check=True, env=tmux_env)
         if only:
-            # The host watcher is still running.
+            if only == "validator":
+                watcher()  # the one before it was bound to the Validator this one replaces
+            # Otherwise the host watcher is still running.
             print(f"Factory {run}: the {only} seat started again in the run's session")
             return
         if startup:
@@ -2452,11 +2451,16 @@ def _session_state(tmux: list[str], run: str, env: dict[str, str]) -> str:
     return "absent" if any(sign in (shown.stderr or "") for sign in gone) else "unknown"
 
 
+#: An author lane's slot: its role, an instance name and a round tag.
+AUTHOR_SLOT = (r"(?:coder|tester)(?:-[a-z0-9][a-z0-9-]{0,15})?"
+               r"(?:\.[A-Za-z0-9][A-Za-z0-9_-]{0,39})?")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["create", "start", "resume", "attach", "context",
                                            "status", "message", "notify", "capture", "provenance",
-                                           "pr", "validator-context", "dash-check"])
+                                           "pr", "validator-context", "dash-check", "hand-on"])
     parser.add_argument("--runs", type=Path, required=True)
     parser.add_argument("--run", required=True)
     parser.add_argument("--agent-entrypoints", action="store_true")
@@ -2486,7 +2490,8 @@ def main() -> int:
     parser.add_argument("--to", choices=["validator", "orchestrator"])
     parser.add_argument("--seat", choices=["orchestrator"],
                         help="start: start only this seat again, in the run's live session")
-    parser.add_argument("--slot", help="author slot for terminal output capture")
+    parser.add_argument("--slot", help="capture: the author slot; hand-on: the author slot or "
+                                       "coordinator whose model has used up its plan")
     parser.add_argument("--from", dest="sender", default="host")
     parser.add_argument("--message-file", type=Path)
     parser.add_argument("--kind", help=(
@@ -2585,16 +2590,22 @@ def main() -> int:
                     return 0 if report["status"] == "consistent" else 1
             elif args.action == "capture":
                 if args.slot is not None:
-                    if args.to or not re.fullmatch(
-                        r"(?:coder|tester)(?:-[a-z0-9][a-z0-9-]{0,15})?"
-                        r"(?:\.[A-Za-z0-9][A-Za-z0-9_-]{0,39})?", args.slot
-                    ):
+                    if args.to or not re.fullmatch(AUTHOR_SLOT, args.slot):
                         parser.error("capture requires one valid author slot or coordinator")
                     capture_output(root / "tmux-lanes", args.slot)
                 else:
                     if args.to is None:
                         parser.error("capture requires --to or --slot")
                     capture_output(root, args.to)
+            elif args.action == "hand-on":
+                if args.slot in ("validator", "orchestrator"):
+                    takeover = importlib.import_module("harness.seat_takeover")
+                    print(takeover.ask(root, doc, args.slot, args.sender))
+                elif args.slot and re.fullmatch(AUTHOR_SLOT, args.slot):
+                    watchdog = importlib.import_module("harness.lane_watchdog")
+                    print(watchdog.LaneWatch(root=root, slot=args.slot).hand_on(args.sender))
+                else:
+                    parser.error("hand-on requires --slot with one author slot or coordinator")
             elif args.action == "message":
                 if args.to is None or args.message_file is None:
                     parser.error("message requires --to and --message-file")

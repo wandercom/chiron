@@ -1,7 +1,9 @@
-"""Resolve role choices without approving models or substituting after failures.
+"""Resolve role choices without approving models.
 
 User arguments/environment override local defaults, which override shipped defaults.
 An empty model delegates to the selected CLI's configuration and built-in default.
+What takes over when a model has used up its plan is the operator's choice too: the
+``next_best`` list and ``[overage]`` are validated here and applied by next_best.py.
 """
 
 from __future__ import annotations
@@ -41,7 +43,7 @@ def configuration(env: Mapping[str, str]) -> dict:
     if path.exists() or "FACTORY_CONFIG" in env:
         with path.open("rb") as stream:
             config = tomllib.load(stream)
-        unknown = config.keys() - {"roles", "system_one", "run_rules"}
+        unknown = config.keys() - {"roles", "system_one", "run_rules", "next_best", "overage"}
         roles = config.get("roles", {})
         if unknown or not isinstance(roles, dict) or roles.keys() - set(ROLES):
             raise ValueError(f"invalid role defaults in {path}")
@@ -50,6 +52,7 @@ def configuration(env: Mapping[str, str]) -> dict:
                 raise ValueError(f"invalid settings for {name} in {path}")
             if any(not isinstance(v, str) or "\0" in v for v in settings.values()):
                 raise ValueError(f"role choices must be literal strings in {path}")
+        # Older files may still hold this; nothing reads a shell profile any more.
         screen = config.get("system_one", {})
         if (not isinstance(screen, dict) or screen.keys() - {"profile"}
                 or ("profile" in screen and not isinstance(screen["profile"], bool))):
@@ -59,21 +62,22 @@ def configuration(env: Mapping[str, str]) -> dict:
                 not isinstance(rules, dict) or not {"file"} <= rules.keys() <= {"file", "engine"}
                 or any(not isinstance(v, str) or not v.strip() for v in rules.values())):
             raise ValueError(f"[run_rules] needs a file and may name an engine in {path}")
+        following = config.get("next_best", [])
+        if not isinstance(following, list) or any(
+                not isinstance(choice, dict) or not choice.get("agent")
+                or choice.keys() - set(FIELDS)
+                or any(not isinstance(v, str) or "\0" in v for v in choice.values())
+                for choice in following):
+            raise ValueError(f"each [[next_best]] names an agent and may name its model and "
+                             f"effort in {path}")
+        overage = config.get("overage", {})
+        approved = overage.get("approved", []) if isinstance(overage, dict) else None
+        if (not isinstance(approved, list) or overage.keys() - {"approved"}
+                or any(not isinstance(v, str) or not v.strip() for v in approved)):
+            raise ValueError(f"[overage] approved lists agents, agent/model names or \"*\" "
+                             f"in {path}")
         return config
     return {}
-
-
-def system_one_profile(environ: Mapping[str, str] | None = None) -> bool:
-    """Resolve explicit profile permission; never inspect a profile or credential value."""
-    env = os.environ if environ is None else environ
-    configured = configuration(env).get("system_one", {}).get("profile", False)
-    if "FACTORY_SYSTEM_ONE_PROFILE" in env:
-        value = env["FACTORY_SYSTEM_ONE_PROFILE"]
-        if value not in {"0", "1"}:
-            raise ValueError("FACTORY_SYSTEM_ONE_PROFILE must be 0 or 1")
-        return value == "1"
-    return configured
-
 
 
 def _native_adapter(agent: str) -> str:

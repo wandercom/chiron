@@ -17,7 +17,7 @@ from tests.test_builder_provenance import builder_run as builder_run
 
 @pytest.fixture(autouse=True)
 def no_ambient_provider_keys(monkeypatch):
-    for name in ("TYPESAFE_API_KEY", "JMC_JEV_API_KEY", "FACTORY_SYSTEM_ONE_PROFILE"):
+    for name in ("TYPESAFE_API_KEY", "JMC_JEV_API_KEY"):
         monkeypatch.delenv(name, raising=False)
 
 

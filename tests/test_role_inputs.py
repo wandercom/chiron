@@ -41,7 +41,8 @@ def test_filtered_files_and_history_preserve_dirty_source(tmp_path, inputs):
     assert not (tester / "src").exists()
     assert (tester / "api/spec.txt").read_text() == "PUBLIC_BEHAVIOR"
     for repo, hidden in ((coder, "ORACLE_SECRET"), (tester, "IMPLEMENTATION_SECRET")):
-        assert not (repo / ".kin").exists()
+        assert (repo / ".kin/knowledge.jsonl").read_text() == "PRIVATE_MEMORY"
+        assert not (repo / ".kin/local").exists()
         history = subprocess.run(["git", "-C", str(repo), "log", "--all", "-p"],
                                  capture_output=True, text=True, check=True).stdout
         assert hidden not in history
@@ -57,8 +58,29 @@ def test_empty_tester_tree_needs_only_behavioral_brief(tmp_path, inputs):
     _, runs, _ = inputs
     dest = tmp_path / "tester"
     result = role_inputs.prepare(runs, "task", "tester", dest, [], [])
-    assert result["files"] == []
+    assert result["files"] == [".kin/knowledge.jsonl"]
     role_inputs.verify(runs, "task", "tester", dest)
+
+
+def test_each_author_starts_from_the_kin_at_checkout_and_never_a_private_store(tmp_path):
+    source = tmp_path / "source"
+    for name in (".kin/knowledge.jsonl", ".kin/index.json", ".kin/local/private.txt",
+                 "src/app.py"):
+        (source / name).parent.mkdir(parents=True, exist_ok=True)
+        (source / name).write_text(name)
+    (source / ".kin/map").symlink_to("../src/app.py")
+    for command in (["init", "-q"], ["add", "-Af"],
+                    ["-c", "user.name=F", "-c", "user.email=f@example.invalid", "commit", "-qm",
+                     "source"]):
+        subprocess.run(["git", "-C", str(source), *command], check=True)
+    runs = tmp_path / "runs"
+    run_record.create(runs, "task", source, b"Implement public behavior")
+
+    result = role_inputs.prepare(runs, "task", "tester", tmp_path / "tester", [], [])
+
+    assert result["files"] == [".kin/index.json", ".kin/knowledge.jsonl"]
+    assert result["omitted_kin_links"] == [".kin/map"]  # it points at source withheld here
+    assert not (tmp_path / "tester/.kin/local").exists()
 
 
 def test_git_ignored_content_cannot_hide_contaminated_inputs(tmp_path, inputs):
@@ -247,3 +269,22 @@ def test_replace_session_cannot_skip_the_first_launch_check(tmp_path, inputs):
                             capture_output=True, text=True)
     assert result.returncode != 0
     assert "prepared role projection" in result.stderr
+
+
+def test_a_tester_can_be_given_less_of_the_kin_but_no_other_exclusion(tmp_path, inputs):
+    _, runs, _ = inputs
+    for refused in ("src", ".kindex"):
+        with pytest.raises(ValueError, match="leaves something out of its .kin"):
+            role_inputs.prepare(runs, "task", "tester", tmp_path / "no", ["api"], [refused])
+    result = role_inputs.prepare(runs, "task", "tester", tmp_path / "tester", ["api"], [".kin"])
+    assert result["files"] == ["api/spec.txt"] and result["excludes"] == [".kin"]
+    role_inputs.verify(runs, "task", "tester", tmp_path / "tester")
+
+
+def test_a_record_that_is_not_there_to_withhold_is_an_error(tmp_path, inputs):
+    source, runs, _ = inputs
+    with pytest.raises(ValueError, match="cannot be read"):
+        role_inputs.prepare(runs, "task", "tester", tmp_path / "a", [], [], ["some-id"])
+    with pytest.raises(ValueError, match="no such record.*some-id"):
+        role_inputs.prepare(runs, "task", "tester", tmp_path / "b", [], [".kin"], ["some-id"])
+    assert not (tmp_path / "a").exists() and not (tmp_path / "b").exists()

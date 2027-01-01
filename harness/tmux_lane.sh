@@ -138,6 +138,7 @@ if [ "$ACTION" = retire-probe ]; then
 fi
 if [ "$ACTION" = launch ] || [ "$ACTION" = qualify ]; then
   CHOICE_ARGS=()
+  MODEL_NAMED="$MODEL_ARG"
   [ -z "$AGENT_ARG" ] || CHOICE_ARGS+=(--agent "$AGENT_ARG")
   [ -z "$MODEL_ARG" ] || CHOICE_ARGS+=(--model "$MODEL_ARG")
   [ -z "$EFFORT" ] || CHOICE_ARGS+=(--effort "$EFFORT")
@@ -145,6 +146,15 @@ if [ "$ACTION" = launch ] || [ "$ACTION" = qualify ]; then
   { IFS= read -r -d '' AGENT <&4 && IFS= read -r -d '' MODEL_ARG <&4 &&
     IFS= read -r -d '' EFFORT <&4; } || exit 64
   exec 4<&-
+  # A selection this run has used up gives way to the operator's next choice, so the work goes
+  # on (harness/next_best.py). A named --agent or --model is the operator's own word and stays.
+  if [ "$ACTION" = launch ] && [ -z "$AGENT_ARG$MODEL_NAMED" ] && [ -s "$RUNS_ARG/$RUN/used-up.jsonl" ]; then
+    exec 4< <("$FACTORY_PYTHON" "$(dirname "${BASH_SOURCE[0]}")/next_best.py" current \
+      --root "$RUNS_ARG/$RUN" --role "$ROLE" --agent "$AGENT" --model "$MODEL_ARG" --effort "$EFFORT")
+    { IFS= read -r -d '' AGENT <&4 && IFS= read -r -d '' MODEL_ARG <&4 &&
+      IFS= read -r -d '' EFFORT <&4; } || exit 64
+    exec 4<&-
+  fi
   # An author lane on Codex is Codex's own interactive session, hosted by the lane wrapper: the
   # adapter the lane agent `codex-interactive` names. `codex`, the default, is that adapter, and
   # everything from here on, the launch record included, says `codex-interactive`. No author
@@ -527,17 +537,27 @@ PY
     fi
   fi
 
+  # What the operator approved for this selection past its plan or its caps, and what may take
+  # the role over when it is used up. Both are recorded in the launch, the watcher's only input.
+  # A qualification probe is always held to its caps, so no approval reaches it.
+  OVERAGE=off
+  [ "$ACTION" = qualify ] || \
+    OVERAGE=$("$FACTORY_PYTHON" "$D/next_best.py" overage --root "$ROOT" --role "$ROLE" \
+      --agent "$AGENT" --model "$MODEL_ARG") || refuse 64 "the overage setting could not be read"
+  NEXT_BEST=$("$FACTORY_PYTHON" "$D/next_best.py" listed --root "$ROOT" --role "$ROLE") || \
+    refuse 64 "the next-best choices could not be read"
+
   # Caps, in one place. A metered agent needs a per-round spend cap AND the rate it bills at:
   # no agent we run exposes live spend, so the watchdog enforces the cap as wall-clock time
   # (cap / rate) and reports spend as rate x active time. A qualification probe is always
   # wall-capped. Each field prints on its own line; an error prints the refusal.
   CAPS=$("$FACTORY_PYTHON" - "$METERED" "$ACTION" "$SPEND_CAP" "$RATE" "$WALL_CAP_MINUTES" \
     "$READ_ALLOWANCE_MINUTES" "$STALL_WINDOW_MINUTES" "$FIRST_COMMIT_MINUTES" "$MIN_COMMITS" \
-    "$ROLE" "$WRAP_UP_MINUTES" "$REVIEW_EVERY_MINUTES" "$AGENT_RESUMABLE" <<'PY'
+    "$ROLE" "$WRAP_UP_MINUTES" "$REVIEW_EVERY_MINUTES" "$AGENT_RESUMABLE" "$OVERAGE" <<'PY'
 import decimal, sys
 
 (metered, action, cap, rate, wall, allowance, window, first, minimum,
- role, wrap, review, resumable_flag) = sys.argv[1:]
+ role, wrap, review, resumable_flag, overage) = sys.argv[1:]
 
 def amount(text, label):
     try:
@@ -563,7 +583,10 @@ if wall and metered != "true" and action != "qualify":
     )
 if wall:
     caps_s.append(amount(wall, "--wall-cap-minutes") * 60)
-if spend_cap is not None and per_hour is not None:
+# Where the operator approved overage, a spend cap is what gets reported, never a stop: the
+# work goes on (lane_watchdog.py tells both seats once it is passed). A named wall cap still
+# stops the lane, and a qualification probe is never given overage.
+if spend_cap is not None and per_hour is not None and overage != "approved":
     caps_s.append(spend_cap / per_hour * 3600)
 if action == "qualify" and not caps_s:
     caps_s.append(decimal.Decimal(30 * 60))
@@ -745,7 +768,6 @@ PY
   SAFE_SHELL="${SHELL:-/bin/bash}"
   # The generated lane commands are quoted for Bash, and tmux hands a one-string command to
   # its default-shell. Start them as "$LANE_BASH" -c <command>, on the Bash running this script.
-  # SAFE_SHELL stays the operator's login shell: the lane resolves their Claude launcher in it.
   LANE_BASH="$BASH"
   SAFE_LANG="${LANG:-en_US.UTF-8}"
   SAFE_CODEX_HOME="${CODEX_HOME:-$SAFE_HOME/.codex}"
@@ -952,6 +974,8 @@ PY
     "$REPOSITORY" "$BRIEF_MANIFEST" "$ROOT" "$D" <<'PY'
 import hashlib, json, os, pathlib, sys
 
+import author_config
+
 source, destination = map(pathlib.Path, sys.argv[1:3])
 role, slot, standard, environment, wall, wrap, review, resumable, clock = sys.argv[3:12]
 repository, manifest = pathlib.Path(sys.argv[12]), pathlib.Path(sys.argv[13])
@@ -1001,7 +1025,7 @@ if environment:
     protocol += "- Your shell commands run with this environment:\n" + environment + "\n"
 # What this lane's provider needs said (harness/agents.py protocol_note), e.g. which MCP
 # server is the lane's own Kindex.
-protocol += os.environ.get("LANE_PROTOCOL_NOTE", "")
+protocol += os.environ.get("LANE_PROTOCOL_NOTE", "") + author_config.NOTE
 git_dir = repository / ".git"
 if not git_dir.is_dir() or git_dir.is_symlink():
     raise SystemExit("tmux-lane: the lane repository has no .git directory to hold its brief")
@@ -1074,7 +1098,8 @@ PY
     BUDGET_RESERVATION=$("$FACTORY_PYTHON" "$D/lane_budget.py" reserve \
       --metadata "$FACTORY_HARNESS_META" --ledger "$ROOT/budget-reservations.jsonl" \
       --requested-microusd "$CAP_MICROUSD" --run "$RUN" --role "$ROLE" \
-      --generation "$FACTORY_GENERATION" --reservation-id "$RUN:tmux:$SLOT" 2>&1) || \
+      --generation "$FACTORY_GENERATION" --reservation-id "$RUN:tmux:$SLOT" \
+      --overage "$OVERAGE" 2>&1) || \
       refuse 70 "BUDGET: the round's spend cap could not be reserved: $BUDGET_RESERVATION" \
         "ignite the run with harness/factory.sh <run> <task> --budget <usd>, or lower --spend-cap-usd"
   fi
@@ -1114,6 +1139,10 @@ PY
     # (The lane's Kindex home stays in the clone: the provider's own child server writes it.)
     [ "$AGENT" != agy ] || AGENT_HOME="$TMUX_ROOT/$SLOT-agent-home"
   fi
+  # An author works only in its project, so its throwaway files have a folder there, whichever
+  # model it runs on, and no commit carries it.
+  "$FACTORY_PYTHON" "$D/project_boundary.py" prepare --workspace "$REPOSITORY" >/dev/null || \
+    refuse 70 "the lane's scratch folder cannot be made in its project"
   # Kindex scoped to this lane's own copy of the target's .kin (harness/lane_kindex.py).
   SEED_ARGS=()
   [ ! -e "$ROOT/lane-seed.jsonl" ] || SEED_ARGS=(--seed "$ROOT/lane-seed.jsonl")
@@ -1123,7 +1152,7 @@ PY
   [ -z "$KINDEX_BRIEF" ] || BRIEFING_ARGS=(--briefing "$REPOSITORY/.git/factory-brief/kindex.md")
   KINDEX=$("$FACTORY_PYTHON" "$D/lane_kindex.py" prepare --repo "$REPOSITORY" \
     --home "$KINDEX_HOME" ${SEED_ARGS[@]+"${SEED_ARGS[@]}"} \
-    ${BRIEFING_ARGS[@]+"${BRIEFING_ARGS[@]}"}) || exit 70
+    ${BRIEFING_ARGS[@]+"${BRIEFING_ARGS[@]}"} --guide "$AGENT") || exit 70
   # The seed may not move between the check above and the load: the store must hold what was checked.
   printf '%s' "$KINDEX" | "$FACTORY_PYTHON" -c '
 import json, sys
@@ -1163,7 +1192,7 @@ PY
   fi
   DIALOGUE_BASELINE=$("$FACTORY_PYTHON" "$D/lane_admission.py" --root "$ROOT" --run "$RUN" \
     --role "$ROLE" --action baseline) || refuse 70 "cannot retain dialogue baseline"
-  PLANNED=$(LANE_POLICY="$POLICY_RECORD" LANE_START_REQUIRES="$START_REQUIRES" LANE_MEMORY_ISOLATION="$MEMORY_ISOLATION" LANE_NATIVE_BLOCKER="$NATIVE_BLOCKER" LANE_DIALOGUE_BASELINE="$DIALOGUE_BASELINE" LANE_PERSISTENT="$PERSISTENT" LANE_NATIVE_DIR="$AGENT_HOME" LANE_CLAUDE_LAUNCHER="${FACTORY_CLAUDE_LAUNCHER:-}" LANE_AUTHOR_CUSTODY="$AUTHOR_CUSTODY" LANE_KERNEL_BOUNDARY="$BOUNDARY_RECORD" LANE_INDEPENDENCE="$INDEPENDENCE" "$FACTORY_PYTHON" - "$RUN" "$ROLE" "$AGENT" "$REPOSITORY" \
+  PLANNED=$(LANE_POLICY="$POLICY_RECORD" LANE_OVERAGE="$OVERAGE" LANE_NEXT_BEST="$NEXT_BEST" LANE_START_REQUIRES="$START_REQUIRES" LANE_MEMORY_ISOLATION="$MEMORY_ISOLATION" LANE_NATIVE_BLOCKER="$NATIVE_BLOCKER" LANE_DIALOGUE_BASELINE="$DIALOGUE_BASELINE" LANE_PERSISTENT="$PERSISTENT" LANE_NATIVE_DIR="$AGENT_HOME" LANE_CLAUDE_LAUNCHER="${FACTORY_CLAUDE_LAUNCHER:-}" LANE_AUTHOR_CUSTODY="$AUTHOR_CUSTODY" LANE_KERNEL_BOUNDARY="$BOUNDARY_RECORD" LANE_READABLE_ROOTS="${FACTORY_READABLE_ROOTS:-}" LANE_INDEPENDENCE="$INDEPENDENCE" "$FACTORY_PYTHON" - "$RUN" "$ROLE" "$AGENT" "$REPOSITORY" \
     "$PROMPT" "$PROMPT_DIGEST" "$TASK_DIGEST" "$PROFILE_DIGEST" \
     "$REPOSITORY_RECEIPT" "$AGENT_VERSION" "$MODEL" "$KINDEX" \
     "$LANE" "$SLOT" "$INSTANCE" "$ROUND" "$ACTION" "$METERED" "$PROMPT_VIA" "$AGENT_TTY" \
@@ -1208,6 +1237,9 @@ print(json.dumps({
     **({"native": {"dir": os.environ["LANE_NATIVE_DIR"],
                    "claude_launcher": os.environ["LANE_CLAUDE_LAUNCHER"] or None}}
        if os.environ["LANE_PERSISTENT"] == "1" else {}),
+    # What else the operator lets an author read (harness/project_boundary.py); a resume
+    # keeps the launch's, whoever restarts the lane.
+    "readable_roots": os.environ["LANE_READABLE_ROOTS"],
     # What the lane actually ran, for provenance: the model, where it came from (operator,
     # codex-config, agy-config or agent), and config overrides, which a resume reuses.
     "model": model,
@@ -1234,7 +1266,10 @@ print(json.dumps({
         "wall_cap_s": int(wall_cap) if wall_cap else None,
         "budget_reservation": reservation or None,
         "enforcement": "wall-clock-proxy" if wall_cap else "none",
+        **({"overage": True} if os.environ["LANE_OVERAGE"] == "approved" else {}),
     },
+    # What may take this role over when its model has used up its plan (harness/next_best.py).
+    "next_best": json.loads(os.environ["LANE_NEXT_BEST"]),
     "watch": {
         "read_allowance_s": int(read_allowance),
         "stall_window_s": int(stall_window),
@@ -1259,7 +1294,8 @@ print(json.dumps({
     "kindex": json.loads(kindex),
     # "lane-only": the lane sees its scoped Kindex and none of the operator's MCP servers.
     # "beside-operator": the operator's settings and servers are intact and the lane's Kindex
-    # is added beside them, so memory is not a boundary between the lanes.
+    # is added beside them: the project boundary refuses their tools where the provider shows a
+    # call before making it, and the lane's protocol says they are not the lane's.
     "memory_isolation": os.environ["LANE_MEMORY_ISOLATION"],
     # Why this provider still runs in print mode with a private configuration, or null.
     "native_blocker": os.environ["LANE_NATIVE_BLOCKER"] or None,
@@ -1338,9 +1374,15 @@ PY
   fi
   THREAD_FILE="$TMUX_ROOT/$SLOT-thread-id"
   CODEX_EVENTS="$TMUX_ROOT/$SLOT-codex-events.jsonl"
+  # A `kin` typed in the lane's shell is the lane's own (harness/lane_kindex.py), and any other
+  # Kindex a rebuilt PATH still finds opens this copy's store, never the operator's graph. With a
+  # kernel boundary the lane can write that folder, so it stays off the trusted programs' PATH.
+  KINDEX_COMMAND=""
+  [ "$BOUNDARY_RECORD" != null ] || KINDEX_COMMAND=$(printf '%s' "$KINDEX" | "$FACTORY_PYTHON" -c \
+    'import json,sys; print(json.load(sys.stdin)["command_path"])')
   factory_otel_env
   printf -v ENV_PREFIX '%s HOME=%q USER=%q PATH=%q TMPDIR=%q TERM=%q SHELL=%q LANG=%q CODEX_HOME=%q FACTORY_RUNS_DIR=%q HARNESS_RUN_ROOT=%q' \
-    "$FACTORY_OTEL_ENV_PREFIX" "$SAFE_HOME" "$SAFE_USER" "$LANE_PATH" "$SAFE_TMPDIR" "$SAFE_TERM" "$SAFE_SHELL" "$SAFE_LANG" "$SAFE_CODEX_HOME" \
+    "$FACTORY_OTEL_ENV_PREFIX" "$SAFE_HOME" "$SAFE_USER" "${KINDEX_COMMAND:+$KINDEX_COMMAND:}$LANE_PATH" "$SAFE_TMPDIR" "$SAFE_TERM" "$SAFE_SHELL" "$SAFE_LANG" "$SAFE_CODEX_HOME" \
     "$FACTORY_RUNS_ROOT" "$ROOT"
   for CA_SETTING in ${FACTORY_CA_ENV[@]+"${FACTORY_CA_ENV[@]}"}; do
     printf -v CA_QUOTED ' %q' "$CA_SETTING"
@@ -1358,8 +1400,15 @@ PY
   # stay silent under KINDEX_REVIEW_WORKER=1; the lane is briefed from its own scoped Kindex
   # instead (.git/factory-brief/kindex.md, or a Claude lane's own SessionStart hook, which starts
   # from env -i). Only Kindex's hook commands read it; its MCP servers and every other hook
-  # are unchanged.
+  # are unchanged. The lane's own guidance hooks start from an empty environment as well
+  # (harness/lane_guidance.py): the wrapper is told here where they are.
   ENV_PREFIX+=" KINDEX_REVIEW_WORKER=1"
+  printf -v KINDEX_ENV ' KIN_PROJECT_PATH=%q FACTORY_LANE_KINDEX_HOOKS=%q' "$REPOSITORY" \
+    "$(printf '%s' "$KINDEX" | "$FACTORY_PYTHON" -c \
+      'import json,sys; print((json.load(sys.stdin).get("guidance") or {}).get("command") or "")')"
+  ENV_PREFIX+="$KINDEX_ENV"
+  printf -v READABLE_ENV ' FACTORY_READABLE_ROOTS=%q' "${FACTORY_READABLE_ROOTS:-}"
+  ENV_PREFIX+="$READABLE_ENV"
   case "$AGENT:$POLICY_FAST" in claude:off|claude-ollama:off)
     ENV_PREFIX+=" CLAUDE_CODE_DISABLE_FAST_MODE=1" ;;
   esac
@@ -1402,8 +1451,8 @@ PY
   [ "${FACTORY_LANE_SANDBOX:-on}" != off ] || CODEX_SANDBOX_ARG="--dangerously-bypass-approvals-and-sandbox"
   # Codex refuses --ask-for-approval together with the bypass flag (rc=2), so the TUI takes one or the other.
   CODEX_POLICY_ARG="${CODEX_SANDBOX_ARG:---ask-for-approval never}"
-  # The operator's Codex configuration, rules, apps and MCP servers stay as they are. The lane
-  # adds its permission profile, shell policy and scoped Kindex as -c overrides beside them.
+  # The operator's Codex configuration and rules stay as they are. Their MCP servers, connectors
+  # and memories are left out of an author lane (harness/author_config.py). The lane adds its permission profile, shell policy and scoped Kindex as -c overrides beside them.
   # Both Codex lanes also pass allow_login_shell=false: a login shell (the operator's zsh) runs
   # their profile, which can rebuild PATH and drop the lane's tools (booking#199:
   # `zsh:3: command not found: git` in one shell after a commit had worked in another).
@@ -1430,7 +1479,8 @@ PY
       # Kindex) and its variables are built under the slot's agent home; the variables reach the
       # lane through an owner-only file the wrapper loads, never through this launch string. A
       # plan lane admits no API key, and the wrapper stops it if the harness reports per-use
-      # billing anyway. Claude Code keeps every operator setting, hook, plugin and MCP server.
+      # billing anyway. Claude Code keeps every operator setting, hook and plugin, and no other
+      # MCP server or instructions than the project's (harness/author_config.py).
       BILLING=plan
       [ "$METERED" != true ] || BILLING=metered
       CREDENTIALS="$TMUX_ROOT/$SLOT-credentials.env"
@@ -1441,9 +1491,7 @@ PY
         refuse 70 "the agent registry could not prepare $AGENT's lane home"
       case "$AGENT" in claude|claude-ollama)
         # No permission mode is imposed on Claude Code. FACTORY_LANE_SANDBOX=off is the
-        # configuration that adds its native permissive flag, retained with the turn. A
-        # launcher that is a shell function carries its own flags, and the wrapper passes
-        # no permission argument over it.
+        # configuration that adds its native permissive flag, retained with the turn.
         if [ "${FACTORY_LANE_SANDBOX:-on}" = off ]; then
           printf '%s\0' '--dangerously-skip-permissions' >> "$SETUP_OUT"
         fi ;;
@@ -1583,13 +1631,13 @@ PY
   append_event "$(mark active)"
   echo "tmux-lane: launched $AGENT${MODEL:+ ($MODEL)} in $RUN:$LANE as $SLOT"
   if [ "$MEMORY_ISOLATION" = beside-operator ]; then
-    echo "tmux-lane: memory: the operator's own settings and MCP servers are intact and the lane's Kindex is added beside them. Any memory server the operator configured is visible to this lane, so Coder/Tester independence rests on their separate inputs and clones, not on memory."
+    echo "tmux-lane: memory: the operator's own settings and MCP servers are intact and the lane's Kindex is added beside them. Any memory server the operator configured is visible to this lane; its protocol says it is not the lane's, and the project boundary refuses its tools wherever $AGENT shows a call before making it."
   fi
   [ -z "$NATIVE_BLOCKER" ] || echo "tmux-lane: open for this provider: $NATIVE_BLOCKER"
   [ -z "$START_REQUIRES" ] || echo "tmux-lane: this start asks you: $START_REQUIRES"
   case "$AGENT" in claude|claude-ollama)
     if [ "${FACTORY_LANE_SANDBOX:-on}" = off ]; then
-      echo "tmux-lane: permissions: you selected FACTORY_LANE_SANDBOX=off, so Claude Code is given --dangerously-skip-permissions (not when your launcher is your own shell function, which decides for itself)."
+      echo "tmux-lane: permissions: you selected FACTORY_LANE_SANDBOX=off, so Claude Code is given --dangerously-skip-permissions."
     else
       echo "tmux-lane: permissions: yours. The Factory passes Claude Code no permission mode; your launcher and your Claude Code settings decide what this lane may do without asking. If they ask, the question waits in the lane's window."
     fi ;;

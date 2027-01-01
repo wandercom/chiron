@@ -1964,7 +1964,7 @@ def test_tmux_codex_lane_owns_local_git_and_drops_legacy_sandbox_flag(
     assert "--sandbox" not in coder_call
     # Kindex scoped to this lane's own copy of the private projection, never the operator's graph.
     lane_home = root / "tmux-lanes" / "coder-kindex-home"
-    assert "mcp_servers.kindex=" in coder_call and "kindex-lite" in coder_call
+    assert "mcp_servers.lane-kindex=" in coder_call and "kindex-lite" in coder_call
     assert str(lane_home.resolve()) in coder_call and str(lane.resolve()) in coder_call
     rows = read_chain(root / "tmux-lanes" / "coder-launch.jsonl")
     assert [row["status"] for row in rows] == ["planned", "active"]

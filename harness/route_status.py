@@ -121,7 +121,7 @@ def _route(
     provenance = "entrypoint-binding" if bound else "path-lookup" if executable else "not-found"
     if agent_name == "claude":
         # A retained dedicated entrypoint takes precedence over a configured launcher;
-        # otherwise use the existing launcher selector, without executing a login profile.
+        # otherwise use the existing launcher selector.
         launch_env = _catalog_environment(env, path)
         requested = "claude" if bound else env.get(native_session.LAUNCHER_ENV, "")
         if requested:
@@ -129,12 +129,10 @@ def _route(
         name = os.path.basename(requested or native_session.DEFAULT_LAUNCHER)
         try:
             launcher = native_session.resolve_launcher(
-                launch_env, executable=executable or program, allow_login_shell=False,
+                launch_env, executable=executable or program,
             )
         except native_session.LauncherSelectionError as error:
             result["executable"]["name"] = name if SAFE_ID.fullmatch(name) else None
-            if error.code == "launcher-not-evaluated":
-                return refuse(error.code, "not-evaluated")
             if error.code == "executable-missing":
                 result["executable"]["provenance"] = "not-found"
             return refuse(error.code)

@@ -10,7 +10,7 @@ harness/factory.sh my-task 'Describe the required behavior' --repo /absolute/rep
 
 A task file may replace the task text. `--runs` chooses the record directory, `--log` chooses optional human-readable logging, and `--budget` provides a ceiling for explicitly metered author lanes. The default logging destination is `/dev/null`. Required task inputs, messages, author output and validation results are always retained.
 
-`FACTORY_VALIDATOR_AGENT`, `FACTORY_ORCHESTRATOR_AGENT`, `FACTORY_CODER_AGENT` and `FACTORY_TESTER_AGENT` select CLI adapters. Corresponding `_MODEL` and `_EFFORT` values preserve explicit choices; otherwise local role defaults in `~/.config/factory/config.toml` (or `FACTORY_CONFIG`), shipped role defaults, and the selected CLI's own configuration/defaults apply in that order. Factory ships no model approval list; an operator may hold runs to [their own rules](RUN-RULES.md). Adding a new CLI requires an adapter for its actual protocol, not permission to use a model. `FACTORY_VALIDATOR_AGENT=kickoff` uses the existing initiating conversation as Validator.
+`FACTORY_VALIDATOR_AGENT`, `FACTORY_ORCHESTRATOR_AGENT`, `FACTORY_CODER_AGENT` and `FACTORY_TESTER_AGENT` select CLI adapters. Corresponding `_MODEL` and `_EFFORT` values preserve explicit choices; otherwise local role defaults in `~/.config/factory/config.toml` (or `FACTORY_CONFIG`), shipped role defaults, and the selected CLI's own configuration/defaults apply in that order. Factory ships no model approval list; an operator may hold runs to [their own rules](RUN-RULES.md) and name [who takes over](NEXT-BEST.md) when a model has used up its plan. Adding a new CLI requires an adapter for its actual protocol, not permission to use a model. `FACTORY_VALIDATOR_AGENT=kickoff` uses the existing initiating conversation as Validator.
 
 Native permission mode follows the user's choice. `FACTORY_LANE_SANDBOX=off` selects each supported native CLI's yolo/skip-permissions mode for coordinators and Codex authors; Cursor authors also receive explicit sandbox disablement. It does not grant external platform permission. Codex launch and resume use either the bypass flag or the approval flag, never both. Preserve productive sessions when changing configuration; do not restart a working author merely to normalize a setting.
 
@@ -43,7 +43,7 @@ Accepted work still crosses through the lane export, which omits runtime markers
 
 All coordination text is data. `inject.sh` now queues coordination messages in durable inboxes; author communication uses `tmux_lane_message.sh`. A queued message is not an acknowledgment. Optional log suppression never discards decisions, blockers or handoffs. Each run uses a private tmux socket, and operations address that socket explicitly.
 
-Every role uses relevant Kindex retrieval before broad scans and at material decisions. Current user instructions govern. Credential handling, platform permissions, selected billing mode, independent author inputs, safe host Git and exact session/process targeting remain real boundaries. There are no Factory-created human signoff ceremonies.
+Every role uses relevant Kindex retrieval before broad scans and at material decisions, and has its background guidance. What each can reach differs, as [Knowledge](#knowledge) says. Current user instructions govern. Credential handling, platform permissions, selected billing mode, independent author inputs, safe host Git and exact session/process targeting remain real boundaries. There are no Factory-created human signoff ceremonies.
 
 ## Decisions that remain necessary
 
@@ -53,8 +53,8 @@ The goal is clean, extensible, local, durable, maintainable, reliable software. 
 |---|---|---|---|
 | Validator | Interpret the requested capability, coordinate work, integrate evidence and accept or reject the result. | User, Orchestrator, Coder, Tester | Write the implementation or independent oracle in place of its authors; move expected behavior to fit a candidate. |
 | Orchestrator | Resident strategic oversight across all activity; identify drift, missing work and process failures. | User, Validator; typed author status probes | Become an implementation author, change assigned models, or invent user approval requirements. |
-| Coder | Implementation against the task and public contract. | Validator only | Read the independent oracle, negotiate with the Tester, or accept its own work. |
-| Tester | Independently derive and implement checks from the task and public contract. | Validator only | Inspect Coder implementation to manufacture expected results or weaken checks to fit it. |
+| Coder | Implementation against the task and public contract, inside the project. | Validator only (needs included) | Read the independent oracle, negotiate with the Tester, accept its own work, or reach outside the project. |
+| Tester | Independently derive and implement checks from the task and public contract, inside the project. | Validator only (needs included) | Inspect Coder implementation to manufacture expected results, weaken checks to fit it, or reach outside the project. |
 
 Preserve three distinct concerns: the requested capability, architecture guidance, and testing/monitoring strategy. Their size follows the task; they may be concise sections in a brief. They are not three mandatory ceremonies. The Validator writes the capability down as the contract both authors work from, and keeps architecture guidance apart from it for the Coder alone; [How We Write Contracts](standards/CONTRACTS.md) says what it holds and how it changes. The Orchestrator challenges it at the initial approach with the [challenge lenses](standards/REVIEW.md#challenge-lenses). The current user request is authoritative intent. The Validator records consequential interpretations and resolves routine ambiguity; real uncertainty about intent remains visible.
 
@@ -62,9 +62,37 @@ Plans and optional recipes describe implementation mechanisms; they cannot add r
 
 Input separation and model diversity address different failure modes. Filtered input prevents direct implementation/oracle leakage. Different model families can reduce correlated misreading; this is a reason to prefer diversity when assignments permit, not a model-name approval system. Explicit assignments govern. Even with separated authors, the Validator helped interpret the specification and then judges against it; independent tests and Orchestrator oversight reduce that limitation but do not eliminate it. The existing design evidence is recorded in `docs/DOCTRINE-KERNEL.md` E1/E3 and Kindex; this cleanup does not claim a new empirical result.
 
-Before first author launch, the Validator uses `harness/role_inputs.py prepare` to select actual files. The Coder receives source minus the declared tests; the Tester receives only selected interfaces/specification, or an empty repository with its behavioral brief. Each tree has a fresh Git history. The launcher checks the prepared tree before handoff. The Validator must inspect semantic content: neither filenames nor a digest can prove a document contains no leaked implementation. Curated shared Kindex context is copied into private lane stores; the live author graphs are not a shared communication channel.
+Before first author launch, the Validator uses `harness/role_inputs.py prepare` to select actual files. The Coder receives source minus the declared tests; the Tester receives only selected interfaces/specification, or an empty repository with its behavioral brief. Each tree has a fresh Git history. The launcher checks the prepared tree before handoff. The Validator must inspect semantic content: neither filenames nor a digest can prove a document contains no leaked implementation. Each tree also holds the `.kin` of the pinned commit, less what the Validator withholds from that author (`--exclude`, `--exclude-record`). Curated shared Kindex context is copied into private lane stores; the live author graphs are not a shared communication channel.
+
+### Knowledge
+
+| Role | Reads | Writes |
+|---|---|---|
+| Coder, Tester | The `.kin` of the pinned commit and any seed the Validator gives both, through a Kindex of the lane's own. No other Kindex, hosted or local, no company knowledge, and no instructions or memory from the machine's home folder. | Its own copy, in its own clone. |
+| Validator, Orchestrator | The repository's whole `.kin`, the operator's own Kindex server (a hosted one included), and company knowledge wherever that server or another one the operator configured offers it. | The operator's Kindex; the Validator also the repository's `.kin` in the candidate. |
+
+Nothing in Factory names a company or its knowledge service: what the coordinators reach is what the operator configured. One that is empty or unreachable is reported and never stops a run.
+
+Background guidance reviews each author's own conversation against its own Kindex. Neither author's conversation, records or advice reaches the other. When their work is brought together, `harness/lane_kin.py combine --runs RUNS --run RUN --into CANDIDATE` does the same for `.kin`: a record that either author added is kept, one that either removed is gone, one that was withheld from an author is not taken as removed by it, the index and code map go through Kindex's own merge, and another file that both changed differently is named for the Validator to settle. What the Validator itself did to a file in the candidate that no author changed stays. It reads only the files `.kin` shares, never a lane's private store or signed events.
 
 The resident Orchestrator uses `harness/dispatcher.py --observe` to read retained output, launches, exits and coordinator inboxes. It supplies the previous byte offsets to read the next chunks, then waits for new activity. Its own conversation already contains its own activity. This replaces terminal injection and automatic backlog suspension with observation and concrete decisions. A log append or successful read is not an acknowledgment or completed review.
+
+## The project boundary and the ask channel
+
+These three rules are part of the role design. They hold for every model and on every machine, because the code that runs the roles enforces them, not only the prompts.
+
+1. **The Coder and the Tester work in the project itself.** Their world is the run's own repository working tree. If it is not in the code base on the repository, it does not exist for the task. Scratch files go in the project's `.factory-scratch/` folder, which the lane clone's own `info/exclude` keeps out of every commit; a repository that tracks that folder is refused at launch, and a candidate commit that carries it is not validated. Reading other runs' work stays allowed; writing there does not (`FACTORY_READABLE_ROOTS` names other folders to read, kept with the launch), and this run's own coordination record stays closed so the Coder and Tester cannot read each other's work through it.
+2. **Any request of theirs for something outside the project is flatly denied.** The model gets a plain no with the reason and what to do next, and the run carries on. A refusal is never an approval question, never a wait, never a failure exit and never a reason to end the run.
+3. **If the Coder or Tester needs something, it asks the Validator.** A refused request is recorded as a *need* automatically; an explicit ask is the line `FACTORY_NEED: <what and why>`. The Orchestrator watches the needs and works out what is going on, starting from the view that the need was misunderstood or imagined, and records a diagnosis (`misunderstood`, `imagined`, `unclear` or `real`). The Validator then does it or declines it; it can record `done` only after a `real` diagnosis. The answer goes back to the lane through the typed lane channel.
+
+Enforcement, by provider:
+
+- `factory_core/project_boundary.py` makes the one decision: a tool name and its input, as any provider names them, judged against the project root, the readable roots and the system toolchain roots. A link inside the project is judged by where it lands, and a command by the folder it is to run in. A command that changes files is judged as a write, so other runs' work can be read by any command and changed by none. Shell text is read for the paths and addresses it names; that is a refusal and an ask, not a sandbox, and each provider's own sandbox and the kernel boundary stay in force beside it.
+- `harness/project_boundary.py` is the pre-tool hook every Coder or Tester lane is given in its own client's configuration: Claude Code (`--settings`), Codex (`.codex/hooks.json`, trusted for that launch with the lane's other hooks) and Cursor (`.cursor/hooks.json`). It answers an explicit deny with the refusal text, or no decision at all, and always exits 0. A hook that cannot read its payload denies, and Cursor is told to block a call whose hook crashes or runs out of time. Lanes that no such hook reaches, `codex-ollama` and `prime-agent`, have the project folder, their instructions and their provider's own sandbox, and no enforced refusal.
+- Muse and Antigravity lanes are hosted through their session protocols (`harness/protocol_host.py`). A permission request for something outside the project is declined there at once and recorded as a need, with the provider's reject-once answer, or a lasting one where that is all it offers; it is not shown as a question. A request that offers no refusal at all stays open, cannot be allowed, and the lane is reported as waiting for input. Those protocols carry no refusal text, so the model sees a plain rejection; what those providers do not ask about is governed by the instructions and their own permission settings.
+- `harness/lane_needs.py` keeps the needs journal (`needs/journal.jsonl` under the run root) and tells both coordinators' inboxes. The hook only spools a refusal, in its lane's private runtime, so the answer never waits on the run's record; the lane watchdog ingests the spool as a bounded file, each part once, under the lane it watches. The record names the tool and what it reached for, never the request's own text. An ask is read from the lane's typed output, or from the screen at a turn's end for Cursor and Antigravity, whose reports carry no text. The resident Orchestrator's `dispatcher.py --observe` reads the journal. `tmux_lane_message.sh RUN validator SLOT need --need-id ID` carries the Validator's recorded decision, word for word, to the lane. A need stays pending until the lane has its answer. A lane that is refused and then asks for the same place has one need, and its ask is the reason. A lock that someone holds never stops the watchdog: what could not be recorded or told is recorded or told at its next check.
+
+The Validator and the Orchestrator are not held by the author hook: they coordinate across the run, under the platform permissions the user chose.
 
 ## Regular quality check-ins
 
@@ -150,7 +178,9 @@ not new approval steps, report formats or run-wide gates.
   unverified estimates and unavailable readings rather than substituting
   zero or assuming modeled token cost is the bill. Honor the user's actual
   limits without silently changing agents, creating a new cap or waiting for
-  a bill before an explicit deadline can take effect.
+  a bill before an explicit deadline can take effect. Where paid overage is
+  approved for a model, passing its plan or budget is reported and looked
+  into, and the work continues.
 - **Name the artifact the user can exercise.** Distinguish tested, accepted,
   published and verified through the intended consumer path. When release
   or rollout is in scope, use the repository's existing workflow and check
@@ -163,7 +193,7 @@ this guidance improves work without relying on an operator's private context.
 
 ## Defaults, forward progress and optional output
 
-The user sets models; configuration supplies defaults; shipped configuration supplies the defaults beneath those. A confirmed retired default requires an actionable user question with a suggested current replacement verified against the provider's available models or retirement guidance. Do not infer retirement from quota, authentication, an unknown family or a generic failure; never silently change an assigned model. Continue independent work while that decision is pending.
+The user sets models; configuration supplies defaults; shipped configuration supplies the defaults beneath those. A confirmed retired default requires an actionable user question with a suggested current replacement verified against the provider's available models or retirement guidance. Do not infer retirement from quota, authentication, an unknown family or a generic failure; never silently change an assigned model. A model that has used up its plan is the one exception to keeping it: a coordinator hands its role to the [next best model](NEXT-BEST.md), on record, so the work goes on. Continue independent work while that decision is pending.
 
 Create a catalog only when the particular operation needs one, and only then. Optional plans, historical checkpoints and unread events do not delay ordinary work. Act on recoverable problems autonomously. Ask for optional inputs when useful, require an input only when the next action actually cannot work without it, and let the user control the flow.
 
@@ -295,20 +325,11 @@ results or a fixed unavailability reason. There is no background worker, automat
 new acceptance gate. A crash before persistence can lose an observation; no exactly-once claim
 is made. `TYPESAFE_API_KEY` and the existing `JMC_JEV_API_KEY` alias are supported in the invoking
 environment; absent credentials or provider failures are reported as unavailable. Resident
-coordinator environments intentionally omit these keys. With explicit user authorization,
-`[system_one] profile = true` in the normal Factory configuration, or
-`FACTORY_SYSTEM_ONE_PROFILE=1` at run creation, retains that non-secret permission in the run.
-An explicit `0` overrides configuration at creation. Startup, resume and checkpoints use the
-retained choice, so an unrelated later shell cannot silently grant profile access. The flag
-alone reaches coordinators; credentials do not. If no direct provider key is present, the existing short-lived HTTP child sources
-`~/.profile` with startup output suppressed and profile input disconnected from the request.
-It selects only the System One key, clears unrelated environment variables, and returns only
-validated model/probability fields; no credential returns to the coordinator or enters author
-or candidate environments. The eight-second request deadline includes profile loading, followed
-by at most one second of cleanup of this invocation's own process group. An unreadable profile
-or missing key is explicit unavailability. The default remains no profile loading; no broker,
-worker, profile edit or machine-wide setting is introduced. Candidate test commands do not
-inherit either the provider key or this flag.
+coordinator environments intentionally omit these keys, so their own checks report
+`missing-key`. No run reads `~/.profile` or any other shell start-up file to find one. The
+short-lived HTTP child holds the key alone, clears unrelated environment variables, and returns
+only validated model/probability fields within eight seconds. Candidate test commands do not
+inherit the provider key.
 
 The ordinary authorized PR command is `run_record.py pr --runs RUNS --run RUN --repo REPO
 --commit SHA --operation create --github-repo OWNER/REPO --head BRANCH --title TITLE --body-file BODY`, or

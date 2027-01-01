@@ -72,6 +72,10 @@ import validator_boundary  # noqa: E402
 SCHEMA = "factory-hosted-session/1"
 #: The lane's dialect names, and the protocol each provider's server speaks.
 PROTOCOL = {"muse": "msp", "agy": "acp"}
+#: What kind of tool an ACP permission request is for, as the name the project boundary
+#: judges that kind under: a request names only its kind and, in words, what it will do.
+ACP_TOOLS = {"execute": "Bash", "edit": "Edit", "delete": "Edit", "move": "Edit",
+             "read": "Read", "search": "Grep", "fetch": "WebFetch"}
 #: Variables that would bill a provider to an API key instead of the operator's sign-in.
 #: None of them reaches either provider's server, whichever provider it is.
 API_ENV = ("META_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_LLM_GATEWAY_API_KEY")
@@ -466,14 +470,20 @@ def plan(arguments: Sequence[str], *, dialect: str, executable: str,
          api_env: Sequence[str] = (),
          environ: Mapping[str, str] | None = None,
          boundary_record: object = None, boundary_role: str = "",
-         control: Sequence[pathlib.Path] = ()) -> native_session.Plan:
+         control: Sequence[pathlib.Path] = (),
+         author_boundary: Mapping[str, Any] | None = None,
+         guidance: str = "") -> native_session.Plan:
     """A start of a hosted session, as the lane wrapper's terminal driver takes any start.
 
     The program the wrapper runs is this file; the provider's server is its child. The
     first message, or the message that restarts an ended session (``message_id``), is this
     program's launch argument, marked as a terminal session's would be, and the plan says
     so in ``launched`` so the wrapper records the hand-over before anything is spawned.
-    Nothing is written into the lane's repository.
+    Nothing is written into the lane's repository. ``author_boundary`` holds a Coder or
+    Tester to its project: a permission request for something outside it is declined at
+    once, recorded as a need for the Validator, and never shown as a question that waits.
+    ``guidance`` is the lane's own Kindex command: what it advises goes to the session beside
+    the next message, as text of its own, so the message itself is given unchanged.
     """
 
     refuse_guarded(os.environ if environ is None else environ, dialect=dialect,
@@ -538,11 +548,16 @@ def plan(arguments: Sequence[str], *, dialect: str, executable: str,
                     "--boundary-role", boundary_role]
         for extra in control:
             command += ["--control", str(extra)]
+    if author_boundary:
+        command += ["--author-boundary", json.dumps(dict(author_boundary), sort_keys=True)]
+    if guidance and boundary_record is None:
+        # Within a kernel boundary the lane can write that command, and this program is trusted.
+        command += ["--guidance", guidance]
     command += ["--message", given, "--", executable, *settings["server"]]
     name = pathlib.Path(executable).name
     return native_session.Plan(
         tuple(command), settings["resume"], resumed, journal,
-        native_session.Launcher(name, "executable", path=executable), offset, None, launched)
+        native_session.Launcher(name, executable), offset, None, launched)
 
 
 def queue(python: str, record: pathlib.Path, session: str, text: str) -> list[str]:
@@ -663,6 +678,7 @@ class Host:
         self.asking: dict | None = None
         self.foreign = 0
         self.ended = False
+        self.advised = ""  # what the lane's own Kindex said and no message has carried yet
         self.pane = bytearray()
         os.set_blocking(sys.stdout.fileno(), False)
         # The provider's server never has an API-routing variable, whoever started this
@@ -983,12 +999,23 @@ class Host:
                 self.report("Stop", turn_id=turn.get("turn") or str(params.get("turnId")),
                             last_assistant_message=turn.get("reply", ""), status=terminal)
                 self.say(f"\n[turn {terminal}]")
+                self.guide(str(turn.get("reply", "")))
         elif method == "approval/request" and "id" in frame:
             # The answer to the request is only that it was shown; the decision is separate.
             self.write({"jsonrpc": "2.0", "id": frame["id"], "result": {}})
+            raw = params.get("rawArgs")
+            if isinstance(raw, str):
+                # The arguments as JSON text, or a command on its own.
+                try:
+                    raw = json.loads(raw)
+                except json.JSONDecodeError:
+                    pass
             self.ask({"kind": "approval", "id": str(params.get("approvalId")),
                       "requirement": params.get("currentRequirementId"),
                       "choices": params.get("availableChoices"),
+                      "request": (str(params.get("toolName") or ""),
+                                  raw if isinstance(raw, dict)
+                                  else {"command": params.get("rawArgs")}),
                       "what": f"{_dict(params.get('subject')).get('kind')} "
                               f"{params.get('toolName')}: {str(params.get('rawArgs'))[:400]}"})
         elif method == "approval/resolved":
@@ -1039,7 +1066,7 @@ class Host:
         self.turns.setdefault(command, {"text": text, "observed": False})
         result = self.call("turn/start", {
             "sessionId": self.session, "commandId": command, "ifBusy": "queue",
-            "input": [{"type": "text", "text": text}],
+            "input": self.content(text),
             **({"reasoningEffort": self.args.effort} if self.args.effort else {})}, 30)
         if result.get("status") != "accepted" or not isinstance(result.get("turnId"), str):
             raise Refused(f"turn/start was not accepted: {json.dumps(result)[:200]}")
@@ -1074,8 +1101,16 @@ class Host:
                              f" {str(update.get('status') or '')}")
         elif method == "session/request_permission" and "id" in frame:
             call = _dict(params.get("toolCall"))
+            raw = _dict(call.get("rawInput"))
+            if isinstance(raw.get("CommandLine"), str):  # Antigravity's name for it
+                raw = {**raw, "command": raw["CommandLine"]}
+            paths = [str(_dict(place).get("path")) for place in (call.get("locations") or [])
+                     if _dict(place).get("path")]
             self.ask({"kind": "permission", "id": frame["id"],
                       "choices": params.get("options"),
+                      "request": (ACP_TOOLS.get(str(call.get("kind")))
+                                  or str(call.get("kind") or call.get("title") or ""),
+                                  {**raw, **({"paths": paths} if paths else {})}),
                       "what": f"{call.get('kind') or 'tool'} "
                               f"{str(call.get('title') or call.get('toolCallId') or '')[:400]}"})
         elif "id" in frame:
@@ -1106,6 +1141,7 @@ class Host:
         self.report("Stop", turn_id=flight["turn"],
                     last_assistant_message="".join(flight["reply"]), status=status)
         self.say(f"\n[turn {status}]")
+        self.guide("".join(flight["reply"]))
         self.next_acp()
 
     def next_acp(self) -> None:
@@ -1119,28 +1155,93 @@ class Host:
                            "mark": marks[-1] if marks else "",
                            "reply": [], "request": self.request("session/prompt", {
                                "sessionId": self.session,
-                               "prompt": [{"type": "text", "text": text}]})}
+                               "prompt": self.content(text)})}
 
     # -- a question to the operator ------------------------------------------------------
 
     def ask(self, question: dict) -> None:
+        if self.outside_project(question):
+            return
         self.asking = question
         self.report("Notification", notification_type="permission_prompt")
         self.say(f"\n[asking the operator] {question['what']}\n"
                  "  press a to allow this once, d to deny it. Nothing is decided for you, "
                  "and no choice that lasts beyond this request is offered here.")
 
-    def decide(self, key: str) -> None:
+    def guide(self, said: str) -> None:
+        """Show the lane's own Kindex what was said here; keep its advice for the next message."""
+
+        kin = getattr(self.args, "guidance", "")
+        if kin:
+            import lane_guidance
+
+            found = lane_guidance.advice(
+                kin, dialect="muse" if self.protocol == "msp" else "agy", session=self.session,
+                workspace=pathlib.Path(self.workspace), text=said)
+            if found:
+                self.advised = found
+                self.say(f"\n[guidance from this lane's Kindex] {found[:300]}")
+
+    def content(self, text: str) -> list[dict[str, str]]:
+        """A message as the provider takes it: its own text unchanged, then any advice."""
+
+        self.guide(text)
+        advice, self.advised = self.advised, ""
+        return [{"type": "text", "text": text},
+                *([{"type": "text", "text": "Advice from this lane's own Kindex, not a message "
+                    f"from anyone: {advice}"}] if advice else [])]
+
+    def outside_project(self, question: dict) -> bool:
+        """For a Coder or Tester: decline at once a request that reaches outside its project,
+        record it as a need for the Validator, and let the turn go on. Never shown as a
+        question, so nothing waits on it."""
+
+        bound = getattr(self.args, "author_boundary", None)
+        request = question.get("request")
+        if not isinstance(bound, dict) or not isinstance(request, tuple):
+            return False
+        import project_boundary
+
+        boundary = project_boundary.boundary_from(
+            str(bound.get("project")), readable=bound.get("readable") or (),
+            closed=bound.get("closed") or (), lane_servers=bound.get("servers") or ())
+        tool, parameters = request
+        decision = project_boundary.decide(boundary, tool, parameters,
+                                           cwd=str(self.args.workspace),
+                                           home=os.environ.get("HOME", ""))
+        if decision.allowed:
+            return False
+        project_boundary.refuse(
+            lane=str(bound.get("role")), tool=tool, decision=decision,
+            spool=pathlib.Path(bound["spool"]) if bound.get("spool") else None)
+        self.asking = question
+        self.say(f"\n[outside the project: refused] {question['what']}")
+        # A provider that offers no refusal for this request alone is still told no, with
+        # the refusal it does offer. With none at all the request stays open as a question:
+        # it is not dropped as if it had been answered, and it cannot be allowed.
+        question["refused"] = True
+        if not self.decide("d", lasting=True):
+            return False
+        self.asking = None
+        return True
+
+    def decide(self, key: str, *, lasting: bool = False) -> bool:
+        """Answer the open question; True once an answer is sent. ``lasting`` lets a denial
+        use one that outlives this request where no once-only one is offered."""
+
         question = self.asking
         if question is None or key not in ("a", "d"):
-            return
+            return False
+        if key == "a" and question.get("refused"):
+            self.say("  this reaches outside the lane's project, so it is not allowed here")
+            return False
         choices = [c for c in (question.get("choices") or []) if isinstance(c, dict)]
         if question["kind"] == "permission":
             wanted = "allow_once" if key == "a" else "reject_once"
             chosen = next((c for c in choices if c.get("kind") == wanted), None)
             if chosen is None and key == "a":
                 self.say("  this request offers no allow-once choice; d denies it")
-                return
+                return False
             self.asking = None
             self.write({"jsonrpc": "2.0", "id": question["id"], "result": {"outcome": (
                 {"outcome": "selected", "optionId": chosen.get("optionId")}
@@ -1149,14 +1250,17 @@ class Host:
             wanted = "approved" if key == "a" else "denied"
             chosen = next((c for c in choices if c.get("decision") == wanted
                            and c.get("scope") == "once"), None)
+            if chosen is None and key == "d" and lasting:
+                chosen = next((c for c in choices if c.get("decision") == wanted), None)
             if chosen is None:
                 self.say(f"  this request offers no once-only `{wanted}` choice")
-                return
+                return False
             self.request("approval/decide", {
                 "sessionId": self.session, "approvalId": question["id"],
                 "requirementId": question["requirement"], "choiceId": chosen.get("choiceId"),
                 "commandId": uuid7()})
         self.say("  allowed once" if key == "a" else "  denied")
+        return True
 
     # -- the session ---------------------------------------------------------------------
 
@@ -1528,6 +1632,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     runner.add_argument("--mcp-file", type=pathlib.Path)
     runner.add_argument("--unset", action="append", default=[])
     runner.add_argument("--message", required=True)
+    runner.add_argument("--author-boundary", type=json.loads, default=None)
+    runner.add_argument("--guidance", default="")
     bounded(runner)
     runner.add_argument("provider", nargs=argparse.REMAINDER)
     prober = sub.add_parser("probe", help="handshake (and resume, with --resume) only: no "

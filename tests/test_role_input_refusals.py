@@ -39,7 +39,7 @@ BOTH = "; and unrecorded changes: "
 INCIDENT = (LINKS + "apps/website/node_modules/react" + BOTH
             + "added .husky/_/, apps/website/node_modules/")
 RECEIPT_KEYS = ["role", "repository", "source_commit", "initial_commit", "includes", "excludes",
-                "files", "omitted_directory_links", "tree_digest"]  # as written at ecddf63
+                "files", "omitted_directory_links", "omitted_kin_links", "tree_digest"]
 ODD_NAMES = ['"quoted.txt', "line\nbreak.txt", "trailing\r", "tab\tname.txt", "café.txt"]
 EXECUTABLE = {"bin/run.sh", ".husky/pre-commit"}
 # Committed before `*.txt text` was, so the CRLF bytes stay in the source commit.
@@ -89,7 +89,7 @@ def _clone(tmp_path, files, links, excludes=("tests",)):
     finally:
         os.umask(umask)
     assert result["files"] == sorted(name for name in [*files, *links]
-                                     if not name.startswith(("tests/", ".kin/")))
+                                     if not name.startswith("tests/"))
     for name in set(result["files"]) - set(links):  # raw source bytes, exactly 0644 or 0755
         assert (dest / name).read_bytes() == files[name]
         assert stat.S_IMODE((dest / name).stat().st_mode) == (
@@ -257,7 +257,7 @@ def test_the_receipt_and_tree_digest_are_mains(tmp_path, coder):
     assert json.loads((root / "inputs/coder.json").read_text()) == result
     public = role_inputs.prepare(runs, "task", "tester", tmp_path / "tester", ["bin", "docs"], [])
     assert public["tree_digest"] == (
-        "688eaf4e081294c831118e56e0db6c250a12af70b6d6eadbeb3e9c8074fa58a0")
+        "1508f8e2b19e53c9f88f7bc992aa76e0fbc478d72f4348d85159b1fa0b9084ba")
     assert sorted(path.name for path in (root / "inputs").iterdir()) == [
         "coder.json", "tester.json"]
 

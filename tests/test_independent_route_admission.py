@@ -113,25 +113,26 @@ class TestAdmission(unittest.TestCase):
             self.assertTrue(os.path.samefile(r["executable"]["path"], claude))
         self.no_calls()
 
-    def test_no_profile_probe_uncertain_launcher_and_invalid(self):
+    def test_launcher_is_only_an_executable_and_no_shell_is_asked(self):
         shell = self.stub(self.bin, "fixture-shell")
         extra = {"SHELL": str(shell)}
-        for name in ("fixture-function", ""):
-            with self.subTest(name=name):
-                r = self.one(
-                    "validator",
-                    "--agent",
-                    "claude",
-                    status=1,
-                    extra={**extra, "FACTORY_CLAUDE_LAUNCHER": name},
-                )
-                self.assertEqual(r["routing"], "not-evaluated")
-                self.assertEqual(r["reason"], "launcher-not-evaluated")
-                self.assertEqual(
-                    r["executable"],
-                    {"name": name or "cl", "path": None, "provenance": "not-evaluated"},
-                )
-                self.no_calls()
+        r = self.one(
+            "validator",
+            "--agent",
+            "claude",
+            status=1,
+            extra={**extra, "FACTORY_CLAUDE_LAUNCHER": "fixture-function"},
+        )
+        self.assertEqual(r["reason"], "executable-missing")
+        self.assertEqual(
+            r["executable"],
+            {"name": "fixture-function", "path": None, "provenance": "not-found"},
+        )
+        self.no_calls()
+        r = self.one("validator", "--agent", "claude", extra=extra)
+        self.assertEqual(r["executable"]["name"], "claude")
+        self.assertEqual(r["executable"]["provenance"], "path-lookup")
+        self.no_calls()
         cl = self.stub(self.bin, "cl")
         r = self.one("validator", "--agent", "claude", extra=extra)
         self.assertEqual(r["executable"]["name"], "cl")
