@@ -32,6 +32,7 @@ from typing import Any
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from factory_core.project_boundary import SCRATCH_DIR  # noqa: E402
 from factory_runtime.host_git import HostGitError, materialize_commit, run_host_git  # noqa: E402
 from factory_runtime.kindex_workspace import mark_no_index  # noqa: E402
 
@@ -481,6 +482,11 @@ def validate(
                 f"candidate commit carries a lane's own {whose} project configuration, which "
                 "is not part of the work: " + "; ".join(carried) + ". Take those paths out "
                 "of the commit and validate the new commit.")
+        if os.path.lexists(candidate / SCRATCH_DIR):
+            raise ValueError(
+                f"candidate commit carries {SCRATCH_DIR}, a lane's own throwaway files, which "
+                "are not part of the work. Take that path out of the commit and validate the "
+                "new commit.")
         if require_lfs and materialized.lfs_pointers_left:
             raise ValueError(
                 f"candidate requires LFS content; {materialized.lfs_pointers_left} "

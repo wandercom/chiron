@@ -9,10 +9,10 @@ for every model. This program is its adapter to the providers' own pre-tool hook
            answers in that client's dialect: nothing (Claude Code, Codex, Muse) or ``{}``
            (Cursor) to let the call proceed under the client's usual rules, or an explicit
            *deny* carrying the refusal text. A deny is never an *ask*: no approval dialog is
-           raised and nothing waits. The refusal is written to the lane's spool and, where
-           the hook can reach the run root, recorded as a need for the Validator
-           (``lane_needs.py``). Always exits 0, so a client never reads a hook failure as
-           "go ahead" or as a reason to stop.
+           raised and nothing waits. The refusal is written to the lane's spool, which
+           the lane's watcher records as a need for the Validator (``lane_needs.py``):
+           the answer never waits on the run's own journal or inboxes. Always exits 0, so a
+           client never reads a hook failure as "go ahead" or as a reason to stop.
   prepare  create the project-local scratch folder and exclude it from commits through the
            lane clone's own ``info/exclude`` (never the project's tracked ``.gitignore``).
 
@@ -129,19 +129,15 @@ def allowance(dialect: str) -> str:
     return "{}" if dialect == "cursor" else ""
 
 
-def _summary(tool: str, parameters: Mapping[str, Any], decision: Decision) -> str:
-    named = ", ".join(f"{access.kind} {access.target}" for access in decision.outside[:4])
-    shown = json.dumps(dict(parameters), sort_keys=True, default=str)[:600]
-    return f"{tool} reaching outside the project ({named}); request: {shown}"
+def refuse(*, lane: str, tool: str, decision: Decision, spool: pathlib.Path | None) -> str:
+    """Spool a refusal for the lane's watcher to record as a need, and return the text the
+    model reads. Recording is best effort: the refusal never depends on it.
 
-
-def refuse(*, lane: str, tool: str, parameters: Mapping[str, Any], decision: Decision,
-           spool: pathlib.Path | None, root: pathlib.Path | None) -> str:
-    """Record a refusal as a need and return the text the model reads. Recording is best
-    effort: the refusal itself never depends on a journal being writable."""
+    The need says which tool reached for what. The request's own arguments stay out of it:
+    a command or a file's new text can hold anything, and the record outlives the lane."""
 
     text = decision.refusal()
-    summary = _summary(tool, parameters, decision)
+    summary = f"{tool[:80]} reaching outside the project ({decision.named()})"
     identifier = hashlib.sha256(
         f"{lane}\0{summary}\0{os.getpid()}\0{os.times().elapsed}".encode()).hexdigest()[:16]
     row = {"id": identifier, "lane": lane, "tool": tool, "text": summary, "refusal": text}
@@ -153,17 +149,13 @@ def refuse(*, lane: str, tool: str, parameters: Mapping[str, Any], decision: Dec
 
         if spool is not None:
             lane_needs.spool(spool, row)
-        if root is not None:
-            lane_needs.record_need(root, lane=lane, origin="refused", text=summary, tool=tool,
-                                   refusal=text, source_id=identifier)
     except Exception:  # noqa: BLE001 - the refusal stands whatever recording does
         pass
     return text
 
 
 def hook(dialect: str, role: str, boundary: Boundary, raw: bytes, *,
-         spool: pathlib.Path | None = None, root: pathlib.Path | None = None,
-         home: str = "") -> str:
+         spool: pathlib.Path | None = None, home: str = "") -> str:
     """The client's answer to one pre-tool payload, as text to print."""
 
     if not is_author(role):
@@ -180,13 +172,12 @@ def hook(dialect: str, role: str, boundary: Boundary, raw: bytes, *,
     decision = decide(boundary, tool, parameters, cwd=cwd or None, home=home)
     if decision.allowed:
         return allowance(dialect)
-    text = refuse(lane=role, tool=tool, parameters=parameters, decision=decision, spool=spool,
-                  root=root)
+    text = refuse(lane=role, tool=tool, decision=decision, spool=spool)
     return json.dumps(denial(dialect, text))
 
 
 def hook_command(python: str, *, dialect: str, role: str, boundary: Boundary,
-                 spool: pathlib.Path, root: pathlib.Path | None) -> str:
+                 spool: pathlib.Path) -> str:
     argv = [python, *HOOK_START, str(pathlib.Path(__file__).resolve()), "hook",
             "--dialect", dialect, "--role", role, "--project", boundary.project,
             "--spool", str(spool)]
@@ -196,8 +187,6 @@ def hook_command(python: str, *, dialect: str, role: str, boundary: Boundary,
         argv += ["--closed", value]
     for value in boundary.lane_servers:
         argv += ["--server", value]
-    if root is not None:
-        argv += ["--root", str(root)]
     return shlex.join(argv)
 
 
@@ -237,7 +226,10 @@ def lane_boundary(project: pathlib.Path, run_root: pathlib.Path | None,
 
 
 def prepare(workspace: pathlib.Path) -> pathlib.Path:
-    """Create ``SCRATCH_DIR`` in the project and keep it out of every commit."""
+    """Create ``SCRATCH_DIR`` in the project and keep it out of every commit.
+
+    Git ignores an exclude for what it already tracks, so a repository that tracks that path
+    is refused by name; ``validate_candidate.py`` refuses a commit that carries it."""
 
     scratch = workspace / SCRATCH_DIR
     if scratch.is_symlink():
@@ -247,6 +239,12 @@ def prepare(workspace: pathlib.Path) -> pathlib.Path:
                             "info/exclude"], capture_output=True, text=True, check=False)
     if found.returncode != 0:
         return scratch  # not a Git checkout: there is no commit to keep it out of
+    tracked = subprocess.run(["git", "-C", str(workspace), "ls-files", "-z", "--", SCRATCH_DIR],
+                             capture_output=True, text=True, check=False)
+    if tracked.returncode != 0 or tracked.stdout:
+        raise ValueError(f"the repository already tracks {SCRATCH_DIR}, which is the lane's "
+                         "scratch folder and is never part of a commit: take it out of the "
+                         "repository first")
     exclude = pathlib.Path(found.stdout.strip())
     if not exclude.is_absolute():
         exclude = workspace / exclude
@@ -272,19 +270,22 @@ def main(argv: Sequence[str] | None = None) -> int:
     run.add_argument("--closed", action="append", default=[])
     run.add_argument("--server", action="append", default=[])
     run.add_argument("--spool", type=pathlib.Path)
-    run.add_argument("--root", type=pathlib.Path)
     ready = sub.add_parser("prepare")
     ready.add_argument("--workspace", type=pathlib.Path, required=True)
     args = parser.parse_args(argv)
     if args.command == "prepare":
-        print(prepare(args.workspace))
+        try:
+            print(prepare(args.workspace))
+        except (OSError, ValueError) as error:
+            print(f"project-boundary: {error}", file=sys.stderr)
+            return 1
         return 0
     try:
         boundary = boundary_from(args.project, readable=args.readable, closed=args.closed,
                                  lane_servers=args.server)
         raw = sys.stdin.buffer.read(8 * 1024 * 1024)
         output = hook(args.dialect, args.role, boundary, raw, spool=args.spool,
-                      root=args.root, home=os.environ.get("HOME", ""))
+                      home=os.environ.get("HOME", ""))
     except Exception:  # noqa: BLE001 - any failure to decide is a plain refusal, exit 0
         output = "" if not is_author(args.role) else json.dumps(denial(
             args.dialect, "No. The project-boundary check could not decide this request, so "

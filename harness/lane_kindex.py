@@ -69,6 +69,10 @@ COMMAND_HOME = ".git/factory-kindex"  # what the lane's own `kin` command may wr
 SEED_TAG = "lane-seed"  # how a lane finds the vital context first, above thousands of others
 
 
+class _Unread(SystemExit):
+    """Kindex ran and could not read a file it was given."""
+
+
 def _refuse(message: str) -> SystemExit:
     return SystemExit(f"lane-kindex: {message}")
 
@@ -315,14 +319,15 @@ def prepare(
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise _refuse(f"loading {what} failed: {exc}") from exc
         if done.returncode != 0:
-            raise _refuse(f"loading {what} failed: {done.stderr.strip()}")
+            raise _Unread(f"lane-kindex: loading {what} failed: {done.stderr.strip()}")
         return done.stdout
 
     def offered(argv: list[str], what: pathlib.Path) -> str | None:
-        """What the repository itself brings: a file Kindex cannot read is said, never fatal."""
+        """What the repository itself brings: a file Kindex cannot read is said, never fatal.
+        (A load that hangs or cannot run is Kindex failing, and refuses the launch.)"""
         try:
             return load(argv, what)
-        except SystemExit as error:
+        except _Unread as error:
             unread[what.relative_to(repo).as_posix()] = str(error).removeprefix("lane-kindex: ")
             print(f"{error}; the lane starts without it", file=sys.stderr)
             return None

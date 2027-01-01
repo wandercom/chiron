@@ -1139,6 +1139,10 @@ PY
     # (The lane's Kindex home stays in the clone: the provider's own child server writes it.)
     [ "$AGENT" != agy ] || AGENT_HOME="$TMUX_ROOT/$SLOT-agent-home"
   fi
+  # An author works only in its project, so its throwaway files have a folder there, whichever
+  # model it runs on, and no commit carries it.
+  "$FACTORY_PYTHON" "$D/project_boundary.py" prepare --workspace "$REPOSITORY" >/dev/null || \
+    refuse 70 "the lane's scratch folder cannot be made in its project"
   # Kindex scoped to this lane's own copy of the target's .kin (harness/lane_kindex.py).
   SEED_ARGS=()
   [ ! -e "$ROOT/lane-seed.jsonl" ] || SEED_ARGS=(--seed "$ROOT/lane-seed.jsonl")
@@ -1188,7 +1192,7 @@ PY
   fi
   DIALOGUE_BASELINE=$("$FACTORY_PYTHON" "$D/lane_admission.py" --root "$ROOT" --run "$RUN" \
     --role "$ROLE" --action baseline) || refuse 70 "cannot retain dialogue baseline"
-  PLANNED=$(LANE_POLICY="$POLICY_RECORD" LANE_OVERAGE="$OVERAGE" LANE_NEXT_BEST="$NEXT_BEST" LANE_START_REQUIRES="$START_REQUIRES" LANE_MEMORY_ISOLATION="$MEMORY_ISOLATION" LANE_NATIVE_BLOCKER="$NATIVE_BLOCKER" LANE_DIALOGUE_BASELINE="$DIALOGUE_BASELINE" LANE_PERSISTENT="$PERSISTENT" LANE_NATIVE_DIR="$AGENT_HOME" LANE_CLAUDE_LAUNCHER="${FACTORY_CLAUDE_LAUNCHER:-}" LANE_AUTHOR_CUSTODY="$AUTHOR_CUSTODY" LANE_KERNEL_BOUNDARY="$BOUNDARY_RECORD" LANE_INDEPENDENCE="$INDEPENDENCE" "$FACTORY_PYTHON" - "$RUN" "$ROLE" "$AGENT" "$REPOSITORY" \
+  PLANNED=$(LANE_POLICY="$POLICY_RECORD" LANE_OVERAGE="$OVERAGE" LANE_NEXT_BEST="$NEXT_BEST" LANE_START_REQUIRES="$START_REQUIRES" LANE_MEMORY_ISOLATION="$MEMORY_ISOLATION" LANE_NATIVE_BLOCKER="$NATIVE_BLOCKER" LANE_DIALOGUE_BASELINE="$DIALOGUE_BASELINE" LANE_PERSISTENT="$PERSISTENT" LANE_NATIVE_DIR="$AGENT_HOME" LANE_CLAUDE_LAUNCHER="${FACTORY_CLAUDE_LAUNCHER:-}" LANE_AUTHOR_CUSTODY="$AUTHOR_CUSTODY" LANE_KERNEL_BOUNDARY="$BOUNDARY_RECORD" LANE_READABLE_ROOTS="${FACTORY_READABLE_ROOTS:-}" LANE_INDEPENDENCE="$INDEPENDENCE" "$FACTORY_PYTHON" - "$RUN" "$ROLE" "$AGENT" "$REPOSITORY" \
     "$PROMPT" "$PROMPT_DIGEST" "$TASK_DIGEST" "$PROFILE_DIGEST" \
     "$REPOSITORY_RECEIPT" "$AGENT_VERSION" "$MODEL" "$KINDEX" \
     "$LANE" "$SLOT" "$INSTANCE" "$ROUND" "$ACTION" "$METERED" "$PROMPT_VIA" "$AGENT_TTY" \
@@ -1233,6 +1237,9 @@ print(json.dumps({
     **({"native": {"dir": os.environ["LANE_NATIVE_DIR"],
                    "claude_launcher": os.environ["LANE_CLAUDE_LAUNCHER"] or None}}
        if os.environ["LANE_PERSISTENT"] == "1" else {}),
+    # What else the operator lets an author read (harness/project_boundary.py); a resume
+    # keeps the launch's, whoever restarts the lane.
+    "readable_roots": os.environ["LANE_READABLE_ROOTS"],
     # What the lane actually ran, for provenance: the model, where it came from (operator,
     # codex-config, agy-config or agent), and config overrides, which a resume reuses.
     "model": model,
@@ -1400,6 +1407,8 @@ PY
     "$(printf '%s' "$KINDEX" | "$FACTORY_PYTHON" -c \
       'import json,sys; print((json.load(sys.stdin).get("guidance") or {}).get("command") or "")')"
   ENV_PREFIX+="$KINDEX_ENV"
+  printf -v READABLE_ENV ' FACTORY_READABLE_ROOTS=%q' "${FACTORY_READABLE_ROOTS:-}"
+  ENV_PREFIX+="$READABLE_ENV"
   case "$AGENT:$POLICY_FAST" in claude:off|claude-ollama:off)
     ENV_PREFIX+=" CLAUDE_CODE_DISABLE_FAST_MODE=1" ;;
   esac

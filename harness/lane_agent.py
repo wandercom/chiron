@@ -1142,8 +1142,8 @@ def run_lane(
                 launcher = native_session.Launcher(argv[0], found)
             # A Coder or Tester is held to its own project in every provider: the same
             # decision, given to each as its own pre-tool hook or permission answer
-            # (harness/project_boundary.py). Its scratch folder is made in the project and
-            # kept out of commits.
+            # (harness/project_boundary.py). Its scratch folder is already in the project
+            # (tmux_lane.sh), kept out of commits.
             import author_config
             import lane_guidance
             import project_boundary
@@ -1154,7 +1154,6 @@ def run_lane(
             author_bound = None
             pre_tool = None
             if project_boundary.is_author(lane_role):
-                project_boundary.prepare(pathlib.Path.cwd())
                 bound = project_boundary.lane_boundary(
                     pathlib.Path.cwd(), run_root, child_env,
                     lane_servers=author_config.lane_servers(dialect))
@@ -1162,13 +1161,13 @@ def run_lane(
                 author_bound = {"role": lane_role, "project": bound.project,
                                 "readable": list(bound.readable), "closed": list(bound.closed),
                                 "servers": list(bound.lane_servers),
-                                "spool": str(spool), "root": str(run_root)}
+                                "spool": str(spool)}
                 if dialect in ("claude", "codex", "cursor"):
                     # Its own Kindex's guidance comes after the boundary at every event.
                     pre_tool = lane_guidance.merged(
                         project_boundary.entries(dialect, project_boundary.hook_command(
                             sys.executable, dialect=dialect, role=lane_role, boundary=bound,
-                            spool=spool, root=run_root)),
+                            spool=spool)),
                         lane_guidance.entries(dialect, guidance) if guidance else {})
             if chosen is not None and chosen.dialect in ("muse", "agy"):
                 # Muse and Antigravity are hosted through their own session servers

@@ -72,6 +72,10 @@ import validator_boundary  # noqa: E402
 SCHEMA = "factory-hosted-session/1"
 #: The lane's dialect names, and the protocol each provider's server speaks.
 PROTOCOL = {"muse": "msp", "agy": "acp"}
+#: What kind of tool an ACP permission request is for, as the name the project boundary
+#: judges that kind under: a request names only its kind and, in words, what it will do.
+ACP_TOOLS = {"execute": "Bash", "edit": "Edit", "delete": "Edit", "move": "Edit",
+             "read": "Read", "search": "Grep", "fetch": "WebFetch"}
 #: Variables that would bill a provider to an API key instead of the operator's sign-in.
 #: None of them reaches either provider's server, whichever provider it is.
 API_ENV = ("META_API_KEY", "GEMINI_API_KEY", "GOOGLE_API_KEY", "AGY_LLM_GATEWAY_API_KEY")
@@ -1000,11 +1004,18 @@ class Host:
             # The answer to the request is only that it was shown; the decision is separate.
             self.write({"jsonrpc": "2.0", "id": frame["id"], "result": {}})
             raw = params.get("rawArgs")
+            if isinstance(raw, str):
+                # The arguments as JSON text, or a command on its own.
+                try:
+                    raw = json.loads(raw)
+                except json.JSONDecodeError:
+                    pass
             self.ask({"kind": "approval", "id": str(params.get("approvalId")),
                       "requirement": params.get("currentRequirementId"),
                       "choices": params.get("availableChoices"),
                       "request": (str(params.get("toolName") or ""),
-                                  raw if isinstance(raw, dict) else {"command": raw}),
+                                  raw if isinstance(raw, dict)
+                                  else {"command": params.get("rawArgs")}),
                       "what": f"{_dict(params.get('subject')).get('kind')} "
                               f"{params.get('toolName')}: {str(params.get('rawArgs'))[:400]}"})
         elif method == "approval/resolved":
@@ -1095,7 +1106,8 @@ class Host:
                      if _dict(place).get("path")]
             self.ask({"kind": "permission", "id": frame["id"],
                       "choices": params.get("options"),
-                      "request": (str(call.get("kind") or call.get("title") or ""),
+                      "request": (ACP_TOOLS.get(str(call.get("kind")))
+                                  or str(call.get("kind") or call.get("title") or ""),
                                   {**(raw if isinstance(raw, dict) else {}),
                                    **({"paths": paths} if paths else {})}),
                       "what": f"{call.get('kind') or 'tool'} "
@@ -1199,26 +1211,36 @@ class Host:
         if decision.allowed:
             return False
         project_boundary.refuse(
-            lane=str(bound.get("role")), tool=tool, parameters=parameters, decision=decision,
-            spool=pathlib.Path(bound["spool"]) if bound.get("spool") else None,
-            root=pathlib.Path(bound["root"]) if bound.get("root") else None)
+            lane=str(bound.get("role")), tool=tool, decision=decision,
+            spool=pathlib.Path(bound["spool"]) if bound.get("spool") else None)
         self.asking = question
         self.say(f"\n[outside the project: refused] {question['what']}")
-        self.decide("d")
+        # A provider that offers no refusal for this request alone is still told no, with
+        # the refusal it does offer. With none at all the request stays open as a question:
+        # it is not dropped as if it had been answered, and it cannot be allowed.
+        question["refused"] = True
+        if not self.decide("d", lasting=True):
+            return False
         self.asking = None
         return True
 
-    def decide(self, key: str) -> None:
+    def decide(self, key: str, *, lasting: bool = False) -> bool:
+        """Answer the open question; True once an answer is sent. ``lasting`` lets a denial
+        use one that outlives this request where no once-only one is offered."""
+
         question = self.asking
         if question is None or key not in ("a", "d"):
-            return
+            return False
+        if key == "a" and question.get("refused"):
+            self.say("  this reaches outside the lane's project, so it is not allowed here")
+            return False
         choices = [c for c in (question.get("choices") or []) if isinstance(c, dict)]
         if question["kind"] == "permission":
             wanted = "allow_once" if key == "a" else "reject_once"
             chosen = next((c for c in choices if c.get("kind") == wanted), None)
             if chosen is None and key == "a":
                 self.say("  this request offers no allow-once choice; d denies it")
-                return
+                return False
             self.asking = None
             self.write({"jsonrpc": "2.0", "id": question["id"], "result": {"outcome": (
                 {"outcome": "selected", "optionId": chosen.get("optionId")}
@@ -1227,14 +1249,17 @@ class Host:
             wanted = "approved" if key == "a" else "denied"
             chosen = next((c for c in choices if c.get("decision") == wanted
                            and c.get("scope") == "once"), None)
+            if chosen is None and key == "d" and lasting:
+                chosen = next((c for c in choices if c.get("decision") == wanted), None)
             if chosen is None:
                 self.say(f"  this request offers no once-only `{wanted}` choice")
-                return
+                return False
             self.request("approval/decide", {
                 "sessionId": self.session, "approvalId": question["id"],
                 "requirementId": question["requirement"], "choiceId": chosen.get("choiceId"),
                 "commandId": uuid7()})
         self.say("  allowed once" if key == "a" else "  denied")
+        return True
 
     # -- the session ---------------------------------------------------------------------
 

@@ -16,11 +16,12 @@ and becomes a *need* here; so does an explicit ``FACTORY_NEED:`` ask. Then, in o
                   may still decline a real need.
 
 The answer reaches the lane through the ordinary typed lane channel
-(``tmux_lane_message.sh RUN validator SLOT need --need-id ID --answer-file FILE``).
-The journal is append-only under the run root (``needs/journal.jsonl``). A hook that runs
-inside a lane's boundary cannot always write the run root, so it writes a spool beside its
-own lifecycle journal and the host ingests it (``ingest``) idempotently; a spool row is
-recorded once, by its id, however often it is ingested.
+(``tmux_lane_message.sh RUN validator SLOT need --need-id ID``), which carries the recorded
+text and no other. Until the lane has it, the need stays pending, at the ``delivery`` step.
+The journal is append-only under the run root (``needs/journal.jsonl``). A refusal never waits
+on it: the hook writes a spool in its lane's own runtime and the lane's watcher ingests it
+(``ingest``) under the lane it watches. The spool is the lane's to write, so it is read as a
+bounded regular file, each part once, and says nothing about who it is from.
 """
 
 from __future__ import annotations
@@ -47,6 +48,8 @@ MAX_TEXT = 16 * 1024
 _MAX_JOURNAL = 8 * 1024 * 1024
 _LANE = re.compile(r"^(?:coder|tester)(?:-[a-z0-9][a-z0-9-]{0,15})?$")
 _NEED = re.compile(r"[ \t]*FACTORY_NEED:[ \t]*(.*)")
+#: How much of a spool one ingest reads; the rest is read at the next.
+_SPOOL_PASS = 1024 * 1024
 
 
 class NeedsError(RuntimeError):
@@ -98,7 +101,7 @@ def _locked(root: pathlib.Path) -> Iterator[pathlib.Path]:
         os.close(lock)
 
 
-def _read(path: pathlib.Path) -> list[dict[str, Any]]:
+def _read(path: pathlib.Path, *, schema: str = SCHEMA) -> list[dict[str, Any]]:
     try:
         descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
     except FileNotFoundError:
@@ -113,7 +116,7 @@ def _read(path: pathlib.Path) -> list[dict[str, Any]]:
                 value = json.loads(line)
             except json.JSONDecodeError as error:
                 raise NeedsError(f"needs journal row {number} is not JSON") from error
-            if not isinstance(value, dict) or value.get("schema") != SCHEMA:
+            if not isinstance(value, dict) or schema and value.get("schema") != schema:
                 raise NeedsError(f"needs journal row {number} is malformed")
             rows.append(value)
         return rows
@@ -167,7 +170,7 @@ def state(rows: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
 def record_need(root: pathlib.Path, *, lane: str, origin: str, text: str, tool: str = "",
                 refusal: str = "", source_id: str = "", notify: bool = True
                 ) -> tuple[dict[str, Any], bool]:
-    """Record one need; the same ``source_id`` (or the same open ask) is recorded once."""
+    """Record one need; the same ``source_id``, or the same request still open, is one need."""
 
     if not isinstance(lane, str) or not _LANE.fullmatch(lane):
         raise NeedsError("a need comes from the coder or the tester[-instance]")
@@ -181,8 +184,8 @@ def record_need(root: pathlib.Path, *, lane: str, origin: str, text: str, tool: 
             need = entry["need"]
             if source_id and need.get("source_id") == source_id:
                 return need, False
-            if (not source_id and need.get("lane") == lane and need.get("text") == text
-                    and entry["answer"] is None):
+            if (need.get("lane") == lane and need.get("text") == text
+                    and need.get("origin") == origin and entry["answer"] is None):
                 return need, False
         sequence = len(rows) + 1
         row = {"schema": SCHEMA, "sequence": sequence, "ts": _now(), "record": "need",
@@ -203,7 +206,7 @@ def record_need(root: pathlib.Path, *, lane: str, origin: str, text: str, tool: 
             f"`harness/lane_needs.py answer --root RUN_ROOT --need-id {row['need_id']} "
             "--decision done|declined --text ...`, then tell the lane with "
             f"`harness/tmux_lane_message.sh RUN validator {lane} need --need-id "
-            f"{row['need_id']} --answer-file FILE`."))
+            f"{row['need_id']}`, which carries that text."))
     return row, True
 
 
@@ -259,13 +262,35 @@ def answered(root: pathlib.Path, need_id: str) -> dict[str, Any] | None:
     return None if entry is None else entry["answer"]
 
 
+def answer_basis(need_id: str) -> str:
+    """The basis an answer is sent to its lane under, which names the need it answers."""
+
+    return f"Validator decision on need {need_id}"
+
+
+def _delivered(root: pathlib.Path) -> set[str]:
+    """The bases of the need answers the lanes have, from the lane dialogue's own record."""
+
+    try:
+        rows = _read(root / "dialogue" / "journal.jsonl", schema="")
+    except (NeedsError, OSError, UnicodeDecodeError):
+        return set()  # unknown is not delivered: the answer stays in sight
+    arrived = {row.get("message_id") for row in rows
+               if row.get("record_type") == "message-delivered"}
+    return {str(row.get("basis")) for row in rows
+            if row.get("message_kind") == "need-answer" and row.get("message_id") in arrived}
+
+
 def pending(root: pathlib.Path) -> list[dict[str, Any]]:
-    """Needs not yet answered, each with the step it is at."""
+    """Needs whose lane has no answer yet, each with the step it is at."""
 
     with _locked(root) as path:
         current = state(_read(path))
-    return [{**entry["need"], "stage": "answer" if entry["diagnosis"] else "diagnosis"}
-            for entry in current.values() if entry["answer"] is None]
+    delivered = _delivered(root)
+    return [{**entry["need"], "stage": "delivery" if entry["answer"] else
+             "answer" if entry["diagnosis"] else "diagnosis"}
+            for identifier, entry in current.items()
+            if entry["answer"] is None or answer_basis(identifier) not in delivered]
 
 
 def spool(path: pathlib.Path, row: Mapping[str, object]) -> None:
@@ -276,29 +301,46 @@ def spool(path: pathlib.Path, row: Mapping[str, object]) -> None:
     _append(path, row)
 
 
-def ingest(root: pathlib.Path, source: pathlib.Path) -> list[dict[str, Any]]:
-    """Record every spooled refusal not yet recorded; returns the needs newly recorded."""
+def ingest(root: pathlib.Path, source: pathlib.Path, *, lane: str, offset: int = 0
+           ) -> tuple[list[dict[str, Any]], int]:
+    """Record the refusals ``lane`` spooled from ``offset`` on. Returns the needs newly
+    recorded and the offset to go on from: the end of the last whole row read."""
 
-    if source.is_symlink() or not source.exists():
-        return []
+    try:
+        descriptor = os.open(source, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+                             | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return [], offset  # absent, a link, or unreadable now
+    info = os.fstat(descriptor)
+    if not stat.S_ISREG(info.st_mode):
+        os.close(descriptor)
+        return [], offset
+    with os.fdopen(descriptor, "rb") as stream:
+        start = offset if 0 <= offset <= info.st_size else 0  # a shorter file is a new one
+        stream.seek(start)
+        raw = stream.read(_SPOOL_PASS)
+    whole = raw.rfind(b"\n") + 1
+    if not whole and len(raw) == _SPOOL_PASS:
+        return [], start + len(raw)  # no row of ours is this long
     created = []
-    for line in source.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in raw[:whole].splitlines():
         try:
             value = json.loads(line)
-        except json.JSONDecodeError:
+        except ValueError:
             continue
         if not isinstance(value, dict):
             continue
         try:
-            row, new = record_need(root, lane=str(value.get("lane")), origin="refused",
-                                   text=str(value.get("text")), tool=str(value.get("tool", "")),
+            row, new = record_need(root, lane=lane, origin="refused",
+                                   text=str(value.get("text") or ""),
+                                   tool=str(value.get("tool", "")),
                                    refusal=str(value.get("refusal", "")),
                                    source_id=str(value.get("id", "")))
         except NeedsError:
             continue
         if new:
             created.append(row)
-    return created
+    return created, start + whole
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -319,6 +361,7 @@ def main(argv: list[str] | None = None) -> int:
             command.add_argument("--decision", choices=DECISIONS, required=True)
         if name == "ingest":
             command.add_argument("--spool", type=pathlib.Path, required=True)
+            command.add_argument("--lane", required=True)
     args = parser.parse_args(argv)
     try:
         if args.command == "ask":
@@ -333,7 +376,7 @@ def main(argv: list[str] | None = None) -> int:
         elif args.command == "pending":
             result = pending(args.root)
         elif args.command == "ingest":
-            result = ingest(args.root, args.spool)
+            result = ingest(args.root, args.spool, lane=args.lane)[0]
         else:
             with _locked(args.root) as path:
                 result = _read(path)

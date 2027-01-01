@@ -278,7 +278,7 @@ if native is not None and not (
 values += ((active[0].get("kindex") or {}).get("command_path", ""),
            ((active[0].get("kindex") or {}).get("guidance") or {}).get("command") or "",
            (native or {}).get("dir", ""), (native or {}).get("claude_launcher") or "",
-           active[0].get("prompt_path") or "")
+           active[0].get("prompt_path") or "", active[0].get("readable_roots") or "")
 # The Codex config overrides that selected the lane model (launches before 0.8.15 have none).
 config = active[0].get("model_config") or []
 if not isinstance(config, list):
@@ -329,6 +329,9 @@ IFS= read -r -d '' NATIVE_LAUNCHER <&3 || {
 }
 IFS= read -r -d '' LAUNCH_PROMPT <&3 || {
   echo "lane-message: retained first prompt path is missing or malformed" >&2; exit 70;
+}
+IFS= read -r -d '' READABLE_ROOTS <&3 || {
+  echo "lane-message: retained readable roots are missing or malformed" >&2; exit 70;
 }
 MODEL_CONFIG=()
 while IFS= read -r -d '' OVERRIDE <&3; do MODEL_CONFIG+=("$OVERRIDE"); done
@@ -385,7 +388,8 @@ fi
 MESSAGE_TMP="$(mktemp "${TMPDIR:-/tmp}/factory-lane-message.XXXXXX")"
 FULL_TMP="$(mktemp "${TMPDIR:-/tmp}/factory-lane-full.XXXXXX")"
 INPUT_TMP="$(mktemp "${TMPDIR:-/tmp}/factory-lane-input.XXXXXX")"
-trap 'rm -f "$MESSAGE_TMP" "$FULL_TMP" "$INPUT_TMP"' EXIT
+NEED_TMP="$(mktemp "${TMPDIR:-/tmp}/factory-lane-need.XXXXXX")"
+trap 'rm -f "$MESSAGE_TMP" "$FULL_TMP" "$INPUT_TMP" "$NEED_TMP"' EXIT
 # An answer past the inline ceiling travels as a digest-pinned file the lane reads (#41), in the
 # FACTORY_RELAY pointer form relay_file.sh and inject.sh already use.
 INPUTS="$TMUX_ROOT/$SLOT-inputs"
@@ -462,12 +466,12 @@ PY
   elif [ "$KIND" = "need" ]; then
     # The Validator's answer to a need (harness/lane_needs.py): a request the lane made, or
     # was refused, for something outside its project. The decision is recorded there first,
-    # after the Orchestrator's diagnosis; this only carries it to the lane.
-    [ -z "$VERDICT$REVIEW_FILE$QUESTION_ID$AUTHORITY" ] || {
-      echo "lane-message: need takes --need-id and --answer-file" >&2; exit 64; }
-    [ -n "$NEED_ID" ] && [ -n "$ANSWER_FILE" ] || {
-      echo "lane-message: need requires --need-id and --answer-file" >&2; exit 64; }
-    DECISION=$("$FACTORY_PYTHON" - "$D" "$ROOT" "$NEED_ID" "$WINDOW" <<'PY'
+    # after the Orchestrator's diagnosis; this only carries the recorded words to the lane.
+    [ -z "$VERDICT$REVIEW_FILE$QUESTION_ID$AUTHORITY$ANSWER_FILE$BASIS" ] || {
+      echo "lane-message: need takes only --need-id: the lane is sent the answer as recorded" >&2; exit 64; }
+    [ -n "$NEED_ID" ] || {
+      echo "lane-message: need requires --need-id" >&2; exit 64; }
+    DECISION=$("$FACTORY_PYTHON" - "$D" "$ROOT" "$NEED_ID" "$WINDOW" "$NEED_TMP" <<'PY'
 import pathlib, sys
 sys.path.insert(0, sys.argv[1])
 import lane_needs
@@ -477,10 +481,11 @@ if answer is None:
                      "(lane_needs.py answer)")
 if answer.get("lane") != sys.argv[4]:
     raise SystemExit("lane-message: this need is not this lane's")
+pathlib.Path(sys.argv[5]).write_text(answer["text"], encoding="utf-8")
 print(answer["decision"])
 PY
     ) || exit 77
-    BODY_FILE="$ANSWER_FILE"
+    BODY_FILE="$NEED_TMP"
     AUTHORITY="validator-decision"
     BASIS="Validator decision on need $NEED_ID"
     MESSAGE_KIND="need-answer"
@@ -978,6 +983,8 @@ PY
   ENV_PREFIX+=" KINDEX_REVIEW_WORKER=1"
   printf -v KINDEX_ENV ' KIN_PROJECT_PATH=%q FACTORY_LANE_KINDEX_HOOKS=%q' "$REPOSITORY" "$KINDEX_HOOKS"
   ENV_PREFIX+="$KINDEX_ENV"
+  printf -v READABLE_ENV ' FACTORY_READABLE_ROOTS=%q' "$READABLE_ROOTS"
+  ENV_PREFIX+="$READABLE_ENV"
   case "$AGENT:$POLICY_FAST" in claude:off|claude-ollama:off)
     ENV_PREFIX+=" CLAUDE_CODE_DISABLE_FAST_MODE=1" ;;
   esac

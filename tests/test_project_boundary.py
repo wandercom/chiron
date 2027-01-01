@@ -6,20 +6,31 @@ Synthetic projects and run records only: every path is under pytest's temporary 
 
 from __future__ import annotations
 
+import importlib
 import json
 import os
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 
 from factory_core.project_boundary import SCRATCH_DIR, Boundary, decide, is_author
 from harness import lane_needs, project_boundary
-from harness.lane_dialogue import LaneDialogueError, plan_message
+from harness.lane_dialogue import LaneDialogueError, plan_message, record_delivery
 
 REPO = Path(__file__).resolve().parents[1]
 HOOK = REPO / "harness" / "project_boundary.py"
+
+
+def _protocol_host() -> Any:
+    """The session host, which runs as a program and finds its siblings beside itself."""
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.syspath_prepend(str(REPO / "harness"))
+        return importlib.import_module("harness.protocol_host")
 
 
 @pytest.fixture
@@ -108,8 +119,7 @@ def _hook(world: dict[str, Path], dialect: str, role: str, payload: object
     spool = world["tmp"] / "spool.jsonl"
     command = [sys.executable, "-I", "-S", str(HOOK), "hook", "--dialect", dialect,
                "--role", role, "--project", str(world["project"]), "--spool", str(spool),
-               "--readable", str(world["runs"]), "--closed", str(world["run"]),
-               "--root", str(world["run"])]
+               "--readable", str(world["runs"]), "--closed", str(world["run"])]
     env = {"PATH": os.environ.get("PATH", ""), "HOME": str(world["outside"])}
     return subprocess.run(command, input=json.dumps(payload), capture_output=True, text=True,
                           env=env, timeout=30, check=False)
@@ -128,6 +138,10 @@ def test_the_hook_denies_outside_records_a_need_and_never_stops_the_run(
     spooled = [json.loads(line) for line in
                (world["tmp"] / "spool.jsonl").read_text().splitlines()]
     assert spooled and spooled[0]["lane"] == "coder"
+    # The answer never waits on the run's record: the lane's watcher records it afterwards.
+    assert lane_needs.pending(world["run"]) == []
+    created, read = lane_needs.ingest(world["run"], world["tmp"] / "spool.jsonl", lane="coder")
+    assert len(created) == 1 and read == (world["tmp"] / "spool.jsonl").stat().st_size
     pending = lane_needs.pending(world["run"])
     assert [(need["lane"], need["origin"], need["stage"]) for need in pending] == [
         ("coder", "refused", "diagnosis")]
@@ -135,8 +149,10 @@ def test_the_hook_denies_outside_records_a_need_and_never_stops_the_run(
     for seat in ("orchestrator", "validator"):
         inbox = (world["run"] / seat / "inbox.jsonl").read_text()
         assert pending[0]["need_id"] in inbox
-    # Ingesting the spool later records nothing twice.
-    assert lane_needs.ingest(world["run"], world["tmp"] / "spool.jsonl") == []
+    # Reading the spool again, from the start or from where it stopped, adds nothing.
+    for offset in (0, read):
+        assert lane_needs.ingest(world["run"], world["tmp"] / "spool.jsonl", lane="coder",
+                                 offset=offset) == ([], read)
 
 
 def test_the_hook_lets_inside_work_through_in_every_dialect(world: dict[str, Path]) -> None:
@@ -185,6 +201,15 @@ def test_a_need_goes_orchestrator_diagnosis_then_validator_decision(
     answer = lane_needs.answer(root, need_id=identifier, decision="declined",
                                text="Use the synthetic fixtures in the project.")
     assert answer["lane"] == "tester"
+    # An answer recorded is not yet an answer the lane has: it stays in sight until then.
+    assert [(need["need_id"], need["stage"]) for need in lane_needs.pending(root)] == [
+        (identifier, "delivery")]
+    planned = plan_message(root, sender="validator", lane="tester", message_kind="need-answer",
+                           text=str(answer["text"]), basis=lane_needs.answer_basis(identifier),
+                           authority="validator-decision")
+    assert len(lane_needs.pending(root)) == 1  # planned only
+    record_delivery(root, message_id=planned["message_id"],
+                    thread_id="12345678-1234-1234-1234-123456789abc", transport="queue")
     assert lane_needs.pending(root) == []
     assert identifier in (root / "orchestrator" / "inbox.jsonl").read_text()
 
@@ -242,8 +267,7 @@ def test_every_hooked_client_gets_the_boundary_before_its_tools(world: dict[str,
     assert str(world["runs"].resolve()) in bound.readable
     assert str(world["run"].resolve()) in bound.closed
     command = project_boundary.hook_command(sys.executable, dialect="codex", role="coder",
-                                            boundary=bound, spool=world["tmp"] / "s.jsonl",
-                                            root=world["run"])
+                                            boundary=bound, spool=world["tmp"] / "s.jsonl")
     workspace = world["project"]
     plan = native_session.codex_plan(
         [], executable="/bin/true", directory=world["tmp"] / "native", slot="coder",
@@ -267,18 +291,13 @@ def test_a_hosted_sessions_outside_request_is_declined_without_a_question(
     """Muse and Antigravity ask through their session protocol; an author's request for
     something outside the project is answered no at once and never held for a person."""
 
-    from types import SimpleNamespace
-
-    from harness import protocol_host
-
-    host = object.__new__(protocol_host.Host)
+    host = object.__new__(_protocol_host().Host)
     sent: list[dict[str, object]] = []
     shown: list[str] = []
     reported: list[str] = []
     host.args = SimpleNamespace(workspace=world["project"], author_boundary={
         "role": "tester", "project": str(world["project"]), "readable": [str(world["runs"])],
-        "closed": [str(world["run"])], "spool": str(world["tmp"] / "hosted-spool.jsonl"),
-        "root": str(world["run"])})
+        "closed": [str(world["run"])], "spool": str(world["tmp"] / "hosted-spool.jsonl")})
     host.asking = None
     host.write = sent.append
     host.say = shown.append
@@ -290,9 +309,198 @@ def test_a_hosted_sessions_outside_request_is_declined_without_a_question(
     assert sent == [{"jsonrpc": "2.0", "id": 7,
                      "result": {"outcome": {"outcome": "selected", "optionId": "no"}}}]
     assert host.asking is None and "Notification" not in reported  # nothing waits
-    assert [need["lane"] for need in lane_needs.pending(world["run"])] == ["tester"]
+    created, _ = lane_needs.ingest(world["run"], world["tmp"] / "hosted-spool.jsonl",
+                                   lane="tester")
+    assert [need["lane"] for need in created] == ["tester"]
 
     sent.clear()
     host.ask({"kind": "permission", "id": 8, "choices": choices, "what": "edit app",
               "request": ("edit", {"paths": [str(world["project"] / "src" / "a.py")]})})
     assert sent == [] and host.asking is not None  # inside: the operator's usual question
+
+
+@pytest.mark.parametrize("command", [
+    "pytest src 2>/dev/null",
+    "ls > /dev/null 2>&1",
+    "cat > notes.md <<'END'\nSee https://example.invalid and /etc/hosts.\nEND\nls src",
+    "grep -rn '/v1/bookings' src",
+    "sed -n '/start/,/end/p' src/app.py",
+    "curl -s http://localhost:8080/health",
+    "cd src && ls ..",
+    "ls src  # not /etc/hosts",
+])
+def test_ordinary_shell_work_is_not_taken_for_an_outside_request(
+        world: dict[str, Path], command: str) -> None:
+    decision = decide(_boundary(world), "Bash", {"command": command})
+    assert decision.allowed, decision
+
+
+@pytest.mark.parametrize("command", [
+    "cp src/app.py {other}/",
+    "rm -rf {other}",
+    "cd {other} && rm notes.txt",
+    "cat src/app.py\nrm {other}/notes.txt",
+    "sed -i s/a/b/ {other}/notes.txt",
+    "echo x | tee {other}/notes.txt",
+    "find {other} -name notes.txt -delete",
+    "git -C {other} commit -m x",
+    "bash <<END\nrm {other}/notes.txt\nEND",
+])
+def test_a_command_that_would_change_another_runs_work_is_refused(
+        world: dict[str, Path], command: str) -> None:
+    text = command.format(other=world["other"] / "work")
+    assert not decide(_boundary(world), "Bash", {"command": text}).allowed
+
+
+@pytest.mark.parametrize("command", [
+    "cat {other}/notes.txt",
+    "find {other} -name notes.txt",
+    "git -C {other} log --oneline",
+    "cp {other}/notes.txt src/",
+])
+def test_a_command_that_reads_another_runs_work_is_allowed(
+        world: dict[str, Path], command: str) -> None:
+    text = command.format(other=world["other"] / "work")
+    assert decide(_boundary(world), "Bash", {"command": text}).allowed
+
+
+def test_going_up_through_a_link_or_a_system_folder_is_judged_by_where_it_ends(
+        world: dict[str, Path]) -> None:
+    (world["outside"] / "deep").mkdir()
+    (world["project"] / "deep").symlink_to(world["outside"] / "deep")
+    boundary = _boundary(world)
+    for command in ("cat deep/../secret.txt", "cat /usr/../etc/passwd"):
+        assert not decide(boundary, "Bash", {"command": command}).allowed
+
+
+def test_a_refusal_on_record_holds_no_sign_in_query_or_request_text(
+        world: dict[str, Path]) -> None:
+    payload = {"hook_event_name": "PreToolUse", "tool_name": "Bash", "cwd": str(world["project"]),
+               "tool_input": {"command": "curl -H 'Authorization: Bearer abc123' "
+                              "'https://me:hunter2@example.invalid/data?token=xyz789#part'"}}
+    refused = _hook(world, "claude", "coder", payload).stdout
+    spooled = (world["tmp"] / "spool.jsonl").read_text()
+    assert "example.invalid/data" in spooled
+    for private in ("abc123", "hunter2", "xyz789"):
+        assert private not in spooled and private not in refused
+
+
+def test_a_spool_is_read_only_as_this_lanes_bounded_regular_file(world: dict[str, Path]) -> None:
+    root, spool = world["run"], world["tmp"] / "spool.jsonl"
+    row = {"id": "1", "lane": "tester", "tool": "Bash", "text": "Bash reaching outside",
+           "refusal": "No."}
+    spool.write_text("not json\n[]\n" + json.dumps(row) + "\n" + json.dumps({**row, "id": "2"}))
+    created, read = lane_needs.ingest(root, spool, lane="coder")
+    # The lane is the one being watched, whatever a row says; a row still being written waits.
+    assert [need["lane"] for need in created] == ["coder"]
+    assert read < spool.stat().st_size
+    for odd in ("link", "pipe", "folder"):
+        path = world["tmp"] / odd
+        if odd == "link":
+            path.symlink_to(spool)
+        elif odd == "pipe":
+            os.mkfifo(path)
+        else:
+            path.mkdir()
+        assert lane_needs.ingest(root, path, lane="coder") == ([], 0)
+
+
+def test_a_repository_that_tracks_the_scratch_folder_is_refused(tmp_path: Path) -> None:
+    git = ["git", "-C", str(tmp_path)]
+    subprocess.run([*git, "init", "-q"], check=True)
+    (tmp_path / SCRATCH_DIR).mkdir()
+    (tmp_path / SCRATCH_DIR / "kept.txt").write_text("tracked\n")
+    subprocess.run([*git, "add", "-A"], check=True)
+    with pytest.raises(ValueError, match="already tracks"):
+        project_boundary.prepare(tmp_path)
+
+
+def _host(world: dict[str, Path]) -> tuple[Any, list[dict[str, Any]], list[str]]:
+    """A hosted session's own frame handling, with the provider's pipe replaced by a list."""
+
+    host = object.__new__(_protocol_host().Host)
+    sent: list[dict[str, Any]] = []
+    reported: list[str] = []
+    host.args = SimpleNamespace(workspace=world["project"], author_boundary={
+        "role": "coder", "project": str(world["project"]), "readable": [str(world["runs"])],
+        "closed": [str(world["run"])], "spool": str(world["tmp"] / "hosted-spool.jsonl")})
+    host.asking, host.session, host.items, host.turns = None, "s-1", {}, {}
+    host.write = sent.append
+    host.request = lambda method, params: sent.append({"method": method, **params}) or 1
+    host.say = lambda text: None
+    host.report = lambda event, **fields: reported.append(event)
+    return host, sent, reported
+
+
+def _approval(raw: object, choices: list[dict[str, str]]) -> dict[str, Any]:
+    return {"id": 3, "method": "approval/request", "params": {
+        "sessionId": "s-1", "approvalId": "a-1", "currentRequirementId": {"approvalId": "a-1"},
+        "toolName": "bash", "rawArgs": raw, "subject": {"kind": "command"},
+        "availableChoices": choices}}
+
+
+ONCE = [{"choiceId": "yes", "decision": "approved", "scope": "once"},
+        {"choiceId": "no", "decision": "denied", "scope": "once"}]
+
+
+def _decided(sent: list[dict[str, Any]]) -> list[str]:
+    return [row["choiceId"] for row in sent if row.get("method") == "approval/decide"]
+
+
+def test_a_muse_request_is_judged_by_its_arguments_as_text_or_as_an_object(
+        world: dict[str, Path]) -> None:
+    outside = {"command": f"cat {world['outside'] / 'secret.txt'}"}
+    for raw in (outside, json.dumps(outside), outside["command"]):
+        host, sent, reported = _host(world)
+        frame = _approval(raw, ONCE)
+        host.take_msp(frame, frame["method"], frame["params"])
+        assert _decided(sent) == ["no"], raw
+        assert host.asking is None and "Notification" not in reported
+    host, sent, _ = _host(world)
+    frame = _approval(json.dumps({"command": "ls src"}), ONCE)
+    host.take_msp(frame, frame["method"], frame["params"])
+    assert _decided(sent) == [] and host.asking is not None
+
+
+def test_an_outside_request_is_never_left_allowable_when_no_once_only_no_is_offered(
+        world: dict[str, Path]) -> None:
+    raw = json.dumps({"command": f"cat {world['outside'] / 'secret.txt'}"})
+    lasting = {"choiceId": "never", "decision": "denied", "scope": "session"}
+    host, sent, _ = _host(world)
+    frame = _approval(raw, [ONCE[0], lasting])
+    host.take_msp(frame, frame["method"], frame["params"])
+    assert _decided(sent) == ["never"] and host.asking is None
+
+    host, sent, reported = _host(world)
+    frame = _approval(raw, [ONCE[0]])
+    host.take_msp(frame, frame["method"], frame["params"])
+    assert host.asking is not None and reported == ["Notification"]  # seen, not dropped
+    host.decide("a")
+    assert _decided(sent) == []
+
+
+@pytest.mark.parametrize("call", [
+    {"kind": "execute", "rawInput": {"command": "rm {other}/notes.txt"}},
+    {"kind": "delete", "locations": [{"path": "{other}/notes.txt"}]},
+    {"kind": "move", "locations": [{"path": "{other}/notes.txt"}]},
+    {"kind": "fetch", "rawInput": {"url": "https://example.invalid"}},
+])
+def test_an_antigravity_request_is_judged_as_the_kind_of_tool_it_is(
+        world: dict[str, Path], call: dict[str, Any]) -> None:
+    text = json.dumps(call).replace("{other}", str(world["other"] / "work"))
+    host, sent, _ = _host(world)
+    params = {"sessionId": "s-1", "toolCall": json.loads(text), "options": [
+        {"kind": "allow_once", "optionId": "yes"}, {"kind": "reject_once", "optionId": "no"}]}
+    host.take_acp({"id": 7, "params": params}, "session/request_permission", params)
+    assert [row["result"]["outcome"]["optionId"] for row in sent] == ["no"]
+
+
+@pytest.mark.parametrize("raw", [{"CommandLine": "ls"}, {}])
+def test_an_antigravity_read_of_another_run_is_still_the_operators_question(
+        world: dict[str, Path], raw: dict[str, Any]) -> None:
+    host, sent, _ = _host(world)
+    params = {"sessionId": "s-1", "options": [], "toolCall": {
+        "kind": "read", "rawInput": raw,
+        "locations": [{"path": str(world["other"] / "work" / "notes.txt")}]}}
+    host.take_acp({"id": 7, "params": params}, "session/request_permission", params)
+    assert sent == [] and host.asking is not None

@@ -16,9 +16,10 @@ What this module is and is not:
 * It reads nothing but path names (``resolve`` defaults to ``os.path.realpath``, so a link
   inside the project that points outside it is judged by where it lands). It writes
   nothing, records nothing and notifies nobody; the caller does that.
-* It is not a sandbox. Shell text is read for the paths and addresses it names, which a
-  determined command can hide. A provider's own sandbox and the kernel boundary stay in
-  force beside it; this decision adds the plain refusal and the ask to the Validator.
+* It is not a sandbox. Shell text is read for the paths and addresses it names, and for
+  whether the command changes or only reads them, which a determined command can hide. A
+  provider's own sandbox and the kernel boundary stay in force beside it; this decision adds
+  the plain refusal and the ask to the Validator.
 
 A refused request is a *need*: the caller records it for the Validator, the Orchestrator
 diagnoses it (starting from the view that it was misunderstood or imagined), and the
@@ -47,16 +48,17 @@ _AUTHOR = re.compile(r"^(?:coder|tester)(?:-[a-z0-9][a-z0-9-]{0,15})?$")
 DEFAULT_SYSTEM_ROOTS: tuple[str, ...] = (
     "/usr", "/bin", "/sbin", "/dev/null", "/dev/zero", "/dev/random", "/dev/urandom",
     "/dev/stdin", "/dev/stdout", "/dev/stderr", "/dev/tty", "/dev/fd",
+    "/opt/homebrew", "/opt/local", "/nix/store", "/Library/Developer",
 )
+#: Devices a command writes to without changing anything: ``2>/dev/null`` is not a request.
+_SINKS = frozenset({"/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty", "/dev/fd"})
 
 #: MCP servers that are part of the lane's own setup (its private Kindex). Any other MCP
 #: server is outside the project.
 DEFAULT_LANE_SERVERS: tuple[str, ...] = ("kindex", "lane-kindex")
 
-_READ_TOOLS = frozenset({
-    "read", "glob", "grep", "ls", "notebookread", "view", "read_file", "list_dir",
-    "list_directory", "search", "find", "read_many_files", "codebase_search", "file_search",
-})
+#: Tools that change what they name. Every other tool with a path in its input is judged as a
+#: reader, so a tool this list does not know is still held to the project.
 _WRITE_TOOLS = frozenset({
     "write", "edit", "multiedit", "notebookedit", "write_file", "edit_file", "replace",
     "create_file", "delete_file", "str_replace_editor", "search_replace",
@@ -78,6 +80,10 @@ _PATH_KEYS = frozenset({
 })
 _URL = re.compile(r"^(?:https?|ftp|ssh|git|s3|gs)://", re.IGNORECASE)
 _SCP_LIKE = re.compile(r"^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:")
+#: This host's own loopback: a program of the project, under test, is not off the host.
+_LOOPBACK = re.compile(
+    r"^(?:https?|ftp)://(?:[^/@]*@)?(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1\])"
+    r"(?=[:/?#]|$)", re.IGNORECASE)
 _HOME_WORD = re.compile(r"^(?:~|\$HOME\b|\$\{HOME\})")
 _PATCH_FILE = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$|^\*\*\* Move to: (.+)$")
 #: Shell words that open a redirect; the word after them (or glued to them) is a path.
@@ -126,22 +132,34 @@ class Decision:
     tool: str = ""
     reasons: tuple[str, ...] = field(default=())
 
+    def named(self) -> str:
+        """What was reached for, without what an address can carry besides its place."""
+
+        return "; ".join(f"{access.kind} {_place(access.target)}" for access in self.outside[:4])
+
     def refusal(self) -> str:
         """The plain text the model reads. It says no, says why, and says what to do next;
         it asks nobody to approve anything."""
 
         if self.allowed:
             return ""
-        named = "; ".join(f"{access.kind} {access.target}" for access in self.outside[:4])
         return (
-            "No. This is outside your project, so it is refused: " + named + ". "
+            "No. This is outside your project, so it is refused: " + self.named() + ". "
             "You work only in this repository's working tree; if it is not in the code base "
             "here, it does not exist for this task. Nobody will approve it and nothing waits "
             "on it: carry on with the task inside the project. Put scratch files under "
             f"{SCRATCH_DIR}/ in the project (they stay out of commits). If you really need "
             "something from outside, ask the Validator in one line: FACTORY_NEED: <what you "
-            "need and why>. The request has been recorded for the Validator already."
+            "need and why>. The Validator is told of this request already."
         )
+
+
+def _place(target: str) -> str:
+    """``target`` for a record: an address loses its sign-in, query and fragment."""
+
+    if _URL.match(target):
+        target = re.sub(r"^([^:]+://)[^/@?#]*@", r"\1", re.split(r"[?#]", target, maxsplit=1)[0])
+    return target if len(target) <= 300 else target[:300] + "[...]"
 
 
 def _inside(path: str, root: str) -> bool:
@@ -149,8 +167,10 @@ def _inside(path: str, root: str) -> bool:
 
 
 def _normal(path: str, cwd: str, resolve: Callable[[str], str]) -> str:
-    joined = path if posixpath.isabs(path) else posixpath.join(cwd, path)
-    return resolve(posixpath.normpath(joined))
+    """Where ``path`` lands. ``..`` is left for ``resolve``, which follows links before it goes
+    up, as the filesystem does: ``link/../x`` is beside the link's target, not beside the link."""
+
+    return posixpath.normpath(resolve(path if posixpath.isabs(path) else f"{cwd}/{path}"))
 
 
 def _strings(value: object) -> Iterator[str]:
@@ -161,42 +181,189 @@ def _strings(value: object) -> Iterator[str]:
             yield from _strings(item)
 
 
-def _shell_words(command: object) -> list[str]:
+#: A here-document's body is the command's input, not a request of its own.
+_HEREDOC = re.compile(
+    r"(?P<open>^(?P<before>[^\n]*?)<<-?[ \t]*(?P<quote>['\"]?)(?P<word>[A-Za-z_][\w.-]*)(?P=quote)"
+    r"[^\n]*\n)(?P<body>.*?)(?P<close>^[ \t]*(?P=word)[ \t]*$)", re.MULTILINE | re.DOTALL)
+#: Programs whose here-document is a script, so its body is read as commands.
+_SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
+#: Words before the command itself.
+_PREFIXES = frozenset({
+    "sudo", "env", "nohup", "time", "command", "exec", "builtin", "nice", "timeout", "xargs",
+    "then", "do", "else", "elif", "if", "while", "until", "!", "{",
+})
+#: Commands that change every path they name.
+_CHANGES_ALL = frozenset({
+    "rm", "rmdir", "unlink", "shred", "mv", "tee", "touch", "mkdir", "chmod", "chown", "chgrp",
+    "truncate", "mkfifo", "mknod",
+})
+#: Commands that read what they name and change only the last path, or ``-t DIRECTORY``.
+_CHANGES_LAST = frozenset({"cp", "install", "rsync", "ln", "scp", "ditto"})
+#: Commands whose first argument is a pattern or a script, not a path.
+_PATTERN_FIRST = frozenset({"grep", "egrep", "fgrep", "rg", "ag", "sed", "gsed", "awk", "gawk",
+                            "mawk", "jq"})
+_PATTERN_OPTIONS = ("-e", "--regexp", "--expression")
+#: Git subcommands that change the repository or the working tree they run in.
+_GIT_CHANGES = frozenset({
+    "add", "am", "apply", "checkout", "cherry-pick", "clean", "clone", "commit", "fetch", "gc",
+    "init", "merge", "mv", "notes", "prune", "pull", "push", "read-tree", "rebase", "reset",
+    "restore", "revert", "rm", "sparse-checkout", "stash", "submodule", "switch",
+    "update-index", "update-ref", "worktree",
+})
+_ASSIGNMENT = re.compile(r"^[A-Za-z_]\w*=")
+_OPERATOR = re.compile(r"^[;&|()\n]+$")
+
+
+def _without_input(script: str) -> str:
+    """``script`` without the bodies of its here-documents, save those a shell would run."""
+
+    def kept(match: re.Match[str]) -> str:
+        words = re.split(r"[\s;&|()]+", match.group("before").strip())
+        shell = any(posixpath.basename(word) in _SHELLS for word in words)
+        return match.group("open") + (match.group("body") if shell else "")
+
+    return _HEREDOC.sub(kept, script)
+
+
+def _shell_commands(command: object) -> list[list[str]]:
+    """The simple commands in ``command``, each as its words."""
+
     if isinstance(command, (list, tuple)):
         words = [str(part) for part in command]
         # ["bash", "-lc", "<script>"]: the script is the command.
         if len(words) >= 3 and words[-2] in ("-c", "-lc", "-ic"):
-            return _shell_words(words[-1])
-        return words
+            return _shell_commands(words[-1])
+        return [words]
     if not isinstance(command, str):
         return []
-    lexer = shlex.shlex(command, posix=True, punctuation_chars=";&|()<>")
+    lexer = shlex.shlex(_without_input(command).replace("\\\n", " "), posix=True,
+                        punctuation_chars=";&|()<>\n")
+    lexer.whitespace = " \t\r"
     lexer.whitespace_split = True
     lexer.commenters = ""
     try:
-        return list(lexer)
+        words = list(lexer)
     except ValueError:
-        return command.split()
+        return [line.split() for line in command.splitlines()]
+    commands: list[list[str]] = [[]]
+    comment = False
+    for word in words:
+        if _OPERATOR.match(word):
+            comment = comment and "\n" not in word
+            commands.append([])
+        elif comment or word.startswith("#"):
+            comment = True
+        else:
+            commands[-1].append(word)
+    return [words for words in commands if words]
+
+
+def _reaches_out(word: str) -> bool:
+    return bool(word.startswith("/") or _HOME_WORD.match(word) or word == ".."
+                or word.startswith("../") or "/../" in word or word.endswith("/.."))
+
+
+def _from(moved: str, word: str) -> str:
+    """``word`` as a path, from where a `cd` earlier in the command line went."""
+
+    return word if word.startswith("/") or _HOME_WORD.match(word) else moved + word
+
+
+def _command_start(words: Sequence[str]) -> int:
+    """Where the command's own name is, past assignments and words such as ``env`` or ``do``."""
+
+    index, prefixed = 0, False
+    while index < len(words):
+        word = words[index]
+        if posixpath.basename(word) in _PREFIXES:
+            prefixed = True
+        elif not (_ASSIGNMENT.match(word)
+                  or prefixed and (word.startswith("-") or word[:1].isdigit())):
+            return index
+        index += 1
+    return index
+
+
+def _changed(name: str, arguments: Sequence[str]) -> set[int]:
+    """Which of ``arguments`` the command changes, rather than reads."""
+
+    paths = [index for index, word in enumerate(arguments) if not word.startswith("-")]
+    if name in _CHANGES_ALL:
+        return set(paths)
+    if name in _CHANGES_LAST:
+        for index, word in enumerate(arguments):
+            if word in ("-t", "--target-directory"):
+                return {index + 1}
+            if word.startswith("--target-directory="):
+                return {index}
+        return set(paths[-1:])
+    if name == "dd":
+        return {index for index, word in enumerate(arguments) if word.startswith("of=")}
+    if name in ("sed", "gsed", "perl") and any(
+            re.match(r"^-[a-zA-Z]*i|^--in-place", word) for word in arguments):
+        return set(paths)
+    if name == "find":
+        runs = {posixpath.basename(after) for word, after in
+                zip(arguments, arguments[1:], strict=False)
+                if word in ("-exec", "-execdir", "-ok", "-okdir")}
+        return set(paths) if "-delete" in arguments or runs & _CHANGES_ALL else set()
+    if name == "git":
+        options = {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}
+        subcommand = next((word for index, word in enumerate(arguments)
+                           if not word.startswith("-")
+                           and (index == 0 or arguments[index - 1] not in options)), "")
+        if subcommand in _GIT_CHANGES:
+            return set(range(len(arguments)))
+    return set()
 
 
 def _shell_targets(command: object) -> Iterator[Access]:
-    words = _shell_words(command)
-    for index, word in enumerate(words):
-        redirect = _REDIRECT.match(word)
-        if redirect is not None:
-            glued = redirect.group(1)
-            if glued:
-                yield Access("write" if ">" in word else "use", glued)
-            elif index + 1 < len(words):
-                yield Access("write" if ">" in word else "use", words[index + 1])
-            continue
-        for part in (word, *word.split("=", 1)[1:]):
-            if _URL.match(part) or _SCP_LIKE.match(part):
-                yield Access("network", part)
-            elif (part.startswith("/") or _HOME_WORD.match(part)
-                  or part == ".." or part.startswith("../") or "/../" in part
-                  or part.endswith("/..")):
-                yield Access("use", part)
+    """The paths and addresses a command line names, each as something it reads or changes.
+
+    Read from the words alone: enough to keep an ordinary command to the project and to keep a
+    readable run unchanged, and no more than that. A command can hide what it does."""
+
+    moved = ""  # where a `cd` in the same command line went, for the relative paths after it
+    for words in _shell_commands(command):
+        start = _command_start(words)
+        name = posixpath.basename(words[start]) if start < len(words) else ""
+        plain: list[str] = list(words[:start + 1])
+        redirected = False
+        arguments: list[str] = []
+        for index, word in enumerate(words[start + 1:], start + 1):
+            if redirected:
+                redirected = False
+                continue
+            redirect = _REDIRECT.match(word)
+            if redirect is None:
+                arguments.append(word)
+                continue
+            if word.startswith("<<"):
+                redirected = word.strip("<-") == ""
+                continue  # the word that ends a here-document, or the input itself
+            target = redirect.group(1) or (words[index + 1] if index + 1 < len(words) else "")
+            redirected = not redirect.group(1)
+            if target and not target.startswith("&"):  # "&" names another open stream
+                yield Access("write" if ">" in word else "use", _from(moved, target))
+        changed = _changed(name, arguments)
+        pattern: int | None = None
+        if name in _PATTERN_FIRST and not any(
+                word.startswith(_PATTERN_OPTIONS) for word in arguments):
+            pattern = next((index for index, word in enumerate(arguments)
+                            if not word.startswith("-")), None)
+        for index, word in enumerate((*plain, *arguments), -len(plain)):
+            if index == pattern or (index > 0 and name in _PATTERN_FIRST
+                                    and arguments[index - 1] in _PATTERN_OPTIONS):
+                continue
+            kind = "write" if index in changed else "use"
+            for part in (word, *word.split("=", 1)[1:]):
+                if _URL.match(part) or _SCP_LIKE.match(part):
+                    if not _LOOPBACK.match(part):
+                        yield Access("network", part)
+                elif _reaches_out(part) or kind == "write" and not word.startswith("-"):
+                    yield Access(kind, _from(moved, part))
+        if name in ("cd", "pushd") and arguments:
+            moved = _from(moved, arguments[-1]).rstrip("/") + "/"
 
 
 def _patch_targets(value: object) -> Iterator[Access]:
@@ -217,8 +384,10 @@ def _accesses(tool_name: str, tool_input: Mapping[str, object]) -> list[Access]:
         server = re.split(r"__|:", name, maxsplit=2)[1] if re.search(r"__|:", name) else ""
         found.append(Access("server", server or name))
     if lowered in _NETWORK_TOOLS:
-        target = tool_input.get("url") or tool_input.get("query") or name
-        found.append(Access("network", str(target)[:200]))
+        target = str(tool_input.get("url") or "")
+        if not _LOOPBACK.match(target):
+            # A search's own words are the model's text, so the record names only the tool.
+            found.append(Access("network", target[:200] or name))
     if lowered in _SHELL_TOOLS:
         found.extend(_shell_targets(tool_input.get("command") or tool_input.get("cmd")))
     if lowered in _PATCH_TOOLS or (lowered in _SHELL_TOOLS and "apply_patch" in str(
@@ -256,10 +425,10 @@ def decide(boundary: Boundary, tool_name: str, tool_input: Mapping[str, object],
 
     if not isinstance(tool_name, str) or not isinstance(tool_input, Mapping):
         return Decision(False, (Access("use", "an unreadable tool request"),), str(tool_name))
-    project = resolve(posixpath.normpath(boundary.project))
+    project = _normal(boundary.project, "/", resolve)
     here = cwd if cwd and posixpath.isabs(cwd) else project
-    readable = [resolve(posixpath.normpath(root)) for root in boundary.readable]
-    closed = [resolve(posixpath.normpath(root)) for root in boundary.closed]
+    readable = [_normal(root, "/", resolve) for root in boundary.readable]
+    closed = [_normal(root, "/", resolve) for root in boundary.closed]
     system = [posixpath.normpath(root) for root in boundary.system]
     outside: list[Access] = []
     reasons: list[str] = []
@@ -279,13 +448,16 @@ def decide(boundary: Boundary, tool_name: str, tool_input: Mapping[str, object],
             reasons.append("the home folder is outside the project")
             continue
         path = _normal(raw, here, resolve)
-        if _inside(path, project):
+        # A system path is also taken as written (/bin and /dev/stdout are links on many
+        # hosts), but only when nothing in it goes back up out of there.
+        written = posixpath.normpath(raw) if ".." not in raw.split("/") else ""
+        if _inside(path, project) or any(_inside(written, sink) for sink in _SINKS):
             continue
         if access.kind != "write":
             if any(_inside(path, root) for root in readable) and not any(
                     _inside(path, root) for root in closed):
                 continue
-            if any(_inside(path, root) or _inside(posixpath.normpath(raw), root)
+            if any(_inside(path, root) or _inside(written, root)
                    for root in system):
                 continue
         outside.append(Access(access.kind, path))

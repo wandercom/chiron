@@ -787,7 +787,7 @@ AGY_SEAT_KINDEX_COMMANDS = ("search", "show", "context")
 #: The harness programs a coordinator runs (prompts/orchestrate.md, the dispatcher loop and
 #: inbox_wake stop in the start prompt, status.sh in the field runs).
 AGY_SEAT_SCRIPTS = ("dispatcher.py", "run_record.py", "inbox_wake.py", "tmux_lane_message.sh",
-                    "status.sh", "git_read.py", "dash_status.py")
+                    "status.sh", "git_read.py", "dash_status.py", "lane_needs.py")
 
 
 def agy_seat_settings(repository: str, root: Path, tools: Path, python: str) -> str:
