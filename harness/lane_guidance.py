@@ -111,7 +111,7 @@ def _program(name: str, environ: Mapping[str, str]) -> str | None:
 
 
 def _reviewer(agent: str, environ: Mapping[str, str]) -> tuple[str, str, str]:
-    """The reviewer, its program and, when there is none, why."""
+    """The reviewer, its program, and why each one before it, or every one, was passed over."""
 
     wanted = environ.get(SETTING, "").strip().lower() or "auto"
     if wanted == "off":
@@ -123,12 +123,12 @@ def _reviewer(agent: str, environ: Mapping[str, str]) -> tuple[str, str, str]:
         return "", "", "Kindex runs its reviewer in tmux, which is not on PATH"
     order = [wanted] if wanted != "auto" else list(dict.fromkeys(
         [*([OWN[agent]] if agent in OWN else []), *REVIEWERS]))
-    why = []
+    why: list[str] = []
     for name in order:
         program = _program(name, environ)
         missing = _unusable(name, program, environ) if program else "not found"
         if program and not missing:
-            return name, os.path.abspath(program), ""
+            return name, os.path.abspath(program), ", ".join(why)
         why.append(f"{REVIEWERS[name]} is {missing}")
     return "", "", "no reviewer here runs on the operator's plan: " + ", ".join(why)
 
@@ -168,7 +168,7 @@ def prepare(kin: pathlib.Path, repo: pathlib.Path, home: pathlib.Path, agent: st
                    f"PATH={path}", f"USER={environ.get('USER', '')}",
                    f"LANG={environ.get('LANG') or 'C'}", str(kin)])
     return {"command": str(hook), "reviewer": reviewer or None, "program": program or None,
-            "missing": missing if not reviewer else None}
+            "missing": missing or None}
 
 
 def entries(dialect: str, kin: str) -> dict[str, list[dict[str, Any]]]:

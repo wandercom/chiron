@@ -82,6 +82,10 @@ def agent_entrypoints(directory: str, *, legacy_recorded_agent: bool = False) ->
         if entry.name not in names:
             if entry.is_file() and not os.access(entry, os.X_OK):
                 continue
+            if entry.name == "agent":
+                # The name Cursor's CLI also installs itself under. It is left alone: no role
+                # is started through it, and `cursor-agent` is the entry that names Cursor.
+                continue
             raise ValueError(f"FACTORY_AGENT_BIN contains an unexpected entry: {entry}")
         if not entry.is_file() or not os.access(entry, os.X_OK):
             raise ValueError(f"agent entrypoint is not an executable file: {entry}")

@@ -381,12 +381,23 @@ CURSOR_CLI = ".cursor/cli.json"
 BANNED_CURSOR_FLAGS = ("-p", "--print", "--output-format")
 
 
+#: ``cursor-agent`` may be Grok Build, which took over that command's name. It runs Cursor's own
+#: hook entries only when ``grok_build.ENVIRONMENT`` asks, and then before a shell command, a
+#: file read and a server call alone. What an author may reach is asked before every one of its
+#: tools, and that it takes from a hook file of its own (run against 1.0.122, 2027-01-01).
+GROK_HOOKS = ".grok/hooks/factory-lane.json"
+#: The lane's own server goes here for it, so that an author's can leave out every server of the
+#: home folder's Cursor settings (``author_config.grok_environment``) and keep this one.
+GROK_CONFIG = ".grok/config.toml"
 CURSOR_PROJECT_FILES = (CURSOR_HOOKS, CURSOR_MCP, CURSOR_CLI)
+GROK_PROJECT_FILES = (GROK_HOOKS, GROK_CONFIG)  # besides Cursor's
 #: Text only a lane's own generated file carries: the observation hook's command, and the
 #: lane server's name. A target project's own Cursor files hold neither.
 _LANE_MARKS = {CURSOR_HOOKS: (b"native_session.py", b"--dialect"),
                CURSOR_MCP: (b"lane-kindex",),
-               CURSOR_CLI: (b"Mcp(lane-kindex:",)}
+               CURSOR_CLI: (b"Mcp(lane-kindex:",),
+               GROK_HOOKS: (b"project_boundary.py", b"--dialect"),
+               GROK_CONFIG: (b"mcp_servers.lane-kindex",)}
 
 
 #: Muse Code runs a project's hooks from this file, beside the operator's own, once the
@@ -414,11 +425,12 @@ CODEX_PROJECT_FILES = (CODEX_HOOKS,)
 _LANE_MARKS[CODEX_HOOKS] = (b"native_session.py", b"--dialect")
 #: The project files a lane of each agent writes into its own clone, and what to call them.
 PROJECT_FILES: Mapping[str, tuple[str, ...]] = {"cursor-agent": CURSOR_PROJECT_FILES,
+                                                "grok-build": GROK_PROJECT_FILES,
                                                 "muse": MUSE_PROJECT_FILES,
                                                 "agy": AGY_PROJECT_FILES,
                                                 "codex-interactive": CODEX_PROJECT_FILES}
-PROJECT_LABEL = {"cursor-agent": "Cursor", "muse": "Muse", "agy": "Antigravity",
-                 "codex-interactive": "Codex"}
+PROJECT_LABEL = {"cursor-agent": "Cursor", "grok-build": "Grok Build", "muse": "Muse",
+                 "agy": "Antigravity", "codex-interactive": "Codex"}
 #: Directories a lane owns outright: anything else in one is the target project's, and the
 #: lane does not add its files beside it.
 PROJECT_OWNED_DIRS: Mapping[str, tuple[str, ...]] = {"agy": (AGY_PLUGIN,)}
@@ -658,11 +670,28 @@ def approve_lane_kindex(executable: str, workspace: pathlib.Path) -> None:
         pass
 
 
+def _grok_servers(cursor: bytes) -> bytes:
+    """Cursor's server file for the lane, as Grok Build's own project configuration."""
+
+    lines: list[str] = []
+    for name, server in json.loads(cursor)["mcpServers"].items():
+        # A JSON string is a TOML basic string, and a list of them a TOML array.
+        lines += [f"[mcp_servers.{name}]", f"command = {json.dumps(server['command'])}",
+                  f"args = {json.dumps(server.get('args', []))}", f"[mcp_servers.{name}.env]",
+                  *(f"{json.dumps(key)} = {json.dumps(value)}"
+                    for key, value in server.get("env", {}).items())]
+    return "\n".join([*lines, ""]).encode()
+
+
 def cursor_plan(arguments: Sequence[str], *, executable: str, directory: pathlib.Path,
                 slot: str, workspace: pathlib.Path, python: str = sys.executable,
                 prompt: str = "", message_id: str = "",
-                pre_tool: Mapping[str, Sequence[object]] | None = None) -> Plan:
-    """A native start of Cursor's interactive agent.
+                pre_tool: Mapping[str, Sequence[object]] | None = None,
+                grok: Mapping[str, Sequence[object]] | None = None) -> Plan:
+    """A native start of Cursor's interactive agent, or of Grok Build under its name.
+
+    ``grok`` is given when the program is Grok Build: the hooks that go in its own project
+    file (``GROK_HOOKS``), empty for a lane that has none.
 
     ``arguments`` exclude the executable. The lane's observation hooks, any required hook
     file the registry left in ``directory`` (``cursor-hooks.json``) and the lane's Kindex
@@ -716,6 +745,10 @@ def cursor_plan(arguments: Sequence[str], *, executable: str, directory: pathlib
     hooks: dict[str, list[object]] = {event: [{"command": command}] for event in CURSOR_EVENTS}
     extra = directory / "cursor-hooks.json"
     if extra.exists():
+        if grok is not None:
+            # Its guard asks before every tool; Grok Build runs Cursor's entries before three.
+            raise ValueError("this lane requires a guard that is not qualified with Grok "
+                             "Build, which now answers as cursor-agent: choose another agent")
         document = json.loads(extra.read_text(encoding="utf-8"))
         required = document.get("hooks") if isinstance(document, dict) else None
         if not isinstance(required, dict):
@@ -728,9 +761,13 @@ def cursor_plan(arguments: Sequence[str], *, executable: str, directory: pathlib
         # The project boundary first: its deny stands whatever a later hook answers.
         hooks[event] = [*entries, *hooks.get(event, [])]
     files = {CURSOR_HOOKS: json.dumps({"version": 1, "hooks": hooks}, sort_keys=True).encode()}
+    if grok:
+        files[GROK_HOOKS] = json.dumps({"hooks": dict(grok)}, sort_keys=True).encode()
     for source, relative in (("cursor-mcp.json", CURSOR_MCP), ("cursor-cli.json", CURSOR_CLI)):
         if (directory / source).exists():
             files[relative] = (directory / source).read_bytes()
+    if grok is not None and CURSOR_MCP in files:
+        files[GROK_CONFIG] = _grok_servers(files.pop(CURSOR_MCP))
     manifest = directory / f"{slot}-project-files.json"
     install_project_files(workspace, files, manifest)
     install_cursor_commit_hook(workspace)

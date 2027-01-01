@@ -82,7 +82,9 @@ def test_a_program_that_would_bill_a_key_is_not_a_reviewer(machine):
     """Signed in is not enough: advice runs on the operator's plan or not at all."""
     machine.install("codex", "claude", plan=False)
     machine.install("agy")
-    assert machine.prepare("codex")["reviewer"] == "antigravity"
+    record = machine.prepare("codex")
+    assert record["reviewer"] == "antigravity"
+    assert record["missing"].count("not to a plan") == 2  # said, though another was found
     machine.install("agy", plan=False)
     for choice in ("auto", "codex", "claude", "antigravity"):
         record = machine.prepare("codex", FACTORY_LANE_GUIDANCE=choice)

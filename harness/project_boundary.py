@@ -6,7 +6,7 @@ once; the run carries on.** The decision is ``factory_core.project_boundary.deci
 for every model. This program is its adapter to the providers' own pre-tool hooks:
 
   hook     run by the client before each tool call. Reads the client's payload on stdin and
-           answers in that client's dialect: nothing (Claude Code, Codex, Muse) or ``{}``
+           answers in that client's dialect: nothing (Claude Code, Codex, Muse, Grok) or ``{}``
            (Cursor) to let the call proceed under the client's usual rules, or an explicit
            *deny* carrying the refusal text. A deny is never an *ask*: no approval dialog is
            raised and nothing waits. The refusal is written to the lane's spool, which
@@ -84,7 +84,10 @@ else:
     decide = _core.decide
     is_author = _core.is_author
 
-DIALECTS = ("claude", "codex", "muse", "cursor")
+DIALECTS = ("claude", "codex", "muse", "cursor", "grok")
+#: Grok Build's own tools that run a command, and the one that calls an MCP server's tool.
+GROK_SHELLS = ("run_terminal_command", "monitor")
+GROK_MCP = "use_tool"
 #: Python's isolated, no-site start, as the lifecycle hooks use: the client runs the command
 #: in a workspace the model can write, so nothing there decides what the hook loads.
 HOOK_START = ("-I", "-S")
@@ -112,6 +115,15 @@ def request_from(dialect: str, payload: Mapping[str, Any]) -> tuple[str, dict[st
             parameters = {"command": parameters}
     if not isinstance(name, str) or not isinstance(parameters, dict):
         raise ValueError("the hook payload names no tool request")
+    if dialect == "grok":
+        if name in GROK_SHELLS:
+            return "Bash", parameters, cwd
+        if name == GROK_MCP:
+            name = str(parameters.get("tool_name") or "")
+            if "__" not in name:
+                raise ValueError("the hook payload names no MCP server")
+        if "__" in name:
+            return name if name.startswith("mcp__") else f"mcp__{name}", {}, cwd
     return name, parameters, cwd
 
 
@@ -204,6 +216,9 @@ def entries(dialect: str, command: str) -> dict[str, list[dict[str, Any]]]:
     handler = {"type": "command", "command": command, "timeout": HOOK_TIMEOUT_S}
     if dialect == "muse":
         return {"PreToolUse": [{"matcher": "*", "hooks": [handler]}]}
+    if dialect == "grok":
+        # Like Cursor, it lets a call through when its hook fails, unless told not to.
+        return {"PreToolUse": [{"hooks": [{**handler, "failClosed": True}]}]}
     if dialect in ("claude", "codex"):
         return {"PreToolUse": [{"hooks": [handler]}]}
     raise ValueError(f"no pre-tool hook is known for {dialect}")
