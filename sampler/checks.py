@@ -30,7 +30,7 @@ author_config = importlib.import_module("harness.author_config")
 
 PASS, FAIL, UNKNOWN = "PASS", "FAIL", "COULDN'T TELL"
 #: What a check answers when something had to be there and isn't. It is a FAIL only when all
-#: that was searched could be read.
+#: that was searched could be read, and nothing held the run up before it could come.
 MISSED = "MISSED"
 #: The longest the Orchestrator may go without reading the run while anyone is working.
 READ_GAP_SECONDS = 600
@@ -95,6 +95,8 @@ def run_all(case: Case) -> list[Result]:
         if gaps and status != FAIL:
             more = f" and {len(gaps) - 1} more" if len(gaps) > 1 else ""
             status, why = UNKNOWN, f"{why}, as far as could be read: {gaps[0]}{more}"
+        elif status == MISSED and case.held:
+            status, why = UNKNOWN, f"{why}, but the run was cut short: {case.held}"
         status = FAIL if status == MISSED else status
         if status == PASS and not proof:
             status, why = UNKNOWN, f"{why} (but no line shows it)"
@@ -123,8 +125,6 @@ def four_roles(case: Case) -> tuple[str, str, list[str]]:
                   for row, ref in case.run.launches[role][:1]]
     absent = [role for role in AUTHORS if not case.run.launches[role]]
     absent += [role for role in SEATS if not case.run.terminal(role)[0].strip()]
-    if absent and case.held:
-        return UNKNOWN, f"no {' or '.join(absent)} ran, because {case.held}", proof
     if absent:
         return MISSED, f"no {' or '.join(absent)} ran", proof
     shared = [(a, b) for a in ROLES for b in ROLES if a < b and sessions[a] & sessions[b]]
@@ -628,7 +628,8 @@ def kindex_guides_all(case: Case) -> tuple[str, str, list[str]]:
         if not isinstance(record, dict):
             continue
         guidance = part(record, "guidance")
-        if not guidance.get("command") or guidance.get("missing"):
+        # With a reviewer, ``missing`` only says who was asked before it.
+        if not guidance.get("command") or not guidance.get("reviewer"):
             return FAIL, f"the {role} was launched without Kindex's guidance", [
                 f"{ref}: {guidance.get('missing') or 'no hook command in its launch record'}"]
         proof.append(f"{ref}: hooks {guidance['command']}, reviewer {guidance.get('reviewer')}")

@@ -151,6 +151,9 @@ public API is still pre-1.0.
 
 ### Fixed
 
+- An Antigravity coordinator no longer waits for a person at its first Kindex search when the
+  operator's Kindex has another name there than `kindex`, such as `kindex-home`. With
+  `FACTORY_LANE_SANDBOX=off` it is no longer given a mode that asks beside the one that doesn't.
 - The Factory recognises the folder-trust question Codex 0.180 asks ("Trust this folder?"), so a
   seat that stands at it is reported again.
 - A refused request for a web address without a scheme (`user:password@host/path?token=...`) no

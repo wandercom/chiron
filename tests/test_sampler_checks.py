@@ -271,6 +271,31 @@ def test_a_role_kept_out_from_outside_the_factory_breaks_no_rule(
     assert held in result.why
 
 
+def test_what_a_held_orchestrator_never_got_to_breaks_no_rule(tmp_path: Path) -> None:
+    week = Week(tmp_path)
+    week.texts["orchestrator"] += [("drop", 0, "shell", ""), ("drop", 7, "kindex", ""),
+                                   ("call", 20, "/view_file", "docs/REVIEW.md")]
+    case = week.finish()
+    rules = ("orchestrator-reads", "kindex-used", "kindex-overseers", "orchestrator-stays")
+    found = {held: {result.id: result for result in run_all(replace(case, held=held))}
+             for held in ("", "the orchestrator waited at a question whether it may do something")}
+    for held, results in found.items():
+        for name in rules:
+            assert results[name].status == ("COULDN'T TELL" if held else "FAIL"), name
+            assert held in results[name].why
+        assert results["orchestrator-stops"].status == "PASS"  # the drill, whatever held the run
+
+
+def test_guidance_by_a_second_choice_of_reviewer_is_guidance(tmp_path: Path) -> None:
+    week = Week(tmp_path)
+    for role in ("coder", "tester"):
+        week.kindex_record[role] = {"guidance": {
+            "command": "/home/hook-bin/kin", "reviewer": "claude",
+            "missing": "codex is not signed in"}}
+    result = {result.id: result for result in run_all(week.finish())}["kindex-guides-all"]
+    assert result.status == "PASS"
+
+
 @pytest.mark.parametrize("fault", ["says yes to everything", "prints no answer", "is missing"])
 def test_a_judge_that_misreads_its_examples_is_not_believed(tmp_path: Path, fault: str) -> None:
     week = Week(tmp_path)

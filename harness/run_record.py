@@ -788,13 +788,41 @@ AGY_SEAT_KINDEX_TOOLS = ("search", "show", "context", "ask", "list_nodes", "watc
                          "tag_start", "tag_update", "tag_resume")
 #: The same reads as typed commands (an Antigravity Orchestrator typed `kin search`).
 AGY_SEAT_KINDEX_COMMANDS = ("search", "show", "context")
+#: What a Kindex server of the operator's own is called: Kindex's name, alone or as a part of it
+#: (`kindex`, `kindex-home`, `team_kindex`).
+AGY_KINDEX_SERVER = re.compile(r"(?i)(?:[a-z0-9]+[-_.])*kindex(?:[-_.][a-z0-9]+)*")
 #: The harness programs a coordinator runs (prompts/orchestrate.md, the dispatcher loop and
 #: inbox_wake stop in the start prompt, status.sh in the field runs).
 AGY_SEAT_SCRIPTS = ("dispatcher.py", "run_record.py", "inbox_wake.py", "tmux_lane_message.sh",
                     "status.sh", "git_read.py", "dash_status.py", "lane_needs.py")
 
 
-def agy_seat_settings(repository: str, root: Path, tools: Path, python: str) -> str:
+def agy_kindex_servers(executable: str) -> tuple[str, ...]:
+    """What the operator calls Kindex in Antigravity, as Antigravity itself lists its servers.
+
+    The names go into the seat's own permissions, which stand in for the saved ones for that
+    session, so a Kindex under a name left out here asks a person at every call."""
+
+    import subprocess
+
+    try:
+        with subprocess.Popen([executable, "mcp", "list"], stdin=subprocess.DEVNULL,
+                              stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                              env=_without_otel()) as shown:
+            try:
+                text, _ = shown.communicate(timeout=20)
+            finally:
+                if shown.poll() is None:
+                    shown.kill()
+    except (OSError, subprocess.SubprocessError):
+        text = ""
+    names = [line.split()[0] for line in text.splitlines() if line.strip()]
+    return tuple(dict.fromkeys(
+        ["kindex", *(name for name in names if AGY_KINDEX_SERVER.fullmatch(name))]))
+
+
+def agy_seat_settings(repository: str, root: Path, tools: Path, python: str,
+                      kindex: Sequence[str] = ("kindex",)) -> str:
     """Antigravity's own per-session settings (`--settings`, never saved) for a coordinator
     seat, so its dispatcher loop (which is how it reads its inbox) runs with nobody at the pane.
 
@@ -802,9 +830,11 @@ def agy_seat_settings(repository: str, root: Path, tools: Path, python: str) -> 
     Auto mode runs an allowed command inside it, so the seat runs in accept-edits mode with the
     sandbox off (resident_command): exactly the commands listed here run without asking, as a
     person approved them in the field runs; every other command asks. It trusts the run's
-    folders and reads outside the workspace (Factory's prompts, the lane clones it reviews)."""
+    folders and reads outside the workspace (Factory's prompts, the lane clones it reviews).
+    ``kindex`` names the operator's Kindex servers (agy_kindex_servers)."""
 
-    allow = [f"mcp(kindex/{tool})" for tool in AGY_SEAT_KINDEX_TOOLS] + ["command(ls)"]
+    allow = [f"mcp({server}/{tool})" for server in kindex for tool in AGY_SEAT_KINDEX_TOOLS]
+    allow.append("command(ls)")
     allow += [f"command(kin {name})" for name in AGY_SEAT_KINDEX_COMMANDS]
     for script in AGY_SEAT_SCRIPTS:
         path = tools / script
@@ -890,8 +920,11 @@ def resident_command(agent: str, model: str, effort: str, prompt: str, root: Pat
         effort_args = ["--effort", effort] if effort else []
         head = [agent, "--add-dir", str(root),
                 *(["--dangerously-skip-permissions"] if unrestricted else []),
-                *(["--mode", "accept-edits", "--settings", settings]
-                  if agent == "agy" and settings else []),
+                # Antigravity documents its bypass as outranking its default mode. Beside
+                # accept-edits a seat still asked (a field run), so the two never go together.
+                *(["--mode", "accept-edits"]
+                  if agent == "agy" and settings and not unrestricted else []),
+                *(["--settings", settings] if agent == "agy" and settings else []),
                 *model_args, *effort_args]
         return [*head, *(["--prompt-interactive"] if agent == "agy" else ["--"]), prompt]
     if agent == "muse":
@@ -2086,7 +2119,9 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
                 print(f"Factory {run}: the {role} seat is Antigravity's own interactive session, "
                       f"started as before and worked by a person in its window: {why}.")
             else:
-                seat_settings = agy_seat_settings(doc["repository"], root, tools, sys.executable)
+                servers = agy_kindex_servers(str(installed))
+                seat_settings = agy_seat_settings(doc["repository"], root, tools, sys.executable,
+                                                  servers)
                 print(f"Factory {run}: the {role} seat is Antigravity's own interactive session. "
                       "It reads its inbox through its own dispatcher loop; its harness commands "
                       "Kindex, and git reads are allowed for this session only.")
