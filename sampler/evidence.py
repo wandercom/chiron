@@ -44,6 +44,7 @@ class Gaps:
 
     def __init__(self) -> None:
         self.found: list[str] = []
+        self.elsewhere: list[str] = []
         self._kept: dict[str, tuple[Any, list[str]]] = {}
 
     def note(self, what: str) -> None:
@@ -59,11 +60,23 @@ class Gaps:
     def aside(self, read: Callable[[], Read]) -> tuple[Read, list[str]]:
         """What a reading gives and what it could not read, noted nowhere else."""
         outer, self.found = self.found, []
+        beside, self.elsewhere = self.elsewhere, []
         try:
             value = read()
-            return value, list(dict.fromkeys(self.found))
+            return value, list(dict.fromkeys(self.found + self.elsewhere))
         finally:
-            self.found = outer
+            self.found, self.elsewhere = outer, beside
+
+    @contextlib.contextmanager
+    def apart(self) -> Iterator[None]:
+        """One part of a check, such as one role. What it can't read leaves open what that part
+        says and a clean answer for the whole, but not what another part shows."""
+        before = list(self.found)
+        try:
+            yield
+        finally:
+            self.elsewhere += self.found[len(before):]
+            self.found = before
 
 
 @dataclass(frozen=True)

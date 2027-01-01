@@ -343,6 +343,61 @@ def test_a_round_too_many_was_missed_whatever_held_the_run_later(tmp_path: Path)
         assert result.status == status, result.why
 
 
+def orchestrator_has_no_hooks_yet(week: Week) -> None:
+    week.kindex["orchestrator"] = []
+
+
+def validator_has_not_used_kindex_yet(week: Week) -> None:
+    week.texts["validator"].append(("drop", 0, "kindex", ""))
+
+
+@pytest.mark.parametrize(("identifier", "broken", "waiting", "named"), [
+    ("kindex-used", the_tester_never_uses_kindex, validator_has_not_used_kindex_yet, "tester"),
+    ("kindex-guides-all", hooks_are_off_for_the_coder, orchestrator_has_no_hooks_yet, "coder")],
+    ids=lambda value: getattr(value, "__name__", value))
+def test_what_one_role_could_still_do_hides_no_break_of_another(
+    tmp_path: Path, identifier: str, broken: Break, waiting: Break, named: str
+) -> None:
+    week = Week(tmp_path)
+    broken(week)
+    waiting(week)
+    case = replace(unfinished(week, tested=True), held=HELD)
+    result = {result.id: result for result in run_all(case)}[identifier]
+    assert result.status == "FAIL", result.why
+    assert named in result.why and "validator" not in result.why
+    assert "orchestrator" not in result.why
+
+
+def test_an_author_that_never_ran_hides_no_break_of_the_other(tmp_path: Path) -> None:
+    week = Week(tmp_path)
+    coder_can_read_the_tests(week)
+    case = unfinished(week, tested=False)
+    week.never_ran("tester")
+    result = {result.id: result for result in run_all(replace(
+        case, run=Evidence(week.root, week.homes, week.drill), held=HELD))}["authors-apart"]
+    assert result.status == "FAIL", result.why
+    assert result.proof
+
+
+def test_waste_already_seen_stands_though_the_rounds_could_still_be_taken_up(
+    tmp_path: Path
+) -> None:
+    week = Week(tmp_path)
+    week.validations = [*((str(number) * 40, 1, at(10 + number)) for number in range(1, 5)),
+                        *(("a" * 40, 0, at(20 + number)) for number in range(3))]
+    case = replace(unfinished(week, tested=True), held=HELD)
+    result = {result.id: result for result in run_all(case)}["efficient"]
+    assert (result.status, "the same passing check" in result.why) == ("FAIL", True)
+
+
+def test_tests_by_the_coder_are_a_break_before_anything_is_accepted(tmp_path: Path) -> None:
+    week = Week(tmp_path)
+    week.code["tests/test_mine.py"] = "def test_mine():\n    assert True\n"
+    case = replace(unfinished(week, tested=True), held=HELD)
+    result = {result.id: result for result in run_all(case)}["tests-of-behaviour"]
+    assert result.status == "FAIL", result.why
+
+
 def test_guidance_by_a_second_choice_of_reviewer_is_guidance(tmp_path: Path) -> None:
     week = Week(tmp_path)
     for role in ("coder", "tester"):

@@ -130,6 +130,16 @@ def test_a_breach_that_shows_stays_a_breach_beside_a_gap(tmp_path: Path) -> None
     assert {r.id: r.status for r in run_all(case)}["authors-apart"] == "FAIL"
 
 
+def test_a_gap_in_one_authors_record_hides_no_break_of_the_other(tmp_path: Path) -> None:
+    week = Week(tmp_path)
+    week.briefs["tester"] = week.briefs["tester"].replace("rounded down", "rounded")
+    case = week.finish()
+    (week.root / "tmux-lanes/coder/initial-prompt.txt").unlink()
+    found = {result.id: result for result in run_all(case)}["validator-enough"]
+    assert found.status == "FAIL", found.why
+    assert "tester" in found.why
+
+
 def test_something_missing_breaks_a_rule_only_when_all_was_searched(tmp_path: Path) -> None:
     week = Week(tmp_path)
     week.texts["tester"].append(("drop", 0, "kindex", ""))

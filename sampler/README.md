@@ -104,6 +104,8 @@ passes both on only when they are set, and sets neither.
 - **FAIL** comes with the line that broke the rule. A line that shows a break counts even when other
   logs are missing. A break that is only the lack of something counts when all of it could be read.
   In a run that was cut short at a question or a limit, what could still have come is COULDN'T TELL.
+  A check says everything it finds and the strongest stands, so what one role could still have
+  done, or a log that can't be read, never hides a break that another line shows.
   What was due before that stays a FAIL: an author's part once its work was tested, and everyone's
   once work was accepted.
 
