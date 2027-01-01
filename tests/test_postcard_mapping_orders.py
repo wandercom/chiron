@@ -17,7 +17,7 @@ from factory_runtime.schema import DocumentValidationError, load_schema, validat
 
 PHASE = "phase-artifact"
 BAD_VERSION = "  version: 0 is not of type 'string'"
-Action = str | tuple[str, str | int]
+Action = str | tuple[str, str | int] | tuple[str, int, str]
 
 
 def _postcard(item_count: int = 1) -> dict[str, Any]:
@@ -41,7 +41,7 @@ def _diagnostics(name: str, document: Mapping[str, Any]) -> list[str]:
     try:
         result = validate_document(name, document)
     except DocumentValidationError as failure:
-        header, *errors = str(failure).splitlines()
+        header, *errors = str(failure).split("\n")
         assert header == f"{name} validation failed:"
         assert errors
     else:
@@ -51,35 +51,43 @@ def _diagnostics(name: str, document: Mapping[str, Any]) -> list[str]:
     return errors
 
 
-def test_live_view_reports_both_defects_in_field_order() -> None:
+@pytest.mark.parametrize("as_dict", [False, True], ids=["live-view", "dict-copy"])
+def test_live_view_reports_both_defects_in_field_order(as_dict: bool) -> None:
     """The first validation after both edits must not stop at <root> or the first error."""
     record = _postcard()
     view = MappingProxyType(record)
-    record["items"][0]["canonical_statement"] = ""
+    items = record["items"]
+    item = items[0]
+    item["canonical_statement"] = ""
     record["version"] = 0
 
+    document = dict(view) if as_dict else view
     expected = ["  items/0/canonical_statement: '' should be non-empty", BAD_VERSION]
-    assert _diagnostics(PHASE, view) == expected
-    assert _diagnostics(PHASE, dict(view)) == expected
+    assert _diagnostics(PHASE, document) == expected
+    # Replacing either object with an equal copy would detach later edits.
+    assert document["items"] is items
+    assert items[0] is item
 
 
 def _actions(seed: int) -> list[Action]:
-    # Ten guaranteed actions, then four more sets shuffled together (50 per seed).
+    # Reach both individual faults, simultaneous faults, and full repair in every run.
     opening: list[Action] = [
+        "handoff",
         "load",
         "edit caption",
-        "handoff",
-        ("canonical_statement", ""),
+        ("canonical_statement", 0, ""),
         ("version", 0),
         "handoff",
         "retry",
         "copy",
-        ("canonical_statement", "Pine cones"),
+        # Repeat the edit on a one-item record or introduce a second bad item.
+        ("canonical_statement", -1, ""),
+        ("canonical_statement", 0, "Pine cones"),
+        ("canonical_statement", -1, "Pine cones"),
         ("version", "1"),
+        "retry",
     ]
-    rest = opening * 4
-    Random(seed).shuffle(rest)
-    return opening + rest
+    return opening + Random(seed).choices(opening, k=50 - len(opening))
 
 
 def _captions(schema: Mapping[str, Any]) -> tuple[str, str | None]:
@@ -87,7 +95,7 @@ def _captions(schema: Mapping[str, Any]) -> tuple[str, str | None]:
 
 
 def _expected_errors(record: dict[str, Any]) -> list[str]:
-    # These are the only two defects the actions introduce, in the ticket's order.
+    # Each blank statement has its own location, before the version per the ticket.
     errors = [
         f"  items/{i}/canonical_statement: '' should be non-empty"
         for i, item in enumerate(record["items"])
@@ -102,26 +110,25 @@ def _expected_errors(record: dict[str, Any]) -> list[str]:
 def test_postcard_mapping_orders(seed: int) -> None:
     """Catch leaked schema edits, stale results on retries, and missing or reordered errors."""
     record = _postcard(item_count=1 + seed % 2)
-    view = MappingProxyType(record)
     original = load_schema(PHASE)
     captions = _captions(original)
-    copies = []
-    handoffs = []
+    history = []
 
-    for step, action in enumerate(_actions(seed)):
+    for step, action in enumerate(_actions(seed), start=1):
         match action:
             case "load":
                 local = cast(MutableMapping[str, Any], load_schema(PHASE))
                 assert _captions(local) == captions
             case "edit caption":
-                local["title"] = f"Postcard {seed}/{step}"
-                local["properties"]["version"]["title"] = "Print number"
+                edited = (f"Postcard {seed}/{step}", f"Print number {step}")
+                local["title"], local["properties"]["version"]["title"] = edited
                 assert _captions(original) == captions
                 assert _captions(load_schema(PHASE)) == captions
+                assert _captions(local) == edited
             case "handoff":
                 view = MappingProxyType(record)
-            case ("canonical_statement", statement):
-                record["items"][-1]["canonical_statement"] = statement
+            case ("canonical_statement", index, statement):
+                record["items"][index]["canonical_statement"] = statement
             case ("version", version):
                 record["version"] = version
             case "copy":
@@ -129,21 +136,33 @@ def test_postcard_mapping_orders(seed: int) -> None:
                 record = dict(reversed(record.items()))
                 view = MappingProxyType(record)
             case "retry":
-                assert _diagnostics(PHASE, view) == handoffs[-1]
+                _, _, previous, _ = history[-1]
+                assert _diagnostics(PHASE, view) == previous, (step, action)
             case _:
                 raise ValueError(f"Unknown postcard action {action!r}")
 
         expected = _expected_errors(record)
-        handoffs.append(_diagnostics(PHASE, view))
+        handoff = _diagnostics(PHASE, view)
         copied = _diagnostics(PHASE, dict(view))
         assert copied == expected, (step, action)
-        copies.append(copied)
+        history.append((step, action, handoff, copied))
 
-    # Keep the entire history observable even when the first handoff fails.
-    assert handoffs == copies
+    # Exercise all 50 steps on the unfixed base and identify the first divergence.
+    for step, action, handoff, copied in history:
+        assert handoff == copied, (step, action)
 
 
-@pytest.mark.parametrize("wrap", [MappingProxyType, UserDict])
+def test_empty_view_reports_missing_fields() -> None:
+    """An empty mapping still needs a diagnostic for every missing field."""
+    empty: dict[str, Any] = {}
+    copied = _diagnostics(PHASE, empty)
+    # The phase-artifact schema requires every field of the ticket's example.
+    missing = [f"  <root>: {key!r} is a required property" for key in _postcard()]
+    assert sorted(copied) == sorted(missing)
+    assert _diagnostics(PHASE, MappingProxyType(empty)) == copied
+
+
+@pytest.mark.parametrize("wrap", [dict, MappingProxyType, UserDict])
 def test_other_mapping_uses_the_requested_schema(
     wrap: Callable[[dict[str, str]], Mapping[str, str]],
 ) -> None:
@@ -159,7 +178,7 @@ def test_other_mapping_uses_the_requested_schema(
     document = wrap(role)
     assert _diagnostics("role-contract", document) == []
     wrong_schema = _diagnostics(PHASE, document)
-    assert wrong_schema
+    assert "  <root>: 'artifact_id' is a required property" in wrong_schema
     assert wrong_schema == _diagnostics(PHASE, role)
 
     role["instructions"] = ""
