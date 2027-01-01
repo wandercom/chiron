@@ -4,9 +4,15 @@ The ticket supplies the two independent defects and their order. Check both
 representations against that expectation so they cannot agree on a wrong answer.
 """
 
+import hashlib
+import json
+import os
+import subprocess
+import sys
 from collections import UserDict
 from collections.abc import Callable, Mapping, MutableMapping
 from copy import deepcopy
+from pathlib import Path
 from random import Random
 from types import MappingProxyType
 from typing import Any, cast
@@ -67,6 +73,11 @@ def test_live_view_reports_both_defects_in_field_order(as_dict: bool) -> None:
     # Replacing either object with an equal copy would detach later edits.
     assert document["items"] is items
     assert items[0] is item
+
+    # Both documents share the item. Only the live view sees the new version.
+    item["canonical_statement"] = "Pine cones"
+    record["version"] = "1"
+    assert _diagnostics(PHASE, document) == ([BAD_VERSION] if as_dict else [])
 
 
 def _actions(seed: int) -> list[Action]:
@@ -162,6 +173,43 @@ def test_empty_view_reports_missing_fields() -> None:
     assert _diagnostics(PHASE, MappingProxyType(empty)) == copied
 
 
+def test_empty_strings_keep_their_own_constraint_errors() -> None:
+    """A blanket rewrite for empty strings would hide enum and digest failures."""
+    record = _postcard()
+    record["version"] = record["phase"] = record["source_digest"] = ""
+    errors = _diagnostics(PHASE, record)
+    # The phase enum and digest pattern constrain these fields. Only version has minLength.
+    assert len(errors) == 3, errors
+    phase, digest, version = errors
+    assert phase.startswith("  phase: ") and "architecture" in phase
+    assert digest.startswith("  source_digest: ") and "sha256:" in digest
+    assert version == "  version: '' should be non-empty"
+    assert _diagnostics(PHASE, MappingProxyType(record)) == errors
+
+
+@pytest.mark.parametrize("wrap", [dict, MappingProxyType])
+def test_normalization_stops_at_the_top_level(
+    wrap: Callable[[dict[str, Any]], Mapping[str, Any]],
+) -> None:
+    """Recursively converting nested views would silently relax the item object check."""
+    record = _postcard()
+    item = MappingProxyType(record["items"][0])
+    record["items"][0] = item
+    record["version"] = 0
+    document = wrap(record)
+
+    with pytest.raises(DocumentValidationError) as failure:
+        validate_document(PHASE, document)
+    lines = str(failure.value).splitlines()
+    assert len(lines) == 3, lines
+    header, detail, version = lines
+    assert header == f"{PHASE} validation failed:"
+    assert detail.startswith("  items/0: ")
+    assert detail.endswith("is not of type 'object'")
+    assert version == BAD_VERSION
+    assert document["items"][0] is item
+
+
 @pytest.mark.parametrize("wrap", [dict, MappingProxyType, UserDict])
 def test_other_mapping_uses_the_requested_schema(
     wrap: Callable[[dict[str, str]], Mapping[str, str]],
@@ -188,9 +236,80 @@ def test_other_mapping_uses_the_requested_schema(
 @pytest.mark.parametrize("document", [list(_postcard().items()), None, 0, "tray"])
 def test_non_objects_still_fail_at_the_root(document: Any) -> None:
     """Unconditional conversion would accept the list of pairs or crash on a scalar."""
+    before = deepcopy(document)
     with pytest.raises(DocumentValidationError) as failure:
         validate_document(PHASE, document)
-    header, detail = str(failure.value).splitlines()
+    assert document == before
+    lines = str(failure.value).splitlines()
+    assert len(lines) == 2, lines
+    header, detail = lines
     assert header == f"{PHASE} validation failed:"
     assert detail.startswith("  <root>: ")
     assert detail.endswith("is not of type 'object'")
+
+
+def _run_cli(path: Path, record: dict[str, Any]) -> subprocess.CompletedProcess[str]:
+    contents = (json.dumps(record, indent=2) + "\n").encode()
+    path.write_bytes(contents)
+    # A same-byte rewrite must be visible even on filesystems with coarse timestamps.
+    os.utime(path, (0, 0))
+    before = path.stat()
+    result = subprocess.run(
+        [
+            sys.executable,
+            "-B",
+            "-P",
+            "-m",
+            "factory_runtime.cli",
+            "validate-document",
+            "--schema",
+            PHASE,
+            "--input",
+            str(path),
+        ],
+        cwd=path.parent,
+        env={
+            "PATH": os.defpath,
+            "HOME": str(path.parent),
+            "TMPDIR": str(path.parent),
+            "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
+        },
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert list(path.parent.iterdir()) == [path]
+    assert path.read_bytes() == contents
+    after = path.stat()
+    assert (after.st_ino, after.st_mtime_ns) == (before.st_ino, before.st_mtime_ns)
+    return result
+
+
+def test_cli_accepts_and_identifies_the_unchanged_postcard(tmp_path: Path) -> None:
+    """Exit zero alone would miss a bogus success receipt or an edited input file."""
+    path = tmp_path / "postcard.json"
+    record = _postcard()
+    result = _run_cli(path, record)
+    assert result.returncode == 0, result.stderr
+    assert result.stderr == ""
+    receipt = json.loads(result.stdout)
+    assert receipt["valid"] is True
+    assert receipt["schema"] == PHASE
+    assert receipt["input"] == str(path)
+    canonical = json.dumps(record, sort_keys=True, separators=(",", ":")).encode()
+    assert receipt["digest"] == "sha256:" + hashlib.sha256(canonical).hexdigest()
+
+
+def test_cli_refuses_both_mistakes_without_writing_files(tmp_path: Path) -> None:
+    """A parse error or a partial diagnostic must not pass as the requested refusal."""
+    record = _postcard()
+    record["items"][0]["canonical_statement"] = ""
+    record["version"] = 0
+    result = _run_cli(tmp_path / "postcard.json", record)
+    assert result.returncode == 2, (result.stdout, result.stderr)
+    assert result.stdout == ""
+    assert result.stderr.splitlines() == [
+        f"factory: refused: {PHASE} validation failed:",
+        "  items/0/canonical_statement: '' should be non-empty",
+        BAD_VERSION,
+    ]
