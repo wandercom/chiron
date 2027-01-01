@@ -52,6 +52,7 @@ ORIGINS = ("refused", "asked")
 FINDINGS = ("misunderstood", "imagined", "unclear", "real")
 DECISIONS = ("done", "declined")
 MAX_TEXT = 16 * 1024
+_TRUNCATION_NOTICE = "\n[truncated]"
 _MAX_JOURNAL = 8 * 1024 * 1024
 _LANE = re.compile(r"^(?:coder|tester)(?:-[a-z0-9][a-z0-9-]{0,15})?$")
 _NEED = re.compile(r"[ \t]*FACTORY_NEED:[ \t]*(.*)")
@@ -87,10 +88,24 @@ def _text(value: object, label: str) -> str:
         raise NeedsError(f"{label} must be non-empty text")
     raw = value.encode("utf-8")
     if len(raw) > MAX_TEXT:
-        notice = "\n[truncated]"
-        prefix_bytes = MAX_TEXT - len(notice.encode("utf-8"))
-        return raw[:prefix_bytes].decode("utf-8", errors="ignore") + notice
+        prefix_bytes = MAX_TEXT - len(_TRUNCATION_NOTICE.encode("utf-8"))
+        return _truncate(raw, prefix_bytes)
     return value
+
+
+def _truncate(raw: bytes, prefix_bytes: int) -> str:
+    return raw[:prefix_bytes].decode("utf-8", errors="ignore") + _TRUNCATION_NOTICE
+
+
+def _need_texts(value: str) -> tuple[str, ...]:
+    """The first form is for new records. Open needs and reasons may still use the old form."""
+    text = _text(value, "need")
+    if text == value:
+        return (text,)
+    # Until older needs are answered, match the 40-byte reservation used by
+    # harness/lane_needs.py:90 at 594e0cf. The longer prefix contains the entire old one.
+    legacy = _truncate(text.encode("utf-8"), MAX_TEXT - 40)
+    return text, legacy
 
 
 def needs_in(message: str) -> list[str]:
@@ -278,7 +293,8 @@ def record_need(root: pathlib.Path, *, lane: str, origin: str, text: str, tool: 
         raise NeedsError("a need comes from the coder or the tester[-instance]")
     if origin not in ORIGINS:
         raise NeedsError("a need is refused or asked")
-    text = _text(text, "need")
+    retry_texts = _need_texts(text)
+    text = retry_texts[0]
     with _locked(root) as path:
         rows = _read(path)
         row: dict[str, Any] = {"schema": SCHEMA, "sequence": len(rows) + 1, "ts": _now()}
@@ -288,8 +304,8 @@ def record_need(root: pathlib.Path, *, lane: str, origin: str, text: str, tool: 
                 return need, False
             if need.get("lane") != lane or entry["answer"] is not None:
                 continue
-            if (need.get("text") == text and need.get("origin") == origin
-                    or reason is not None and reason["text"] == text):
+            if (need.get("text") in retry_texts and need.get("origin") == origin
+                    or reason is not None and reason["text"] in retry_texts):
                 return need, False
             if (origin == "asked" and need.get("origin") == "refused" and reason is None
                     and _names(text, str(need.get("text")))):
