@@ -393,6 +393,9 @@ class CapabilityLedger:
             for index, delta in enumerate(deltas)
             if delta.stage == "cancelled"
         }
+        # append() puts edits in flight even when their stage defaults to "candidate".
+        # A cancellation must leave the shipped baseline intact.
+        first_in_flight = len(self.shipped)
         nodes: dict[str, GraphNode] = {n.id: n for n in kernel.nodes}
         flows: list[LedgerFlow] = []
         order: list[str] = []
@@ -400,7 +403,7 @@ class CapabilityLedger:
             order.append(delta.id)
             if delta.stage == "cancelled":
                 continue  # tombstone: contributes no active capability
-            if delta.stage == "in_flight" and index < last_cancellation.get(delta.id, -1):
+            if first_in_flight <= index < last_cancellation.get(delta.id, -1):
                 continue
             for node in delta.nodes:
                 nodes[node.id] = node
