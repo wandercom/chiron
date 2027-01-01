@@ -104,6 +104,9 @@ def validate_document(name: str, document: Mapping[str, Any]) -> None:
         selected_name = "evidence-bundle-v2"
     schema = _cached_schema(selected_name)
     validator = jsonschema.Draft202012Validator(schema, registry=_schema_registry())
+    # jsonschema recognizes only dict instances as JSON objects.
+    if not isinstance(document, dict) and isinstance(document, Mapping):
+        document = dict(document)
     errors = sorted(
         validator.iter_errors(document),
         key=lambda error: (tuple(str(item) for item in error.absolute_path), error.message),
