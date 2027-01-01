@@ -1,8 +1,9 @@
 """U-chiron-3644-1 regression for exact run identities in read-only audits.
 
 The ticket counts original IDs once per vocabulary and once per firing code.
-An export cannot supply its own expected identity. The PASS predicates and
-table labels follow the contracts in test_audit and test_canal_audit_orders.
+The padded-retry finding requires both commands to trim surrounding whitespace.
+Expected IDs come from the fixtures, independently of the exported rows. The
+PASS predicates and table labels follow test_audit and test_canal_audit_orders.
 The shared run_command fixture checks for new files and changed input bytes.
 """
 
@@ -106,23 +107,28 @@ def test_only_labels_ignore_case(run_id: str, assumed: str, codes: tuple[str, ..
     assert report.rows() == tuple(_row(run_id, code, digest) for code in codes)
 
 
-def test_silent_report_keeps_its_id() -> None:
-    """Preserving IDs only when a code fires loses the identity of a blocked run."""
+@pytest.mark.parametrize(
+    ("supplied", "expected"),
+    [("Tray-B", "Tray-B"), ("\ttray-b ", "tray-b")],
+    ids=["mixed-case", "padded"],
+)
+def test_silent_report_keeps_its_id(supplied: str, expected: str) -> None:
+    """A blocked run still needs its case preserved and padding removed even without rows."""
     coverage, record = _completed("ribbed")
     blocked = replace(
         verdict(disposition="block", promotion="block"), coverage_digest=coverage.content_digest
     )
     done = compose_done(coverage, (record,), blocked, validator="validator")
     report = audit_run(
-        run_id="Tray-B", coverage=coverage, verdict=blocked, composition=done, handovers=(record,)
+        run_id=supplied, coverage=coverage, verdict=blocked, composition=done, handovers=(record,)
     )
     assert report.codes == ()
     assert report.rows() == ()
-    assert report.run_id == "Tray-B"
+    assert report.run_id == expected
 
 
 def _deliveries(seed: int):
-    """Each pair contributes two exports, an exact retry and two annotated retries."""
+    """Each pair contributes two exports, an exact retry and two padded, annotated retries."""
     rng = Random(seed)
     prior = []
     # The first four IDs collide under case folding. The last pair differs in its only byte.
@@ -148,12 +154,12 @@ def _deliveries(seed: int):
             ]
         rng.shuffle(pair)
         prior.extend(pair)
-        yield pair[0], None
-        yield pair[0], None
+        yield pair[0], None, ""
+        yield pair[0], None, ""
         # Dropping described rows is observable only if one introduces a new firing.
-        yield pair[1], (None, "", "green")[index % 3]
-        yield rng.choice(pair), ""
-        yield rng.choice(prior), rng.choice(("green", "ribbed", "smooth"))
+        yield pair[1], (None, "", "green")[index % 3], ""
+        yield rng.choice(pair), "", " "
+        yield rng.choice(prior), rng.choice(("green", "ribbed", "smooth")), "\t"
 
 
 def _tally(by_id: dict[str, set[str]], digest: str) -> tuple[dict[str, object], ...]:
@@ -174,10 +180,10 @@ def test_reopened_exports_follow_exact_id_tally(tmp_path: Path, seed: int) -> No
     by_id: dict[str, set[str]] = defaultdict(set)
     rows = []
     mismatches = []
-    for step, (delivery, description) in zip(range(50), _deliveries(seed), strict=True):
+    for step, (delivery, description, padding) in zip(range(50), _deliveries(seed), strict=True):
         run_id, audit, label, codes = delivery
         by_id[run_id].update(codes)
-        report = audit(run_id, label)
+        report = audit(f"{padding}{run_id}{padding}", label)
         exported = report.rows()
         assert report.codes == codes
         assert report.vocab_digest == digest
@@ -227,41 +233,45 @@ def _success(result: CompletedProcess[str]) -> dict:
 
 
 def test_cli_counts_both_exports_in_either_order(tmp_path: Path) -> None:
-    """A folded export undercounts even if audit-table handles literal IDs correctly."""
+    """Folding merges distinct runs. Retaining padding misidentifies a retry."""
     digest = vocabulary_digest()
-    exports = {
-        "tray-a": _success(_audit_cli(tmp_path, "tray-a", "ribbed")),
-        "tray-A": _success(_audit_cli(tmp_path, "tray-A", "smooth")),
-    }
+    exports = [
+        ("tray-a", _success(_audit_cli(tmp_path, "tray-a", "ribbed"))),
+        ("tray-A", _success(_audit_cli(tmp_path, "tray-A", "smooth"))),
+        ("tray-A", _success(_audit_cli(tmp_path, " \ttray-A\n ", "smooth"))),
+    ]
 
     directory = tmp_path / "tables"
     directory.mkdir()
-    lower, upper = exports["tray-a"]["rows"], exports["tray-A"]["rows"]
+    lower, upper, padded = (payload["rows"] for _, payload in exports)
     tables = []
-    for rows in (lower + upper, upper + lower, upper + upper):
+    for rows in (lower + upper, upper + lower, upper + upper, upper + padded):
         result = run_command(directory, ["audit-table"], {"rows": rows})
         tables.append(_success(result)["table"])
     shared = [_entry(digest, UNCODED, 2, 2)]
-    assert tables == [shared, shared, [_entry(digest, UNCODED, 1, 1)]]
-    for run_id, payload in exports.items():
+    once = [_entry(digest, UNCODED, 1, 1)]
+    assert tables == [shared, shared, once, once]
+    for run_id, payload in exports:
         assert payload["run_id"] == run_id
         assert payload["codes"] == [UNCODED]
         assert payload["vocab_digest"] == digest
         assert payload["rows"] == [_row(run_id, UNCODED, digest)]
 
 
-def test_cli_counts_each_code_within_its_vocabulary(tmp_path: Path) -> None:
-    """A retry cannot add a firing, and a run without the code still counts as observed."""
+@pytest.mark.parametrize("retry_id", ["tray-A", " \ttray-A\n "], ids=["exact", "padded"])
+def test_cli_counts_each_code_within_its_vocabulary(tmp_path: Path, retry_id: str) -> None:
+    """A retry cannot add a run or repeat a firing, but it can introduce a new code."""
     first, second = "1" * 64, "2" * 64
-    rare = _row("tray-A", OVERCLAIM, first)
-    retry = _row("tray-A", MASS, second)
+    # Supply raw IDs directly. A correct exporter would already have removed padding.
+    rare = _row(retry_id, OVERCLAIM, first)
     rows = [
         {**_row("tray-a", MASS, first), "description": "smooth"},
-        retry,
+        _row("tray-A", MASS, second),
         rare,
         {**_row("tray-A", MASS, first), "description": ""},
         {**rare, "description": "green"},
-        retry,
+        _row(retry_id, MASS, first),
+        _row(retry_id, MASS, second),
     ]
     expected = [
         _entry(first, MASS, 2, 2),
@@ -269,9 +279,11 @@ def test_cli_counts_each_code_within_its_vocabulary(tmp_path: Path) -> None:
         _entry(second, MASS, 1, 1),
     ]
     for batch in (rows, rows[::-1]):
+        before = [row.copy() for row in batch]
         result = run_command(tmp_path, ["audit-table"], {"rows": batch})
         assert _success(result)["table"] == expected
         assert frequency_table(batch) == tuple(expected)
+        assert batch == before
 
 
 @pytest.mark.parametrize("blank", ["", " \t\n"])
