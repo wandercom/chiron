@@ -63,12 +63,13 @@ def test_a_run_gets_none_of_this_machines_factory_settings(
     assert found["FACTORY_CONFIG"] == str(tmp_path / "factory.toml")
 
 
-TRUST = """> You are in /home/someone/sample
+TRUST = """  Folder access
+  /home/someone/sample
 
-  Do you trust the contents of this directory?
+  Trust this folder? Codex can read, edit, and run files here.
 
-> 1. Yes, continue
-  2. No, quit
+> 1. Trust and continue
+  2. Back to Agent Command Center
 """
 
 
@@ -80,7 +81,7 @@ def test_a_run_nobody_answers_is_ended_and_says_what_it_waits_at(tmp_path: Path)
         assert screens.still(minute * 60) is (minute == 30)
     assert screens.waiting() == "the validator waited at a question whether to trust its folder"
     kept = (tmp_path / "screens/validator.txt").read_text()
-    assert kept.count("Do you trust") == 1, "a screen is kept when it changes, not at every look"
+    assert kept.count("Trust this folder?") == 1, "kept when it changes, not at each look"
 
 
 def test_a_run_that_moves_is_left_alone(tmp_path: Path) -> None:
@@ -102,7 +103,7 @@ def test_every_window_of_the_runs_own_server_is_read(tmp_path: Path) -> None:
                     f"cat {tmp_path / 'shown'}; sleep 60"], check=True)
     try:
         deadline = time.monotonic() + 20
-        while "No, quit" not in (shown := capture(tmp_path)).get("validator", ""):
+        while "Command Center" not in (shown := capture(tmp_path)).get("validator", ""):
             assert time.monotonic() < deadline, shown
             time.sleep(0.1)
     finally:

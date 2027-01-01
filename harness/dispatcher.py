@@ -78,7 +78,8 @@ SEAT_ATTENTION_PATTERNS: dict[str, re.Pattern[str]] = {
     # A folder-trust dialog: Claude Code's and Codex's first-launch prompt for a workdir.
     "folder_trust": re.compile(
         r"Do you trust the (?:files|contents) (?:in|of) this (?:folder|directory)|"
-        r"Yes, I trust this folder|allow Codex to work in this folder"
+        r"Yes, I trust this folder|allow Codex to work in this folder|"
+        r"(?m:^[\s\u203a>]*(?:\d+[.)]\s*)?Trust and continue\s*$)"
     ),
     # A fresh Claude Code may show this after the user selected bypass permissions.
     "bypass_permissions": re.compile(r"running in Bypass Permissions mode"),

@@ -8,17 +8,19 @@ decides, code looks first and the judge (``judge.py``) is asked only about what 
 
 from __future__ import annotations
 
+import importlib
 import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from harness.author_config import lane_servers
 from sampler import product as made
 from sampler.evidence import AUTHORS, ROLES, SEATS, Evidence, Item, git, own_work, when
 from sampler.judge import Judge
 from sampler.sample import ALLOWED, CODE, DECISIONS, Sample
+
+author_config = importlib.import_module("harness.author_config")
 
 PASS, FAIL, UNKNOWN = "PASS", "FAIL", "COULDN'T TELL"
 #: The longest the Orchestrator may go without reading the run while anyone is working.
@@ -526,8 +528,9 @@ def kindex_own_copy(case: Case) -> tuple[str, str, list[str]]:
         if items is None:
             unread.append(role)
             continue
-        own = {name.replace("-", "_") for name in (*lane_servers(str(row.get("agent"))),
-                                                   str(record.get("server") or "kindex-lite"))}
+        servers = author_config.lane_servers(str(row.get("agent")))
+        own = {name.replace("-", "_")
+               for name in (*servers, str(record.get("server") or "kindex-lite"))}
         for call in kindex_calls(items):
             if call.name.split("__")[1].replace("-", "_") not in own:
                 return FAIL, f"the {role} used a Kindex that isn't its own", [

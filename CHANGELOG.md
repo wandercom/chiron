@@ -7,6 +7,9 @@ public API is still pre-1.0.
 
 ### Added
 
+- A weekly sampler (`sampler/`) takes one made-up ticket through a fresh copy of the Factory and
+  says from the run's own logs which of its rules held, with the lines that show it. See
+  [The sampler](sampler/README.md).
 - The Coder and the Tester each start from the `.kin` at their checkout and change it in their
   own copy, with Kindex's background guidance on. Neither sees the other's records or advice
   while they work. The Validator can withhold a record or a file of it from either
@@ -140,6 +143,8 @@ public API is still pre-1.0.
 
 ### Fixed
 
+- The Factory recognises the folder-trust question Codex 0.180 asks ("Trust this folder?"), so a
+  seat that stands at it is reported again.
 - `factory keeper` no longer leaves a run in `working` when its Validator opened the draft and went
   idle without closing the run. It reminds that Validator of the stop command, so the run reaches
   `review` with nobody typing anything. The first reminder waits until the Validator's turn and its

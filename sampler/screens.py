@@ -9,13 +9,15 @@ what. It only reads: no key is pressed and no question is answered.
 from __future__ import annotations
 
 import datetime as dt
+import importlib
 import os
 import subprocess
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from harness.seat_attention import dialog_rows
 from sampler.evidence import SEATS, read_object
+
+seat_attention = importlib.import_module("harness.seat_attention")
 
 #: Nobody answers a question here, and no step of the sample is silent for this long.
 STILL_SECONDS = 1800
@@ -51,7 +53,7 @@ class Screens:
 
     def seen(self, name: str, text: str, now: float) -> None:
         text = "\n".join(line.rstrip() for line in text.splitlines()).strip("\n")
-        shown = dialog_rows(text)
+        shown: dict[str, list[str]] = seat_attention.dialog_rows(text)
         rows = [row for found in shown.values() for row in found]
         before = self.windows.get(name)
         if before is None or before.text != text:
