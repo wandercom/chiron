@@ -1360,6 +1360,30 @@ The resident Orchestrator reads all retained activity using
 for the next read. Output, exits and messages are evidence; silence is not proof of a
 stall. Oversight addresses concrete findings without automatic backlog suspensions.
 
+### Announce an action
+
+`python harness/engagement_route.py announce --root RUN --action TEXT` records
+an action without executing it. Use `--reversibility` to describe how hard it
+is to undo (default `reversible`) and `--inverse` to describe how to undo it.
+
+The caller needs **read and write permission** on the announcement register,
+`RUN/registers/side-effects.jsonl`. The command creates the directory and file
+if needed. Before appending, it takes an exclusive lock and reads the last byte
+to check that the file is empty or ends in a newline. This keeps a new row
+separate from an interrupted write. The `item` command still opens its assumption
+and escalation registers for append only.
+
+On success, `announce` appends one JSON line, prints the same record to stdout
+and exits 0. On a register error, it leaves stdout empty, reports the problem
+on stderr and exits 70. Scripts should use the exit status and JSON output.
+The wording of the diagnostic can change.
+
+- If the register is write-only, the lock is busy or the last row lacks a
+  newline, nothing is appended. Resolve the access problem, wait for the lock
+  or repair the row before retrying.
+- If the command cannot confirm the write, inspect the register first. Repair
+  any partial row before retrying. Never retry a complete announcement.
+
 ## Candidate checks and completion
 
 ```sh
