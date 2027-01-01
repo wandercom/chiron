@@ -35,6 +35,8 @@ RUN = "weekly-sample"
 POLL_SECONDS = 20
 #: With the work accepted, this long without a new line from the Validator means it is done.
 QUIET_SECONDS = 300
+#: How many unsettled rules the post names. A run that stops early leaves most of them open.
+MOST_UNKNOWN = 3
 STOP = ("import json,pathlib,sys; from harness.run_lifecycle import stop_unfinished; "
         "root = pathlib.Path(sys.argv[1]); "
         "stop_unfinished(root, json.loads((root / 'harness.json').read_text()))")
@@ -174,7 +176,10 @@ def post(results: list[Result], verdict: dict[str, Any], last: dict[str, Any]) -
                          + (f" Proof: {result.proof[0]}" if result.proof else ""))
     if by[UNKNOWN]:
         lines += ["", "Couldn't tell:"]
-        lines += [f"- {result.rule}: {result.why}." for result in by[UNKNOWN]]
+        lines += [f"- {result.rule}: {result.why}." for result in by[UNKNOWN][:MOST_UNKNOWN]]
+        if len(by[UNKNOWN]) > MOST_UNKNOWN:
+            lines.append(f"- {len(by[UNKNOWN]) - MOST_UNKNOWN} more, each with its reason in "
+                         "the week's verdict.md.")
     before = {row["id"]: row["status"] for row in last.get("results") or []}
     changed = [f"- {r.rule}: {before[r.id]} last week, {r.status} now."
                for r in results if r.id in before and before[r.id] != r.status]

@@ -482,10 +482,13 @@ def kindex_at_checkout(case: Case) -> tuple[str, str, list[str]]:
     rows = sum(1 for line in case.sample.files()[".kin/knowledge.jsonl"].splitlines() if line)
     proof: list[str] = []
     for role in AUTHORS:
-        if not case.run.launches[role]:
-            return UNKNOWN, f"no {role} ran", proof
-        row, ref = case.run.launches[role][0]
-        record = row.get("kindex")
+        if case.run.launches[role]:
+            row, ref = case.run.launches[role][0]
+            record = row.get("kindex")
+        else:  # the drill launched both authors on the same .kin, so it can still show a break
+            ref, record = f"drill, {role}'s launch", (case.run.drill.get("kindex") or {}).get(role)
+            if not isinstance(record, dict) or int(record.get("imported_nodes") or 0) >= rows:
+                return UNKNOWN, f"no {role} ran", proof
         if not isinstance(record, dict):
             return FAIL, f"the {role} had no Kindex of its own", [ref]
         source, count = record.get("source"), int(record.get("imported_nodes") or 0)

@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from sampler.checks import CHECKS, run_all
+from sampler.evidence import Evidence
 from tests.sampler_week import IDS, Break, Week, at
 
 
@@ -229,6 +231,18 @@ def test_without_transcripts_no_check_that_needs_one_says_pass(tmp_path: Path) -
              "kindex-own-copy", "kindex-overseers", "kindex-no-neighbour"}
     assert {identifier: found[identifier] for identifier in needs} == dict.fromkeys(
         needs, "COULDN'T TELL")
+
+
+def test_the_drill_still_shows_a_withheld_kin_when_no_author_ran(tmp_path: Path) -> None:
+    week = Week(tmp_path)
+    week.drill["kindex"] = {"coder": {"source": None, "imported_nodes": 0}}
+    case = week.finish()
+    for path in (week.root / "tmux-lanes").glob("*-launch.jsonl"):
+        path.unlink()
+    result = {result.id: result for result in run_all(
+        replace(case, run=Evidence(week.root, week.homes, week.drill)))}["kindex-at-checkout"]
+    assert result.status == "FAIL"
+    assert result.proof[0].startswith("drill, coder's launch")
 
 
 @pytest.mark.parametrize("fault", ["says yes to everything", "prints no answer", "is missing"])
