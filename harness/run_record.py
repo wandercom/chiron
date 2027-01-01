@@ -799,29 +799,39 @@ def agy_kindex_servers(home: Path, repository: Path,
     """Which Kindex connections a seat may use without asking, and why any other is left to ask.
 
     The operator says which they are (``[antigravity] kindex``, `model_settings.kindex`): a name
-    that merely looks like Kindex's gets nothing. Each also has to be one connection in what
-    Antigravity itself will load: the operator's two lists and the plugins of the repository the
-    seat trusts (native_session.AGY_PLUGIN). A list that can't be read, or two that disagree about
-    a name, leave it unknown which server the name reaches, so that name asks."""
+    that merely looks like Kindex's gets nothing. One of the operator's own two Antigravity lists
+    has to define each. The plugins of the repository the seat trusts (native_session.AGY_PLUGIN)
+    load too, and can only take a name away, by defining it differently. A list or plugin folder
+    that can't be read leaves it unknown which server a name reaches, so every name asks."""
 
-    lists = [home / ".gemini/config/mcp_config.json",
-             home / ".gemini/antigravity-cli/mcp_config.json",
-             *sorted(repository.glob(".agents/plugins/*/mcp_config.json"))]
+    own = [home / ".gemini/config/mcp_config.json",
+           home / ".gemini/antigravity-cli/mcp_config.json"]
+    plugins = repository / ".agents/plugins"
+    try:
+        # Not glob, which passes over a folder it may not open.
+        theirs = [plugins / name / "mcp_config.json" for name in sorted(os.listdir(plugins))]
+    except FileNotFoundError:
+        theirs = []
+    except OSError:
+        return [], [f"{plugins} can't be read, so every Kindex call asks"]
     found: dict[str, list[object]] = {}
-    for path in lists:
+    mine: set[str] = set()
+    for path in [*own, *theirs]:
         try:
             servers = json.loads(path.read_text(encoding="utf-8")).get("mcpServers", {})
             for name, server in servers.items():
                 found.setdefault(name, []).append(server)
-        except FileNotFoundError:
+                if path in own and isinstance(server, dict) and server:
+                    mine.add(name)
+        except (FileNotFoundError, NotADirectoryError):
             continue
         except (OSError, ValueError, AttributeError, RecursionError):
             return [], [f"{path} can't be read, so every Kindex call asks"]
     allowed, asks = [], []
     for name in authorized:
         entries = found.get(name, [])
-        if not entries:
-            asks.append(f"Antigravity lists no connection named {name}")
+        if name not in mine:
+            asks.append(f"your own Antigravity lists define no connection named {name}")
         elif any(entry != entries[0] for entry in entries):
             asks.append(f"Antigravity's lists disagree about {name}, so its calls ask")
         else:

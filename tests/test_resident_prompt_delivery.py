@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 
 import pytest
@@ -97,12 +98,34 @@ def test_an_agy_seat_uses_kindex_under_the_name_the_operator_authorized(tmp_path
     {"shared": '{"mcpServers": []}'},
     {"shared": "[" * 200_000},
     {"shared": {"kindex-home": {"command": "kin-mcp"}}},
+    {"plugin": {"kindex": {"command": "kin-mcp"}}},
+    {"shared": {"kindex": None}},
     {},
 ])
 def test_a_kindex_name_that_is_not_plainly_one_connection_asks(tmp_path, lists):
     from harness.run_record import agy_kindex_servers
 
     _agy_lists(tmp_path, **lists)
+    servers, asks = agy_kindex_servers(tmp_path, tmp_path / "repo", ["kindex"])
+    assert servers == []
+    assert len(asks) == 1
+
+
+def test_plugins_that_cannot_be_listed_leave_every_kindex_call_asking(tmp_path, monkeypatch):
+    from harness.run_record import agy_kindex_servers
+
+    mine = {"kindex": {"command": "kin-mcp"}}
+    _agy_lists(tmp_path, shared=mine, plugin=mine)
+    (tmp_path / "repo/.agents/plugins/README.md").write_text("notes")
+    assert agy_kindex_servers(tmp_path, tmp_path / "repo", ["kindex"]) == (["kindex"], [])
+    read = os.listdir
+
+    def refuse(path):
+        if str(path).endswith(".agents/plugins"):
+            raise PermissionError(13, "Permission denied", str(path))
+        return read(path)
+
+    monkeypatch.setattr(os, "listdir", refuse)
     servers, asks = agy_kindex_servers(tmp_path, tmp_path / "repo", ["kindex"])
     assert servers == []
     assert len(asks) == 1

@@ -1203,10 +1203,11 @@ and they are not the same thing:
   kindex = ["kindex-home"]
   ```
 
-  A name counts only when Antigravity's own lists (`~/.gemini/config/mcp_config.json`,
-  `~/.gemini/antigravity-cli/mcp_config.json` and the repository's `.agents/plugins/`) hold
-  it and agree on it. Otherwise, or when a list can't be read, its calls ask and the start
-  says why. With `FACTORY_LANE_SANDBOX=off` Antigravity is told to skip its questions,
+  A name counts only when the operator's own Antigravity lists
+  (`~/.gemini/config/mcp_config.json`, `~/.gemini/antigravity-cli/mcp_config.json`) define it.
+  The repository's `.agents/plugins/` can't add one, and takes one away by defining it
+  differently. Then, or when a list or plugin folder can't be read, its calls ask and the
+  start says why. With `FACTORY_LANE_SANDBOX=off` Antigravity is told to skip its questions,
   these included, and the seat gets no `--mode`, because one started with both still asked.
   Antigravity
   rules are literal command prefixes with no wildcard, and each part of a compound command
