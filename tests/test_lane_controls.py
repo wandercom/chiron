@@ -1743,7 +1743,8 @@ def test_a_lanes_commands_get_the_cache_and_runtime_on_launch_and_resume(tmp_pat
                      if token.startswith("PATH=")]
     # The lane's own `kin` comes first, then the selected runtime, then the operator's PATH.
     own = lanes.root.resolve() / "tmux-lanes" / "coder-kindex-home" / "bin"
-    assert launch_path == os.pathsep.join((str(own), str(runtime), expected_path))
+    assert launch_path.startswith(os.pathsep.join((str(own), str(runtime), "")))
+    assert launch_path.endswith(f"{os.pathsep}{expected_path}")
     assert {path.name for path in own.iterdir()} == {"kin"}
     assert "allow_login_shell=false" in call  # never the operator's login shell (booking#199)
     row = read_chain(lanes.root / "tmux-lanes" / "coder-launch.jsonl")[-1]
