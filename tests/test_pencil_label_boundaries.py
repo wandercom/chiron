@@ -39,7 +39,10 @@ _PALETTE = (
 )
 
 
-@pytest.mark.parametrize(("text", "label", "expected"), _PALETTE)
+@pytest.mark.parametrize(
+    ("text", "label", "expected"),
+    (*_PALETTE, ("", "gris", False), ("gris", "", False)),
+)
 def test_only_complete_pencil_labels_match(text: str, label: str, expected: bool) -> None:
     """A partial citation or a lost label at punctuation reverses a register decision."""
     assert contains_token(text, label) is expected
@@ -64,6 +67,9 @@ def test_only_complete_pencil_labels_match(text: str, label: str, expected: bool
         ("fumé/givre/lilas", "givre/lilas"),
         ("givre/fumé/clair", "givre/fumé"),
         ("ciel/écru/pâle", "écru/pâle"),
+        # A mixed name can continue across either separator already in the label.
+        ("doré/azur.mat/lin", "azur.mat/lin"),
+        ("azur.mat/lin.île", "azur.mat/lin"),
         # Combining accents belong to the letter even at the cut or across a dot.
         ("grise\u0301", "grise"),
         ("e\u0301bleu", "bleu"),
@@ -90,6 +96,12 @@ def test_neither_edge_can_split_a_longer_name(name: str, fragment: str) -> None:
         ("grisé⁉\ufe0fécru", "écru"),
         ("grisé, égris, puis gris.", "gris"),
         ("gris et grisé", "gris"),
+        ("palette.émail", "émail"),
+        ("émail.mat/été", "émail.mat"),
+        ("émail.mat/été", "/été"),
+        # A keycap changes the appearance of # without extending the label.
+        ("Carte #gris", "gris"),
+        ("Carte #\ufe0f\u20e3gris", "gris"),
     ],
 )
 def test_punctuation_and_other_occurrences_cannot_hide_a_label(text: str, label: str) -> None:
@@ -251,6 +263,8 @@ def _write_register(run: Path, target: Path, relation: str, label: str, evidence
         ("absent", "bleu", "gris‼bleu", "LEAK: 'bleu'"),
         ("absent", "bleu", "gris‼\ufe0fbleu", "LEAK: 'bleu'"),
         ("absent", "bleu", "gris‼\ufe0fbleué", None),
+        ("absent", "gris", "Carte #\ufe0f\u20e3gris", "LEAK: 'gris'"),
+        ("absent", "gris", "Carte #\ufe0f\u20e3grisé", None),
     ],
 )
 def test_verify_rejects_partial_citations_and_prohibited_observed_labels(
@@ -273,3 +287,24 @@ def test_verify_rejects_partial_citations_and_prohibited_observed_labels(
         assert len(findings) == 1, result.stdout
         assert "pencil-label" in findings[0] and "[swatch]" in findings[0]
         assert failure in findings[0]
+
+
+def test_an_edited_palette_must_still_contain_the_original_label(tmp_path: Path) -> None:
+    """A moved whole label keeps a citation valid. A longer name alone must invalidate it."""
+    run = tmp_path / "run"
+    target = tmp_path / "target"
+    candidate = tmp_path / "candidate"
+    _write_register(run, target, "equal", "gris", "gris")
+    _write_and_digest(candidate / "pencils.txt", "gris")
+    args = ("verify", "--root", run, "--workdir", target, "--candidate", candidate)
+
+    _write_and_digest(candidate / "palette.txt", "Papier — «grisé».")
+    missing = _run_cli(tmp_path, *args)
+    assert missing.returncode == 1, missing
+    assert "swatch" in missing.stdout and "palette.txt" in missing.stdout
+    assert "'gris'" in missing.stdout
+
+    _write_and_digest(candidate / "palette.txt", "Papier — «grisé».\nBordure — «gris».")
+    restored = _run_cli(tmp_path, *args)
+    assert restored.returncode == 0, restored
+    assert "1 entry verified" in restored.stdout

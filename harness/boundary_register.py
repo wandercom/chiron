@@ -131,18 +131,18 @@ class Report:
 
 
 def _is_token_char(text: str, at: int) -> bool:
-    """Keep combining accents in names without turning styled punctuation into a letter."""
+    """Combining marks inherit their base's role so styled punctuation stays a boundary."""
+    while at > 0 and unicodedata.category(text[at]).startswith("M"):
+        at -= 1
     char = text[at]
-    # A variation selector inherits the boundary of the character it styles.
-    if "\ufe00" <= char <= "\ufe0f" or "\U000e0100" <= char <= "\U000e01ef":
-        if at == 0:
-            return False
-        char = text[at - 1]
-    return char.isalpha() or char in "0123456789_-" or unicodedata.category(char).startswith("M")
+    return char.isalpha() or char in "0123456789_-"
 
 
 def contains_token(haystack: str, value: str) -> bool:
     """Return whether ``value`` occurs in ``haystack`` as a whole token.
+
+    Unicode letters, ASCII digits, ``_`` and ``-`` are identifier characters, as are
+    combining marks attached to them.
 
     A value that begins (ends) with an identifier character must not be preceded
     (followed) by one, so ``svc-auth`` is not found inside ``svc-auth-runtime`` and
