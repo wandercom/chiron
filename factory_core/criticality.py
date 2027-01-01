@@ -318,6 +318,15 @@ def _effective_class(
     return (declared if valid else CRITICALITY_CRITICAL), tuple(reports)
 
 
+def _declared_side_effects(controls: Sequence[SurfaceControl]) -> tuple[str, ...]:
+    """Keep the declared order for a unique ID and sort the union for a duplicate ID."""
+
+    if len(controls) == 1:
+        return controls[0].side_effect_surface_ids
+    targets = {target for control in controls for target in control.side_effect_surface_ids}
+    return tuple(sorted(targets))
+
+
 def resolve_criticality(
     profile: CriticalityProfile,
     disturbed_surface_ids: Iterable[str],
@@ -327,24 +336,24 @@ def resolve_criticality(
     """Resolve explicit disturbances plus declared side effects to their highest class.
 
     Unknown or invalidly classified surfaces become implicit Critical entries. Duplicate
-    profile entries and invalid flake budgets are structural policy defects and block rather
-    than relying on whichever duplicate happened to be indexed first.
+    surface IDs and invalid flake budgets block promotion. For a duplicate ID, the report
+    keeps the first declaration's classification and follows every declaration's side effects.
     """
 
     blocking: list[str] = []
     reports: list[str] = []
-    controls: dict[str, SurfaceControl] = {}
+    controls: dict[str, list[SurfaceControl]] = {}
 
     for profile_control in profile.surfaces:
         if not profile_control.surface_id:
             blocking.append("surface-id-missing")
             continue
-        if profile_control.surface_id in controls:
+        declarations = controls.setdefault(profile_control.surface_id, [])
+        if declarations:
             blocking.append(f"surface-id-duplicate:{profile_control.surface_id}")
-            continue
-        if profile_control.standard_flake_budget < 0:
+        elif profile_control.standard_flake_budget < 0:
             blocking.append(f"standard-flake-budget-invalid:{profile_control.surface_id}")
-        controls[profile_control.surface_id] = profile_control
+        declarations.append(profile_control)
 
     roots = tuple(
         dict.fromkeys(
@@ -367,8 +376,8 @@ def resolve_criticality(
             continue
         visited.add(surface_id)
 
-        resolved_control = controls.get(surface_id)
-        if resolved_control is None:
+        surface_controls = controls.get(surface_id)
+        if surface_controls is None:
             reports.append(f"surface-unclassified:{surface_id}")
             resolved.append(
                 ResolvedSurface(
@@ -385,6 +394,8 @@ def resolve_criticality(
             )
             continue
 
+        resolved_control = surface_controls[0]
+        side_effect_ids = _declared_side_effects(surface_controls)
         if profile_digest is None:
             profile_digest = profile.content_digest
         effective, classification_reports = _effective_class(
@@ -403,10 +414,10 @@ def resolve_criticality(
                     BASE_REQUIRED_EVIDENCE_IDS | resolved_control.required_evidence_ids
                 ),
                 standard_flake_budget=max(0, resolved_control.standard_flake_budget),
-                side_effect_surface_ids=resolved_control.side_effect_surface_ids,
+                side_effect_surface_ids=side_effect_ids,
             )
         )
-        queue.extend(resolved_control.side_effect_surface_ids)
+        queue.extend(side_effect_ids)
 
     resolved.sort(key=lambda item: item.surface_id)
     highest = max(
