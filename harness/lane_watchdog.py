@@ -47,12 +47,22 @@ Validator's attention has no control at all, so the watcher, not a person, does 
   first quiet check, which a hang must outlast, tells no one. A held dialog is also messaged
   at once to the Orchestrator and the Validator (``_tell_dialog``), once per dialog digest.
   A wait that lasts ``REASSESS_S`` (4 hours) is told again, with a wake.
+- **Next best model.** A usage limit that stands unchanged for ``next_best.CONFIRM_S`` (2
+  minutes) means the lane's model has used up its plan. Work does not wait for the reset when
+  the launch names another choice: the selection is recorded as used up for the run, both seats
+  are told the exact replacement launch, and the lane is stopped (``refusal-lane-used-up``) so
+  the next choice can have the role. With no other choice left it waits, and both seats are told
+  that. Where the operator approved overage the lane keeps its role and the seats are told that
+  its use is now billed; only a limit that still stands after ``next_best.OVERAGE_GRACE_S`` (10
+  minutes) moves the role.
 - **Cap stop.** A metered lane runs under a spend cap. None of the agents we run exposes a live
   spend figure, so the enforced proxy is wall-clock time: spend is estimated as
   ``usd_per_hour x active time`` (the rate declared at launch) and the lane is stopped
   (``refusal-lane-cap``) when the estimate reaches the cap or the declared wall-clock cap
   passes, whichever comes first. Like an explicit cancellation (``close``, an operator's stop),
-  a cap stops a lane whatever it is doing.
+  a cap stops a lane whatever it is doing. Where the operator approved overage for the lane's
+  model the spend cap stops nothing: both seats are told once that it is passed
+  (``lane-over-budget``), the work goes on and the spend is reported.
 - **Turn-end notice.** A persistent lane's session reports each turn's end (a terminal
   session's stop report, a stream session's completed or failed turn). Each one is told to the
   Validator once (``FACTORY_LANE_TURN_ENDED``, with a ``lane-turn-ended`` wake), when the
@@ -141,7 +151,8 @@ def _load_json(path: pathlib.Path) -> dict[str, Any]:
 LANE_WATCH_SCHEMA = "factory-lane-watch/1"
 LANE_OUTPUT_SCHEMA = "factory-lane-output/1"
 QUALIFICATION_SCHEMA = "factory-lane-qualification/1"
-LANE_FINAL = frozenset({"done", "exited", "stalled", "capped", "superseded"})
+LANE_FINAL = frozenset({"done", "exited", "stalled", "capped", "superseded",
+                        "used-up"})
 DEFAULT_READ_ALLOWANCE_S = 15 * 60
 DEFAULT_STALL_WINDOW_S = 20 * 60
 DEFAULT_POLL_S = 30
@@ -410,6 +421,28 @@ def _lane_dialogue() -> Any:
     import lane_dialogue
 
     return lane_dialogue
+
+
+def _next_best() -> Any:
+    harness = str(pathlib.Path(__file__).resolve().parent)
+    if harness not in sys.path:
+        sys.path.insert(0, harness)
+    import next_best
+
+    return next_best
+
+
+def _log_limit(launch: Mapping[str, Any], start: int = 0) -> str | None:
+    """The usage limit a lane with no terminal of its own ends its log at, or None. Only what
+    the log holds from ``start`` on counts."""
+    try:
+        with open(str(launch.get("lane_log") or ""), "rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            stream.seek(max(start, stream.tell() - 8192))
+            tail = stream.read().decode("utf-8", "replace")
+    except OSError:
+        return None
+    return _next_best().at_limit(tail, log=True)
 
 
 def _questions_in(text: str) -> list[str]:
@@ -1014,6 +1047,94 @@ class LaneWatch:
                 "waits and why; do not ask them to run tmux commands."):
             state["dialog_told"] = digest
 
+    def _used_up(self, launch: Mapping[str, Any], state: dict[str, Any], now: float) -> bool:
+        """Whether the lane's own usage limit has stood long enough to hand its role on, once it
+        is on record and both seats have the replacement launch. A failed write is retried at
+        the next check, and the lane is not stopped before they have it."""
+        next_best = _next_best()
+        if state.get("evidence", {}).get("pane") is None:
+            return False  # an unreadable pane decides nothing
+        limit = next_best.Limit(state.setdefault("limit", {}))
+        shown = state.get("limit_row")
+        meaning = limit.see(shown, state["evidence"]["pane"],
+                            (launch.get("caps") or {}).get("overage") is True, now)
+        lane = str(launch.get("lane") or self.slot)
+        own = {"agent": str(launch.get("agent") or ""), "model": str(launch.get("model") or "")}
+        if meaning == "paid":
+            if not self._tell_seats(
+                    state, f"overage:{self.slot}:{state['limit']['since']}",
+                    f"The {lane} lane ({next_best.spoken(own)}) reached its plan's limit. Paid use "
+                    "past it is approved for this model, so it keeps its role and what it does now "
+                    "is billed. Report the spend to the human; do not stop the work for it. If the "
+                    "provider still does not answer in a few minutes, the next best model takes "
+                    "over."):
+                state["limit"]["told"] = False  # an inbox was busy: say it at the next check
+            return False
+        return meaning == "used-up" and self._hand_on(launch, state, own, lane, str(shown), now)
+
+    def _hand_on(self, launch: Mapping[str, Any], state: dict[str, Any], own: dict[str, str],
+                 lane: str, shown: str, now: float) -> bool:
+        next_best = _next_best()
+        if not state["limit"].get("recorded"):
+            next_best.record(self.root, str(launch.get("role") or ""), own, shown, now)
+            state["limit"]["recorded"] = True
+            self._write_state(state)
+        candidates = launch.get("next_best")
+        following = next_best.remaining(
+            self.root, candidates if isinstance(candidates, list) else [], now)
+        key = f"used-up:{self.slot}:{state['limit'].get('since')}"
+        if not following:
+            if not state["limit"].get("waits"):
+                state["limit"]["waits"] = self._tell_seats(
+                    state, f"waits:{key}",
+                    f"The {lane} lane's model ({next_best.spoken(own)}) has used up "
+                    "its plan and no other model is left to take its role over, so it waits for "
+                    "the limit to reset. Tell the human: the work goes on sooner if they name "
+                    "another model with [[next_best]] or approve paid use with [overage] "
+                    "(docs/NEXT-BEST.md).")
+            return False
+        taken = following[0]
+        command = (f"harness/tmux_lane.sh {self.root.name} {launch.get('role')} launch --repo "
+                   f"{launch.get('repository')} --prompt BRIEF --round TAG --replace-session "
+                   f"'its model used up its plan' --agent {taken['agent']}"
+                   + (f" --model {taken['model']}" if taken["model"] else "")
+                   + (f" --effort {taken['effort']}" if taken["effort"] else ""))
+        return self._tell_seats(
+            state, key, f"The {lane} lane's model ({next_best.spoken(own)}) has used up its plan. "
+            f"{next_best.spoken(taken)} takes the {launch.get('role')} over, even if it already "
+            "holds another role. The Validator starts it now, without waiting for the reset or "
+            f"asking: `{command}`, with a brief that hands over where the work stands. Its commits "
+            "and files are still in the lane's clone. The Orchestrator checks that the work goes "
+            "on.")
+
+    def _ended_at_limit(self, launch: Mapping[str, Any], state: dict[str, Any]) -> bool:
+        """Whether a lane that failed on its own (one with no terminal to wait in) failed at its
+        usage limit, by the last rows of its log. It is on record and told before it ends."""
+        shown = _log_limit(launch)
+        if shown is None:
+            return False
+        state.setdefault("limit", {}).setdefault("since", self.now())
+        own = {"agent": str(launch.get("agent") or ""), "model": str(launch.get("model") or "")}
+        self._hand_on(launch, state, own, str(launch.get("lane") or self.slot), shown, self.now())
+        return True
+
+    def _tell_over_budget(self, launch: Mapping[str, Any], state: dict[str, Any],
+                          spend_cap: object, rate: object) -> None:
+        """Say once that a lane with approved overage has passed its spend cap. It keeps working."""
+        if state.get("over_budget_told"):
+            return
+        lane = str(launch.get("lane") or self.slot)
+        if not state.get("over_budget_woken"):
+            self._wake(launch, "lane-over-budget",
+                       f"past its spend cap of ${spend_cap} (declared rate ${rate}/h); overage is "
+                       "approved, so it keeps working", refusal=False)
+            state["over_budget_woken"] = True
+        state["over_budget_told"] = self._tell_seats(
+            state, f"over-budget:{self.slot}",
+            f"The {lane} lane passed its ${spend_cap} cap at ${rate} an hour. Overage is approved "
+            "for its model, so it keeps working and is billed. Report the spend to the human and "
+            "look into why it ran past the estimate; do not stop the work for it.")
+
     def _tell_seats(self, state: dict[str, Any], key: str, text: str) -> bool:
         """Message the Orchestrator and the Validator (each inbox write wakes its seat), waiting
         at most ``SUPERVISOR_WAIT_S`` on each inbox lock; True when both have been told.
@@ -1311,7 +1432,8 @@ class LaneWatch:
         except OSError:
             size = None
         pane = None
-        state["dialog"] = None  # only this check's live read shows one: not a dead or lost pane
+        # Only this check's live read shows one: not a dead or lost pane.
+        state["dialog"] = state["limit_row"] = None
         try:
             resolved = window_id(str(launch.get("tmux_target", "")), self.tmux)
             if resolved is not None:
@@ -1321,6 +1443,9 @@ class LaneWatch:
                     pane = hashlib.sha256(_settled(shown.stdout).encode()).hexdigest()
                     if dead.stdout.strip() == "0" and launch.get("prompt_via") == "terminal":
                         state["dialog"] = self._dialog(shown.stdout, self._pane_width(resolved))
+                        state["limit_row"] = _next_best().at_limit(shown.stdout)
+                    elif dead.stdout.strip() == "0":
+                        state["limit_row"] = _log_limit(launch)
         except (OSError, subprocess.SubprocessError):
             pane = None
         return {"pane": pane, "log": size, "processes": state.get("tree_cpu")}
@@ -1374,7 +1499,8 @@ class LaneWatch:
         dialog = state.get("dialog")
         if isinstance(dialog, dict) and dialog.get("kinds") == ["usage_limit"]:
             return "usage-limit", ("its provider's usage limit is reached; that is a wait on no "
-                                   "one at the run, and it goes on when the limit resets")
+                                   "one at the run, and it goes on with the next best model, with "
+                                   "approved paid use or when the limit resets")
         if isinstance(dialog, dict):
             kinds = ", ".join(dialog.get("kinds") or [])
             return (f"dialog:{kinds}:{dialog.get('digest')}",
@@ -1838,6 +1964,11 @@ class LaneWatch:
         if exits and state.get("log_drained") and self._exit_verified(launch, state):
             successful = exits[-1]["rc"] == 0 and not exits[-1]["stopped_by_signal"]
             status = "done" if state["completion_claim"] and successful else "exited"
+            if status == "exited" and not successful and self._ended_at_limit(launch, state):
+                status = "used-up"
+                if any("used-up:" in key for key in state.get("seats_told", {})):
+                    self._write_state(state)
+                    return "watching"  # a seat's inbox was busy: it is told before the lane ends
             rc = f" rc={exits[-1]['rc']}"
             output = self._finish(launch, state, status, active, spend)
             self._wake(
@@ -1858,6 +1989,9 @@ class LaneWatch:
         state["evidence"] = evidence = self._evidence(launch, state)
         state["evidence_at"] = current
         self._tell_dialog(launch, state)
+        if self._used_up(launch, state, current):
+            return self._request_end(launch, state, "used-up", "refusal-lane-used-up",
+                                     f"its model has used up its plan; {summary}")
         elapsed = current - float(read_at) if isinstance(read_at, (int, float)) else None
         # A persistent lane's new native turn starts its own window (persistent_lane.py).
         native = self._native_turn()
@@ -1891,7 +2025,8 @@ class LaneWatch:
         idle = current - clock + (float(state.get("stall_carry_s", 0.0)) if clock == anchor
                                   else 0.0)
         wall_cap, spend_cap = caps.get("wall_cap_s"), caps.get("spend_cap_usd")
-        uncapped = wall_cap is None and (spend_cap is None or rate is None)
+        overage = caps.get("overage") is True
+        uncapped = wall_cap is None and (spend_cap is None or rate is None or overage)
         limit = float(watch.get("hold_limit_s") or HOLD_LIMIT_S) if uncapped else None
         progress = current - max(anchor, last_commit, turn)  # since a commit or a new turn
 
@@ -1918,7 +2053,10 @@ class LaneWatch:
         elif spend is not None and spend_cap is not None and spend >= decimal.Decimal(
             str(spend_cap)
         ):
-            reason = f"spend cap of ${spend_cap} reached (declared rate ${rate}/h)"
+            if overage and not isinstance(launch.get("qualify"), Mapping):
+                self._tell_over_budget(launch, state, spend_cap, rate)
+            else:
+                reason = f"spend cap of ${spend_cap} reached (declared rate ${rate}/h)"
         if reason:
             return self._request_end(launch, state, "capped", "refusal-lane-cap",
                                      f"{reason}; {summary}")

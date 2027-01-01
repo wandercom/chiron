@@ -124,7 +124,7 @@ def check(root: Path, run: str, role: str, action: str, repository: Path | None,
             state = read(root / "tmux-lanes" / f"{name}-watch.json")
             starts = {datetime.datetime.fromisoformat(stamp).timestamp()
                       for stamp in (probe["ts"], probe.get("_planned_ts", probe["ts"]))}
-            terminal = {"done", "exited", "stalled", "capped", "superseded"}
+            terminal = {"done", "exited", "stalled", "capped", "superseded", "used-up"}
             if (not isinstance(state, dict) or state.get("slot") != name
                     or state.get("schema_version") != "factory-lane-watch/1"
                     or state.get("launch_ts") not in starts or state.get("status") not in terminal):

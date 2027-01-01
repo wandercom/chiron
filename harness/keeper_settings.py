@@ -39,7 +39,7 @@ LOOPBACK = ("localhost", "127.0.0.1", "::1")
 WAITS = {
     "waiting": "answer the run's question",
     "parked": "answer the run's question",
-    "limit": "the provider's usage limit resets",
+    "limit": "the next best model takes over, or the provider's usage limit resets",
     "review": "somebody reviews its pull request",
     "undecided": "somebody settles what became of its pull request",
     "needs-independent-validation": "somebody who never held the task validates its commit",

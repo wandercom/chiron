@@ -1582,7 +1582,10 @@ def _coordinator_choices(root: Path) -> dict[str, dict[str, str]]:
         # Each coordinator's own last start speaks for it, and the newest for the other roles.
         return {**started[-1]["choices"],
                 **{row["role"]: row["choices"][row["role"]] for row in started}}
-    return {role: settings.resolve(role) for role in settings.ROLES}
+    # A coordinator whose model used up its plan stays on what took over, for the whole run.
+    next_best = (importlib.import_module("harness.next_best") if __package__
+                 else importlib.import_module("next_best"))
+    return {**{role: settings.resolve(role) for role in settings.ROLES}, **next_best.seats(root)}
 
 
 def coordinator_executable_on_path(
@@ -2000,7 +2003,7 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
     socket_env = ["env", f"TMUX_TMPDIR={socket_directory}"] if socket_directory else []
     retry = shlex.join([sys.executable, str(tools / "run_record.py"), "start",
                         "--runs", str(root.parent), "--run", run,
-                        *(["--seat", only] if only else [])])
+                        *(["--seat", only] if only == "orchestrator" else [])])
     if only:
         _require_restart_window(tmux, run, only, tmux_env, root.parent)
     elif dispatch is not None:
@@ -2040,6 +2043,8 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
         else:
             telemetry.close_abandoned(root)
     choices = readiness.choices if readiness else _coordinator_choices(root)
+    (importlib.import_module("harness.next_best") if __package__
+     else importlib.import_module("next_best")).keep_config(root)
     selected = {role: choices[role]["agent"] for role in ("validator", "orchestrator")}
     # The task record stays immutable; startup records the actual selected adapter separately.
     lifecycle = importlib.import_module("harness.run_lifecycle")
@@ -2227,6 +2232,13 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
             # A kickoff Validator's human is told through the desktop session.
             "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR",
             "FACTORY_ATTACH_VIA_CLI",  # which command its notices name (operator_command)
+            # What a seat is started with: the watcher starts one again when its model has used
+            # up its plan (seat_takeover.py).
+            "FACTORY_CONFIG", "TERM", "SHELL", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
+            "FACTORY_CLAUDE_LAUNCHER", "FACTORY_OPERATOR_PATH", "FACTORY_SEAT_TRUST",
+            "FACTORY_PASS_CA_CERTS", "FACTORY_LANE_SANDBOX", "FACTORY_SEAT_BILLING",
+            *(f"FACTORY_{role}_{field}" for role in ("VALIDATOR", "ORCHESTRATOR", "CODER", "TESTER")
+              for field in ("AGENT", "MODEL", "EFFORT")),
         ) if key in os.environ}
         lifecycle_env.update(FACTORY_TMUX=tmux[0], PYTHONPATH=str(home))
         fd = os.open(root / "lifecycle.log", os.O_CREAT | os.O_APPEND | os.O_WRONLY
@@ -2349,7 +2361,9 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
                                 "-n", "inbox-wake", "-c", doc['repository'], wake],
                                check=True, env=tmux_env)
         if only:
-            # The host watcher is still running.
+            if only == "validator":
+                watcher()  # the one before it was bound to the Validator this one replaces
+            # Otherwise the host watcher is still running.
             print(f"Factory {run}: the {only} seat started again in the run's session")
             return
         if startup:

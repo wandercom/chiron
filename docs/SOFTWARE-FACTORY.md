@@ -10,7 +10,7 @@ harness/factory.sh my-task 'Describe the required behavior' --repo /absolute/rep
 
 A task file may replace the task text. `--runs` chooses the record directory, `--log` chooses optional human-readable logging, and `--budget` provides a ceiling for explicitly metered author lanes. The default logging destination is `/dev/null`. Required task inputs, messages, author output and validation results are always retained.
 
-`FACTORY_VALIDATOR_AGENT`, `FACTORY_ORCHESTRATOR_AGENT`, `FACTORY_CODER_AGENT` and `FACTORY_TESTER_AGENT` select CLI adapters. Corresponding `_MODEL` and `_EFFORT` values preserve explicit choices; otherwise local role defaults in `~/.config/factory/config.toml` (or `FACTORY_CONFIG`), shipped role defaults, and the selected CLI's own configuration/defaults apply in that order. Factory ships no model approval list; an operator may hold runs to [their own rules](RUN-RULES.md). Adding a new CLI requires an adapter for its actual protocol, not permission to use a model. `FACTORY_VALIDATOR_AGENT=kickoff` uses the existing initiating conversation as Validator.
+`FACTORY_VALIDATOR_AGENT`, `FACTORY_ORCHESTRATOR_AGENT`, `FACTORY_CODER_AGENT` and `FACTORY_TESTER_AGENT` select CLI adapters. Corresponding `_MODEL` and `_EFFORT` values preserve explicit choices; otherwise local role defaults in `~/.config/factory/config.toml` (or `FACTORY_CONFIG`), shipped role defaults, and the selected CLI's own configuration/defaults apply in that order. Factory ships no model approval list; an operator may hold runs to [their own rules](RUN-RULES.md) and name [who takes over](NEXT-BEST.md) when a model has used up its plan. Adding a new CLI requires an adapter for its actual protocol, not permission to use a model. `FACTORY_VALIDATOR_AGENT=kickoff` uses the existing initiating conversation as Validator.
 
 Native permission mode follows the user's choice. `FACTORY_LANE_SANDBOX=off` selects each supported native CLI's yolo/skip-permissions mode for coordinators and Codex authors; Cursor authors also receive explicit sandbox disablement. It does not grant external platform permission. Codex launch and resume use either the bypass flag or the approval flag, never both. Preserve productive sessions when changing configuration; do not restart a working author merely to normalize a setting.
 
@@ -150,7 +150,9 @@ not new approval steps, report formats or run-wide gates.
   unverified estimates and unavailable readings rather than substituting
   zero or assuming modeled token cost is the bill. Honor the user's actual
   limits without silently changing agents, creating a new cap or waiting for
-  a bill before an explicit deadline can take effect.
+  a bill before an explicit deadline can take effect. Where paid overage is
+  approved for a model, passing its plan or budget is reported and looked
+  into, and the work continues.
 - **Name the artifact the user can exercise.** Distinguish tested, accepted,
   published and verified through the intended consumer path. When release
   or rollout is in scope, use the repository's existing workflow and check
@@ -163,7 +165,7 @@ this guidance improves work without relying on an operator's private context.
 
 ## Defaults, forward progress and optional output
 
-The user sets models; configuration supplies defaults; shipped configuration supplies the defaults beneath those. A confirmed retired default requires an actionable user question with a suggested current replacement verified against the provider's available models or retirement guidance. Do not infer retirement from quota, authentication, an unknown family or a generic failure; never silently change an assigned model. Continue independent work while that decision is pending.
+The user sets models; configuration supplies defaults; shipped configuration supplies the defaults beneath those. A confirmed retired default requires an actionable user question with a suggested current replacement verified against the provider's available models or retirement guidance. Do not infer retirement from quota, authentication, an unknown family or a generic failure; never silently change an assigned model. A model that has used up its plan is the one exception to keeping it: the [next best model](NEXT-BEST.md) takes the role over, on record and told to both coordinators, so the work goes on. Continue independent work while that decision is pending.
 
 Create a catalog only when the particular operation needs one, and only then. Optional plans, historical checkpoints and unread events do not delay ordinary work. Act on recoverable problems autonomously. Ask for optional inputs when useful, require an input only when the next action actually cannot work without it, and let the user control the flow.
 

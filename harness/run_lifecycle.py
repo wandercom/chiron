@@ -642,6 +642,86 @@ def _orchestrator_watch(root: Path, doc: dict[str, Any], state: dict[str, Any]) 
         state["dialog_told"] = digest
 
 
+#: How often a seat with no other model left looks for one whose own limit has reset.
+LIMIT_AGAIN_S = 5 * 60
+
+
+def _limit_watch(root: Path, doc: dict[str, Any], kickoff: bool, limits: dict[str, Any],
+                 state: dict[str, Any]) -> None:
+    """Hand a coordinator's seat on once its own usage limit has stood (docs/NEXT-BEST.md).
+
+    The seats are told first where paid use is approved, and when no other choice is left. A
+    Validator that is the conversation the run was started from is its owner's, never switched."""
+    if importlib.import_module("harness.inbox_wake").stopped(root):
+        return
+    next_best = importlib.import_module("harness.next_best")
+    takeover = importlib.import_module("harness.seat_takeover")
+    for role in ("orchestrator",) if kickoff else ("orchestrator", "validator"):
+        log = root / f"{role}-lane.log"
+        # The log is one file for every life of the seat: what an earlier one ended at is past.
+        seat = limits.setdefault(role, {"limit": {}, "log": _size(log)})
+        target = f"={root.name}:={role}"
+        generation = _screen_generation(doc, target, role)
+        if generation is None:
+            continue  # unknown is neither a limit nor the end of one
+        shown = _tmux(doc, "capture-pane", "-pJ", "-t", generation[3], "-S", "-60")
+        if shown.returncode or _screen_generation(doc, target, role) != generation:
+            continue
+        row = (next_best.at_limit(shown.stdout)
+               or lane_watchdog._log_limit({"lane_log": log}, seat["log"]))
+        own = takeover.selection(root, role) if row else {"agent": "", "model": ""}
+        env = next_best.environment(root)
+        meaning = next_best.Limit(seat["limit"]).see(
+            row, hashlib.sha256(shown.stdout.encode()).hexdigest(),
+            bool(row) and next_best.overage_approved(own, env), time.monotonic())
+        try:
+            if meaning == "paid":
+                _tell_both(root, doc, (
+                    f"FACTORY_SEAT_OVERAGE (from host): the {role} ({next_best.spoken(own)}) "
+                    "reached its plan's limit. Paid use past it is approved for this model, so it "
+                    "keeps its seat and what it does now is billed. Report the spend to the "
+                    "human; do not stop the work for it."))
+            elif (meaning == "used-up"
+                  and time.monotonic() - seat["limit"].get("asked", -math.inf) >= LIMIT_AGAIN_S):
+                try:
+                    taken = takeover.take_over(root, doc, role, str(row), generation[2],
+                                               generation[4])
+                except takeover.NoneLeft as error:
+                    seat["limit"]["asked"] = time.monotonic()
+                    if seat["limit"].get("waits"):
+                        continue
+                    text = (f"the {role} ({next_best.spoken(own)}) has used up its plan and no "
+                            f"other model can take its seat over ({error}), so it waits for the "
+                            "limit to reset. The work goes on sooner with another model in "
+                            "[[next_best]] or paid use approved in [overage] (docs/NEXT-BEST.md).")
+                    _tell_both(root, doc, f"FACTORY_SEAT_WAITS (from host): {text} Tell the human.")
+                    _notify(f"Run {root.name}: {text}")
+                    seat["limit"]["waits"] = True
+                    continue
+                print(f"lifecycle: the {role} runs on {next_best.spoken(taken)} now", flush=True)
+                seat["limit"].clear()
+                seat["log"] = _size(log)
+        except BlockingIOError:
+            seat["limit"].pop("told", None)  # another operation holds the run: the next check
+        finally:
+            # An exit this watcher caused is not news to the Validator.
+            if meaning == "used-up" and role == "orchestrator":
+                state["exits"] = _size(root / "orchestrator-exits.jsonl")
+
+
+def _size(path: Path) -> int:
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
+
+
+def _tell_both(root: Path, doc: dict[str, Any], text: str) -> None:
+    for role in ("validator", "orchestrator"):
+        run_record.message(root, role, "host", text, log=doc.get("log") or os.devnull,
+                           wait_s=run_record.SUPERVISOR_WAIT_S)
+
+
 def _tell(root: Path, doc: dict[str, Any], text: str) -> None:
     # Bounded like the lane watchdog's notices: a held inbox lock never stalls this watcher.
     run_record.message(root, "validator", "host", text, log=doc.get("log") or os.devnull,
@@ -713,11 +793,8 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
     noted: list[dict[str, Any]] = []
     seen = told = False
     unattended: dict[str, Any] = {}
-    orchestrator: dict[str, Any]
-    try:
-        orchestrator = {"exits": (root / "orchestrator-exits.jsonl").stat().st_size}
-    except OSError:
-        orchestrator = {"exits": 0}
+    orchestrator: dict[str, Any] = {"exits": _size(root / "orchestrator-exits.jsonl")}
+    limits: dict[str, Any] = {}
 
     def publish(text: str, report: tuple[Any, ...] | None) -> bool:
         # The read-only observation can take time. Hold custody only at
@@ -756,6 +833,11 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
                 except (OSError, ValueError, subprocess.SubprocessError) as error:
                     # Retried at the next check; never in the way of retiring the run below.
                     print(f"lifecycle: orchestrator notice not written: {error}",
+                          file=sys.stderr, flush=True)
+                try:
+                    _limit_watch(root, doc, kickoff, limits, orchestrator)
+                except (OSError, ValueError, subprocess.SubprocessError) as error:
+                    print(f"lifecycle: a seat at its usage limit was not handed on: {error}",
                           file=sys.stderr, flush=True)
             elif seen and not told and any(sign in session.stderr for sign in (
                     "no server running", "can't find session", "error connecting")):
