@@ -17,6 +17,7 @@ import argparse
 import datetime as dt
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -54,6 +55,8 @@ def main(argv: list[str] | None = None) -> int:
     for command in (run, check):
         command.add_argument("--judge", default=DEFAULT, help="command that answers a question")
     args = parser.parse_args(argv)
+    # Told to end, it still closes the agents it started: the cleanup runs on the way out.
+    signal.signal(signal.SIGTERM, lambda number, frame: sys.exit(128 + number))
     if args.command == "check":
         week = args.week.resolve()
     else:

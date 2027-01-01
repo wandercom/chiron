@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import json
 import shutil
+import signal
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -58,8 +61,29 @@ def test_a_run_gets_none_of_this_machines_factory_settings(
     assert found["FACTORY_CONFIG"] == str(tmp_path / "factory.toml")
 
 
-@pytest.mark.skipif(not (drill.find_kindex() and shutil.which("tmux")),
-                    reason="the drill launches a real author, which needs kindex-lite and tmux")
+launches = pytest.mark.skipif(
+    not (drill.find_kindex() and shutil.which("tmux")),
+    reason="the drill launches a real author, which needs kindex-lite and tmux")
+
+
+def running(text: str) -> int:
+    return len(subprocess.run(["pgrep", "-f", text], capture_output=True).stdout.split())
+
+
+@launches
+def test_a_week_told_to_end_leaves_no_agent_running(tmp_path: Path) -> None:
+    week = subprocess.Popen([sys.executable, "-m", "sampler.weekly", "run", "--home",
+                             str(tmp_path / "weeks")], cwd=FACTORY)
+    deadline = time.monotonic() + 60
+    while running(str(tmp_path)) < 4 and time.monotonic() < deadline:
+        time.sleep(0.2)
+    assert running(str(tmp_path)) >= 4, "the drill's seats never started"
+    week.terminate()
+    assert week.wait(90) == 128 + signal.SIGTERM
+    assert running(str(tmp_path)) == 0
+
+
+@launches
 def test_the_drill_reports_what_the_real_launcher_did(tmp_path: Path) -> None:
     found = drill.drill(FACTORY, Path(sys.executable), drill.find_kindex() or Path(), tmp_path)
     assert found["stop"]["free"] == "active"
