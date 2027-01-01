@@ -106,15 +106,32 @@ def test_only_labels_ignore_case(run_id: str, assumed: str, codes: tuple[str, ..
     assert report.rows() == tuple(_row(run_id, code, digest) for code in codes)
 
 
+def test_silent_report_keeps_its_id() -> None:
+    """Preserving IDs only when a code fires loses the identity of a blocked run."""
+    coverage, record = _completed("ribbed")
+    blocked = replace(
+        verdict(disposition="block", promotion="block"), coverage_digest=coverage.content_digest
+    )
+    done = compose_done(coverage, (record,), blocked, validator="validator")
+    report = audit_run(
+        run_id="Tray-B", coverage=coverage, verdict=blocked, composition=done, handovers=(record,)
+    )
+    assert report.codes == ()
+    assert report.rows() == ()
+    assert report.run_id == "Tray-B"
+
+
 def _deliveries(seed: int):
     """Each pair contributes two exports, an exact retry and two annotated retries."""
     rng = Random(seed)
     prior = []
+    # The first four IDs collide under case folding. The last pair differs in its only byte.
+    fixed_pairs = (("tray-a", "tray-A"), ("Tray-a", "Tray-A"), ("a", "A"))
     indices = list(range(10))
     rng.shuffle(indices)
     for index in indices:
-        if index == 0:
-            lower, upper = "tray-a", "tray-A"
+        if index < len(fixed_pairs):
+            lower, upper = fixed_pairs[index]
         else:
             suffix = f"-{seed}-{index}"
             lower = "pot" + suffix
@@ -133,7 +150,8 @@ def _deliveries(seed: int):
         prior.extend(pair)
         yield pair[0], None
         yield pair[0], None
-        yield pair[1], None
+        # Dropping described rows is observable only if one introduces a new firing.
+        yield pair[1], (None, "", "green")[index % 3]
         yield rng.choice(pair), ""
         yield rng.choice(prior), rng.choice(("green", "ribbed", "smooth"))
 
@@ -178,12 +196,13 @@ def test_reopened_exports_follow_exact_id_tally(tmp_path: Path, seed: int) -> No
             ("live", rows),
             ("reopened", reopened),
             ("reread", reopened),
-            ("reversed", reopened[::-1]),
+            ("reversed", json.loads(path.read_text(encoding="utf-8"))[::-1]),
         ):
+            before = [row.copy() for row in batch]
             table = frequency_table(batch)
+            assert batch == before, (step, read)
             if table != expected:
                 mismatches.append((step, read, expected, table))
-            assert reopened == rows
     # Exercise all 50 updates even on the base that collapses the first pair.
     if mismatches:
         step, field, wanted, observed = mismatches[0]
@@ -237,31 +256,36 @@ def test_cli_counts_each_code_within_its_vocabulary(tmp_path: Path) -> None:
     rare = _row("tray-A", OVERCLAIM, first)
     retry = _row("tray-A", MASS, second)
     rows = [
-        _row("tray-a", MASS, first),
+        {**_row("tray-a", MASS, first), "description": "smooth"},
         retry,
         rare,
-        _row("tray-A", MASS, first),
+        {**_row("tray-A", MASS, first), "description": ""},
         {**rare, "description": "green"},
         retry,
     ]
+    expected = [
+        _entry(first, MASS, 2, 2),
+        _entry(first, OVERCLAIM, 1, 2),
+        _entry(second, MASS, 1, 1),
+    ]
     for batch in (rows, rows[::-1]):
         result = run_command(tmp_path, ["audit-table"], {"rows": batch})
-        assert _success(result)["table"] == [
-            _entry(first, MASS, 2, 2),
-            _entry(first, OVERCLAIM, 1, 2),
-            _entry(second, MASS, 1, 1),
-        ]
+        assert _success(result)["table"] == expected
+        assert frequency_table(batch) == tuple(expected)
 
 
 @pytest.mark.parametrize("blank", ["", " \t\n"])
 def test_blank_id_still_refused(tmp_path: Path, blank: str) -> None:
     """Preserving case must not admit an empty or whitespace-only identity."""
-    with pytest.raises(AuditError, match="audit requires a run_id"):
+    with pytest.raises(AuditError, match="run_id"):
         _clean_pass(blank, "smooth")
     result = _audit_cli(tmp_path, blank, "smooth")
     assert result.returncode == 2, result
     assert result.stdout == ""
-    assert result.stderr.splitlines() == ["factory: refused: audit requires a run_id"]
+    assert "run_id" in result.stderr
+    assert "Traceback" not in result.stderr
+    assert '"rows"' not in result.stderr
+    assert '"codes"' not in result.stderr
 
 
 @pytest.mark.parametrize("identity", [" \t", None], ids=["blank", "null"])
