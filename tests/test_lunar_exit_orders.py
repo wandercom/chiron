@@ -1,7 +1,8 @@
-"""U-chiron-3590-1 and docs/HARNESS.md § Start and inspect a task, lines 26–41.
+"""U-chiron-3590-1 regression and docs/HARNESS.md § Start and inspect a task, lines 26–41.
 
 A completion covers its own exit. After a restart the exit needs a fresh report,
-even if the receipt for starting that session arrives last.
+even if the receipt for starting that session arrives last. The existing public
+record format and CLI error contract are also exercised in test_dash_status_records.
 """
 
 import json
@@ -35,25 +36,61 @@ def root(tmp_path):
     return run
 
 
+def _ledger(root):
+    path = root / LEDGER
+    return path.read_bytes() if path.exists() else b""
+
+
+def _check_append(root, prefix, row, state, *, source, delivered, reason):
+    """A receipt or observation must add exactly its own row without rewriting history."""
+    assert row is not None
+    assert datetime.fromisoformat(row["ts"]).tzinfo is not None
+    assert row["delivered"] is delivered
+    assert row == {
+        "schema": "factory-dash-status/1",
+        "task_id": dash_status.task_id("crescent", "validator"),
+        "seat": "validator",
+        "state": state,
+        "summary": "",
+        "source": source,
+        "delivered": delivered,
+        "reason": reason,
+        "ts": row["ts"],
+    }
+    ledger = _ledger(root)
+    assert ledger.startswith(prefix)
+    assert ledger.endswith(b"\n")
+    assert [json.loads(line) for line in ledger[len(prefix) :].splitlines()] == [row]
+
+
 def _report(root, state, *, delivered=True):
+    prefix = _ledger(root)
     reason = None if delivered else "failed"
     row = dash_status.record(root, "validator", state, delivered=delivered, reason=reason)
-    assert (row["seat"], row["source"], row["state"]) == ("validator", "agent", state)
-    assert row["delivered"] is delivered
-    assert row["reason"] == reason
+    _check_append(root, prefix, row, state, source="agent", delivered=delivered, reason=reason)
     return row
 
 
 def _observe(root, state):
+    prefix = _ledger(root)
     row = dash_status.observe(root, "validator", state)
-    assert row is not None
-    assert (row["seat"], row["source"], row["state"]) == ("validator", "observed", state)
-    assert row["delivered"] is False
+    _check_append(
+        root, prefix, row, state, source="observed", delivered=False, reason="not-attempted"
+    )
     return row
+
+
+def _read(root):
+    before = _contents(root)
+    item = dash_status.status(root)["validator"]
+    assert _contents(root) == before
+    return item
 
 
 def _check(item, rows, agent, observed, *, cause, pending, context=""):
     # Compare the actual event, including its timestamp, to distinguish repeated exits.
+    context = context or f"after {rows} ledger rows"
+    assert item["task_id"] == dash_status.task_id("crescent", "validator"), context
     assert item["rows"] == rows, context
     assert item["last_agent"] == agent, context
     assert item["last_observed"] == observed, context
@@ -65,73 +102,85 @@ def _check(item, rows, agent, observed, *, cause, pending, context=""):
 
 def _reopen(root):
     completion = _report(root, "completed")
-    _check(dash_status.status(root)["validator"], 1, completion, None, cause=None, pending=False)
+    _check(_read(root), 1, completion, None, cause=None, pending=False)
     start = _observe(root, "started")
-    _check(dash_status.status(root)["validator"], 2, completion, start, cause=start, pending=True)
+    _check(_read(root), 2, completion, start, cause=start, pending=True)
     return completion, start
 
 
-def _copy_run(root):
+def _copy_run(root, name="replay"):
     # A fresh reader should need only the run metadata and the public ledger.
-    copy = root.with_name("replay")
-    (copy / LEDGER.parent).mkdir(parents=True)
+    copy = root.with_name(name)
+    (copy / LEDGER.parent).mkdir(mode=0o700, parents=True)
     for path in (Path("harness.json"), LEDGER):
-        shutil.copyfile(root / path, copy / path)
+        shutil.copy2(root / path, copy / path)
     return copy
 
 
 def test_delayed_startup_cannot_clear_reopened_exit(root):
     completion, _ = _reopen(root)
     exit_row = _observe(root, "ended")
-    before = dash_status.status(root)["validator"]
+    before = _read(root)
     receipt = _report(root, "started")
-    after = dash_status.status(root)["validator"]
+    after = _read(root)
 
+    assert _show(root) == after
     _check(before, 3, completion, exit_row, cause=exit_row, pending=True)
     _check(after, 4, receipt, exit_row, cause=exit_row, pending=True)
 
 
-def test_completion_still_covers_its_own_exit(root):
+@pytest.mark.parametrize("reopened", [False, True], ids=["direct", "new-completion"])
+def test_completion_still_covers_its_own_exit(root, reopened):
+    # A restart invalidates only the old completion. A new one can cover its own exit.
+    start = _reopen(root)[1] if reopened else None
+    count = 3 if reopened else 1
     completion = _report(root, "completed")
-    _check(dash_status.status(root)["validator"], 1, completion, None, cause=None, pending=False)
+    _check(_read(root), count, completion, start, cause=start, pending=False)
     exit_row = _observe(root, "ended")
-    _check(
-        dash_status.status(root)["validator"], 2, completion, exit_row, cause=None, pending=False
-    )
+    item = _read(root)
+    _check(item, count + 1, completion, exit_row, cause=start, pending=False)
+    assert _show(root) == item
 
 
 def test_startup_received_before_exit_only_covers_start(root):
     _, start = _reopen(root)
     receipt = _report(root, "started")
-    _check(dash_status.status(root)["validator"], 3, receipt, start, cause=start, pending=False)
+    _check(_read(root), 3, receipt, start, cause=start, pending=False)
     exit_row = _observe(root, "ended")
-    _check(
-        dash_status.status(root)["validator"], 4, receipt, exit_row, cause=exit_row, pending=True
-    )
+    item = _read(root)
+    _check(item, 4, receipt, exit_row, cause=exit_row, pending=True)
+    assert _show(root) == item
 
 
+@pytest.mark.parametrize("state", ["ended", "blocked"])
 @pytest.mark.parametrize("cover", ["progress", "completed"])
-def test_fresh_copy_preserves_exit_until_delivered_report(root, cover):
+def test_fresh_copy_preserves_exit_or_blocker_until_delivered_report(root, state, cover):
+    # Unlike the minimal trace, finish writing without polling either side first.
     _report(root, "completed")
     _observe(root, "started")
-    exit_row = _observe(root, "ended")
+    cause = _observe(root, state)
     receipt = _report(root, "started")
-    original = dash_status.status(root)["validator"]
-
     copy = _copy_run(root)
-    replayed = dash_status.status(copy)["validator"]
-    assert _show(copy) == replayed == original
+
+    original = _read(root)
+    replayed = _show(copy)
+    assert _read(copy) == replayed == original
+    _check(replayed, 4, receipt, cause, cause=cause, pending=True)
 
     # The same report is confirmed on only one copy. Only that copy can recover.
     delivered = _report(copy, cover)
-    resolved = dash_status.status(copy)["validator"]
+    resolved = _read(copy)
+    _check(resolved, 5, delivered, cause, cause=cause, pending=False)
     assert _show(copy) == resolved
-    assert dash_status.status(root)["validator"] == original
+    assert _read(root) == original
     failed = _report(root, cover, delivered=False)
-    unresolved = dash_status.status(root)["validator"]
-    _check(replayed, 4, receipt, exit_row, cause=exit_row, pending=True)
-    _check(resolved, 5, delivered, exit_row, cause=exit_row, pending=False)
-    _check(unresolved, 5, failed, exit_row, cause=exit_row, pending=True)
+    unresolved = _read(root)
+    _check(unresolved, 5, failed, cause, cause=cause, pending=True)
+    assert _show(root) == unresolved
+    assert _read(copy) == resolved
+
+    retry = _report(root, cover)
+    _check(_read(root), 6, retry, cause, cause=cause, pending=False)
 
 
 def _contents(root):
@@ -145,8 +194,9 @@ def _contents(root):
 
 
 def _cli(root, command, *args):
+    python = [sys.executable, "-B", "-P", "-s", "-m", "harness.dash_status"]
     return subprocess.run(
-        [sys.executable, "-B", "-P", "-m", "harness.dash_status", command, "--root", root, *args],
+        [*python, command, "--root", root, *args],
         cwd=root.parent,
         env={"PATH": os.defpath, "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
         text=True,
@@ -163,50 +213,33 @@ def _show(root):
     return json.loads(result.stdout)["validator"]
 
 
-def _cli_startup(root, task_id):
-    prefix = (root / LEDGER).read_bytes()
+def _cli_startup(root):
+    prefix = _ledger(root)
     result = _cli(root, "record", "--seat", "validator", "--state", "started", "--delivered")
     assert result.returncode == 0, result.stderr
     receipt = json.loads(result.stdout)
-    ledger = (root / LEDGER).read_bytes()
-    assert ledger.startswith(prefix)
-    assert ledger.endswith(b"\n")
-    assert [json.loads(line) for line in ledger[len(prefix) :].splitlines()] == [receipt]
-    assert datetime.fromisoformat(receipt["ts"]).tzinfo is not None
-    assert receipt["delivered"] is True
-    assert {key: value for key, value in receipt.items() if key != "ts"} == {
-        "schema": "factory-dash-status/1",
-        "task_id": task_id,
-        "seat": "validator",
-        "state": "started",
-        "summary": "",
-        "source": "agent",
-        "delivered": True,
-        "reason": None,
-    }
+    _check_append(root, prefix, receipt, "started", source="agent", delivered=True, reason=None)
     return receipt
 
 
 def test_extra_reads_do_not_change_exit_or_delayed_cli_receipt(root):
     _check(_show(root), 0, None, None, cause=None, pending=False)
-    completion = _report(root, "completed")
-    _observe(root, "started")
+    completion, _ = _reopen(root)
     exit_row = _observe(root, "ended")
     quiet = _copy_run(root)
 
     # One reader polls twice at the exit. The other first reads after recording startup.
-    files = _contents(root)
-    before = dash_status.status(root)["validator"]
+    before = _read(root)
     assert _show(root) == before
-    assert _contents(root) == files
-    receipt = _cli_startup(root, exit_row["task_id"])
-    other_receipt = _cli_startup(quiet, exit_row["task_id"])
+    receipt = _cli_startup(root)
+    other_receipt = _cli_startup(quiet)
     polled = _show(root)
     unpolled = _show(quiet)
-    # The two independent receipts have their own timestamps. Everything else must agree.
-    assert polled == {**unpolled, "last_agent": receipt}
-    assert dash_status.status(root)["validator"] == polled
-    assert dash_status.status(quiet)["validator"] == unpolled
+    # Only the two independently recorded timestamps vary. Each is checked on append.
+    same_time = {**unpolled["last_agent"], "ts": receipt["ts"]}
+    assert polled == {**unpolled, "last_agent": same_time}
+    assert _read(root) == polled
+    assert _read(quiet) == unpolled
     _check(polled, 4, receipt, exit_row, cause=exit_row, pending=True)
     _check(unpolled, 4, other_receipt, exit_row, cause=exit_row, pending=True)
     _check(before, 3, completion, exit_row, cause=exit_row, pending=True)
@@ -286,9 +319,11 @@ def test_weighted_exit_orders(root, seed):
             agent = _report(root, REPORTS[action], delivered=action != "fail")
             writes.append((action, agent))
 
-        item = dash_status.status(root)["validator"]
+        item = _read(root)
         cause, pending = _obligation(writes)
         _check(item, len(writes), agent, observed, cause=cause, pending=pending, context=context)
         if writes:
-            lines = (root / LEDGER).read_text().splitlines()
-            assert [json.loads(line) for line in lines] == [row for _, row in writes], context
+            stored = [json.loads(line) for line in _ledger(root).splitlines()]
+            assert stored == [row for _, row in writes], context
+            # A new reader with only this prefix must reconstruct the same pending cause.
+            assert _read(_copy_run(root, f"step-{step}")) == item, context
