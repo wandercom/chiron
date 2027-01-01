@@ -4,9 +4,10 @@ verify_build_plan owns content identity. Only declaration order may change in
 the three reproductions. Each source and its cited lines have independent byte
 identities, even when the rendered plan and catalog stay the same.
 
-The round-three regression also covers values near the JSON processing limit.
-Review must accept generation-ready evidence and refuse excessive nesting with
-the public review error.
+The round-three depth regression covers both initial and retained review.
+Review must accept generation-ready evidence without rewriting the sources or
+changing the process recursion limit, and refuse excessive nesting with the
+public review error.
 """
 
 from __future__ import annotations
@@ -15,6 +16,8 @@ import json
 import os
 import subprocess
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from pathlib import Path
 from random import Random
@@ -41,18 +44,27 @@ from factory_core.provenance import (
     PhaseArtifact,
     ProvenanceBundle,
 )
+from factory_runtime.acceptance_obligations import (
+    AcceptanceObligationCatalog,
+    derive_acceptance_obligation_report,
+)
 from factory_runtime.adversarial_review import (
     REQUIRED_COMPLETENESS_CHECKS,
     REQUIRED_REVIEW_DIMENSIONS,
+    REVIEW_OBSERVATIONS_SOURCE_ARTIFACT_KEY,
+    REVIEW_REPORT_ARTIFACT_KEY,
+    REVIEW_SUBJECT_ARTIFACT_KEY,
     AdversarialReviewError,
     VerifiedAdversarialReview,
     build_review_authority_context,
     build_validator_review_subject,
     canonical_document_bytes,
+    retain_validator_adversarial_review,
+    verify_retained_validator_adversarial_review,
     verify_validator_adversarial_review,
 )
 from factory_runtime.schema import validate_document
-from factory_runtime.snapshot import tree_digest
+from factory_runtime.snapshot import freeze_blob, freeze_tree, tree_digest
 from tests.conftest import EMPTY_GIT_TREE_SHA1
 
 Document = dict[str, Any]
@@ -62,6 +74,9 @@ ORDERS = ((PLAN, "steps"), (CATALOG, "patterns"), (PLAN, "oracle_links"))
 NESTED_FIELDS = ((PLAN, "steps", "configuration"), (CATALOG, "patterns", "mechanism"))
 PARTS = ("antenna,+!", "wing:[?]")
 LEAF = "inner:[!],+?"
+OBJECT_LEAF = "x:?!"
+ACCEPTANCE = "acceptance-obligation-catalog"
+OUTPUTS = ("candidate", "acceptance-tests", "coder-output-snapshot", "tester-output-snapshot")
 RUN = "parts-1"
 REVIEWER = "validator"
 TARGET = digest_obj("parts")
@@ -224,27 +239,28 @@ class Review:
 
     def verify(self) -> VerifiedAdversarialReview:
         # Even a deliberately wrong artifact address must have a matching report.
-        return verify_validator_adversarial_review(
-            {**self.report, "subject_digest": digest_obj(self.subject)},
-            subject=self.subject,
-            reviewer_identity=REVIEWER,
-            acceptance_observations=self.observations,
-            implementation_root=self.root / "implementation",
-            tests_root=self.root / "tests",
-            build_input_path=self.root / "build-input.json",
-            pattern_catalog_path=self.root / "pattern-catalog.json",
-            build_plan_path=self.root / "build-plan.json",
-            acceptance_catalog_path=self.root / "acceptance-obligation-catalog.json",
-            acceptance_observations_path=self.root / "acceptance-obligation-observations.json",
-        )
+        with _read_only(self.root):
+            return verify_validator_adversarial_review(
+                {**self.report, "subject_digest": digest_obj(self.subject)},
+                subject=self.subject,
+                reviewer_identity=REVIEWER,
+                acceptance_observations=self.observations,
+                implementation_root=self.root / "coder" / "artifact",
+                tests_root=self.root / "tester" / "tests",
+                build_input_path=self.root / "build-input.json",
+                pattern_catalog_path=self.root / "pattern-catalog.json",
+                build_plan_path=self.root / "build-plan.json",
+                acceptance_catalog_path=self.root / "acceptance-obligation-catalog.json",
+                acceptance_observations_path=self.root / "acceptance-obligation-observations.json",
+            )
 
-    def assert_clean(self) -> None:
+    def assert_verdict(self, expected: str = "CLEAN_QUALIFIED") -> VerifiedAdversarialReview:
         subject_digest = digest_obj(self.subject)
         report_digest = digest_obj({**self.report, "subject_digest": subject_digest})
         observations = canonical_document_bytes(self.observations)
         verified = self.verify()
-        assert verified.verdict == "CLEAN_QUALIFIED"
-        assert verified.passed is True
+        assert verified.verdict == expected
+        assert verified.passed is (expected == "CLEAN_QUALIFIED")
         assert verified.subject_digest == subject_digest == digest_obj(verified.subject)
         assert verified.report_digest == report_digest == digest_obj(verified.report)
         assert verified.acceptance_observations_bytes == observations
@@ -253,6 +269,113 @@ class Review:
             assert verified.subject["artifacts"][name + "-source"] == digest_bytes(data)
             citation = _citation(name, f"{name}.json", data)
             assert citation in verified.report["completeness"]["evidence"]
+        return verified
+
+
+@contextmanager
+def _read_only(root: Path) -> Iterator[None]:
+    """Both successful and failed verification must leave the caller's evidence intact."""
+
+    def files() -> dict[Path, bytes]:
+        return {path: path.read_bytes() for path in root.rglob("*") if path.is_file()}
+
+    before = files()
+    limit = sys.getrecursionlimit()
+    try:
+        yield
+    except RecursionError as error:
+        # Keep the case visible without making pytest render a thousand frames.
+        raise AssertionError(f"Review leaked {error!r}") from None
+    finally:
+        assert sys.getrecursionlimit() == limit
+        assert files() == before
+
+
+def _store_sources(review: Review) -> Document:
+    """Freeze exactly the original files, including their noncanonical source ordering."""
+    root = review.root
+    run_dir = root / RUN
+    evidence = run_dir / "evidence"
+    artifacts = review.subject["artifacts"]
+    (evidence / "intake").mkdir(parents=True)
+    request = canonical_document_bytes(review.subject["operator_intent"]["execution_request"])
+    (evidence / "intake" / "execution-request.json").write_bytes(request)
+    for name in ("build-input", PLAN, CATALOG):
+        blob = freeze_blob(
+            evidence / "generation",
+            label=name,
+            data=(root / f"{name}.json").read_bytes(),
+            durable_through=run_dir,
+        )
+        assert blob.digest == artifacts[name if name == "build-input" else name + "-source"]
+    for role in ("coder", "tester"):
+        tree = freeze_tree(root / role, evidence / "review-snapshots", durable_through=run_dir)
+        assert tree.digest == artifacts[role + "-output-snapshot"]
+
+    data = (root / f"{ACCEPTANCE}.json").read_bytes()
+    address = artifacts[ACCEPTANCE].removeprefix("sha256:")
+    directory = evidence / "acceptance-obligation-catalogs" / address
+    directory.mkdir(parents=True)
+    (directory / "catalog.json").write_bytes(data)
+    return json.loads(data)
+
+
+def _retain_inputs(review: Review, verified: VerifiedAdversarialReview) -> Document:
+    """Use a real acceptance report and retained review without executing a build."""
+    catalog = _store_sources(review)
+    artifacts = review.subject["artifacts"]
+    identity = {
+        "run_id": RUN,
+        "generation": 1,
+        "target_state_digest": STATE,
+        "resolved_commit": COMMIT,
+        "resolved_tree": EMPTY_GIT_TREE_SHA1,
+        "phase_artifact_digests": catalog["phase_artifact_digests"],
+    }
+    trusted = {key: artifacts[key] for key in OUTPUTS}
+    acceptance = derive_acceptance_obligation_report(
+        AcceptanceObligationCatalog.from_dict(catalog),
+        **identity,
+        observations=review.observations,
+        source="validating",
+        destination="preview",
+        candidate_digest=trusted["candidate"],
+        acceptance_tests_digest=trusted["acceptance-tests"],
+        trusted_evidence_digests=trusted,
+        **review.subject["validator_execution"],
+    )
+    assert acceptance["satisfied"] is True
+    retained = retain_validator_adversarial_review(review.root, RUN, verified)
+    assert retained[REVIEW_SUBJECT_ARTIFACT_KEY] == verified.subject_digest
+    assert retained[REVIEW_REPORT_ARTIFACT_KEY] == verified.report_digest
+    observations = digest_bytes(verified.acceptance_observations_bytes)
+    assert retained[REVIEW_OBSERVATIONS_SOURCE_ARTIFACT_KEY] == observations
+    generation = ("build-input", PLAN, PLAN + "-source", CATALOG, CATALOG + "-source", ACCEPTANCE)
+    return {
+        **identity,
+        "subject_digest": verified.subject_digest,
+        "report_digest": verified.report_digest,
+        "target_digest": TARGET,
+        "reviewer_identity": REVIEWER,
+        "generation_artifact_digests": {key: artifacts[key] for key in generation},
+        "acceptance_obligation_catalog_digest": artifacts[ACCEPTANCE],
+        "acceptance_report": acceptance,
+        "trusted_evidence_digests": {**trusted, **retained},
+        "observations_source_digest": observations,
+    }
+
+
+def _assert_reopens(review: Review) -> Document:
+    verified = review.assert_verdict()
+    inputs = _retain_inputs(review, verified)
+    with _read_only(review.root):
+        reopened = verify_retained_validator_adversarial_review(review.root / RUN, **inputs)
+    assert reopened.verdict == verified.verdict
+    assert reopened.passed is True
+    assert reopened.subject_digest == digest_obj(reopened.subject) == verified.subject_digest
+    assert reopened.report_digest == digest_obj(reopened.report) == verified.report_digest
+    assert reopened.acceptance_observations_bytes == verified.acceptance_observations_bytes
+    return inputs
 
 
 @pytest.fixture
@@ -270,7 +393,27 @@ def test_sorted_control(tmp_path: Path, batch: BuildPlanBundle) -> None:
         pattern.pattern_id for pattern in batch.catalog.patterns
     )
     _assert_same_content(batch, _reload(batch, documents))
-    _review(tmp_path, batch).assert_clean()
+    _review(tmp_path, batch).assert_verdict()
+
+
+@pytest.mark.parametrize("name", [PLAN, CATALOG])
+def test_reopened_review_requires_unchanged_source_bytes(
+    tmp_path: Path, batch: BuildPlanBundle, name: str
+) -> None:
+    """A retained verdict must not outlive its exact source, even outside the cited lines."""
+    review = _review(tmp_path, batch)
+    inputs = _assert_reopens(review)
+    address = review.subject["artifacts"][name + "-source"].removeprefix("sha256:")
+    path = tmp_path / RUN / "evidence" / "generation" / name / address / "payload"
+    original = (tmp_path / f"{name}.json").read_bytes()
+    assert path.read_bytes() == original
+    changed = b" " + original
+    assert _citation(name, f"{name}.json", changed) == review.citation(name)
+    path.chmod(0o644)
+    path.write_bytes(changed)
+    path.chmod(0o444)
+    with _read_only(tmp_path), pytest.raises(AdversarialReviewError):
+        verify_retained_validator_adversarial_review(tmp_path / RUN, **inputs)
 
 
 @pytest.mark.parametrize(("name", "field"), ORDERS)
@@ -279,7 +422,7 @@ def test_reversing_one_declaration_order_preserves_review(
 ) -> None:
     """Rejecting any one permutation despite fresh source and excerpt bindings is the bug."""
     review = _review(tmp_path, batch)
-    review.assert_clean()
+    review.assert_verdict()
     artifacts = review.subject["artifacts"]
     source = name + "-source"
     previous = artifacts[source]
@@ -291,7 +434,7 @@ def test_reversing_one_declaration_order_preserves_review(
     current = artifacts[source]
     assert current != previous
     assert review.citation(name)["excerpt_digest"] != old_excerpt
-    review.assert_clean()
+    _assert_reopens(review)
 
     # Canonical equivalence must never make the old proof valid for the new order.
     artifacts[source] = previous
@@ -303,13 +446,35 @@ def test_reversing_one_declaration_order_preserves_review(
         review.verify()
 
 
+def test_combined_reordering_cannot_upgrade_an_incomplete_review(
+    tmp_path: Path, batch: BuildPlanBundle
+) -> None:
+    """Equivalent sources must also preserve a nonpassing verdict and its evidence."""
+    review = _review(tmp_path, batch)
+    completeness = review.report["completeness"]
+    completeness["checks"][0].update(
+        state="TIMEOUT", summary="The check ran out of time while comparing the requested parts."
+    )
+    completeness.update(state="TIMEOUT", summary="A required review check did not finish.")
+    review.report["verdict"] = "INCOMPLETE"
+    review.assert_verdict("INCOMPLETE")
+
+    documents = _documents(batch)
+    for name, field in ORDERS:
+        documents[name][field].reverse()
+    _assert_same_content(batch, _reload(batch, documents))
+    review.bind(documents)
+    # Retained verification authorizes preview only for qualified reviews.
+    review.assert_verdict("INCOMPLETE")
+
+
 @pytest.mark.parametrize("name", [PLAN, CATALOG])
 def test_uncited_whitespace_still_changes_source_identity(
     tmp_path: Path, batch: BuildPlanBundle, name: str
 ) -> None:
     """A matching excerpt and JSON value cannot excuse stale bytes outside the citation."""
     review = _review(tmp_path, batch)
-    review.assert_clean()
+    review.assert_verdict()
     path = tmp_path / f"{name}.json"
     changed = b" " + path.read_bytes()
     path.write_bytes(changed)
@@ -317,7 +482,30 @@ def test_uncited_whitespace_still_changes_source_identity(
     with pytest.raises(AdversarialReviewError, match="bytes"):
         review.verify()
     review.subject["artifacts"][name + "-source"] = digest_bytes(changed)
-    review.assert_clean()
+    review.assert_verdict()
+
+
+@pytest.mark.parametrize("name", [PLAN, CATALOG])
+def test_equivalent_json_still_requires_the_original_line_bytes(
+    tmp_path: Path, batch: BuildPlanBundle, name: str
+) -> None:
+    """Re-encoding dictionary keys and punctuation must not normalize away evidence."""
+    review = _review(tmp_path, batch)
+    review.assert_verdict()
+    old_excerpt = review.citation(name)["excerpt_digest"]
+    original = (tmp_path / f"{name}.json").read_bytes()
+    reordered = json.loads(original, object_pairs_hook=lambda pairs: dict(reversed(pairs)))
+    source = _source(reordered).replace(b"+", rb"\u002b").replace(b"\n", b"\r\n")
+    documents = _documents(batch)
+    documents[name] = json.loads(source)
+    _assert_same_content(batch, _reload(batch, documents))
+
+    review.bind_source(name, source)
+    assert review.citation(name)["excerpt_digest"] != old_excerpt
+    review.assert_verdict()
+    review.citation(name)["excerpt_digest"] = old_excerpt
+    with pytest.raises(AdversarialReviewError, match="excerpt"):
+        review.verify()
 
 
 @pytest.mark.parametrize("name", [PLAN, CATALOG])
@@ -327,7 +515,7 @@ def test_citation_must_match_the_exact_lines(
 ) -> None:
     """A correct file address cannot validate the wrong excerpt or line range."""
     review = _review(tmp_path, batch)
-    review.assert_clean()
+    review.assert_verdict()
     citation = review.citation(name)
     if error == "whole-file":
         citation["excerpt_digest"] = review.subject["artifacts"][name + "-source"]
@@ -344,7 +532,7 @@ def test_wrong_content_digest(
 ) -> None:
     """Neither another document's digest nor the exact source digest identifies the body."""
     review = _review(tmp_path, batch)
-    review.assert_clean()
+    review.assert_verdict()
     artifacts = review.subject["artifacts"]
     wrong = artifacts[name + "-source"] if identity == "source-bytes" else digest_obj("other")
     assert wrong != artifacts[name]
@@ -375,7 +563,7 @@ def _assert_content_change(
 ) -> None:
     """Only the newly verified content identity can qualify the edited source."""
     review = _review(root, batch)
-    review.assert_clean()
+    review.assert_verdict()
     review.bind({name: documents[name]})
     with pytest.raises(AdversarialReviewError, match="content"):
         review.verify()
@@ -393,7 +581,7 @@ def _assert_content_change(
     assert identities[name] != review.subject["artifacts"][name]
     review.subject["artifacts"].update(identities)
     review.bind(documents)
-    review.assert_clean()
+    review.assert_verdict()
 
 
 @pytest.mark.parametrize(("name", "field", "settings"), NESTED_FIELDS)
@@ -411,11 +599,25 @@ def test_nested_lists_remain_content(
     _assert_content_change(tmp_path, batch, documents, name)
 
 
-def _nested_batch(name: str, depth: int) -> BuildPlanBundle:
+@pytest.mark.parametrize(("name", "field", "settings"), NESTED_FIELDS)
+def test_nested_values_belong_to_their_declaration(
+    tmp_path: Path, batch: BuildPlanBundle, name: str, field: str, settings: str
+) -> None:
+    """Keeping values in their old positions while swapping IDs changes the content."""
+    documents = _documents(batch)
+    entries = documents[name][field]
+    first, second = entries
+    assert first[settings] != second[settings]
+    entries.reverse()
+    first[settings], second[settings] = second[settings], first[settings]
+    _assert_content_change(tmp_path, batch, documents, name)
+
+
+def _nested_batch(name: str, depth: int, shape: str = "list") -> BuildPlanBundle:
     """Change one value and carry the pattern and catalog identities into the plan."""
-    value: Any = LEAF
+    value: Any = OBJECT_LEAF if shape == "object" else LEAF
     for _ in range(depth):
-        value = [value]
+        value = {"x": value} if shape == "object" else [value]
     batch = _batch(PARTS)
     first, second = batch.plan.steps
     catalog = batch.catalog
@@ -426,18 +628,25 @@ def _nested_batch(name: str, depth: int) -> BuildPlanBundle:
         pattern = replace(pattern, mechanism={**pattern.mechanism, "layers": value})
         catalog = replace(catalog, patterns=(pattern, other))
         first = replace(first, pattern_digest=pattern.content_digest)
-    plan = replace(
-        batch.plan, steps=(first, second), pattern_catalog_digest=catalog.content_digest
-    )
+    plan = replace(batch.plan, steps=(first, second), pattern_catalog_digest=catalog.content_digest)
     return replace(batch, plan=plan, catalog=catalog, trusted_catalog_digest=catalog.content_digest)
 
 
-def _deep_review(root: Path, name: str, depth: int) -> Review:
-    # Pytest's call stack can exhaust the model constructor's recursion budget
-    # at 495. Prepare evidence at script depth with the default recursion limit.
+def _compact_source(document: Document) -> bytes:
+    # Keep the reported 9,216-byte plan compact, with the two outer braces
+    # outside the cited line. Indenting the inner objects would itself recurse.
+    data = json.dumps(document, separators=(",", ":")).encode()
+    return b"{\n" + data[1:-1] + b"\n}\n"
+
+
+def _deep_review(
+    root: Path, name: str, depth: int, shape: str = "list", reverse_field: str = ""
+) -> Review:
+    # Pytest's stack can exhaust generation's recursion budget at 495 arrays
+    # or 990 objects. Prepare at script depth with the default recursion limit.
     script = Path(__file__).resolve()
     result = subprocess.run(
-        [sys.executable, "-B", "-P", str(script), name, str(depth)],
+        [sys.executable, "-B", "-P", str(script), name, str(depth), shape, reverse_field],
         cwd=root,
         env={"PATH": os.defpath, "PYTHONPATH": str(script.parents[1])},
         capture_output=True,
@@ -446,6 +655,29 @@ def _deep_review(root: Path, name: str, depth: int) -> Review:
     )
     assert result.returncode == 0, result.stderr
     return Review(root, **json.loads(result.stdout))
+
+
+@pytest.mark.parametrize(
+    ("name", "reverse_field"),
+    [(PLAN, ""), (CATALOG, ""), *ORDERS],
+    ids=["sorted-plan", "sorted-catalog", "steps", "patterns", "oracle-links"],
+)
+def test_deep_objects_qualify_on_initial_and_retained_review(
+    tmp_path: Path, name: str, reverse_field: str
+) -> None:
+    """A ready 990-object source must survive reopening and still bind its deepest value."""
+    review = _deep_review(tmp_path, name, 990, "object", reverse_field)
+    data = (tmp_path / f"{name}.json").read_bytes()
+    if name == PLAN:
+        assert len(data) == 9216
+    leaf = json.dumps(OBJECT_LEAF).encode()
+    assert data.count(b'{"x":' * 990 + leaf + b"}" * 990) == 1
+    _assert_reopens(review)
+
+    # Fresh source and citation, same length, one different byte at the leaf.
+    review.bind_source(name, data.replace(leaf, b'"x:?+"'))
+    with pytest.raises(AdversarialReviewError, match="content"):
+        review.verify()
 
 
 @pytest.mark.parametrize(("name", "field", "settings"), NESTED_FIELDS)
@@ -460,7 +692,7 @@ def test_deep_values_qualify_and_bind_the_innermost_literal(
     if reverse:
         document[field].reverse()
         review.bind({name: document})
-    review.assert_clean()
+    review.assert_verdict()
 
     (layers,) = (
         entry[settings]["layers"] for entry in document[field] if "layers" in entry[settings]
@@ -474,33 +706,39 @@ def test_deep_values_qualify_and_bind_the_innermost_literal(
         review.verify()
 
 
-def _wrap_leaf(data: bytes, depth: int) -> bytes:
+def _wrap_leaf(data: bytes, depth: int, shape: str) -> bytes:
     """Construct balanced JSON without requiring the fixture to parse it."""
-    literal = json.dumps(LEAF).encode()
+    if shape == "object":
+        opening, leaf, closing = b'{"x":', OBJECT_LEAF, b"}"
+    else:
+        opening, leaf, closing = b"[", LEAF, b"]"
+    literal = json.dumps(leaf).encode()
     assert data.count(literal) == 1
-    return data.replace(literal, b"[" * depth + literal + b"]" * depth)
+    return data.replace(literal, opening * depth + literal + closing * depth)
 
 
-def _wrapped_digest(document: Document, depth: int) -> str:
-    # The control is already in generation order. Adding arrays around a single
-    # literal leaves every other byte of its compact, sorted-key rendering intact.
+def _wrapped_digest(document: Document, depth: int, shape: str) -> str:
+    # The control is already in generation order. Wrapping a single literal
+    # leaves every other byte of its compact, sorted-key rendering intact.
     canonical = json.dumps(document, sort_keys=True, separators=(",", ":")).encode()
     assert digest_bytes(canonical) == digest_obj(document)
-    return digest_bytes(_wrap_leaf(canonical, depth))
+    return digest_bytes(_wrap_leaf(canonical, depth, shape))
 
 
-def _bind_wrapped_leaf(review: Review, batch: BuildPlanBundle, name: str, depth: int) -> None:
+def _bind_wrapped_leaf(
+    review: Review, batch: BuildPlanBundle, name: str, depth: int, shape: str
+) -> None:
     documents = _documents(batch)
     artifacts = review.subject["artifacts"]
-    artifacts[name] = _wrapped_digest(documents[name], depth)
-    review.bind_source(name, _wrap_leaf(_source(documents[name]), depth))
+    artifacts[name] = _wrapped_digest(documents[name], depth, shape)
+    review.bind_source(name, _wrap_leaf(_source(documents[name]), depth, shape))
 
     # Keep the plan's references current so a stale binding cannot explain refusal.
     if name == CATALOG:
         plan = documents[PLAN]
         pattern = next(p for p in documents[CATALOG]["patterns"] if "layers" in p["mechanism"])
         step = next(s for s in plan["steps"] if s["pattern_id"] == pattern["pattern_id"])
-        step["pattern_digest"] = _wrapped_digest(pattern, depth)
+        step["pattern_digest"] = _wrapped_digest(pattern, depth, shape)
         plan["pattern_catalog_digest"] = artifacts[CATALOG]
         artifacts[PLAN] = digest_obj(plan)
         review.bind({PLAN: plan})
@@ -508,24 +746,23 @@ def _bind_wrapped_leaf(review: Review, batch: BuildPlanBundle, name: str, depth:
 
 @pytest.mark.parametrize("name", [PLAN, CATALOG])
 @pytest.mark.parametrize("depth", [2048, 16384])
-def test_excessive_nesting_raises_review_error(tmp_path: Path, name: str, depth: int) -> None:
+@pytest.mark.parametrize("shape", ["list", "object"])
+def test_excessive_nesting_raises_review_error(
+    tmp_path: Path, name: str, depth: int, shape: str
+) -> None:
     """Neither processing a decoded value nor decoding the source may leak RecursionError."""
-    batch = _nested_batch(name, 0)
+    batch = _nested_batch(name, 0, shape)
     review = _review(tmp_path, batch)
     # Check the byte-level construction against generation at a processable depth.
-    _bind_wrapped_leaf(review, batch, name, 1)
-    control = _verified(_nested_batch(name, 1))
+    _bind_wrapped_leaf(review, batch, name, 1, shape)
+    control = _verified(_nested_batch(name, 1, shape))
     assert review.subject["artifacts"][PLAN] == control.plan_digest
     assert review.subject["artifacts"][CATALOG] == control.catalog_digest
-    review.assert_clean()
+    review.assert_verdict()
 
-    _bind_wrapped_leaf(review, batch, name, depth)
-    try:
-        with pytest.raises(AdversarialReviewError):
-            review.verify()
-    except RecursionError as error:
-        # Keep the failing input visible without formatting a thousand frames.
-        raise AssertionError(f"{name} at depth {depth} leaked {error!r}") from None
+    _bind_wrapped_leaf(review, batch, name, depth, shape)
+    with pytest.raises(AdversarialReviewError):
+        review.verify()
 
 
 def test_changing_oracle_pairings_changes_plan_identity(
@@ -544,7 +781,7 @@ def test_incomplete_source_cannot_claim_verified_content(
 ) -> None:
     """Reordering an array cannot excuse losing a required part of the document."""
     review = _review(tmp_path, batch)
-    review.assert_clean()
+    review.assert_verdict()
     partial = _documents(batch)[name]
     del partial["schema_version"]
     partial[field].reverse()
@@ -586,7 +823,7 @@ def test_staged_and_batch_review_orders(tmp_path: Path, seed: int) -> None:
     parts = (*PARTS, f"tail.*({seed})", f"fin+[{seed}]")
     batch = _batch(parts)
     review = _review(tmp_path, batch)
-    review.assert_clean()
+    review.assert_verdict()
     errors = []
     for action in range(50):
         # Each group stages the batch, moves one member of each list, then reloads.
@@ -604,7 +841,7 @@ def test_staged_and_batch_review_orders(tmp_path: Path, seed: int) -> None:
         _assert_same_content(batch, _reload(batch, documents))
         review.bind(documents)
         try:
-            review.assert_clean()
+            review.assert_verdict()
         except AdversarialReviewError as error:
             # Run every action on the unfixed base and report the rejected orders by seed.
             errors.append((action, str(error)))
@@ -637,7 +874,7 @@ def _baseline(candidate: str, implementation: bytes) -> tuple[Document, Document
                 "old_type": None,
                 "new_type": "file",
                 "old_mode": None,
-                "new_mode": 0o644,
+                "new_mode": 0o444,
                 "old_digest": None,
                 "new_digest": digest_bytes(implementation),
             }
@@ -696,7 +933,7 @@ def _acceptance(batch: BuildPlanBundle, execution: Document, assertion: Document
         "intent_backreferences": [
             link.to_dict()["expectation"] for link in batch.plan.oracle_links
         ],
-        "required_evidence_ids": ["candidate", "acceptance-tests"],
+        "required_evidence_ids": list(OUTPUTS),
         "test_assertions": [assertion],
     }
     return {
@@ -725,27 +962,38 @@ def _acceptance(batch: BuildPlanBundle, execution: Document, assertion: Document
 def _author_files(root: Path, parts: tuple[str, ...]) -> tuple[bytes, bytes]:
     implementation = f"def parts():\n    return {parts!r}\n".encode()
     tests = f"from parts import parts\nassert parts() == {parts!r}\n".encode()
-    (root / "implementation").mkdir()
-    (root / "tests").mkdir()
-    candidate_path = root / "implementation" / "parts.py"
-    candidate_path.write_bytes(implementation)
-    candidate_path.chmod(0o644)
-    (root / "tests" / "test_parts.py").write_bytes(tests)
+    # Use the same layout and read-only modes as the retained author snapshots.
+    for path, data in (
+        (root / "coder" / "artifact" / "parts.py", implementation),
+        (root / "tester" / "tests" / "test_parts.py", tests),
+    ):
+        path.parent.mkdir(parents=True)
+        path.write_bytes(data)
+        path.chmod(0o444)
     return implementation, tests
 
 
 def _review(root: Path, batch: BuildPlanBundle) -> Review:
     """Make the surrounding evidence once per test, with no build or execution."""
-    checked = _verified(batch)
+    return _assemble_review(
+        root, batch, _verified(batch), _source(batch.plan.body()), _source(batch.catalog.body())
+    )
+
+
+def _assemble_review(
+    root: Path,
+    batch: BuildPlanBundle,
+    checked: BuildPlanReport,
+    plan_bytes: bytes,
+    catalog_bytes: bytes,
+) -> Review:
     implementation, tests = _author_files(root, checked.verified_step_ids)
-    candidate = tree_digest(root / "implementation")
-    acceptance_tests = tree_digest(root / "tests")
+    candidate = tree_digest(root / "coder" / "artifact")
+    acceptance_tests = tree_digest(root / "tester" / "tests")
     snapshot, changes = _baseline(candidate, implementation)
     request, authority = _authority()
     build_input = _build_input(batch.provenance.artifacts)
     input_bytes = json.dumps(build_input, sort_keys=True, separators=(",", ":")).encode()
-    catalog_bytes = _source(batch.catalog.body())
-    plan_bytes = _source(batch.plan.body())
     execution = {
         "command_digest": digest_obj("check parts"),
         "configuration_digest": digest_obj("literal names"),
@@ -778,37 +1026,35 @@ def _review(root: Path, batch: BuildPlanBundle) -> Review:
         acceptance_obligation_catalog_source_digest=digest_bytes(acceptance_bytes),
         candidate_digest=candidate,
         acceptance_tests_digest=acceptance_tests,
-        coder_output_snapshot_digest=digest_obj(["coder", candidate]),
-        tester_output_snapshot_digest=digest_obj(["tester", acceptance_tests]),
+        coder_output_snapshot_digest=tree_digest(root / "coder"),
+        tester_output_snapshot_digest=tree_digest(root / "tester"),
         **execution,
     )
     assert subject["artifacts"][PLAN] == checked.plan_digest
     assert subject["artifacts"][CATALOG] == checked.catalog_digest
-    result = {**assertion, "output_digest": digest_obj("all literal names match")}
-    observed = {
-        "obligation_id": "literal-parts",
-        "verifier_id": "validator-test-execution-v1",
-        "effect_digest": digest_obj(result),
+    inputs = {"candidate_digest": candidate, "acceptance_tests_digest": acceptance_tests}
+    output = {
+        **assertion,
+        **inputs,
+        "exit_status": 0,
+        "command_digest": execution["command_digest"],
     }
+    result = {**assertion, "output_digest": digest_obj(output)}
+    observed = {"obligation_id": "literal-parts", "verifier_id": "validator-test-execution-v1"}
+    run = {**inputs, **execution, "started_at": 1, "finished_at": 2}
+    proof = {
+        "evidence_digests": {name: subject["artifacts"][name] for name in OUTPUTS},
+        "test_results": [{**result, "exit_status": 0}],
+    }
+    observed["effect_digest"] = digest_obj({**observed, **run, **proof})
     observations = {
         "schema_version": "factory-acceptance-obligation-observations/1",
         "run_id": RUN,
         "generation": 1,
         "catalog_digest": digest_obj(acceptance),
         "trigger_id": "check-parts",
-        "candidate_digest": candidate,
-        "acceptance_tests_digest": acceptance_tests,
-        **execution,
-        "started_at": 1,
-        "finished_at": 2,
-        "results": [
-            {
-                **observed,
-                "passed": True,
-                "evidence_digests": {"candidate": candidate, "acceptance-tests": acceptance_tests},
-                "test_results": [{**result, "exit_status": 0}],
-            }
-        ],
+        **run,
+        "results": [{**observed, **proof, "passed": True}],
     }
     observations_bytes = canonical_document_bytes(observations)
     (root / "build-input.json").write_bytes(input_bytes)
@@ -925,8 +1171,25 @@ def _report(
 
 
 if __name__ == "__main__":
-    # Only prepare the generation-verified fixture. Pytest runs the actual review.
-    prepared = _review(Path.cwd(), _nested_batch(sys.argv[1], int(sys.argv[2])))
+    # Only prepare the generation-verified fixture. Pytest runs both reviews.
+    source_name, levels, container, reverse_field = sys.argv[1:]
+    nested = _nested_batch(source_name, int(levels), container)
+    checked = _verified(nested)
+    sources = _documents(nested)
+    if reverse_field:
+        sources[source_name][reverse_field].reverse()
+        canonical = checked.plan_digest if source_name == PLAN else checked.catalog_digest
+        assert digest_obj(sources[source_name]) != canonical
+    reloaded = _verified(_reload(nested, sources))
+    assert reloaded.plan_digest == checked.plan_digest
+    assert reloaded.catalog_digest == checked.catalog_digest
+    prepared = _assemble_review(
+        Path.cwd(),
+        nested,
+        checked,
+        _compact_source(sources[PLAN]),
+        _compact_source(sources[CATALOG]),
+    )
     payload = {
         "subject": prepared.subject,
         "report": prepared.report,
