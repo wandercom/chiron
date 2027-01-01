@@ -327,3 +327,117 @@ def test_weighted_exit_orders(root, seed):
             assert stored == [row for _, row in writes], context
             # A new reader with only this prefix must reconstruct the same pending cause.
             assert _read(_copy_run(root, f"step-{step}")) == item, context
+
+
+@pytest.mark.parametrize("reopened", [False, True], ids=["ordinary", "reopened"])
+def test_startup_receipt_after_unterminated_exit(root, reopened):
+    """Losing the final newline must neither hide a reopened exit nor reopen a covered exit."""
+    completion = _report(root, "completed")
+    _check(_read(root), 1, completion, None, cause=None, pending=False)
+    if reopened:
+        start = _observe(root, "started")
+        _check(_read(root), 2, completion, start, cause=start, pending=True)
+    exit_row = _observe(root, "ended")
+    count = 3 if reopened else 2
+    cause = exit_row if reopened else None
+
+    # A writer can stop after the complete JSON object, before the record separator.
+    prefix = _ledger(root)
+    (root / LEDGER).write_bytes(prefix[:-1])
+    _check(_read(root), count, completion, exit_row, cause=cause, pending=reopened)
+    receipt = dash_status.record(root, "validator", "started", delivered=True)
+    _check_append(root, prefix, receipt, "started", source="agent", delivered=True, reason=None)
+    _check(_show(root), count + 1, receipt, exit_row, cause=cause, pending=reopened)
+
+
+def test_repeated_start_and_exit_notifications_cannot_settle_an_exit(root):
+    """A second observed startup and its receipt cannot displace a still-unreported exit."""
+    completion, _ = _reopen(root)
+    first_exit = _observe(root, "ended")
+    _check(_read(root), 3, completion, first_exit, cause=first_exit, pending=True)
+    receipt = _report(root, "started")
+    _check(_read(root), 4, receipt, first_exit, cause=first_exit, pending=True)
+
+    restart = _observe(root, "started")
+    _check(_read(root), 5, receipt, restart, cause=first_exit, pending=True)
+    second_receipt = _report(root, "started")
+    _check(_read(root), 6, second_receipt, restart, cause=first_exit, pending=True)
+    second_exit = _observe(root, "ended")
+    _check(_read(root), 7, second_receipt, second_exit, cause=second_exit, pending=True)
+    assert dash_status.observe(root, "validator", "ended") is None
+    _check(_read(root), 7, second_receipt, second_exit, cause=second_exit, pending=True)
+    progress = _report(root, "progress")
+    _check(_show(root), 8, progress, second_exit, cause=second_exit, pending=False)
+
+
+def _interrupt_native_end(root):
+    """Make the ledger unavailable for one real SessionEnd, even for a privileged writer."""
+    path = root / LEDGER
+    saved = path.rename(path.with_suffix(".saved"))
+    path.mkdir()
+    notices = []
+    try:
+        dash_status.host_event(root, "validator", notices.append, "ended")
+    finally:
+        path.rmdir()
+        saved.rename(path)
+    assert len(notices) == 1
+    assert json.loads(notices[0])["type"] == "dash-status-write-failed"
+
+
+@pytest.mark.parametrize("state", ["ended", "blocked"])
+@pytest.mark.parametrize("clean_end", [True, False], ids=["clean-end", "interrupted"])
+def test_native_restart_after_a_resolved_blocker(root, clean_end, state):
+    """A missed SessionEnd must not hide the next session's exit or new blocker."""
+    notices = []
+    dash_status.host_event(root, "validator", notices.append, "started")
+    assert _read(root)["last_observed"]["state"] == "started"
+    dash_status.host_event(root, "validator", notices.append, "blocked")
+    blocker = _read(root)["last_observed"]
+    assert blocker["state"] == "blocked"
+    completion = _report(root, "completed")
+    resolved = _read(root)
+    _check(resolved, 3, completion, blocker, cause=blocker, pending=False)
+    if clean_end:
+        dash_status.host_event(root, "validator", notices.append, "ended")
+        assert _read(root)["reporting_due"] is False
+    else:
+        _interrupt_native_end(root)
+        assert _read(root) == resolved
+
+    # The wrapper can exit despite the lost observation (persistent_lane.py:1815–1829).
+    # Its successor resumes the retained run (run_record.py:2104–2111).
+    dash_status.host_event(root, "validator", notices.append, "started")
+    reopened = _read(root)
+    dash_status.host_event(root, "validator", notices.append, state)
+    pending = _read(root)
+    receipt = _report(root, "started")
+    after = _read(root)
+    assert notices == []
+    assert _show(root) == after
+    assert after["reporting_due"] is True
+    assert after["degraded"] is True
+    assert reopened["last_observed"]["state"] == "started"
+    assert reopened["reporting_due"] is True
+    cause = pending["last_observed"]
+    assert cause["state"] == state
+    rows = 6 if clean_end else 5
+    _check(pending, rows, completion, cause, cause=cause, pending=True)
+    _check(after, rows + 1, receipt, cause, cause=cause, pending=True)
+
+
+def test_delayed_startup_preserves_ordered_tester_exit(root):
+    """A stale completion must not cover a lane exit ordered after the Validator reopened."""
+    completion, start = _reopen(root)
+    exit_row = dash_status.observe(root, "tester", "ended")
+    before = _read(root)
+    marker = before["last_due"]
+    assert marker["source"] == "due"
+    assert marker["origin_seat"] == "tester"
+    assert marker["state"] == "ended"
+    assert marker["event_id"] == exit_row["event_id"]
+    _check(before, 3, completion, start, cause=marker, pending=True)
+    receipt = _report(root, "started")
+    _check(_show(root), 4, receipt, start, cause=marker, pending=True)
+    confirmation = _report(root, "completed")
+    _check(_read(root), 5, confirmation, start, cause=marker, pending=False)

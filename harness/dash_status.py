@@ -16,6 +16,7 @@ import sys
 import time
 import unicodedata
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -29,6 +30,10 @@ REASONS = ("not-configured", "failed", "not-attempted")
 SUMMARY_LIMIT = 280
 LEDGER_LOCK_TIMEOUT = 0.5
 _INSTANCE = re.compile(r"[0-9a-f]{48}")
+
+# A replacement wrapper starts fresh even if the previous one lost its exit
+# write. This context only filters native hooks. Status always replays the ledger.
+_active_validators = ContextVar[frozenset[Path]]("active_validators", default=frozenset())
 
 
 class LedgerBusy(OSError):
@@ -597,13 +602,26 @@ def host_event(root, slot, note, state):
     """Keep failures visible in the seat log without changing native event handling."""
     seat = re.split(r"[.-]", slot, maxsplit=1)[0]
     try:
-        # Compaction can repeat SessionStart after a blocker in the same session.
-        # Only a native Validator start needs to look back to the last start or end.
-        native_start = seat == "validator" and state == "started"
-        _observe(root, seat, state, dedupe_against=("started", "ended") if native_start else STATES)
+        if seat == "validator" and state in ("started", "ended"):
+            _observe_validator_session(Path(root), state)
+        else:
+            observe(root, seat, state)
     except (OSError, ValueError, KeyError, TypeError, RecursionError, OverflowError):
         report = dict(type="dash-status-write-failed", seat=seat, error="local ledger unavailable")
         note((json.dumps(report) + "\n").encode())
+
+
+def _observe_validator_session(root: Path, state: str) -> None:
+    active = _active_validators.get()
+    if state == "ended":
+        # SessionEnd closes the session even if its ledger write fails.
+        _active_validators.set(active - {root})
+        observe(root, "validator", state)
+        return
+    # Compaction can repeat SessionStart after a blocker in the same wrapper.
+    dedupe_against = ("started", "ended") if root in active else ()
+    _observe(root, "validator", state, dedupe_against=dedupe_against)
+    _active_validators.set(active | {root})
 
 
 def _command_record(args):
