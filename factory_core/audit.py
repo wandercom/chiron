@@ -257,8 +257,8 @@ def audit_run(
     silent skip is indistinguishable from a clean result in the store.
     """
 
-    run_key = normalize_label(run_id)
-    if not run_key:
+    # Ledger IDs are case-sensitive. Normalizing them like labels would merge distinct runs.
+    if not isinstance(run_id, str) or not run_id.strip():
         raise AuditError("audit requires a run_id")
 
     # verdict_rank refuses unknown dispositions; call it on both before any predicate so a
@@ -268,7 +268,7 @@ def audit_run(
     del disposition_rank
 
     if verdict.disposition not in _PASS_FAMILY:
-        return AuditReport(run_id=run_key, codes=(), vocab_digest=vocabulary_digest())
+        return AuditReport(run_id=run_id, codes=(), vocab_digest=vocabulary_digest())
 
     fired: list[str] = []
     if _uncovered_mass_shipped(coverage, verdict):
@@ -283,7 +283,7 @@ def audit_run(
         fired.append(CODE_UNCODED_PASS)
 
     ordered = tuple(code for code in AUDIT_CODES if code in fired)
-    return AuditReport(run_id=run_key, codes=ordered, vocab_digest=vocabulary_digest())
+    return AuditReport(run_id=run_id, codes=ordered, vocab_digest=vocabulary_digest())
 
 
 def frequency_table(
