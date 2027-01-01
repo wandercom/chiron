@@ -881,6 +881,8 @@ PY_NATIVE
   if [ "$AUTH_RC" -ne 0 ]; then
     REMEDIATION=$(printf '%s\n' "$AUTH" | sed -n 's/^lane-agent: remediation: //p' | head -1)
     REASON=$(printf '%s\n' "$AUTH" | grep -v '^lane-agent: remediation: ' | head -1 | sed 's/^lane-agent: //')
+    # 69: the program on this PATH is not available to the run, which says nothing of its sign-in.
+    [ "$AUTH_RC" -ne 69 ] || refuse 69 "$AGENT cannot start: $REASON" "$REMEDIATION"
     refuse 77 "AUTH: $AGENT cannot start non-interactively: $REASON" "$REMEDIATION"
   fi
 

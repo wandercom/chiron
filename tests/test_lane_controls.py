@@ -657,6 +657,37 @@ def test_signed_out_cursor_agent_is_refused(tmp_path: Path) -> None:
     assert lanes.windows("tester") == []
 
 
+def test_an_agent_this_run_cannot_start_is_not_reported_as_signed_out(tmp_path: Path) -> None:
+    # Field run: a packaged run puts a stand-in that exits 69 (EX_UNAVAILABLE) on PATH for each
+    # agent it was not set up with. A Tester moved to signed-in Codex was told to sign in.
+    lanes = Lanes(tmp_path)
+    _stub(lanes.stub, "codex",
+          'printf "codex was not set up for this run.\\nAdd it to new ones.\\n" >&2\nexit 69\n')
+    refused = lanes.lane("tester", "--agent", "codex")
+    assert refused.returncode == 69, refused.stdout + refused.stderr
+    assert "codex was not set up for this run. Add it to new ones." in refused.stderr
+    assert "signed in" not in refused.stderr and "AUTH:" not in refused.stderr
+    assert "codex login" not in refused.stderr
+    assert lanes.windows("tester") == []
+    assert [row["exit_code"] for row in lanes.refusals()] == [69]
+
+
+@pytest.mark.parametrize("name", ["codex", "codex-interactive", "claude", "cursor-agent", "agy",
+                                  "muse", "claude-ollama", "prime-agent"])
+def test_no_agents_sign_in_check_mistakes_an_unavailable_program_for_a_sign_in(
+    tmp_path: Path, name: str,
+) -> None:
+    def unavailable(argv: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(argv, 69, "", "not set up for this run\n")
+
+    with pytest.raises(lane_agent.PreflightRefused, match="not set up for this run") as refused:
+        lane_agent.preflight(name, environ={"HOME": str(tmp_path), "PATH": str(tmp_path)},
+                             billing="metered" if name == "prime-agent" else "plan",
+                             runner=unavailable)
+    assert "signed in" not in str(refused.value) and "sign-in state" not in str(refused.value)
+    assert "login" not in refused.value.remediation
+
+
 def test_an_auth_check_that_waits_for_input_is_a_login_screen() -> None:
     def waits(*_args: object, **kwargs: object) -> subprocess.CompletedProcess[str]:
         assert kwargs["stdin"] is subprocess.DEVNULL

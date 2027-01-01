@@ -108,6 +108,10 @@ class PreflightRefused(RuntimeError):
         self.remediation = remediation
 
 
+class AgentUnavailable(PreflightRefused):
+    """The program on PATH says it is not available here. Nothing is known of its sign-in."""
+
+
 @dataclass(frozen=True)
 class Agent:
     name: str
@@ -451,7 +455,7 @@ def _status(argv: Sequence[str], *, timeout: float, runner: Runner, remediation:
     if cwd is not None:
         extra["cwd"] = str(cwd)
     try:
-        return runner(
+        result = runner(
             list(argv),
             stdin=subprocess.DEVNULL,
             capture_output=True,
@@ -471,6 +475,16 @@ def _status(argv: Sequence[str], *, timeout: float, runner: Runner, remediation:
             f"the {label} CLI could not be run ({error})",
             f"install {argv[0]} and put it on PATH",
         ) from None
+    if result.returncode == os.EX_UNAVAILABLE:
+        # A packaged run stands a program that only says this in for each agent it was not set
+        # up with. Read as an answer about the sign-in, it sent a signed-in operator to log in.
+        said = " ".join((result.stderr.strip() or result.stdout.strip()).split())[:400]
+        raise AgentUnavailable(
+            f"the {label} CLI is unavailable in this run" + (f": {said}" if said else ""),
+            "make that agent available to the run, or choose another for this lane; "
+            "this is not about its account",
+        )
+    return result
 
 
 
@@ -2036,7 +2050,7 @@ def main(argv: list[str] | None = None) -> int:
     except PreflightRefused as refused:
         print(f"lane-agent: {refused}", file=sys.stderr)
         print(f"lane-agent: remediation: {refused.remediation}", file=sys.stderr)
-        return REFUSED
+        return os.EX_UNAVAILABLE if isinstance(refused, AgentUnavailable) else REFUSED
     except (OSError, ValueError, UnicodeDecodeError, KeyError, TypeError) as error:
         print(f"lane-agent: {error}", file=sys.stderr)
         return 70

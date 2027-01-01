@@ -2,6 +2,9 @@
 
 import argparse
 import json
+import re
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -55,6 +58,77 @@ def test_agy_seat_settings_allow_only_the_seat_harness_and_read_only_kindex(tmp_
         ("mcp(kindex/", f"command(/py {tools}/", f"command(python3 {tools}/",
          f"command(python {tools}/", f"command(bash {tools}/", f"command({tools}/"))
         for rule in allow)
+
+
+def _asks(allow, command):
+    """Whether Antigravity asks a person, by the rules docs/HARNESS.md records: a rule is a
+    literal command prefix, and each part of a compound command is checked separately. This
+    models those rules; it does not run Antigravity."""
+    prefixes = [rule[len("command("):-1] for rule in allow if rule.startswith("command(")]
+    parts = [part.strip() for part in re.split(r"&&|\|\||[;|&\n]", command)]
+    return not all(any(part == prefix or part.startswith(f"{prefix} ") for prefix in prefixes)
+                   for part in parts)
+
+
+def test_an_agy_seat_reads_report_status_without_asking_and_asks_for_every_report_write(tmp_path):
+    # Field run: the Orchestrator is told to check the Validator's report delivery in local run
+    # status, and each `dash_status.py show` and `--help` waited for a person at the pane.
+    from harness.run_record import agy_seat_settings
+
+    tools, run = tmp_path / "tools", tmp_path / "runs" / "r1"
+    allow = json.loads(agy_seat_settings("/repo", run, tools, "/py"))["permissions"]["allow"]
+    status = f"{tools}/dash_status.py"
+    for python in ("/py", "python3", "python"):
+        assert not _asks(allow, f"{python} {status} show --root {run}")
+        assert not _asks(allow, f"{python} {status} --help")
+    show, report = f"/py {status} show --root {run}", f"/py {status} record --root {run}"
+    for command in (
+        f"{report} --seat validator --state completed --delivered",
+        f"/py {status} update --root {run} --seat validator --state started",
+        f"/py {status} creation --root {run} --seat validator",
+        f"/py {status} task-id --root {run} --seat validator",
+        f"/py {status}",
+        f"/py {status} show",
+        f"/py {status} show --root {tmp_path}/runs/r2",
+        f"/py {status} show --root {run}-other",
+        f"/py {tmp_path}/elsewhere/dash_status.py show --root {run}",
+        f"/py -c pass {status} --help",
+        f"{show} && {report} --seat validator --state completed --delivered",
+        f"{show}; rm -r {run}",
+        f"{show} | sh",
+        f"/py {status} --help\n{report} --seat validator --state completed --delivered",
+    ):
+        assert _asks(allow, command), command
+
+
+def test_nothing_added_to_an_allowed_status_read_makes_it_write(tmp_path):
+    # A prefix rule also admits what follows it, so the program itself has to stay a read.
+    script = Path(__file__).resolve().parents[1] / "harness" / "dash_status.py"
+    root, other = tmp_path / "r1", tmp_path / "r2"
+    for run in (root, other):
+        run.mkdir()
+        (run / "harness.json").write_text(json.dumps({"run_id": run.name}))
+    report = ["record", "--root", str(root), "--seat", "validator", "--state", "completed",
+              "--delivered"]
+
+    def call(*args):
+        return subprocess.run([sys.executable, str(script), *args], capture_output=True,
+                              text=True, timeout=30)
+
+    def files():
+        return {path: path.is_file() and path.read_bytes() for path in tmp_path.rglob("*")}
+
+    before = files()
+    show = ["show", "--root", str(root)]
+    assert call(*show).returncode == 0
+    assert call("--help").returncode == 0
+    for extra in (report, report[3:], ["--state", "completed"], ["--root", str(other)],
+                  ["--root", str(other), *report]):
+        call(*show, *extra)
+        call("--help", *extra)
+    assert files() == before
+    assert call(*report).returncode == 0  # the same arguments, as their own command, do write
+    assert files() != before
 
 
 def test_only_an_agy_seat_takes_seat_settings(tmp_path, monkeypatch):

@@ -1128,7 +1128,9 @@ and they are not the same thing:
   terminal sandbox off for this session (its sandbox refuses to start the runtime's
   Python), and an allowlist of exactly the seat's harness programs under the runtime's
   Python (`dispatcher.py`, `run_record.py`, `inbox_wake.py`, `git_read.py`),
-  `tmux_lane_message.sh`, `status.sh`, `ls`, and Kindex reads and session tags. Antigravity
+  `tmux_lane_message.sh`, `status.sh`, `ls`, and Kindex reads and session tags. Of
+  `dash_status.py` only `show --root` with this run's folder and `--help` are allowed, so the
+  seat reads report status unattended and a command that writes a report still asks. Antigravity
   rules are literal command prefixes with no wildcard, and each part of a compound command
   is checked separately; git on the run's repositories is read through `git_read.py`, which
   runs only `log`, `show`, `diff`, `status`, `rev-parse`, `merge-base`, `ls-files` and
