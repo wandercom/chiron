@@ -7,6 +7,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import shutil
+import subprocess
 import sys
 import tomllib
 from collections.abc import Callable
@@ -251,3 +252,56 @@ def test_a_failed_or_skipped_briefing_leaves_no_stale_file_and_never_stops_the_l
     calls = len(_calls(log))
     assert lane_kindex.prepare(lane, home, None, briefing)["briefing"] is None
     assert "prime" not in _calls(log)[calls:]
+
+
+def test_knowledge_kindex_cannot_read_is_said_and_never_stops_the_lane(
+    tmp_path: Path, kindex: Callable[..., Path], capsys: pytest.CaptureFixture[str]
+) -> None:
+    log = kindex()
+    kin = log.parent / "kin"
+    kin.write_text(kin.read_text().replace(
+        'echo "Import complete', 'echo "no such schema" >&2; exit 1\necho "Import complete'))
+    lane = _lane(tmp_path, "coder")
+    record = lane_kindex.prepare(lane, tmp_path / "coder-home")
+    assert record["imported_nodes"] == 0
+    assert "no such schema" in record["unread"][".kin/knowledge.jsonl"]
+    assert "starts without it" in capsys.readouterr().err
+
+
+def test_a_kin_typed_in_a_lane_reaches_that_lanes_copy_only(
+    tmp_path: Path, kindex: Callable[..., Path]
+) -> None:
+    log = kindex()
+    for name in ("coder", "tester"):
+        lane = _lane(tmp_path, name)
+        (lane / ".git").mkdir()
+        record = lane_kindex.prepare(lane, tmp_path / f"{name}-home")
+        operators = {"HOME": "/operator", "KIN_PROJECT_PATH": "/operator/project",
+                     "KINDEX_HOME": "/operator/graph", "PATH": "/nowhere"}
+        subprocess.run([f"{record['command_path']}/kin", "add", "a note of its own"],
+                       env=operators, check=True, capture_output=True)
+        said, home, project = log.read_text().splitlines()[-1].split("|")
+        assert said == "add a note of its own"
+        assert Path(project) == lane.resolve() and Path(home).is_relative_to(lane.resolve())
+
+
+def test_a_lanes_codex_server_never_shares_a_name_with_the_operators(
+    tmp_path: Path, kindex: Callable[..., Path]
+) -> None:
+    """Codex reads two entries of one name as one, and a hosted one has an address."""
+    kindex()
+    record = lane_kindex.prepare(_lane(tmp_path, "coder"), tmp_path / "coder-home")
+    servers = tomllib.loads(record["mcp_override"])["mcp_servers"]
+    assert set(servers) == {"lane-kindex"}
+
+
+def test_a_relaunch_keeps_the_guidance_the_lane_started_with(
+    tmp_path: Path, kindex: Callable[..., Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    kindex()
+    monkeypatch.syspath_prepend(str(REPO / "harness"))
+    lane, home = _lane(tmp_path, "coder"), tmp_path / "coder-home"
+    monkeypatch.setenv("FACTORY_LANE_GUIDANCE", "off")
+    first = lane_kindex.prepare(lane, home, guide="codex")
+    monkeypatch.setenv("FACTORY_LANE_GUIDANCE", "claude")
+    assert lane_kindex.prepare(lane, home, guide="codex")["guidance"] == first["guidance"]
