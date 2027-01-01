@@ -138,7 +138,6 @@ def instruction(run: str, seat: str, *, binding: dict | None = None,
             "--not-delivered not-configured or --not-delivered failed and carry on. "
             "Do not replay uncertain writes. The controller's claim proves no delivery."
         ) + boundaries
-    update_target = "--root RUN_DIRECTORY" if instance is not None else "--run RUN"
     return (
         "Use your own already-configured Dash MCP connector for the run's one official "
         "outward report. Cover the whole run, including scrubbed summaries of author lanes' "
@@ -146,7 +145,7 @@ def instruction(run: str, seat: str, *, binding: dict | None = None,
         "(retry exactly), "
         "then update_task for actual start, material progress or blockers, and completion. "
         "Write only your task. Never list or read tasks. "
-        f"Use dash_status.py update {update_target} "
+        "Use dash_status.py update --root RUN_DIRECTORY "
         "--seat validator --state STATE for scrubbed arguments. Send no links, private evidence, "
         "test/oracle details, credentials or production/customer data. Record each result locally "
         f"with python3 dash_status.py record --root RUN_DIRECTORY --task-id {identifier} "

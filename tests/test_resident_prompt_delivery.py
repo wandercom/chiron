@@ -147,6 +147,29 @@ def test_an_agy_seats_status_read_is_allowed_for_paths_with_a_space(tmp_path):
         assert _asks(allow, f"{status} record --root {quote}{run}{quote} --seat validator")
 
 
+@pytest.mark.parametrize("instance", [None, "a" * 48])
+def test_an_agy_validator_is_told_the_status_command_it_may_run_unasked(tmp_path, instance):
+    # A run from before reporting identities was told `update --run RUN`, which would ask.
+    from harness import dash_status
+    from harness.run_record import agy_seat_settings
+
+    run = tmp_path / "r1"
+    settings = json.loads(agy_seat_settings("/repo", run, tmp_path, "/py", "validator"))
+    told = dash_status.instruction("r1", "validator", instance=instance)
+    [said] = re.findall(r"dash_status\.py (update .*?) for scrubbed", told)
+    command = f"{tmp_path}/dash_status.py {said}".replace("RUN_DIRECTORY", str(run))
+    assert not _asks(settings["permissions"]["allow"], f"python3 {command}")
+    run.mkdir()
+    kept = {"run_id": "r1"} | ({"dash_reporting_instance": instance} if instance else {})
+    (run / "harness.json").write_text(json.dumps(kept))
+    script = Path(dash_status.__file__)
+    prepared = subprocess.run(
+        [sys.executable, str(script), *shlex.split(command.replace("STATE", "started"))[1:]],
+        capture_output=True, text=True, timeout=30)
+    assert json.loads(prepared.stdout) == dash_status.update(
+        "r1", "validator", "started", instance=instance)
+
+
 def test_nothing_added_to_an_allowed_status_command_makes_it_write_or_read_another_run(tmp_path):
     # A prefix rule also admits what follows it, so the command itself must not write.
     script = Path(__file__).resolve().parents[1] / "harness" / "dash_status.py"
