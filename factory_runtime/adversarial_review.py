@@ -922,9 +922,22 @@ def _review_content_digest(
         # Reviews can also bind partial JSON. Hash every field in those inputs because
         # from_dict would discard unknown fields and supply defaults for missing ones.
         return digest_obj(document)
+    model: type[PatternCatalog] | type[BuildPlan]
     if generation_schema == "pattern-catalog":
-        return PatternCatalog.from_dict(document).content_digest
-    return BuildPlan.from_dict(document).content_digest
+        model, entries, payload = PatternCatalog, "patterns", "mechanism"
+    else:
+        model, entries, payload = BuildPlan, "steps", "configuration"
+
+    # The renderer orders declarations but leaves their arbitrary JSON payloads intact.
+    # Carry source positions through that ordering so freezing a deeply nested payload
+    # a second time cannot exhaust the reviewer's stack. Include every value in the hash.
+    source = document[entries]
+    indexed = [{**row, payload: {"source_index": i}} for i, row in enumerate(source)]
+    body = model.from_dict({**document, entries: indexed}).body()
+    for row in body[entries]:
+        source_index = row[payload]["source_index"]
+        row[payload] = source[source_index][payload]
+    return digest_obj(body)
 
 
 def _verify_bound_json_input(
@@ -940,14 +953,17 @@ def _verify_bound_json_input(
         raise AdversarialReviewError(f"{label} bytes do not match the review subject")
     try:
         document = json.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (ValueError, RecursionError) as exc:
         raise AdversarialReviewError(f"{label} is not valid JSON: {exc}") from exc
     if not isinstance(document, dict):
         raise AdversarialReviewError(f"{label} must be a JSON object")
-    if (
-        expected_content_digest is not None
-        and _review_content_digest(document, generation_schema) != expected_content_digest
-    ):
+    if expected_content_digest is None:
+        return document
+    try:
+        content_digest = _review_content_digest(document, generation_schema)
+    except (ValueError, RecursionError) as exc:
+        raise AdversarialReviewError(f"{label} content cannot be verified: {exc}") from exc
+    if content_digest != expected_content_digest:
         raise AdversarialReviewError(f"{label} content does not match the review subject")
     return document
 
