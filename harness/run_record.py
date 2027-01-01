@@ -794,7 +794,28 @@ AGY_SEAT_SCRIPTS = ("dispatcher.py", "run_record.py", "inbox_wake.py", "tmux_lan
                     "status.sh", "git_read.py", "dash_status.py", "lane_needs.py")
 
 
-def agy_seat_settings(repository: str, root: Path, tools: Path, python: str) -> str:
+def agy_kindex_servers(home: Path) -> list[str]:
+    """What the operator's Antigravity calls its Kindex connections: ``kindex``, and every
+    server in its own list whose name is Kindex's with or without a suffix (``kindex-home``).
+
+    A permission rule names one server, so a connection under any other name asked a person for
+    each read and a seat with nobody at the pane stopped there (a field run). A list that is
+    missing or can't be read adds nothing."""
+
+    names = {"kindex"}
+    for listed in (".gemini/config/mcp_config.json", ".gemini/antigravity-cli/mcp_config.json"):
+        try:
+            servers = json.loads((home / listed).read_text(encoding="utf-8"))["mcpServers"]
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if isinstance(servers, dict):
+            names |= {name for name in servers
+                      if re.fullmatch(r"(?i)kindex(?:[-_][a-z0-9_-]+)?", name)}
+    return sorted(names)
+
+
+def agy_seat_settings(repository: str, root: Path, tools: Path, python: str,
+                      kindex: Sequence[str] = ("kindex",)) -> str:
     """Antigravity's own per-session settings (`--settings`, never saved) for a coordinator
     seat, so its dispatcher loop (which is how it reads its inbox) runs with nobody at the pane.
 
@@ -802,9 +823,12 @@ def agy_seat_settings(repository: str, root: Path, tools: Path, python: str) -> 
     Auto mode runs an allowed command inside it, so the seat runs in accept-edits mode with the
     sandbox off (resident_command): exactly the commands listed here run without asking, as a
     person approved them in the field runs; every other command asks. It trusts the run's
-    folders and reads outside the workspace (Factory's prompts, the lane clones it reviews)."""
+    folders and reads outside the workspace (Factory's prompts, the lane clones it reviews).
 
-    allow = [f"mcp(kindex/{tool})" for tool in AGY_SEAT_KINDEX_TOOLS] + ["command(ls)"]
+    ``kindex`` names the operator's Kindex connections (agy_kindex_servers)."""
+
+    allow = [f"mcp({server}/{tool})" for server in kindex for tool in AGY_SEAT_KINDEX_TOOLS]
+    allow.append("command(ls)")
     allow += [f"command(kin {name})" for name in AGY_SEAT_KINDEX_COMMANDS]
     for script in AGY_SEAT_SCRIPTS:
         path = tools / script
@@ -890,8 +914,10 @@ def resident_command(agent: str, model: str, effort: str, prompt: str, root: Pat
         effort_args = ["--effort", effort] if effort else []
         head = [agent, "--add-dir", str(root),
                 *(["--dangerously-skip-permissions"] if unrestricted else []),
-                *(["--mode", "accept-edits", "--settings", settings]
-                  if agent == "agy" and settings else []),
+                # Without prompts the seat gets no mode: one started with both still asked.
+                *(["--mode", "accept-edits"]
+                  if agent == "agy" and settings and not unrestricted else []),
+                *(["--settings", settings] if agent == "agy" and settings else []),
                 *model_args, *effort_args]
         return [*head, *(["--prompt-interactive"] if agent == "agy" else ["--"]), prompt]
     if agent == "muse":
@@ -2086,7 +2112,8 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
                 print(f"Factory {run}: the {role} seat is Antigravity's own interactive session, "
                       f"started as before and worked by a person in its window: {why}.")
             else:
-                seat_settings = agy_seat_settings(doc["repository"], root, tools, sys.executable)
+                seat_settings = agy_seat_settings(doc["repository"], root, tools, sys.executable,
+                                                  agy_kindex_servers(Path.home()))
                 print(f"Factory {run}: the {role} seat is Antigravity's own interactive session. "
                       "It reads its inbox through its own dispatcher loop; its harness commands "
                       "Kindex, and git reads are allowed for this session only.")

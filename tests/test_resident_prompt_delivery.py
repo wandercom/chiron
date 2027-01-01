@@ -61,6 +61,42 @@ def test_agy_seat_settings_allow_only_the_seat_harness_and_kindex(tmp_path):
         for rule in allow)
 
 
+def test_an_agy_seat_reads_kindex_under_the_name_the_operator_gave_it(tmp_path):
+    # A field run: the connection was called kindex-home, only kindex was allowed, and the
+    # Orchestrator stood at "Allow calling this tool?" until the run was given up.
+    from harness.run_record import agy_kindex_servers, agy_seat_settings
+
+    listed = tmp_path / ".gemini/config/mcp_config.json"
+    listed.parent.mkdir(parents=True)
+    listed.write_text(json.dumps({"mcpServers": {
+        "kindex-home": {}, "Kindex": {}, "linear": {}, "my-kindex": {}, "kindex/x)": {}}}))
+    servers = agy_kindex_servers(tmp_path)
+    assert servers == ["Kindex", "kindex", "kindex-home"]
+    allow = json.loads(agy_seat_settings("/repo", tmp_path, tmp_path, "/py", servers))[
+        "permissions"]["allow"]
+    assert "mcp(kindex-home/search)" in allow
+    assert "mcp(kindex-home/edit)" not in allow
+
+
+@pytest.mark.parametrize("text", [None, "", "not json", "[]", '{"mcpServers": []}'])
+def test_an_unreadable_connection_list_leaves_the_usual_kindex_name(tmp_path, text):
+    from harness.run_record import agy_kindex_servers
+
+    if text is not None:
+        listed = tmp_path / ".gemini/config/mcp_config.json"
+        listed.parent.mkdir(parents=True)
+        listed.write_text(text)
+    assert agy_kindex_servers(tmp_path) == ["kindex"]
+
+
+def test_an_agy_seat_without_prompts_is_given_no_mode_that_asks(tmp_path, monkeypatch):
+    monkeypatch.setenv("FACTORY_LANE_SANDBOX", "off")
+    agy = resident_command("agy", "m", "", "the task", tmp_path, settings='{"a": 1}')
+    assert "--dangerously-skip-permissions" in agy
+    assert "--mode" not in agy
+    assert agy[agy.index("--settings") + 1] == '{"a": 1}'
+
+
 def test_only_an_agy_seat_takes_seat_settings(tmp_path, monkeypatch):
     monkeypatch.setenv("FACTORY_LANE_SANDBOX", "on")
     agy = resident_command("agy", "m", "", "the task", tmp_path, settings='{"a": 1}')
