@@ -72,6 +72,7 @@ public API is still pre-1.0.
 
 ### Changed
 
+- The Tester is told to write each test for one behavior, so that a failure says which one broke.
 - The setup of the account for `factory receipts` proves the separation on a file without a secret.
   It tried to read the real token, which would have shown it where the separation failed. Making the
   token no longer writes over one that is there.
