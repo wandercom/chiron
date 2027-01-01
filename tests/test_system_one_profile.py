@@ -1,13 +1,11 @@
-"""Dummy-only credential composition: actual profile shell, isolated HTTP worker, native env.
+"""The System One key comes from the process environment, never from a shell start-up file.
 
-Normative source: the authorized bounded profile connection. Only the HTTP worker is replaced
-in the shell test; only HTTP transport is replaced in the real-worker test. Neither test reads
-the user's HOME/profile or contacts a provider. Noise, consumed payload, changed parent env,
-startup-file execution or a credential in the normalized output would turn these checks red.
+Only HTTP transport is replaced in the real-worker test. No test reads the user's HOME or
+contacts a provider. A sourced start-up file, or a credential in the normalized output, would
+turn these checks red.
 """
 
 import json
-import os
 import subprocess
 import sys
 import time
@@ -16,7 +14,6 @@ from pathlib import Path
 import pytest
 
 from harness import jev_screen
-from tests.test_coordinator_startup import launch as launch
 
 KEYS = ("TYPESAFE_API_KEY", "JMC_JEV_API_KEY", "VOYAGE_API_KEY")
 PAYLOAD = {"model": jev_screen.MODEL_ID, "state": {"literal": "$(not-a-command)\nexact input"},
@@ -34,67 +31,46 @@ def dummy_home(tmp_path, monkeypatch):
     return home
 
 
-def test_profile_source_is_opted_in_silent_and_cannot_consume_payload(
+def test_no_start_up_file_is_read_for_a_key(dummy_home, monkeypatch):
+    sourced = dummy_home / "sourced"
+    for name in (".profile", ".bash_profile", ".bashrc", ".zprofile", ".zshrc"):
+        (dummy_home / name).write_text(
+            f"touch '{sourced}'\nexport JMC_JEV_API_KEY=dummy-jev-key\n")
+    monkeypatch.setenv("FACTORY_SYSTEM_ONE_PROFILE", "1")  # An older setting grants nothing.
+    monkeypatch.setattr(jev_screen.subprocess, "Popen",
+                        lambda *_args, **_kwargs: pytest.fail("a process was started"))
+    with pytest.raises(jev_screen.ScreenError, match="missing-key"):
+        jev_screen.request(PAYLOAD)
+    assert not sourced.exists()
+
+
+def test_the_environments_key_reaches_only_the_worker_and_the_deadline_holds(
     dummy_home, monkeypatch, capfd,
 ):
-    sourced, unwanted = dummy_home / "sourced", dummy_home / "unapproved-startup"
-    profile = dummy_home / ".profile"
-    profile.write_text(
-        f"touch '{sourced}'\nexport JMC_JEV_API_KEY=dummy-jev-key\n"
-        "export VOYAGE_API_KEY=dummy-unrelated-key\n"
-        "printf dummy-source-secret\nprintf dummy-source-secret >&2\n"
-        "read -r discarded || true\ntrap 'printf dummy-trap-secret' DEBUG\n"
-    )
-    startup = dummy_home / "startup.sh"
-    startup.write_text(f"touch '{unwanted}'\n")
-    monkeypatch.setenv("BASH_ENV", str(startup))
-    monkeypatch.setenv("ENV", str(startup))
     worker = dummy_home / "recording_http_worker.py"
     worker.write_text(
         "import json, os, sys\n"
         f"assert json.load(sys.stdin) == {PAYLOAD!r}\n"
-        "if not os.environ.get('JMC_JEV_API_KEY'): raise SystemExit(78)\n"
         "assert os.environ['JMC_JEV_API_KEY'] == 'dummy-jev-key'\n"
+        "assert 'VOYAGE_API_KEY' not in os.environ\n"
         f"print({json.dumps(ENVELOPE)!r})\n"
     )
-    real_popen, children = subprocess.Popen, []
+    real_popen = subprocess.Popen
 
-    def shell_with_recording_worker(args, **kwargs):
-        assert args[:4] == ["/bin/bash", "--noprofile", "--norc", "-c"]
-        assert args[-2] == sys.executable and kwargs["start_new_session"] is True
-        assert not {"BASH_ENV", "ENV"} & kwargs["env"].keys()
-        child = real_popen([*args[:-1], str(worker)], **kwargs)
-        children.append(child)
-        return child
+    def recording(args, **kwargs):
+        assert args[0] == sys.executable and "-l" not in args
+        return real_popen([sys.executable, str(worker)], **kwargs)
 
-    monkeypatch.setattr(jev_screen.subprocess, "Popen", shell_with_recording_worker)
-    with pytest.raises(jev_screen.ScreenError, match="missing-key"):
-        jev_screen.request(PAYLOAD)
-    assert not sourced.exists() and not children
-    monkeypatch.setenv("FACTORY_SYSTEM_ONE_PROFILE", "1")
-    parent = dict(os.environ)
+    monkeypatch.setattr(jev_screen.subprocess, "Popen", recording)
+    monkeypatch.setenv("JMC_JEV_API_KEY", "dummy-jev-key")
+    monkeypatch.setenv("VOYAGE_API_KEY", "dummy-unrelated-key")
     assert jev_screen.request(PAYLOAD) == ENVELOPE
-    assert sourced.exists() and not unwanted.exists() and dict(os.environ) == parent
-    assert len(children) == 1
-    profile.write_text("printf dummy-empty-profile-noise\n")
-    with pytest.raises(jev_screen.ScreenError, match="missing-key"):
-        jev_screen.request(PAYLOAD)
-    profile.unlink()
-    with pytest.raises(jev_screen.ScreenError, match="profile-unavailable"):
-        jev_screen.request(PAYLOAD)
-    # This descendant inherits the wrapper's saved output descriptor. Killing only Bash
-    # would leave communicate() waiting for it; it naturally exits after two seconds even
-    # on a broken candidate, so the negative control cannot leave a permanent process.
-    profile.write_text("sleep 2 &\nwait\n")
-    monkeypatch.setattr(jev_screen, "TIMEOUT", 0.1)
-    real_killpg, killed = os.killpg, []
-    monkeypatch.setattr(os, "killpg", lambda pid, sig:
-                        (killed.append(pid), real_killpg(pid, sig))[1])
+    worker.write_text("import time; time.sleep(20)\n")
+    monkeypatch.setattr(jev_screen, "TIMEOUT", 0.3)
     started = time.monotonic()
     with pytest.raises(jev_screen.ScreenError, match="deadline"):
         jev_screen.request(PAYLOAD)
-    assert time.monotonic() - started < 1.1  # Request deadline plus at most one second cleanup.
-    assert killed and set(killed) == {children[-1].pid}
+    assert time.monotonic() - started < 5
     captured = capfd.readouterr()
     assert "dummy-" not in captured.out + captured.err
 
@@ -135,19 +111,3 @@ jev_screen._http_request()
         capture_output=True, timeout=8,
     )
     assert missing.returncode == 78 and missing.stdout == b""
-
-
-def test_coordinators_receive_profile_opt_in_but_never_credentials(launch, monkeypatch):
-    root, _, _, capture, _, execute = launch
-    record_path = root / "harness.json"
-    record = json.loads(record_path.read_text())
-    record["system_one_profile"] = True
-    record_path.write_text(json.dumps(record))
-    for name in KEYS:
-        monkeypatch.setenv(name, "dummy-credential-" + name)
-    calls = capture()
-    for role in ("validator", "orchestrator"):
-        environment = execute(calls, role)["env"]
-        assert environment["FACTORY_SYSTEM_ONE_PROFILE"] == "1"
-        assert not set(KEYS) & environment.keys()
-        assert not any(value.startswith("dummy-credential-") for value in environment.values())

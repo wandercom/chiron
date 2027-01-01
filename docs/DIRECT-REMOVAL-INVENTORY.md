@@ -29,7 +29,7 @@ This inventory describes the uncommitted candidate on `fix/direct-factory-cleanu
 
 ## Necessary mechanisms added or retained
 
-- `role_inputs.py` prepares the Coder's source-minus-tests and Tester's selected interfaces/specification from the pinned commit, with fresh Git history and no shared `.kin`. Actual files, including Git-ignored files, are checked before first handoff. The Validator must still judge whether selected document content leaks implementation.
+- `role_inputs.py` prepares the Coder's source-minus-tests and Tester's selected interfaces/specification from the pinned commit, with fresh Git history. Each also gets its own copy of the pinned commit's `.kin`; neither sees the other's changes to it. Actual files, including Git-ignored files, are checked before first handoff. The Validator must still judge whether selected document content leaks implementation.
 - The existing dispatcher has a read-only `--observe` path for the resident Orchestrator to consume all other roles' retained activity and coordinator messages. Offsets paginate bytes; they do not become review debt or process-stop authority.
 - Persistent native author transport retains exact process/session bindings, literal messages and real acknowledgments. It does not use panes as an input fallback.
 - Exact private tmux targeting, safe reads of author-owned Git, credential isolation, scoped author Kindex, metered cost boundaries and genuine permission/custody protections remain.

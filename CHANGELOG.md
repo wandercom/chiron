@@ -7,6 +7,15 @@ public API is still pre-1.0.
 
 ### Added
 
+- The Coder and the Tester each start from the `.kin` at their checkout and change it in their
+  own copy, with Kindex's background guidance on. Neither sees the other's records or advice
+  while they work. The Validator can withhold a record or a file of it from either
+  (`role_inputs.py --exclude-record`, `--exclude`). `harness/lane_kin.py combine` brings both
+  together for the Validator, and takes nothing it withheld as removed. A reviewer on
+  the operator's plan gives the guidance, never one that bills an API key; `FACTORY_LANE_GUIDANCE` names one or turns it `off`. See
+  [A lane's own Kindex](docs/HARNESS.md#a-lanes-own-kindex).
+- An Antigravity coordinator saves to the operator's Kindex, reads company knowledge through it
+  and types `kin search` without asking a person each time.
 - When a model uses up its plan, the next best one can take its role over so the work goes on,
   even if it already holds another role. Both coordinators are told that a seat looks used up, and
   one of them hands it on with `factory hand-on RUN --slot SLOT`; a screen or log never ends a
@@ -15,6 +24,16 @@ public API is still pre-1.0.
   `[overage] approved` names the models whose paid use past a plan is approved for a run: they
   keep their role past a limit or a spend cap, and the estimate is told. Explicit wall caps and
   the caps of a qualification probe still hold. See [When a model is used up](docs/NEXT-BEST.md).
+- The Coder and the Tester work in the project itself, on every model. A request of theirs for
+  anything outside the run's own repository working tree gets a plain no and the run carries
+  on; it is never an approval question and never ends the run. Reading other runs' work stays
+  allowed. Scratch goes in `.factory-scratch/`, kept out of commits. The refusal becomes a
+  need for the Validator (so does a `FACTORY_NEED:` ask); the Orchestrator diagnoses it first,
+  starting from the view that it was misunderstood or imagined, and the Validator does it or
+  declines it (`harness/lane_needs.py`, `tmux_lane_message.sh ... need`). Enforced by one
+  decision (`factory_core/project_boundary.py`) given to Claude Code, Codex and Cursor lanes as
+  a pre-tool hook and to Muse and Antigravity lanes through their permission requests. See
+  [The project boundary and the ask channel](docs/SOFTWARE-FACTORY.md#the-project-boundary-and-the-ask-channel).
 - `[run_rules]` in the operator's configuration holds runs to rules they keep elsewhere: which
   models may start, for which project, person, run or machine, and who may use Fast mode.
   Factory asks a rules engine (`signet-eval judge`) before each new start, and records the
@@ -58,6 +77,13 @@ public API is still pre-1.0.
 
 ### Removed
 
+- No run reads a shell start-up file. Claude Code's launcher is looked up as an executable:
+  `cl` when `PATH` has one, otherwise `claude`. A `cl` that is only a shell function is no
+  longer used, so Claude starts with the permissions of its own settings. To keep it, put it on
+  `PATH` as a script, name a script in `FACTORY_CLAUDE_LAUNCHER`, or set
+  `FACTORY_LANE_SANDBOX=off`. System One checks take their key only from the environment of the
+  process that makes the check, and say they are unavailable without it. A `[system_one] profile`
+  setting is still accepted and has no effect.
 - Setup no longer installs signet-eval: the `policy` component is gone, no agent gets its
   hooks or its MCP server, and the devshell need not carry it. **A machine set up from now
   on has no tool-call guard until you register one**; nessus takes its place, and setup does
@@ -72,6 +98,10 @@ public API is still pre-1.0.
 
 ### Changed
 
+- Claude Code and Codex author lanes start without the operator's MCP servers, connectors and
+  session memory, and Claude Code without the instruction files of the home folder and the
+  folders above the project. Cursor's hook refuses calls to any server but the lane's. See
+  [Memory isolation](docs/HARNESS.md#memory-isolation-said-plainly).
 - The Tester is told to write each test for one behavior, so that a failure says which one broke.
 - The setup of the account for `factory receipts` proves the separation on a file without a secret.
   It tried to read the real token, which would have shown it where the separation failed. Making the

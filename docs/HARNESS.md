@@ -298,7 +298,9 @@ There is no Darwin verifier or production enable switch in this change.
 
 The Validator uses `harness/role_inputs.py prepare` to make separate author repositories.
 Coder receives source minus withheld tests; Tester receives selected public interfaces
-and specifications, or an empty tree with the behavioral brief. Fresh Git histories
+and specifications, or an empty tree with the behavioral brief. Both also get the committed
+`.kin`. `--exclude-record ID` (or its title, for one written without an ID) leaves a
+knowledge record out of one author's copy, with every link to it, and the Tester's `--exclude` leaves out `.kin` or part of it. Fresh Git histories
 prevent omitted files from leaking through prior commits. The Validator must also inspect
 semantic content; a digest cannot establish that a document contains no implementation.
 
@@ -309,9 +311,11 @@ work needs an explicit budget and a reserved spend cap; plan-based work does not
 fabricated budget. A successful reservation retry reuses the same cap. Corrupt or partial
 budget evidence is preserved and reported, not treated as free capacity.
 
-Every role retrieves relevant Kindex context when authorized. Author memory remains
-private, with curated common context; a shared live graph must not leak one author's
-work to the other. Retrieval receipts are not an execution prerequisite.
+Every role retrieves relevant Kindex context and has its background guidance. An author's
+is its own, built from the `.kin` at its checkout and any seed both authors get; a shared live
+graph must not leak one author's work to the other. Coordinators use the operator's. See
+[Knowledge](SOFTWARE-FACTORY.md#knowledge) and [A lane's own Kindex](#a-lanes-own-kindex).
+Retrieval receipts are not an execution prerequisite.
 
 ### Native agent environment
 
@@ -329,20 +333,25 @@ Ollama. The run retains these selections across starts and resumes.
 
 ### Claude Code is the operator's own interactive session
 
-Claude Code is never run in print mode (`-p`), never billed to an API key, never has its
-own state files read or rewritten, and never has the operator's settings, hooks, plugins,
-`CLAUDE.md` or MCP servers suppressed. A Claude seat or lane is the interactive program,
+Claude Code is never run in print mode (`-p`), never billed to an API key, and never has its
+own state files read or rewritten. A seat keeps the operator's settings, hooks, plugins,
+`CLAUDE.md` and MCP servers; a Coder or Tester lane keeps the settings, hooks and plugins. A Claude seat or lane is the interactive program,
 started through the operator's launcher on a terminal the lane wrapper owns
 (`harness/native_session.py`) and shown in its tmux window, where the operator can use it.
-One lane-only exception: a Claude lane disables the operator's Kindex plugin
-(`kindex@kindex`, `kindex@skills-dir`), whose session-start prime reads the operator's own
-graph, and runs `kin prime` from its scoped lane Kindex instead (`harness/agents.py`).
+What a lane leaves out is every other source of knowledge than its repository and its own
+Kindex (`harness/author_config.py`): MCP servers other than the lane's and the account's own
+connectors (`--strict-mcp-config`), instruction files outside its project (the home folder's
+and those of the folders above it, through `claudeMdExcludes`), Claude Code's own memory, and
+the operator's Kindex plugin (`kindex@kindex`, `kindex@skills-dir`), whose session-start prime
+reads the operator's own graph. The lane runs `kin prime` from its own instead.
 
 - **Launcher.** A `claude` entry in the run's `FACTORY_AGENT_BIN` selects the executable.
-  Otherwise `FACTORY_CLAUDE_LAUNCHER` names the command. Unset, it is `cl` when the
-  operator's login shell defines it, otherwise the `claude` executable. A shell function is
-  run by the login shell (`$SHELL -l -c`), which sources the operator's profile itself. The
-  API-billing variables are unset immediately before the launcher runs; none is ever set.
+  Otherwise `FACTORY_CLAUDE_LAUNCHER` names the command. Unset, it is the `cl`
+  executable when `PATH` has one, otherwise `claude`. A launcher is always an executable. A
+  function or alias from a shell start-up file is not used: no run starts a login shell or
+  reads `~/.profile`, `~/.bash_profile` or any other start-up file, whose other contents are
+  the operator's own. To keep such a launcher, put a script of that name on `PATH`. The
+  API-billing variables are removed from the environment; none is ever set.
 - **Certificates (opt-in).** Seats and lanes start from a rebuilt environment that drops
   certificate settings. With `FACTORY_PASS_CA_CERTS=1` exported before the run starts,
   `NIX_SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `SSL_CERT_FILE`, `SSL_CERT_DIR`,
@@ -360,9 +369,7 @@ graph, and runs `kin prime` from its scoped lane Kindex instead (`harness/agents
   permissive flags, and stays permissive) and their Claude Code settings. An operator who
   wants the permissive mode from the `claude` executable selects it explicitly with
   `FACTORY_LANE_SANDBOX=off`, and the Factory then passes Claude Code's own
-  `--dangerously-skip-permissions`. Nothing is passed over a launcher that is the
-  operator's own shell function, even then: the function is the more specific choice. A
-  lane launch prints which of these applies. A session whose settings make it ask leaves
+  `--dangerously-skip-permissions`. A lane launch prints which of these applies. A session whose settings make it ask leaves
   the question in its window; from the Factory's side it stays `prompt-observed`, or
   `asking-operator` when Claude Code reports the question.
 - **Messages** are typed into that terminal, to the exact process the wrapper started,
@@ -482,7 +489,9 @@ candidate guard were exercised on temporary repositories, not through a live lan
   lane's file allows `Mcp(lane-kindex:*)`, the tools of the lane's own Kindex server and
   nothing else (named `lane-kindex` rather than `kindex` so the rule cannot match a server
   of the operator's), and `Shell(*)`, so shell commands run without a question each, as in
-  Codex lanes. The operator's own deny rules and Signet's hooks still apply.
+  Codex lanes. The operator's own deny rules and Signet's hooks still apply. The operator's
+  servers still load, since Cursor has no option against it; the lane's project hook refuses
+  every call to one.
 - **Cursor's co-author trailer.** Cursor adds `Co-authored-by: Cursor
   <cursoragent@cursor.com>` to its commits itself, and the setting that turns it off is
   accepted only in the operator's own `~/.cursor` configuration, which the Factory does not
@@ -1128,9 +1137,11 @@ and they are not the same thing:
   terminal sandbox off for this session (its sandbox refuses to start the runtime's
   Python), and an allowlist of exactly the seat's harness programs under the runtime's
   Python (`dispatcher.py`, `run_record.py`, `inbox_wake.py`, `git_read.py`),
-  `tmux_lane_message.sh`, `status.sh`, `ls`, and Kindex reads and session tags. Of
-  `dash_status.py` only `show --root` with this run's folder and `--help` are allowed, so the
-  seat reads report status unattended and a command that writes a report still asks. Antigravity
+  `tmux_lane_message.sh`, `status.sh`, `ls`, and Kindex: its reads (typed `kin search`,
+  `kin show` and `kin context` too), its session tags, and saving what the seat learned.
+  Changing or removing what is already there asks. Of `dash_status.py` only `show --root` with
+  this run's folder and `--help` are allowed, so the seat reads report status unattended and a
+  command that writes a report still asks. Antigravity
   rules are literal command prefixes with no wildcard, and each part of a compound command
   is checked separately; git on the run's repositories is read through `git_read.py`, which
   runs only `log`, `show`, `diff`, `status`, `rev-parse`, `merge-base`, `ls-files` and
@@ -1315,12 +1326,47 @@ may decide what the guard does.
 ### Memory isolation, said plainly
 
 A launch records `memory_isolation` and prints it. `lane-only` means the lane sees its
-scoped Kindex and none of the operator's MCP servers. `beside-operator` (Claude, Cursor, Muse,
-Antigravity and Codex lanes) means the operator's settings and MCP servers are intact and the lane's Kindex is
-added beside them: any memory server the operator configured is visible to the lane, so
-Coder and Tester independence rests on their separate inputs and clones, not on memory.
-That is the consequence of not suppressing the operator's configuration, and it is the
-operator's to weigh.
+own Kindex and none of the operator's MCP servers, connectors or session memory: Claude Code
+and Codex lanes start without them. Codex has no one switch for that, so the launch lists what
+it would load, turns each off, and lists again. An author whose Codex gives no such list, or
+still shows one on, is not started (exit 70), and the refusal says what to run.
+`beside-operator` (Cursor, Muse and Antigravity lanes) means the client has no such
+option: the operator's servers load beside the lane's Kindex. Cursor's hook refuses every call
+to one; Muse and Antigravity refuse only the calls they ask permission for, so there the rest
+is an instruction in the lane's brief. Codex also has no option against the operator's
+`AGENTS.md` in its home folder: a lane is told that what it says of Kindex or another memory
+is not for it, and the server it would name is off.
+
+### A lane's own Kindex
+
+Each author's Kindex holds the `.kin` of its checkout and the seed both authors get
+(`harness/lane_kindex.py`). Its store is private to the slot. The MCP server and a `kin` typed
+in the lane's shell reach the same store and write to that clone's `.kin` only, whatever
+Kindex the machine has. A `.kin` that Kindex cannot read is named at the launch and the lane
+starts without it.
+
+**Guidance** (`harness/lane_guidance.py`) is Kindex's own hooks run for that lane alone. A
+reviewer reads the lane's conversation in the background, against the lane's Kindex, and its
+advice comes back at the next prompt or tool call. The reviewer is a program the operator is
+signed in to on a plan, by that program's own word: the lane's own first, then another. One
+signed in with an API key is passed over, so advice never costs per use, and it is shown no
+key. `FACTORY_LANE_GUIDANCE` names one
+(`claude`, `codex` or `antigravity`) or turns it `off`. Its use counts against that plan. A
+relaunch keeps what the lane started with. Without a reviewer the hooks stay, and the launch
+says what is missing.
+
+| Lane | Advice arrives |
+|---|---|
+| Claude Code | At a prompt, around a tool call, and when a turn ends. |
+| Codex | At the start, at a prompt and after a tool call. |
+| Cursor | At the start and after a tool call. |
+| Muse, Antigravity | Beside the next message the lane is sent. |
+| Codex on Ollama, Prime | Never: these lanes have no hooks for it. |
+
+Under a kernel boundary that holds the lane's home there is no reviewer, since it needs the
+operator's sign-in. Checked with a stand-in reviewer for Claude Code, Codex, Cursor and
+Antigravity hooks: an author was told what its own conversation earned, and the other author
+was told nothing of it. **Not yet run:** a provider's own review of a live lane.
 
 ### Providers not yet native, and exactly why
 

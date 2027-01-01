@@ -3,6 +3,7 @@
 import argparse
 import json
 import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -31,7 +32,7 @@ def test_claude_prompt_survives_variadic_directory_argument(
     assert list(map(Path, parsed.add_dir)) == [tmp_path]
 
 
-def test_agy_seat_settings_allow_only_the_seat_harness_and_read_only_kindex(tmp_path):
+def test_agy_seat_settings_allow_only_the_seat_harness_and_kindex(tmp_path):
     # Field runs: an Antigravity Orchestrator asked a person for every dispatcher call and
     # every Kindex read, so its polling loop (and so its inbox) stalled with nobody at the pane.
     from harness.run_record import AGY_SEAT_KINDEX_TOOLS, agy_seat_settings
@@ -44,6 +45,12 @@ def test_agy_seat_settings_allow_only_the_seat_harness_and_read_only_kindex(tmp_
     assert f"command(bash {tools / 'tmux_lane_message.sh'})" in allow
     assert sorted(rule for rule in allow if rule.startswith("mcp(")) == sorted(
         f"mcp(kindex/{tool})" for tool in AGY_SEAT_KINDEX_TOOLS)
+    assert not {"edit", "supersede", "invalidate", "ingest"} & set(AGY_SEAT_KINDEX_TOOLS)
+    # A field run stopped at these two, with nobody at the pane. Only the reads of
+    # dash_status.py are allowed: the program itself would admit its report writes.
+    assert f"command(/py {tools / 'dash_status.py'} show --root {tmp_path / 'run'})" in allow
+    assert f"command(/py {tools / 'dash_status.py'})" not in allow
+    assert "command(kin search)" in allow
     assert settings["enableTerminalSandbox"] is False
     # Git is read only through git_read.py: no rule names git itself, so `git -C X push`,
     # `commit` or `config` cannot match (Antigravity rules are literal prefixes, no wildcard).
@@ -55,19 +62,30 @@ def test_agy_seat_settings_allow_only_the_seat_harness_and_read_only_kindex(tmp_
     assert not any("*" in rule or rule.startswith(("write_file(", "command(bash)"))
                for rule in allow)
     assert all(rule == "command(ls)" or rule.startswith(
-        ("mcp(kindex/", f"command(/py {tools}/", f"command(python3 {tools}/",
+        ("mcp(kindex/", "command(kin ", f"command(/py {tools}/", f"command(python3 {tools}/",
          f"command(python {tools}/", f"command(bash {tools}/", f"command({tools}/"))
         for rule in allow)
 
 
 def _asks(allow, command):
-    """Whether Antigravity asks a person, by the rules docs/HARNESS.md records: a rule is a
-    literal command prefix, and each part of a compound command is checked separately. This
-    models those rules; it does not run Antigravity."""
-    prefixes = [rule[len("command("):-1] for rule in allow if rule.startswith("command(")]
-    parts = [part.strip() for part in re.split(r"&&|\|\||[;|&\n]", command)]
-    return not all(any(part == prefix or part.startswith(f"{prefix} ") for prefix in prefixes)
-                   for part in parts)
+    """Whether Antigravity asks a person, by its published permission rules
+    (https://antigravity.google/docs/cli/permissions): a rule matches a command's first words,
+    word by word, quoted words included; each part of a pipeline or chain has to match; and
+    command substitution needs an exact match. This models those rules; it does not run
+    Antigravity."""
+    rules = [shlex.split(rule[len("command("):-1]) for rule in allow
+             if rule.startswith("command(")]
+    if re.search(r"\$\(|`|<\(", command):
+        return True
+    words = shlex.shlex(command.replace("\n", ";"), posix=True, punctuation_chars=True)
+    words.whitespace_split = True
+    parts = [[]]
+    for word in words:
+        if set(word) <= set(";|&"):
+            parts.append([])
+        else:
+            parts[-1].append(word)
+    return not all(any(part[:len(rule)] == rule for rule in rules) for part in parts)
 
 
 def test_an_agy_seat_reads_report_status_without_asking_and_asks_for_every_report_write(tmp_path):
@@ -97,8 +115,23 @@ def test_an_agy_seat_reads_report_status_without_asking_and_asks_for_every_repor
         f"{show}; rm -r {run}",
         f"{show} | sh",
         f"/py {status} --help\n{report} --seat validator --state completed --delivered",
+        f"{show} $({report} --seat validator --state completed --delivered)",
     ):
         assert _asks(allow, command), command
+
+
+def test_an_agy_seats_status_read_is_allowed_for_a_run_folder_with_a_space(tmp_path):
+    from harness.run_record import agy_seat_settings
+
+    tools, run = tmp_path / "the tools", tmp_path / "my runs" / "r1"
+    allow = json.loads(agy_seat_settings("/repo", run, tools, "/py"))["permissions"]["allow"]
+    for quote in ("'", '"'):
+        status = f"{quote}{tools}/dash_status.py{quote}"
+        assert not _asks(allow, f"/py {status} show --root {quote}{run}{quote}")
+        assert not _asks(allow, f"/py {status} --help")
+        assert _asks(allow, f"/py {status} show --root {quote}{tmp_path}/my runs/r2{quote}")
+        assert _asks(allow, f"/py {status} show --root {quote}{tmp_path}/my{quote}")
+        assert _asks(allow, f"/py {status} record --root {quote}{run}{quote} --seat validator")
 
 
 def test_nothing_added_to_an_allowed_status_read_makes_it_write_or_read_another_run(tmp_path):

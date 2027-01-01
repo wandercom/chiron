@@ -67,7 +67,7 @@ def fixture_environment(
         "XDG_DATA_HOME": str(data), "FACTORY_CONFIG": str(settings),
         "FACTORY_PYTHON": str(python), "PYTHONNOUSERSITE": "1",
         "GIT_CONFIG_GLOBAL": str(git_config), "GIT_CONFIG_NOSYSTEM": "1",
-        "FACTORY_SEAT_BILLING": "plan", "FACTORY_SYSTEM_ONE_PROFILE": "0",
+        "FACTORY_SEAT_BILLING": "plan",
     }
     for role in ("VALIDATOR", "ORCHESTRATOR", "CODER", "TESTER"):
         env[f"FACTORY_{role}_AGENT"] = "agy" if role == "ORCHESTRATOR" else "codex"

@@ -51,6 +51,9 @@ def _stub(directory: Path, name: str, body: str) -> None:
 def _codex_stub(directory: Path, *, signed_in: bool) -> None:
     _stub(directory, "codex", (
         'if [ "${1:-}" = "--version" ]; then echo "codex-cli 0.162.0-test"; exit 0; fi\n'
+        # What its operator configured: nothing, so there is nothing to keep from an author.
+        'case "$*" in *"features list") echo "apps stable false"; exit 0;;\n'
+        '  *"mcp list --json") echo "[]"; exit 0;; esac\n'
         'if [ "${1:-}" = login ] && [ "${2:-}" = status ]; then '
         + ('echo "Logged in using ChatGPT"; exit 0; fi\n' if signed_in
            else 'echo "Not logged in"; exit 1; fi\n')
@@ -1774,8 +1777,11 @@ def test_a_lanes_commands_get_the_cache_and_runtime_on_launch_and_resume(tmp_pat
     expected_path = os.pathsep.join((supplied_path, "/usr/sbin", "/sbin"))
     [launch_path] = [token.removeprefix("PATH=") for token in shlex.split(call)
                      if token.startswith("PATH=")]
-    assert launch_path.startswith(f"{runtime}{os.pathsep}")
+    # The lane's own `kin` comes first, then the selected runtime, then the operator's PATH.
+    own = lanes.root.resolve() / "tmux-lanes" / "coder-kindex-home" / "bin"
+    assert launch_path.startswith(os.pathsep.join((str(own), str(runtime), "")))
     assert launch_path.endswith(f"{os.pathsep}{expected_path}")
+    assert {path.name for path in own.iterdir()} == {"kin"}
     assert "allow_login_shell=false" in call  # never the operator's login shell (booking#199)
     row = read_chain(lanes.root / "tmux-lanes" / "coder-launch.jsonl")[-1]
     assert row["lane_env"] == {"cache_env": {"DENO_DIR": str(store)},
