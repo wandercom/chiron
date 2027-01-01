@@ -65,19 +65,27 @@ def _inventory(ledger: CapabilityLedger) -> dict:
     }
 
 
-def _read(kernel, ledger, history, *, preview=None):
+def _reload(ledger: CapabilityLedger) -> CapabilityLedger:
+    return CapabilityLedger.from_dict(json.loads(json.dumps(_inventory(ledger))))
+
+
+def _read(kernel, ledger, in_flight=(), *, shipped=(), preview=None):
     """A replay or preview must leave the kernel and both inventories intact."""
     original_kernel = kernel.to_dict()
-    expected = {
-        "shipped": [entry for entry in history if entry["stage"] == "shipped"],
-        "in_flight": [entry for entry in history if entry["stage"] != "shipped"],
-    }
-    entries = history if preview is None else [*history, preview]
+    # A stage label alone cannot tell us which inventory the caller supplied.
+    expected = {"shipped": list(shipped), "in_flight": list(in_flight)}
+    entries = [*shipped, *in_flight]
+    if preview is not None:
+        entries.append(preview)
     candidate_args = () if preview is None else (load_delta(preview),)
 
     def read_once(kernel, ledger):
         model = ledger.replay(kernel, *candidate_args).to_dict()
-        result = analyze(kernel, ledger, *candidate_args).to_dict()
+        analysis = analyze(kernel, ledger, *candidate_args)
+        result = analysis.to_dict()
+        # This D0 rule must block both a proven conflict and an unknown endpoint.
+        assert analysis.blocked is (result["status"] != "satisfied")
+        assert analysis.satisfied is (result["status"] == "satisfied")
         assert kernel.to_dict() == original_kernel
         assert _inventory(ledger) == expected
         assert [entry.to_dict() for entry in ledger.deltas(*candidate_args)] == entries
@@ -87,7 +95,7 @@ def _read(kernel, ledger, history, *, preview=None):
     first = read_once(kernel, ledger)
     assert read_once(kernel, ledger) == first
     restored_kernel = InvariantKernel.from_dict(json.loads(json.dumps(original_kernel)))
-    restored_ledger = CapabilityLedger.from_dict(json.loads(json.dumps(_inventory(ledger))))
+    restored_ledger = _reload(ledger)
     assert read_once(restored_kernel, restored_ledger) == first
     assert read_once(restored_kernel, restored_ledger) == first
     return first
@@ -158,14 +166,65 @@ def test_cancel_page_override_exposes_the_shipped_violation(kernel):
     print_run = _delta("print", "shipped", flows=[_transfer()])
     cover = _delta("cover", nodes=[_page("blank", "Temporary leaf")])
     stop = _delta("cover", "cancelled")
-    shipped = CapabilityLedger(shipped=(load_delta(print_run),))
-    _assert_active(_read(kernel, shipped, [print_run]), [print_run], "violated")
+    baseline = CapabilityLedger(shipped=(load_delta(print_run),))
+    _assert_active(_read(kernel, baseline, shipped=[print_run]), [print_run], "violated")
 
-    covered = shipped.append(load_delta(cover))
-    history = [print_run, cover]
-    _assert_active(_read(kernel, covered, history), history, "satisfied")
+    covered = baseline.append(load_delta(cover))
+    view = _read(kernel, covered, [cover], shipped=[print_run])
+    _assert_active(view, [print_run, cover], "satisfied")
     uncovered = covered.append(load_delta(stop))
-    _assert_active(_read(kernel, uncovered, [*history, stop]), [print_run], "violated")
+    view = _read(kernel, uncovered, [cover, stop], shipped=[print_run])
+    _assert_active(view, [print_run], "violated")
+
+
+def test_mixed_stage_cancellation_cannot_revive_a_defaulted_page_override(kernel):
+    """Round 3 (A52, W9). Removing only the explicit edit would hide the shipped conflict."""
+    print_run = _delta("print", "shipped", flows=[_transfer()])
+    draft = _delta("cover", "candidate", nodes=[_page("blank", "First proof")])
+    revision = _delta("cover", "in_flight", nodes=[_page("dry", "Second proof")])
+    stop = _delta("cover", "cancelled")
+
+    # The delta schema defaults an omitted stage to candidate. Both edits are pending.
+    submitted = draft.copy()
+    del submitted["stage"]
+    ledger = CapabilityLedger(shipped=(load_delta(print_run),)).append(load_delta(submitted))
+    view = _read(kernel, ledger, [draft], shipped=[print_run])
+    _assert_active(view, [print_run, draft], "satisfied")
+
+    ledger = ledger.append(load_delta(revision))
+    edits = [draft, revision]
+    view = _read(kernel, ledger, edits, shipped=[print_run])
+    _assert_active(view, [print_run, *edits], "satisfied")
+
+    cancelled = ledger.append(load_delta(stop))
+    view = _read(kernel, cancelled, [*edits, stop], shipped=[print_run])
+    repeated = _reload(cancelled).append(load_delta(stop))
+    retried = _read(kernel, repeated, [*edits, stop, stop], shipped=[print_run])
+    _assert_active(view, [print_run], "violated")
+    _assert_active(retried, [print_run], "violated")
+
+
+@pytest.mark.parametrize("stage", ["candidate", "in_flight", "runtime", "shipped"])
+def test_cancellation_distinguishes_inventories_even_with_identical_id_and_stage(kernel, stage):
+    """Filtering by stage would drop the shipped return or retain the pending transfer."""
+    reverse = {"source": "page", "target": "tray", "relation": "return"}
+    base = _delta("madder", stage, nodes=[_page("bound", "Printed leaf")], flows=[reverse])
+    transfer = _delta("madder", stage, flows=[_transfer()])
+    other = _delta("madder-lake", stage, nodes=[{"id": "pad", "roles": ["dry"]}])
+    stop = _delta("madder", "cancelled")
+    ledger = CapabilityLedger.from_dict({"shipped": [base], "in_flight": [transfer, other]})
+    view = _read(kernel, ledger, [transfer, other], shipped=[base])
+    _assert_active(view, [base, transfer, other], "violated")
+
+    cancelled = ledger.append(load_delta(stop))
+    view = _read(kernel, cancelled, [transfer, other, stop], shipped=[base])
+    _assert_active(view, [base, other], "satisfied")
+
+    # The same ID and label can authorize a new transfer without reviving the old one.
+    fresh = _delta("madder", stage, flows=[_transfer("glaze")])
+    resumed = _reload(cancelled).append(load_delta(fresh))
+    view = _read(kernel, resumed, [transfer, other, stop, fresh], shipped=[base])
+    _assert_active(view, [base, other, fresh], "violated")
 
 
 def test_tombstone_alone_cannot_introduce_its_own_nodes_or_flows(kernel):
@@ -178,13 +237,11 @@ def test_tombstone_alone_cannot_introduce_its_own_nodes_or_flows(kernel):
 def test_cancellation_spares_other_ids_and_shipped_work(kernel, feature, stage):
     transfer = _delta(feature, stage, nodes=[_page("bound", "Printed leaf")], flows=[_transfer()])
     stop = _delta("madder", "cancelled")
-    ledger = CapabilityLedger.from_dict(
-        {
-            "shipped": [transfer] if stage == "shipped" else [],
-            "in_flight": [transfer] if stage == "in_flight" else [],
-        }
-    ).append(load_delta(stop))
-    _assert_active(_read(kernel, ledger, [transfer, stop]), [transfer], "violated")
+    shipped = [transfer] if stage == "shipped" else []
+    pending = [transfer] if stage == "in_flight" else []
+    ledger = CapabilityLedger.from_dict({"shipped": shipped, "in_flight": pending})
+    view = _read(kernel, ledger.append(load_delta(stop)), [*pending, stop], shipped=shipped)
+    _assert_active(view, [transfer], "violated")
 
 
 def test_withdraw_all_matching_edits_then_reactivate_only_new_work(kernel):
@@ -199,23 +256,25 @@ def test_withdraw_all_matching_edits_then_reactivate_only_new_work(kernel):
     ledger = CapabilityLedger(shipped=(load_delta(base),))
     for edit in (first, other, second):
         ledger = ledger.append(load_delta(edit))
-    history = [base, first, other, second]
-    _assert_active(_read(kernel, ledger, history), history, "satisfied")
+    history = [first, other, second]
+    _assert_active(_read(kernel, ledger, history, shipped=[base]), [base, *history], "satisfied")
 
     ledger = ledger.append(load_delta(stop)).append(load_delta(stop))
     history.extend([stop, stop])
-    _assert_active(_read(kernel, ledger, history), [base, other], "violated")
+    _assert_active(_read(kernel, ledger, history, shipped=[base]), [base, other], "violated")
     ledger = ledger.append(load_delta(fresh))
-    _assert_active(_read(kernel, ledger, [*history, fresh]), [base, other, fresh], "satisfied")
+    history.append(fresh)
+    view = _read(kernel, ledger, history, shipped=[base])
+    _assert_active(view, [base, other, fresh], "satisfied")
 
     # Removing a hidden override first must not disturb the top layer. Once both
     # are gone, the shipped leaf still takes precedence over the kernel default.
     unfold = _delta("fold", "cancelled")
     ledger = ledger.append(load_delta(unfold))
-    history.extend([fresh, unfold])
-    _assert_active(_read(kernel, ledger, history), [base, fresh], "satisfied")
+    history.append(unfold)
+    _assert_active(_read(kernel, ledger, history, shipped=[base]), [base, fresh], "satisfied")
     ledger = ledger.append(load_delta(stop))
-    _assert_active(_read(kernel, ledger, [*history, stop]), [base], "satisfied")
+    _assert_active(_read(kernel, ledger, [*history, stop], shipped=[base]), [base], "satisfied")
 
 
 def test_candidate_cancellation_does_not_change_the_underlying_ledger(kernel):
@@ -233,9 +292,9 @@ def test_candidate_can_reuse_a_cancelled_id_to_complete_a_shipped_path(kernel):
     stop = _delta("madder", "cancelled")
     ledger = CapabilityLedger(shipped=(load_delta(base),)).append(load_delta(stop))
     fresh = _delta("madder", "candidate", flows=[press])
-    preview = _read(kernel, ledger, [base, stop], preview=fresh)
+    preview = _read(kernel, ledger, [stop], shipped=[base], preview=fresh)
     _assert_active(preview, [base, fresh], "violated", via=("pad",))
-    _assert_active(_read(kernel, ledger, [base, stop]), [base], "satisfied")
+    _assert_active(_read(kernel, ledger, [stop], shipped=[base]), [base], "satisfied")
 
 
 def test_withdrawing_the_middle_transfer_preserves_both_ends_of_the_path(kernel):
@@ -260,13 +319,14 @@ def test_withdrawing_the_middle_transfer_preserves_both_ends_of_the_path(kernel)
     )
     ledger = CapabilityLedger(shipped=(load_delta(dip),))
     ledger = ledger.append(load_delta(roll)).append(load_delta(press))
-    history = [dip, roll, press]
-    _assert_active(_read(kernel, ledger, history), history, "violated", via=("pad", "plate"))
+    view = _read(kernel, ledger, [roll, press], shipped=[dip])
+    _assert_active(view, [dip, roll, press], "violated", via=("pad", "plate"))
 
     # Even a nonempty tombstone cannot replace the withdrawn route with its own.
     stop = _delta("madder", "cancelled", nodes=[_page("blank", "Unused")], flows=[_transfer()])
     ledger = ledger.append(load_delta(stop))
-    _assert_active(_read(kernel, ledger, [*history, stop]), [dip, press], "satisfied")
+    view = _read(kernel, ledger, [roll, press, stop], shipped=[dip])
+    _assert_active(view, [dip, press], "satisfied")
 
 
 def test_withdrawing_a_node_keeps_the_unrelated_flow_and_fails_closed(kernel):
