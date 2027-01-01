@@ -116,5 +116,9 @@ def validate_document(name: str, document: Mapping[str, Any]) -> None:
     details: list[str] = []
     for error in errors:
         location = "/".join(str(item) for item in error.absolute_path) or "<root>"
-        details.append(f"{location}: {error.message}")
+        message = error.message
+        # jsonschema 4.18 describes an empty string as "too short".
+        if error.validator == "minLength" and error.validator_value == 1:
+            message = f"{error.instance!r} should be non-empty"
+        details.append(f"{location}: {message}")
     raise DocumentValidationError(f"{name} validation failed:\n  " + "\n  ".join(details))
