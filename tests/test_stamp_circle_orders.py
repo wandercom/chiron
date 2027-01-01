@@ -172,6 +172,60 @@ class TestStampCircles(unittest.TestCase):
                     self._assert_paths(links, _cyclic_groups(links))
         self.assertLess(perf_counter() - start, 30)
 
+    def test_correcting_a_name_then_removing_one_of_two_identical_links(self):
+        """Duplicate links must neither repeat a circle nor hide the independent self-loop."""
+        doc = _contract({"paper": ["cafe"], "wax": ["wax"], "café": ["paper"]})
+        links = doc["components"][0]["uses"]
+        typo = (
+            "paper: uses cafe, which no component defines "
+            "(write external:cafe for a system outside this work)"
+        )
+        pair = CIRCLE + "paper -> café -> paper"
+        stamp = CIRCLE + "wax -> wax"
+        self.assertEqual(gaps(doc), [typo, stamp])
+        links[0] = "café"
+        self.assertEqual(gaps(doc), [pair, stamp])
+        links.append("café")
+        self.assertEqual(gaps(doc), [pair, stamp])
+        links.pop()
+        self.assertEqual(gaps(doc), [pair, stamp])
+        links.clear()
+        self.assertEqual(gaps(doc), [stamp])
+
+    def test_correcting_a_shortcut_into_a_long_chain_does_not_close_it(self):
+        """The two routes to the last row have no path back to the cover."""
+        pages = [f"page-{n}" for n in range(1200)]
+        links = {"cover": ["pgae-0", pages[-1]]}
+        links.update({page: [following] for page, following in pairwise(pages)})
+        links[pages[-1]] = []
+        self.assertEqual(
+            gaps(_contract(links)),
+            [
+                "cover: uses pgae-0, which no component defines "
+                "(write external:pgae-0 for a system outside this work)"
+            ],
+        )
+        links["cover"][0] = pages[0]
+        self.assertEqual(gaps(_contract(links)), [])
+
+    def test_return_link_changes_which_group_contains_the_first_row(self):
+        """A bridge must not set group order until it is part of a circle."""
+        links = {
+            "bridge": ["pear"],
+            "reed": ["reed"],
+            "oak": ["ash", "bridge"],
+            "pear": ["plum"],
+            "ash": ["oak"],
+            "plum": ["pear"],
+        }
+        separate = [{"reed"}, {"oak", "ash"}, {"pear", "plum"}]
+        self._assert_paths(links, separate)
+        # The return link now puts the bridge in the merged group, ahead of reed.
+        links["plum"].append("oak")
+        self._assert_paths(links, [{"bridge", "oak", "ash", "pear", "plum"}, {"reed"}])
+        links["plum"].remove("oak")
+        self._assert_paths(links, separate)
+
     def _assert_paths(self, links, groups):
         reported = gaps(_contract(links))
         self.assertEqual(len(reported), len(groups), (reported, groups))
@@ -234,6 +288,26 @@ class TestStampCommands(unittest.TestCase):
         rows["ink"]["uses"].append("gum")
         rows["gum"]["purpose"] = ""
         self._assert_refusal(doc, ["components[3].purpose: is empty", TYPO, RIM, INK])
+
+    def test_an_external_reference_cannot_create_or_join_local_circles(self):
+        """Renaming a row nobody uses locally must leave the independent circles intact."""
+        # The ticket's undefined-reference message reserves external: for outside systems.
+        for name in ("dry", "external:dry"):
+            with self.subTest(name=name):
+                doc = _contract(
+                    {"ink": ["gum"], "gum": ["ink"], "rim": ["external:dry"], name: ["rim"]}
+                )
+                self._assert_refusal(doc, [INK])
+                doc = _contract(
+                    {
+                        "ink": ["gum", "external:dry"],
+                        "gum": ["ink"],
+                        "rim": ["foil"],
+                        "foil": ["rim", "ink"],
+                        name: ["rim"],
+                    }
+                )
+                self._assert_refusal(doc, [INK, RIM])
 
     def test_unreadable_or_malformed_contracts_exit_two(self):
         """Missing input, broken JSON and malformed uses must withhold the brief."""

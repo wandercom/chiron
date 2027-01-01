@@ -174,7 +174,7 @@ def _circles(uses: dict[str, list[str]]) -> list[list[str]]:
                 seen.add(name)
                 path.append(name)
                 pending.append((name, True))
-                pending.extend((used, False) for used in uses[name] if group_of.get(used) == group)
+                pending.extend((used, False) for used in uses[name] if group_of[used] == group)
     return circles
 
 
@@ -183,8 +183,7 @@ def _dependency_groups(uses: dict[str, list[str]]) -> dict[str, str]:
     dependents: dict[str, list[str]] = {name: [] for name in uses}
     for name, dependencies in uses.items():
         for used in dependencies:
-            if used in dependents:
-                dependents[used].append(name)
+            dependents[used].append(name)
 
     # Kosaraju's reverse pass keeps groups joined by a one-way dependency separate.
     group_of: dict[str, str] = {}
@@ -211,7 +210,7 @@ def _finish_order(uses: dict[str, list[str]]) -> list[str]:
             elif name not in seen:
                 seen.add(name)
                 pending.append((name, True))
-                pending.extend((used, False) for used in uses[name] if used in uses)
+                pending.extend((used, False) for used in uses[name])
     return order
 
 
@@ -249,16 +248,22 @@ def gaps(contract: dict[str, Any]) -> list[str]:
     offered = {row["name"]: row["operations"] for row in components}
     bound = {name for row in contract["constraints"] if row["severity"] == "must"
              for name in row["applies_to"]}
+    # An external reference stays external even if a component has that exact name.
+    local_uses: dict[str, list[str]] = {}
     for row in components:
         name = row["name"]
+        local_uses[name] = []
         for used in row["uses"]:
             if used.startswith(EXTERNAL):
                 if not used.removeprefix(EXTERNAL).strip():
                     found.append(f"{name}: uses {used!r}, which names no system")
-            elif used not in offered:
+                continue
+            if used not in offered:
                 found.append(f"{name}: uses {used}, which no component defines "
                              f"(write {EXTERNAL}{used} for a system outside this work)")
-            elif not offered[used]:
+                continue
+            local_uses[name].append(used)
+            if not offered[used]:
                 found.append(f"{name}: uses {used}, which offers no operation")
         if row["criticality"] == "Critical" and not row["invariants"] and name not in bound:
             found.append(f"{name}: is Critical, but no invariant or must constraint protects it")
@@ -273,7 +278,7 @@ def gaps(contract: dict[str, Any]) -> list[str]:
             found += [f"{name}.{operation['name']}: says more than once what happens when {when}; "
                       "one failure has one result"
                       for when in _repeated([item["when"] for item in operation["fails"]])]
-    for circle in _circles({row["name"]: row["uses"] for row in components}):
+    for circle in _circles(local_uses):
         found.append(f"components depend on each other in a circle: {' -> '.join(circle)}")
     return found
 
