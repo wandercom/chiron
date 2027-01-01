@@ -47,6 +47,7 @@ import pathlib
 import re
 import stat
 import sys
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -90,7 +91,6 @@ MAX_REGISTER_BYTES = 4 * 1024 * 1024
 
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _HEX = re.compile(r"^[0-9a-f]{64}$")
-_TOKEN_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
 _PLACEHOLDER = re.compile(
     r"^(?:todo|tbd|tbc|assumed|placeholder|changeme|x{3,}|\?+)$",
     re.IGNORECASE,
@@ -130,6 +130,11 @@ class Report:
         return not self.findings
 
 
+def _is_token_char(char: str) -> bool:
+    """Keep combining accents with their letters without normalizing the literal."""
+    return char.isalpha() or char in "0123456789_-" or unicodedata.category(char).startswith("M")
+
+
 def contains_token(haystack: str, value: str) -> bool:
     """Return whether ``value`` occurs in ``haystack`` as a whole token.
 
@@ -151,10 +156,14 @@ def contains_token(haystack: str, value: str) -> bool:
         if not 0 <= at < len(haystack):
             return False
         char = haystack[at]
-        if char in _TOKEN_CHARS:
+        if _is_token_char(char):
             return True
         beyond = at + step
-        return char in joiners and 0 <= beyond < len(haystack) and haystack[beyond] in _TOKEN_CHARS
+        return (
+            char in joiners
+            and 0 <= beyond < len(haystack)
+            and _is_token_char(haystack[beyond])
+        )
 
     start = 0
     while True:
@@ -162,8 +171,8 @@ def contains_token(haystack: str, value: str) -> bool:
         if index < 0:
             return False
         end = index + len(value)
-        before = value[0] not in _TOKEN_CHARS or not continues(index - 1, -1)
-        after = value[-1] not in _TOKEN_CHARS or not continues(end, 1)
+        before = not _is_token_char(value[0]) or not continues(index - 1, -1)
+        after = not _is_token_char(value[-1]) or not continues(end, 1)
         if before and after:
             return True
         start = index + 1
