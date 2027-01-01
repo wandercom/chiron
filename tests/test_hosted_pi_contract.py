@@ -6,6 +6,7 @@ import http.server
 import importlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import threading
@@ -49,6 +50,14 @@ for line in sys.stdin:
         if (folder / "switched").exists(): session = "OTHER"
         emit(id=identifier, type="response", command=kind, success=True,
              data={"sessionId": session, "model": model, "thinkingLevel": level})
+    elif kind == "get_commands":
+        loaded = [json.loads(line.split("registerCommand(")[1].split(",")[0])
+                  for path in args if path.endswith("-pi-boundary.ts")
+                  for line in pathlib.Path(path).read_text().splitlines()
+                  if "registerCommand(" in line]
+        source = "prompt" if mode == "named-by-a-prompt" else "extension"
+        emit(id=identifier, type="response", command=kind, success=True, data={"commands": [
+            {"name": name, "source": source} for name in loaded if mode != "not-loaded"]})
     elif kind == "extension_ui_response":
         emit(type="agent_settled", aborted=False)
     elif kind == "prompt":
@@ -206,6 +215,14 @@ def test_a_session_that_is_not_what_was_asked_for_gets_no_prompt(pi, mode):
     assert not pi.prompts()
 
 
+@pytest.mark.parametrize("mode", ["not-loaded", "named-by-a-prompt"])
+def test_an_author_whose_boundary_pi_did_not_load_gets_no_prompt(pi, mode):
+    (pi.folder / "mode").write_text(mode)
+    assert pi.start().wait(timeout=10) == 70, pi.log.read_text()
+    assert not pi.prompts()
+    assert "did not load what holds a Coder or Tester" in pi.log.read_text()
+
+
 @pytest.mark.parametrize("mode", ["rejected", "handled", "no-echo"])
 def test_a_prompt_that_began_no_turn_is_never_reported_received(pi, mode):
     (pi.folder / "mode").write_text(mode)
@@ -278,6 +295,86 @@ def test_a_required_guard_or_boundary_refuses_before_pi_runs(pi, variable):
 def test_arguments_a_hosted_pi_cannot_honour_are_refused(arguments):
     with pytest.raises(ValueError):
         protocol_host.translate("pi", arguments)
+
+
+# -- the project boundary ------------------------------------------------------------------------
+
+
+@pytest.fixture
+def boundary(tmp_path):
+    """The extension of one start, its project, its spool, and Node to run it with."""
+
+    project, spool = tmp_path / "project", tmp_path / "spool.jsonl"
+    project.mkdir()
+    (tmp_path / "outside").mkdir()
+    (project / "link").symlink_to(tmp_path / "outside")
+    bound = {"role": "coder", "project": str(project), "readable": [str(tmp_path / "runs")],
+             "closed": [str(tmp_path / "runs" / "this")], "spool": str(spool),
+             "servers": ["lane-kindex", "lane_kindex"]}
+
+    def judge(tool, parameters, python=sys.executable):
+        path, name = protocol_host.pi_boundary(tmp_path, "coder", bound, python)
+        node = shutil.which("node")
+        if node is None:
+            pytest.skip("Node is not installed")
+        (tmp_path / "boundary.mjs").write_text(path.read_text())
+        module = tmp_path / "ask.mjs"
+        module.write_text("""import load from "./boundary.mjs";
+const found = {}, commands = [];
+load({ on: (event, run) => { found[event] = run; }, registerCommand: (n) => commands.push(n) });
+const [toolName, input, cwd] = JSON.parse(process.argv[2]);
+console.log(JSON.stringify({ commands,
+  said: (await found.tool_call({ toolName, input }, { cwd })) ?? null }));
+""")
+        done = subprocess.run([node, str(module), json.dumps([tool, parameters, str(project)])],
+                              capture_output=True, text=True, timeout=30, check=False,
+                              env={"PATH": os.environ["PATH"], "HOME": str(tmp_path)})
+        assert done.returncode == 0, done.stderr
+        answer = json.loads(done.stdout)
+        assert answer["commands"] == [name]
+        return answer["said"]
+
+    judge.project, judge.spool, judge.around = project, spool, tmp_path
+    return judge
+
+
+@pytest.mark.parametrize(("tool", "parameters"), [
+    ("write", {"path": "a.py", "content": "see /etc/hosts"}), ("read", {"path": "a.py"}),
+    ("edit", {"path": "./b/../a.py", "edits": []}), ("grep", {"pattern": "x"}),
+    ("read", {"path": "file://{project}/a%20b.py"}), ("read", {"path": "{around}/runs/other/x"}),
+    ("bash", {"command": "git commit -am done 2>/dev/null"}),
+    ("mcp__lane_kindex__search", {"query": "x"}), ("codemode", {"code": "return 1"})])
+def test_a_call_inside_the_project_goes_through(boundary, tool, parameters):
+    filled = {k: v.format(project=boundary.project, around=boundary.around)
+              if k == "path" else v for k, v in parameters.items()}
+    assert boundary(tool, filled) is None
+    assert not boundary.spool.exists()
+
+
+@pytest.mark.parametrize(("tool", "parameters"), [
+    ("write", {"path": "../outside/x", "content": ""}), ("read", {"path": "~/notes"}),
+    ("read", {"path": "file://{around}/outside/x"}),
+    ("read", {"path": "file://localhost{around}/out%73ide/x"}), ("edit", {"path": "link/x"}),
+    ("write", {"path": "{around}/runs/other/x"}), ("read", {"path": "{around}/runs/this/x"}),
+    ("ls", {"path": "{around}"}), ("bash", {"command": "cat ../outside/x"}),
+    ("mcp__kindex__search", {"query": "x"}), ("read_mcp_resource", {"server": "kindex"}),
+    ("list_mcp_resources", {})])
+def test_a_call_outside_the_project_is_refused_and_recorded_as_a_need(boundary, tool, parameters):
+    filled = {k: v.format(around=boundary.around) if k == "path" else v
+              for k, v in parameters.items()}
+    said = boundary(tool, filled)
+    assert said["block"] is True and "outside your project" in said["reason"]
+    assert json.loads(boundary.spool.read_text())["lane"] == "coder"
+
+
+@pytest.mark.parametrize("script", ["exit 1", "exit 0", "echo '{{}}'", "echo no", "echo null",
+                                    "echo '{{\"allow\": true}}'; exit 3"])
+def test_a_boundary_check_that_gives_no_clear_yes_refuses(boundary, script):
+    broken = boundary.around / "python"
+    broken.write_text("#!/bin/sh\n" + script.format() + "\n")
+    broken.chmod(0o755)
+    said = boundary("read", {"path": "a.py"}, python=str(broken))
+    assert said["block"] is True and "gave no answer" in said["reason"]
 
 
 # -- registry, model names and preflight ---------------------------------------------------------

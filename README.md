@@ -111,18 +111,11 @@ model = "your-selected-model"
 Changing the agent explicitly drops a different agent's model/effort defaults unless those are also assigned. Resuming a conversation preserves its recorded selection.
 
 System One observations run at ordinary artifact and resident activity checkpoints. Without
-usable credentials they report unavailable and work continues. Explicit permission to source
-your profile can be configured in the same local file:
-
-```toml
-[system_one]
-profile = true
-```
-
-`FACTORY_SYSTEM_ONE_PROFILE=1` or `0` overrides that setting when creating a run. The run
-retains this non-secret choice for startup, resume and checkpoints; later ambient changes
-do not silently grant profile access. The default is false. Only the bounded HTTP child
-sources `~/.profile`; keys never reach coordinator, author or candidate environments.
+a usable key they report unavailable and work continues. The key comes from the environment
+of the process that makes the check (`TYPESAFE_API_KEY` or `JMC_JEV_API_KEY`); coordinators
+and authors never hold it, so checks they start themselves are unavailable. No run reads
+`~/.profile` or any other shell start-up file, for a key or for anything else; an older
+`[system_one] profile` setting is accepted and has no effect.
 
 
 A machine can also hold its runs to rules: which models may start, and who may use Fast
@@ -131,6 +124,18 @@ mode. Name the rules file in the same configuration, and see [Run rules](docs/RU
 ```toml
 [run_rules]
 file = "/path/to/runs.yaml"
+```
+
+When a model uses up its plan, a coordinator hands its role to the next best one with one command,
+even if that one already holds another role, so the work goes on. The same configuration names
+who, and where paid use past a plan is approved, and then the model keeps its role. See [When a model is used up](docs/NEXT-BEST.md):
+
+```toml
+[[next_best]]
+agent = "claude"
+
+[overage]
+approved = ["codex"]
 ```
 
 If a provider reports a model retired, the Validator checks that provider's current replacement guidance and asks whether to use the suggested replacement. It does not silently migrate models. Unknown names, authentication failures and exhausted quota are not proof of retirement. No static model allowlist or background availability polling is needed.
@@ -177,15 +182,15 @@ Factory records the directory and the resolved wrapper paths for the run. Those
 entries take precedence over PATH for coordinator startup and the author lane's
 checks, start, message delivery and resume. A `claude` entry also takes precedence
 over `FACTORY_CLAUDE_LAUNCHER` for that run. Unlisted commands use the usual
-lookup. A historical recorded bare `agent` binding can be checked for unchanged integrity
-only; new bindings reject it, and a Cursor start or restart cannot substitute an
-ambient dedicated executable for that old alias. Use a separate directory and new
-run with dedicated `cursor-agent` instead. Adding,
-removing, or retargeting an executable entry makes dependent operations fail,
-and the refusal names each changed entry. A link is recorded by the file it
-resolves to, so link to a stable path: a link into a versioned install directory
-changes when that install is upgraded. Factory checks paths against accidental
-configuration changes. Keep the wrapper contents stable for the lifetime of a run.
+lookup. A historical recorded bare `agent` binding can be checked for unchanged
+integrity only; a new run leaves an entry named `agent` alone and starts no role through
+it, and a Cursor start or restart cannot substitute an ambient dedicated executable for
+that old alias. Use a separate directory and new run with dedicated `cursor-agent`
+instead. Adding, removing, or retargeting an executable entry makes dependent operations
+fail, and the refusal names each changed entry. A link is recorded by the file it
+resolves to, so link to a stable path: a link into a versioned install directory changes
+when that install is upgraded. Factory checks paths against accidental configuration
+changes. Keep the wrapper contents stable for the lifetime of a run.
 
 ### Packaged runtime paths
 
@@ -405,9 +410,7 @@ unknown, not evidence that a user ran the latest Factory. Use
 `--repo REPO --commit SHA --pr URL` checks actual task commits and fetched GitHub head/body,
 retains the observation and queues it to the Orchestrator. Endgame and PR checks each invoke
 one bounded System One observation through the existing client, with attribution metadata only.
-For an explicitly authorized profile-backed check, set `FACTORY_SYSTEM_ONE_PROFILE=1` on the
-Factory invocation. Coordinators receive only this flag. When no direct provider key is present,
-the short-lived HTTP child sources `~/.profile` silently; no key is returned to the coordinator.
+The provider key comes only from the environment of the process that makes the check.
 Commit-only checks explicitly report `pr_verification: not-checked`; provider failures report
 `system_one.status: unavailable`. Neither changes test results or product acceptance.
 Recheck after artifact changes;

@@ -35,7 +35,6 @@ import signal
 import struct
 import subprocess
 import sys
-import tempfile
 import termios
 import time
 import tty
@@ -55,8 +54,9 @@ CLAUDE_API_ENV = (
 )
 _OTEL_ENV = ("FACTORY_OTEL", "FACTORY_OTEL_ENDPOINT", "FACTORY_OTEL_HEADERS",
              "FACTORY_OTEL_USER_ID")
-#: The operator names their launcher here: an executable, or a function their login shell
-#: defines. Unset: ``cl`` when it is one of those, otherwise the ``claude`` executable.
+#: The operator names their launcher here: an executable on PATH, or its full path. Unset:
+#: ``cl`` when there is one, otherwise ``claude``. Nothing here starts a shell to look for a
+#: launcher, so no run reads the operator's ``.profile`` or any other shell start-up file.
 LAUNCHER_ENV = "FACTORY_CLAUDE_LAUNCHER"
 DEFAULT_LAUNCHER = "cl"
 #: Native lifecycle events the hook settings subscribe to.
@@ -67,10 +67,6 @@ ASKING = ("permission_prompt", "elicitation_dialog", "elicitation_url_dialog", "
 #: The one report that the session is waiting for input: Claude Code sends it about a minute
 #: after it finished responding, if nothing was typed since.
 WAITING = "idle_prompt"
-#: Claude Code's permission arguments. The Factory passes one only on the operator's explicit
-#: selection, and never over a launcher that is the operator's own function, which makes
-#: that choice itself (``cl`` passes its own permissive flags).
-PERMISSION_FLAGS = ("--dangerously-skip-permissions", "--allow-dangerously-skip-permissions")
 PASTE_START, PASTE_END = b"\x1b[200~", b"\x1b[201~"
 #: A lane message's id, where one names a file or a launch argument's record.
 MESSAGE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}")
@@ -112,115 +108,24 @@ def text_digest(text: str) -> str:
 
 @dataclass(frozen=True)
 class Launcher:
-    """How the operator's Claude Code starts: an executable run directly, or a shell function
-    their login shell defines or adds to PATH. A login executable holds its literal
-    path and target separately from the shell that prepares its environment."""
+    """How the operator's Claude Code starts: an executable, run directly."""
 
     name: str
-    via: str
-    path: str = ""
-    shell: str = ""
-    target: str = ""
+    path: str
 
     def command(self, arguments: Sequence[str]) -> list[str]:
-        if self.via == "executable":
-            return [self.path, *arguments]
-        # The login shell sources the operator's profile itself; this module never opens it.
-        # Clear billing and telemetry variables after the profile and before the launcher.
-        if self.via == "login-shell-executable":
-            path, target = shlex.quote(self.path), shlex.quote(self.target)
-            parent = shlex.quote(str(pathlib.Path(self.target).parent))
-            script = ("unset " + " ".join((*CLAUDE_API_ENV, *_OTEL_ENV))
-                      + "; " + _KIND_LOOKUP + ' case "$kind" in ' + _FILE_KINDS
-                      + ') ' + _FILE_LOOKUP
-                      + f'if [ "$selected" = {path} ] && [ -f {path} ] && [ -x {path} ] '
-                      + f'&& [ ! -L {target} ] && [ {path} -ef {target} ] '
-                      + f'&& [ "$(builtin cd -P -- {parent} && builtin pwd -P)" = {parent} ]; '
-                      + f'then exec {path} "$@"; fi ;; esac; '
-                      + 'printf "%s\\n" "native login executable changed" >&2; exit 127')
-            return [self.shell, "-l", "-c", script, self.name, *arguments]
-        script = ("unset " + " ".join((*CLAUDE_API_ENV, *_OTEL_ENV))
-                  + "; " + _KIND_LOOKUP + ' case "$kind" in function|*": function") '
-                  + '"$0" "$@" ;; *) printf "%s\\n" "native launcher function changed" >&2; '
-                  + "exit 127 ;; esac")
-        return [self.shell, "-l", "-c", script, self.name, *arguments]
+        return [self.path, *arguments]
 
     def pin(self) -> tuple[str, ...]:
-        """Freeze the literal invocation and its local resolved target(s)."""
-        path = self.shell or self.path
-        selection = (self.name, self.via, path, str(pathlib.Path(path).resolve()))
-        if self.via == "login-shell-executable":
-            return (*selection, self.path, self.target)
-        return selection
+        """Freeze the literal invocation and its local resolved target."""
+        return (self.name, "executable", self.path, str(pathlib.Path(self.path).resolve()))
 
     def record(self) -> dict[str, str]:
-        return {"name": self.name, "via": self.via}
+        return {"name": self.name, "via": "executable"}
 
-
-#: Asks the login shell what a name is. bash answers ``type -t``; zsh answers ``whence -w``.
-#: Exit 0: a function. Exit 3: an alias. Exit 4: a login PATH executable.
-#: Anything else: not defined, or a
-#: shell that can say neither (then only an executable on PATH can be the launcher).
-_KIND_LOOKUP = (
-    'kind=$(builtin type -t "$0" 2>/dev/null) || '
-    'kind=$(builtin whence -w "$0" 2>/dev/null) || kind=;'
-)
-_FILE_KINDS = 'file|*": command"|*": hashed"'
-# A login profile can change both PATH and the working directory. Resolve a relative
-# PATH result in that very shell, not against the wrapper's pre-profile cwd. Keep
-# literal symlink and parent traversal components; the pin separately binds the target.
-_FILE_LOOKUP = (
-    'selected=$(builtin command -v "$0" 2>/dev/null) || exit 1; '
-    'case "$selected" in "") exit 1 ;; /*) ;; '
-    '*) base=$(builtin pwd -P) || exit 1; '
-    'while [ "${selected#./}" != "$selected" ]; do selected=${selected#./}; done; '
-    'selected=${base%/}/$selected ;; esac; '
-)
-
-
-def _kind_script(fd: int) -> str:
-    return (_KIND_LOOKUP + ' case "$kind" in function|*": function") exit 0 ;; '
-            'alias|*": alias") exit 3 ;; ' + _FILE_KINDS
-            + ') ' + _FILE_LOOKUP
-            + f'builtin printf "%s" "$selected" >&{fd}; exit 4 ;; *) exit 1 ;; esac')
 
 #: The program the default launcher may stand in for.
 CLAUDE_PROGRAM = "claude"
-
-
-def _shell_kind(shell: str, name: str, environ: Mapping[str, str], timeout: float,
-                cwd: pathlib.Path | None = None) -> str:
-    """Return shell kind, and for a file its path, without retaining profile output."""
-
-    try:
-        # The profile's stdout and stderr remain discarded; only the shell's
-        # command lookup writes to this private descriptor, never credentials.
-        with tempfile.TemporaryFile() as result:
-            fd = result.fileno()
-            probe = subprocess.run(
-                [shell, "-l", "-c", _kind_script(fd), name], env=dict(environ),
-                stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                timeout=timeout, check=False, cwd=cwd, pass_fds=(fd,))
-            if probe.returncode == 4:
-                result.seek(0)
-                raw = result.read(4097)
-                if not raw or len(raw) > 4096:
-                    raise ValueError("invalid native login executable path")
-                path = os.fsdecode(raw)
-                if not _literal_executable(path, name):
-                    raise ValueError("invalid native login executable path")
-                return "file:" + path
-    except subprocess.TimeoutExpired:
-        raise ValueError("native launcher discovery exceeded its time budget") from None
-    except OSError:
-        return ""
-    return {0: "function", 3: "alias"}.get(probe.returncode, "")
-
-
-def _literal_executable(path: str, name: str) -> bool:
-    return (pathlib.Path(path).is_absolute() and pathlib.Path(path).name == name
-            and all(ord(ch) >= 32 and ord(ch) != 127 for ch in path)
-            and pathlib.Path(path).is_file() and os.access(path, os.X_OK))
 
 
 class LauncherSelectionError(ValueError):
@@ -232,14 +137,11 @@ class LauncherSelectionError(ValueError):
 
 
 def resolve_launcher(environ: Mapping[str, str], *, executable: str = CLAUDE_PROGRAM,
-                     timeout: float = 30.0, cwd: pathlib.Path | None = None,
-                     shell_kinds: dict[tuple, str] | None = None,
-                     allow_login_shell: bool = True) -> Launcher:
+                     cwd: pathlib.Path | None = None) -> Launcher:
     """Choose the launcher. A named one that cannot be run is an error, never a substitute.
 
-    A launcher is an executable on PATH or a function the login shell defines. A shell alias
-    is not one: an alias is expanded only where a shell reads it as a command word, which a
-    launcher given arguments by another program never is.
+    A launcher is an executable. A function or alias that a shell start-up file defines is not
+    one: finding it would mean running that file, which also holds the operator's credentials.
 
     The default launcher stands in for Claude Code and nothing else: a caller that asks for
     a program not named ``claude`` gets that program, run directly. Naming a launcher in
@@ -258,98 +160,47 @@ def resolve_launcher(environ: Mapping[str, str], *, executable: str = CLAUDE_PRO
             "invalid-selection", f"{LAUNCHER_ENV} must be one command name or path, not {wanted!r}",
         )
     # Resolution depends on the environment it was given and nothing else: never this
-    # process's own PATH (shutil.which would fall back to it), and never a login shell
-    # unless that environment says whose it is. A lane's or seat's environment always
-    # carries both; a caller that passes neither gets only what is on the default path.
+    # process's own PATH (shutil.which would fall back to it).
     search = environ.get("PATH") or os.defpath
     if cwd is not None:
         search = os.pathsep.join(str(cwd / part) if not pathlib.Path(part).is_absolute() else part
                                  for part in search.split(os.pathsep))
 
-    def which(name: str) -> str | None:
-        return shutil.which(str(cwd / name) if cwd is not None and "/" in name
-                            and not pathlib.Path(name).is_absolute() else name, path=search)
+    def which(name: str) -> Launcher | None:
+        found = shutil.which(str(cwd / name) if cwd is not None and "/" in name
+                             and not pathlib.Path(name).is_absolute() else name, path=search)
+        return Launcher(pathlib.Path(name).name, str(pathlib.Path(found).absolute())) if found \
+            else None
 
-    def direct() -> Launcher:
-        own = which(executable)
-        if not own:
-            raise LauncherSelectionError("executable-missing", f"{executable} is not on PATH")
-        return Launcher(pathlib.Path(executable).name, "executable",
-                        path=str(pathlib.Path(own).absolute()))
-
-    if not named and pathlib.Path(executable).name != CLAUDE_PROGRAM:
-        return direct()
-    found = which(wanted)
-    if found:
-        return Launcher(pathlib.Path(wanted).name, "executable",
-                        path=str(pathlib.Path(found).absolute()))
-    shell = environ.get("SHELL") or "/bin/sh"
-    kind = ""
-    if "/" not in wanted and environ.get("HOME") and (found_shell := which(shell)):
-        if not allow_login_shell:
-            raise LauncherSelectionError(
-                "launcher-not-evaluated", "native login launcher discovery was not evaluated",
-            )
-        shell = str(pathlib.Path(found_shell).absolute())
-        key = (shell, wanted, str(cwd), tuple(sorted(environ.items())))
-        if shell_kinds is not None and key in shell_kinds:
-            kind = shell_kinds[key]
-        else:
-            if timeout <= 0:
-                raise ValueError("native launcher discovery exceeded its time budget")
-            kind = _shell_kind(shell, wanted, environ, timeout, cwd)
-            if shell_kinds is not None:
-                shell_kinds[key] = kind
-    if kind == "function":
-        return Launcher(wanted, "login-shell", shell=shell)
-    if kind.startswith("file:"):
-        path = kind.removeprefix("file:")
-        if not _literal_executable(path, wanted):
-            raise ValueError("native login executable changed")
-        return Launcher(wanted, "login-shell-executable", path=path, shell=shell,
-                        target=str(pathlib.Path(path).resolve()))
+    if (named or pathlib.Path(executable).name == CLAUDE_PROGRAM) and (chosen := which(wanted)):
+        return chosen
     if named:
         raise LauncherSelectionError(
-            "invalid-selection" if kind == "alias" else "executable-missing",
-            f"{LAUNCHER_ENV}={named} is a shell alias in {shell}, which cannot be given "
-            "arguments by another program; name an executable or a shell function"
-            if kind == "alias" else
-            f"{LAUNCHER_ENV}={named} is neither an executable on PATH nor a function the "
-            f"login shell {shell} defines")
-    return direct()
+            "executable-missing",
+            f"{LAUNCHER_ENV}={named} is not an executable on PATH. A function or alias from a "
+            "shell start-up file is not used, because no run reads one: put a script of that "
+            "name on PATH")
+    if own := which(executable):
+        return own
+    raise LauncherSelectionError("executable-missing", f"{executable} is not on PATH")
 
 
 def retained_launcher(selection: object) -> Launcher:
-    """Use a coordinator's literal selection without another login-shell probe.
-
-    A path must still be executable and resolve to the same target; a pinned
-    function uses the same absolute login shell and name, never a direct fallback.
-    """
-    if (not isinstance(selection, list) or len(selection) not in (4, 6)
+    """Use a coordinator's literal selection: still executable, and still the same target."""
+    if (not isinstance(selection, list) or len(selection) != 4
             or not all(isinstance(part, str) for part in selection)):
         raise ValueError("malformed retained native launcher")
-    name, via, path, resolved = selection[:4]
-    if (not name or via not in {"executable", "login-shell", "login-shell-executable"}
-            or (via == "login-shell-executable") != (len(selection) == 6)
+    name, via, path, resolved = selection
+    if (not name or via != "executable"
             or not pathlib.Path(path).is_absolute()
             or not pathlib.Path(resolved).is_absolute()
             or any(ord(ch) < 32 or ord(ch) == 127 for ch in path)
             or not pathlib.Path(path).is_file() or not os.access(path, os.X_OK)
             or str(pathlib.Path(path).resolve()) != resolved):
         raise ValueError("retained native launcher changed")
-    if via in {"login-shell", "login-shell-executable"}:
-        if not re.fullmatch(r"[A-Za-z0-9_.-]+", name):
-            raise ValueError("malformed retained login-shell launcher")
-        if via == "login-shell":
-            return Launcher(name, via, shell=path)
-        executable, target = selection[4:]
-        if (not _literal_executable(executable, name)
-                or str(pathlib.Path(executable).resolve()) != target):
-            raise ValueError("retained native login executable changed")
-        return Launcher(name, via, path=executable, shell=path, target=target)
     if pathlib.Path(path).name != name:
         raise ValueError("retained native executable name changed")
-    return Launcher(name, via, path=path)
+    return Launcher(name, path)
 
 
 # -- arguments and hooks -------------------------------------------------------------------------
@@ -445,31 +296,24 @@ class Plan:
 
 
 def plan(arguments: Sequence[str], *, launcher: Launcher, directory: pathlib.Path, slot: str,
-         name: str, python: str = sys.executable) -> Plan:
+         name: str, python: str = sys.executable,
+         pre_tool: Mapping[str, Sequence[object]] | None = None,
+         confine: Mapping[str, object] | None = None) -> Plan:
     """Turn the registry's Claude arguments into a native start.
 
     ``arguments`` exclude the executable. A ``--resume <id>`` among them continues that
     conversation; otherwise a new session id is chosen here, so identity never has to be read
-    back out of the program's own files.
+    back out of the program's own files. ``pre_tool`` is an author lane's project-boundary
+    hook (``project_boundary.entries``), added beside the lifecycle hooks. ``confine`` holds the
+    settings that keep an author lane to its project (``author_config.claude_settings``); with
+    it Claude also takes MCP servers from the lane's own configuration only. That option stays
+    refused in ``arguments``: an operator's or coordinator's session keeps its servers.
     """
 
     args = list(arguments)
     banned = banned_flags(args)
     if banned:
         raise ValueError("native Claude session refuses " + ", ".join(banned))
-    if launcher.via in {"login-shell", "login-shell-executable"}:
-        # The operator's own launcher carries their permission choice; nothing is added over
-        # it, not even an explicitly selected flag: the launcher is the more specific choice.
-        kept: list[str] = []
-        skip = False
-        for part in args:
-            if skip:
-                skip = False
-            elif part == "--permission-mode":
-                skip = True
-            elif _flag(part) not in (*PERMISSION_FLAGS, "--permission-mode"):
-                kept.append(part)
-        args = kept
     args = _split_values(args, ("--resume", "--settings", "--session-id"))
     if "--session-id" in args:
         raise ValueError("the session id of a native Claude session is chosen here, not passed")
@@ -490,6 +334,8 @@ def plan(arguments: Sequence[str], *, launcher: Launcher, directory: pathlib.Pat
     if journal.is_symlink():
         raise ValueError("symlinked native event journal")
     settings = hook_settings(journal, python)
+    if pre_tool:
+        settings = merge_settings(settings, {"hooks": dict(pre_tool)})
     if "--settings" in args:
         # One --settings reaches the program: fold the lane's existing file into ours.
         index = args.index("--settings")
@@ -498,6 +344,9 @@ def plan(arguments: Sequence[str], *, launcher: Launcher, directory: pathlib.Pat
             raise ValueError("lane settings file is not an object")
         settings = merge_settings(existing, settings)
         del args[index:index + 2]
+    if confine is not None:
+        settings = {**settings, **confine}
+        args.append("--strict-mcp-config")
     target = directory / f"{slot}-native-settings.json"
     _write_private(target, json.dumps(settings, sort_keys=True))
     # First, and in one word: a launcher that reads its first argument as a session name still
@@ -532,12 +381,23 @@ CURSOR_CLI = ".cursor/cli.json"
 BANNED_CURSOR_FLAGS = ("-p", "--print", "--output-format")
 
 
+#: ``cursor-agent`` may be Grok Build, which took over that command's name. It runs Cursor's own
+#: hook entries only when ``grok_build.ENVIRONMENT`` asks, and then before a shell command, a
+#: file read and a server call alone. What an author may reach is asked before every one of its
+#: tools, and that it takes from a hook file of its own (run against 1.0.122, 2027-01-01).
+GROK_HOOKS = ".grok/hooks/factory-lane.json"
+#: The lane's own server goes here for it, so that an author's can leave out every server of the
+#: home folder's Cursor settings (``author_config.grok_environment``) and keep this one.
+GROK_CONFIG = ".grok/config.toml"
 CURSOR_PROJECT_FILES = (CURSOR_HOOKS, CURSOR_MCP, CURSOR_CLI)
+GROK_PROJECT_FILES = (GROK_HOOKS, GROK_CONFIG)  # besides Cursor's
 #: Text only a lane's own generated file carries: the observation hook's command, and the
 #: lane server's name. A target project's own Cursor files hold neither.
 _LANE_MARKS = {CURSOR_HOOKS: (b"native_session.py", b"--dialect"),
                CURSOR_MCP: (b"lane-kindex",),
-               CURSOR_CLI: (b"Mcp(lane-kindex:",)}
+               CURSOR_CLI: (b"Mcp(lane-kindex:",),
+               GROK_HOOKS: (b"project_boundary.py", b"--dialect"),
+               GROK_CONFIG: (b"mcp_servers.lane-kindex",)}
 
 
 #: Muse Code runs a project's hooks from this file, beside the operator's own, once the
@@ -565,11 +425,12 @@ CODEX_PROJECT_FILES = (CODEX_HOOKS,)
 _LANE_MARKS[CODEX_HOOKS] = (b"native_session.py", b"--dialect")
 #: The project files a lane of each agent writes into its own clone, and what to call them.
 PROJECT_FILES: Mapping[str, tuple[str, ...]] = {"cursor-agent": CURSOR_PROJECT_FILES,
+                                                "grok-build": GROK_PROJECT_FILES,
                                                 "muse": MUSE_PROJECT_FILES,
                                                 "agy": AGY_PROJECT_FILES,
                                                 "codex-interactive": CODEX_PROJECT_FILES}
-PROJECT_LABEL = {"cursor-agent": "Cursor", "muse": "Muse", "agy": "Antigravity",
-                 "codex-interactive": "Codex"}
+PROJECT_LABEL = {"cursor-agent": "Cursor", "grok-build": "Grok Build", "muse": "Muse",
+                 "agy": "Antigravity", "codex-interactive": "Codex"}
 #: Directories a lane owns outright: anything else in one is the target project's, and the
 #: lane does not add its files beside it.
 PROJECT_OWNED_DIRS: Mapping[str, tuple[str, ...]] = {"agy": (AGY_PLUGIN,)}
@@ -809,10 +670,28 @@ def approve_lane_kindex(executable: str, workspace: pathlib.Path) -> None:
         pass
 
 
+def _grok_servers(cursor: bytes) -> bytes:
+    """Cursor's server file for the lane, as Grok Build's own project configuration."""
+
+    lines: list[str] = []
+    for name, server in json.loads(cursor)["mcpServers"].items():
+        # A JSON string is a TOML basic string, and a list of them a TOML array.
+        lines += [f"[mcp_servers.{name}]", f"command = {json.dumps(server['command'])}",
+                  f"args = {json.dumps(server.get('args', []))}", f"[mcp_servers.{name}.env]",
+                  *(f"{json.dumps(key)} = {json.dumps(value)}"
+                    for key, value in server.get("env", {}).items())]
+    return "\n".join([*lines, ""]).encode()
+
+
 def cursor_plan(arguments: Sequence[str], *, executable: str, directory: pathlib.Path,
                 slot: str, workspace: pathlib.Path, python: str = sys.executable,
-                prompt: str = "", message_id: str = "") -> Plan:
-    """A native start of Cursor's interactive agent.
+                prompt: str = "", message_id: str = "",
+                pre_tool: Mapping[str, Sequence[object]] | None = None,
+                grok: Mapping[str, Sequence[object]] | None = None) -> Plan:
+    """A native start of Cursor's interactive agent, or of Grok Build under its name.
+
+    ``grok`` is given when the program is Grok Build: the hooks that go in its own project
+    file (``GROK_HOOKS``), empty for a lane that has none.
 
     ``arguments`` exclude the executable. The lane's observation hooks, any required hook
     file the registry left in ``directory`` (``cursor-hooks.json``) and the lane's Kindex
@@ -866,6 +745,10 @@ def cursor_plan(arguments: Sequence[str], *, executable: str, directory: pathlib
     hooks: dict[str, list[object]] = {event: [{"command": command}] for event in CURSOR_EVENTS}
     extra = directory / "cursor-hooks.json"
     if extra.exists():
+        if grok is not None:
+            # Its guard asks before every tool; Grok Build runs Cursor's entries before three.
+            raise ValueError("this lane requires a guard that is not qualified with Grok "
+                             "Build, which now answers as cursor-agent: choose another agent")
         document = json.loads(extra.read_text(encoding="utf-8"))
         required = document.get("hooks") if isinstance(document, dict) else None
         if not isinstance(required, dict):
@@ -874,10 +757,17 @@ def cursor_plan(arguments: Sequence[str], *, executable: str, directory: pathlib
             if not isinstance(entries, list):
                 raise ValueError("required Cursor hook file is malformed")
             hooks[event] = [*entries, *hooks.get(event, [])]
+    for event, entries in (pre_tool or {}).items():
+        # The project boundary first: its deny stands whatever a later hook answers.
+        hooks[event] = [*entries, *hooks.get(event, [])]
     files = {CURSOR_HOOKS: json.dumps({"version": 1, "hooks": hooks}, sort_keys=True).encode()}
+    if grok:
+        files[GROK_HOOKS] = json.dumps({"hooks": dict(grok)}, sort_keys=True).encode()
     for source, relative in (("cursor-mcp.json", CURSOR_MCP), ("cursor-cli.json", CURSOR_CLI)):
         if (directory / source).exists():
             files[relative] = (directory / source).read_bytes()
+    if grok is not None and CURSOR_MCP in files:
+        files[GROK_CONFIG] = _grok_servers(files.pop(CURSOR_MCP))
     manifest = directory / f"{slot}-project-files.json"
     install_project_files(workspace, files, manifest)
     install_cursor_commit_hook(workspace)
@@ -897,7 +787,7 @@ def cursor_plan(arguments: Sequence[str], *, executable: str, directory: pathlib
                     "body_sha256": text_digest(prompt), "message_id": message_id}
     name = pathlib.Path(executable).name
     return Plan((executable, *args), session, resumed, journal,
-                Launcher(name, "executable", path=executable), offset, manifest, launched)
+                Launcher(name, executable), offset, manifest, launched)
 
 
 #: Muse subcommands a lane's session may begin with. Everything else Muse offers as a
@@ -976,7 +866,7 @@ def muse_plan(arguments: Sequence[str], *, executable: str, directory: pathlib.P
                     "body_sha256": text_digest(prompt)}
     name = pathlib.Path(executable).name
     return Plan((executable, *args), session, resumed, journal,
-                Launcher(name, "executable", path=executable), offset, manifest, launched)
+                Launcher(name, executable), offset, manifest, launched)
 
 
 #: Refused for Antigravity: its print mode, a launch prompt of someone else's (the lane
@@ -1073,7 +963,7 @@ def agy_plan(arguments: Sequence[str], *, executable: str, directory: pathlib.Pa
                     "body_sha256": text_digest(prompt)}
     name = pathlib.Path(executable).name
     return Plan((executable, *args), session, resumed, journal,
-                Launcher(name, "executable", path=executable), offset, manifest, launched)
+                Launcher(name, executable), offset, manifest, launched)
 
 
 #: Codex subcommands a lane's session may begin with. Its others are different programs
@@ -1083,7 +973,8 @@ _CODEX_SESSION_WORDS = ("resume",)
 
 def codex_plan(arguments: Sequence[str], *, executable: str, directory: pathlib.Path,
                slot: str, workspace: pathlib.Path, prompt: str,
-               python: str = sys.executable, message_id: str = "") -> Plan:
+               python: str = sys.executable, message_id: str = "",
+               pre_tool: Mapping[str, Sequence[object]] | None = None) -> Plan:
     """A native start of Codex's interactive session.
 
     ``arguments`` exclude the executable. The shape follows what was observed of codex-cli
@@ -1132,8 +1023,10 @@ def codex_plan(arguments: Sequence[str], *, executable: str, directory: pathlib.
     if journal.is_symlink():
         raise ValueError("symlinked native event journal")
     command = hook_command(python, journal, "codex")
-    hooks = {event: [{"hooks": [{"type": "command", "command": command}]}]
-             for event in CODEX_EVENTS}
+    hooks: dict[str, list[object]] = {
+        event: [{"hooks": [{"type": "command", "command": command}]}] for event in CODEX_EVENTS}
+    for event, entries in (pre_tool or {}).items():
+        hooks[event] = [*entries, *hooks.get(event, [])]
     manifest = directory / f"{slot}-project-files.json"
     install_project_files(
         workspace, {CODEX_HOOKS: json.dumps({"hooks": hooks}, sort_keys=True).encode()},
@@ -1158,7 +1051,7 @@ def codex_plan(arguments: Sequence[str], *, executable: str, directory: pathlib.
                     "body_sha256": text_digest(prompt), "message_id": message_id}
     name = pathlib.Path(executable).name
     return Plan((executable, *args), session, resumed, journal,
-                Launcher(name, "executable", path=executable), offset, manifest, launched)
+                Launcher(name, executable), offset, manifest, launched)
 
 
 def codex_queue(executable: str, session: str, text: str) -> list[str]:
@@ -1655,7 +1548,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     except ValueError as error:
         print(f"native-session: {error}", file=sys.stderr)
         return 70
-    sys.stdout.write(f"{chosen.name}\0{chosen.via}\0")
+    sys.stdout.write(f"{chosen.name}\0executable\0")
     return 0
 
 

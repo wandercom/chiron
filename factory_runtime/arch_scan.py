@@ -74,6 +74,7 @@ def comparison(
     rules: list[dict[str, Any]], policy_only: bool = False,
 ) -> dict[str, Any]:
     """Keep the scanner configuration and differential identical for object-only rescans."""
+    config = CONFIG.copy()
     return dict(
         schema="factory-arch-scan/1",
         requested=dict(base=base, head=head),
@@ -83,7 +84,7 @@ def comparison(
         scanner=dict(
             name="arch-scan",
             version="1",
-            config=CONFIG,
-            config_sha256=digest_obj(CONFIG).removeprefix("sha256:"),
+            config=config,
+            config_sha256=digest_obj(config).removeprefix("sha256:"),
         ),
     )

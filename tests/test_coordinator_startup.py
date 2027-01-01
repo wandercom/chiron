@@ -191,7 +191,6 @@ def test_agy_seat_python3_is_the_factory_interpreter(launch, monkeypatch):
         "import json, os, sys\n"
         "if '--help' in sys.argv:\n    print('--settings --mode')\n    sys.exit(0)\n",
     ))
-    monkeypatch.setenv("FACTORY_SYSTEM_ONE_PROFILE", "0")
     calls = capture()
     env = execute(calls, "orchestrator")["env"]
     operator_path = os.environ["PATH"].split(os.pathsep)
@@ -210,7 +209,6 @@ def test_agy_orchestrator_observes_another_review_until_inbox_polling_stops(laun
         "import json, os, sys\n"
         "if '--help' in sys.argv:\n    print('--settings --mode')\n    sys.exit(0)\n",
     ))
-    monkeypatch.setenv("FACTORY_SYSTEM_ONE_PROFILE", "0")
     calls = capture()
     prompt = execute(calls, "orchestrator")["argv"][-1]
     instructions = prompt.split("Continuously read all lane activity using ", 1)[1]

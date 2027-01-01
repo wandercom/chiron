@@ -103,3 +103,7 @@ the review returns **HUMAN_REVIEW_REQUIRED**: the Validator then performs that
 deliberate review itself with a cross-family reader, records the risk, the evidence and
 its decision, and proceeds or blocks on it. The founder may override the recorded
 decision; nothing waits on them (P-0001).
+
+## The project boundary
+
+A Coder or Tester change must live in its project: no dependency on a path, service or file outside the repository that the task does not name, and no committed scratch (`.factory-scratch/` stays out of commits). Treat such a dependency as a finding, and name the need it implies for the Validator to decide (`docs/SOFTWARE-FACTORY.md` § The project boundary and the ask channel).

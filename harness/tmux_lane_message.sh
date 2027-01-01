@@ -20,10 +20,10 @@ unset _factory_harness
 # shellcheck source=harness/factory_python.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/factory_python.sh"
 
-RUN="${1:?usage: tmux_lane_message.sh <run> <validator|orchestrator|watchdog> <slot: coder|tester[-instance][.round]> <status|answer|review|wrapup|idle> [options]}"
+RUN="${1:?usage: tmux_lane_message.sh <run> <validator|orchestrator|watchdog> <slot: coder|tester[-instance][.round]> <status|answer|need|review|wrapup|idle> [options]}"
 SENDER="${2:?sender}"
 SLOT="${3:?slot}"
-KIND="${4:?status|answer|review|wrapup|idle}"
+KIND="${4:?status|answer|need|review|wrapup|idle}"
 shift 4
 case "$SENDER" in validator|orchestrator|watchdog) ;; *) echo "lane-message: invalid sender" >&2; exit 64 ;; esac
 # A slot names one launched round of a lane exactly as tmux_lane.sh printed it: the role, an
@@ -33,10 +33,10 @@ case "$SENDER" in validator|orchestrator|watchdog) ;; *) echo "lane-message: inv
 }
 LANE="${BASH_REMATCH[1]}"
 WINDOW="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
-case "$KIND" in status|answer|review|wrapup|idle) ;; *) echo "lane-message: kind must be status|answer|review|wrapup|idle" >&2; exit 64 ;; esac
+case "$KIND" in status|answer|need|review|wrapup|idle) ;; *) echo "lane-message: kind must be status|answer|need|review|wrapup|idle" >&2; exit 64 ;; esac
 case "$SENDER:$KIND" in
   watchdog:wrapup|watchdog:idle) ;;
-  watchdog:*|*:wrapup|orchestrator:review) echo "lane-message: $SENDER may not send $KIND" >&2; exit 77 ;;
+  watchdog:*|*:wrapup|orchestrator:review|orchestrator:need) echo "lane-message: $SENDER may not send $KIND" >&2; exit 77 ;;
 esac
 
 # The lane's pane, found by exact window name first: tmux resolves a missing "$RUN:$WINDOW" to
@@ -59,6 +59,7 @@ lane_pane_state() {
 
 RUNS_ARG="${FACTORY_RUNS_DIR:-${HARNESS_DIR:-.factory}/runs}"
 QUESTION_ID=""
+NEED_ID=""
 ANSWER_FILE=""
 BASIS=""
 AUTHORITY=""
@@ -75,6 +76,7 @@ while [ "$#" -gt 0 ]; do
       echo "lane-message: --native-session-file is no longer accepted: an interactive Codex lane is never continued through \`codex exec\`. A hosted codex-interactive lane whose session has ended is restarted by an ordinary lane message, with Codex's own resume, and needs no option. A Codex TUI that an earlier Factory started with nothing hosting it is not continued by the Factory: continue it yourself with \`codex resume <session id>\` in a window of your own, or start a hosted session with tmux_lane.sh launch --agent codex-interactive --replace-session '<why>'" >&2
       exit 64 ;;
     --question-id) QUESTION_ID="$2"; shift 2 ;;
+    --need-id) NEED_ID="$2"; shift 2 ;;
     --answer-file) ANSWER_FILE="$2"; shift 2 ;;
     --basis) BASIS="$2"; shift 2 ;;
     --authority) AUTHORITY="$2"; shift 2 ;;
@@ -273,8 +275,10 @@ if native is not None and not (
         isinstance(native, dict) and isinstance(native.get("dir"), str) and native["dir"]
         and (native.get("claude_launcher") is None or isinstance(native["claude_launcher"], str))):
     raise SystemExit("lane-message: retained native session fields are malformed")
-values += ((native or {}).get("dir", ""), (native or {}).get("claude_launcher") or "",
-           active[0].get("prompt_path") or "")
+values += ((active[0].get("kindex") or {}).get("command_path", ""),
+           ((active[0].get("kindex") or {}).get("guidance") or {}).get("command") or "",
+           (native or {}).get("dir", ""), (native or {}).get("claude_launcher") or "",
+           active[0].get("prompt_path") or "", active[0].get("readable_roots") or "")
 # The Codex config overrides that selected the lane model (launches before 0.8.15 have none).
 config = active[0].get("model_config") or []
 if not isinstance(config, list):
@@ -311,6 +315,12 @@ IFS= read -r -d '' BOUNDARY_RECORD <&3 || {
 IFS= read -r -d '' WALL_CAP_S <&3 || {
   echo "lane-message: retained wall cap is missing or malformed" >&2; exit 70;
 }
+IFS= read -r -d '' KINDEX_COMMAND <&3 || {
+  echo "lane-message: retained Kindex command is missing or malformed" >&2; exit 70;
+}
+IFS= read -r -d '' KINDEX_HOOKS <&3 || {
+  echo "lane-message: retained Kindex guidance is missing or malformed" >&2; exit 70;
+}
 IFS= read -r -d '' NATIVE_DIR <&3 || {
   echo "lane-message: retained native session directory is missing or malformed" >&2; exit 70;
 }
@@ -319,6 +329,9 @@ IFS= read -r -d '' NATIVE_LAUNCHER <&3 || {
 }
 IFS= read -r -d '' LAUNCH_PROMPT <&3 || {
   echo "lane-message: retained first prompt path is missing or malformed" >&2; exit 70;
+}
+IFS= read -r -d '' READABLE_ROOTS <&3 || {
+  echo "lane-message: retained readable roots are missing or malformed" >&2; exit 70;
 }
 MODEL_CONFIG=()
 while IFS= read -r -d '' OVERRIDE <&3; do MODEL_CONFIG+=("$OVERRIDE"); done
@@ -375,7 +388,8 @@ fi
 MESSAGE_TMP="$(mktemp "${TMPDIR:-/tmp}/factory-lane-message.XXXXXX")"
 FULL_TMP="$(mktemp "${TMPDIR:-/tmp}/factory-lane-full.XXXXXX")"
 INPUT_TMP="$(mktemp "${TMPDIR:-/tmp}/factory-lane-input.XXXXXX")"
-trap 'rm -f "$MESSAGE_TMP" "$FULL_TMP" "$INPUT_TMP"' EXIT
+NEED_TMP="$(mktemp "${TMPDIR:-/tmp}/factory-lane-need.XXXXXX")"
+trap 'rm -f "$MESSAGE_TMP" "$FULL_TMP" "$INPUT_TMP" "$NEED_TMP"' EXIT
 # An answer past the inline ceiling travels as a digest-pinned file the lane reads (#41), in the
 # FACTORY_RELAY pointer form relay_file.sh and inject.sh already use.
 INPUTS="$TMUX_ROOT/$SLOT-inputs"
@@ -449,6 +463,34 @@ PY
     else
       SUFFIX=$'\n'"Weigh it against the specification's own words. If it shows your approach will miss a requirement, change course now; if you are certain it misreads the specification, say so in one sentence, or ask your one question in the protocol's question form. Whatever you change, keep what already works: rerun the checks that passed before and restore any you break. Then continue the assigned work."$'\n'
     fi
+  elif [ "$KIND" = "need" ]; then
+    # The Validator's answer to a need (harness/lane_needs.py): a request the lane made, or
+    # was refused, for something outside its project. The decision is recorded there first,
+    # after the Orchestrator's diagnosis; this only carries the recorded words to the lane.
+    [ -z "$VERDICT$REVIEW_FILE$QUESTION_ID$AUTHORITY$ANSWER_FILE$BASIS" ] || {
+      echo "lane-message: need takes only --need-id: the lane is sent the answer as recorded" >&2; exit 64; }
+    [ -n "$NEED_ID" ] || {
+      echo "lane-message: need requires --need-id" >&2; exit 64; }
+    DECISION=$("$FACTORY_PYTHON" - "$D" "$ROOT" "$NEED_ID" "$WINDOW" "$NEED_TMP" <<'PY'
+import pathlib, sys
+sys.path.insert(0, sys.argv[1])
+import lane_needs
+answer = lane_needs.answered(pathlib.Path(sys.argv[2]), sys.argv[3])
+if answer is None:
+    raise SystemExit("lane-message: the Validator has not recorded a decision on this need "
+                     "(lane_needs.py answer)")
+if answer.get("lane") != sys.argv[4]:
+    raise SystemExit("lane-message: this need is not this lane's")
+pathlib.Path(sys.argv[5]).write_text(answer["text"], encoding="utf-8")
+print(answer["decision"])
+PY
+    ) || exit 77
+    BODY_FILE="$NEED_TMP"
+    AUTHORITY="validator-decision"
+    BASIS="Validator decision on need $NEED_ID"
+    MESSAGE_KIND="need-answer"
+    PREFIX="FACTORY_NEED_ANSWER need_id=$NEED_ID decision=$DECISION"$'\n'"The Validator's answer to a request for something outside your project. Carry on with the task inside the project."$'\n'
+    SUFFIX=""
   else
     [ -z "$VERDICT$REVIEW_FILE" ] || { echo "lane-message: --verdict and --review-file belong to review" >&2; exit 64; }
     [ "$SENDER" = "validator" ] || {
@@ -789,7 +831,6 @@ SAFE_TERM="${TERM:-xterm-256color}"
 SAFE_SHELL="${SHELL:-/bin/bash}"
 # The generated lane commands are quoted for Bash, and tmux hands a one-string command to
 # its default-shell. Start them as "$LANE_BASH" -c <command>, on the Bash running this script.
-# SAFE_SHELL stays the operator's login shell: the lane resolves their Claude launcher in it.
 LANE_BASH="$BASH"
 SAFE_LANG="${LANG:-en_US.UTF-8}"
 SAFE_CODEX_HOME="${CODEX_HOME:-$SAFE_HOME/.codex}"
@@ -927,9 +968,11 @@ PY
   # The resumed lane gets the same scoped Kindex it launched with (launches before 0.8.8 had none).
   KINDEX_C=""
   [ -z "$KINDEX_OVERRIDE" ] || printf -v KINDEX_C -- '-c %q' "$KINDEX_OVERRIDE"
+  # As at launch: the lane's own `kin` first, except within a kernel boundary (tmux_lane.sh).
+  [ "$BOUNDARY_RECORD" = null ] || KINDEX_COMMAND=""
   factory_otel_env
   printf -v ENV_PREFIX '%s HOME=%q USER=%q PATH=%q TMPDIR=%q TERM=%q SHELL=%q LANG=%q CODEX_HOME=%q FACTORY_RUNS_DIR=%q HARNESS_RUN_ROOT=%q' \
-    "$FACTORY_OTEL_ENV_PREFIX" "$SAFE_HOME" "$SAFE_USER" "$LANE_PATH" "$SAFE_TMPDIR" "$SAFE_TERM" "$SAFE_SHELL" "$SAFE_LANG" "$SAFE_CODEX_HOME" \
+    "$FACTORY_OTEL_ENV_PREFIX" "$SAFE_HOME" "$SAFE_USER" "${KINDEX_COMMAND:+$KINDEX_COMMAND:}$LANE_PATH" "$SAFE_TMPDIR" "$SAFE_TERM" "$SAFE_SHELL" "$SAFE_LANG" "$SAFE_CODEX_HOME" \
     "$FACTORY_RUNS_ROOT" "$ROOT"
   for CA_SETTING in ${FACTORY_CA_ENV[@]+"${FACTORY_CA_ENV[@]}"}; do
     printf -v CA_QUOTED ' %q' "$CA_SETTING"
@@ -942,6 +985,10 @@ PY
   ENV_PREFIX+="$STARTUP_ENV"
   # As at launch (tmux_lane.sh): the operator's Kindex hooks stay silent in a resumed lane too.
   ENV_PREFIX+=" KINDEX_REVIEW_WORKER=1"
+  printf -v KINDEX_ENV ' KIN_PROJECT_PATH=%q FACTORY_LANE_KINDEX_HOOKS=%q' "$REPOSITORY" "$KINDEX_HOOKS"
+  ENV_PREFIX+="$KINDEX_ENV"
+  printf -v READABLE_ENV ' FACTORY_READABLE_ROOTS=%q' "$READABLE_ROOTS"
+  ENV_PREFIX+="$READABLE_ENV"
   case "$AGENT:$POLICY_FAST" in claude:off|claude-ollama:off)
     ENV_PREFIX+=" CLAUDE_CODE_DISABLE_FAST_MODE=1" ;;
   esac

@@ -165,8 +165,12 @@ def test_public_projection_positive_control(workspace):
     assert not (lanes["coder"] / "tests/oracle.txt").exists()
     assert (lanes["tester"] / "api/contract.txt").read_text() == "public contract"
     assert not (lanes["tester"] / "src/app.txt").exists()
+    # Both authors start from the knowledge that was checked out, each in its own copy.
+    checked_out = (w["source"] / ".kin/knowledge.jsonl").read_bytes()
     for repo in lanes.values():
-        assert not (repo / ".kin/knowledge.jsonl").exists()
+        assert (repo / ".kin/knowledge.jsonl").read_bytes() == checked_out
+    (lanes["coder"] / ".kin/knowledge.jsonl").write_text("the coder's own change\n")
+    assert (lanes["tester"] / ".kin/knowledge.jsonl").read_bytes() == checked_out
     for name, value in w["files"].items():
         assert (w["source"] / name).read_text() == value
     assert checked(["git", "status", "--porcelain"], cwd=w["source"], env=w["env"]) == ""
