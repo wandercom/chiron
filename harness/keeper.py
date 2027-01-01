@@ -65,7 +65,8 @@ FINAL = {"stopped", "lost", "failed", "finished"}
 # Over, with nothing left running, but its pull request still has to be settled by somebody.
 RESTING = {"review", "undecided"}
 WAIT = {"waiting", "parked", "limit", *RESTING}
-UNSUPPORTED = "validator-unsupported"
+# What this machine's settings refuse, whichever task is next. Each is a `StartBlocked` kind.
+MACHINE = ("validator-unsupported", "setup-refused")
 # What the source may still lack before it takes a finished build. None of it loses the claim.
 LACKS = {
     "commit-needed", "no-draft", "wrong-commit", "not-validated", "receipts-unsupported",
@@ -235,7 +236,7 @@ class Keeper:
     def _once(self, kind, run=None, /, **detail):
         about_one = (
             kind in {"start-refused", "not-confirmed-stopped"}
-            and detail.get("reason") != UNSUPPORTED  # Whichever task is next, it is the same news.
+            and detail.get("reason") not in MACHINE  # Whichever task is next, it is the same news.
         )
         task = (run or {}).get("task") if about_one else None
         key = [kind, task, detail.get("reason") or detail.get("cause")]
@@ -510,8 +511,8 @@ class Keeper:
             self._once("source-unreachable", cause=exc.cause)
         elif isinstance(exc, StartBlocked):
             self.blocked = True
-            if exc.kind == UNSUPPORTED:
-                self._once("start-refused", run, reason=exc.kind, **exc.detail)
+            if exc.kind in MACHINE:
+                self._once("start-refused", run, **{**exc.detail, "reason": exc.kind})
             else:
                 self._once("sign-in-needed", run)
         else:
