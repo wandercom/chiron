@@ -39,7 +39,7 @@ LOOPBACK = ("localhost", "127.0.0.1", "::1")
 WAITS = {
     "waiting": "answer the run's question",
     "parked": "answer the run's question",
-    "limit": "the provider's usage limit resets",
+    "limit": "the role goes to the next best model, or the provider's usage limit resets",
     "review": "somebody reviews its pull request",
     "undecided": "somebody settles what became of its pull request",
     "needs-independent-validation": "somebody who never held the task validates its commit",
@@ -55,6 +55,12 @@ ASK = "What are you waiting on? A reply in your own session is enough."
 ASK_HELD = (
     "No question of yours is open, so nobody knows that this run waits for them. "
     "Explain the job back as a question to the operator in your Validator inbox."
+)
+# Only the Validator can tell a finished run from one that waits for a check or an author.
+ASK_DRAFT = (
+    "Your draft {url} is open and your turn has ended, but this run is still open. "
+    "If its work is complete, run the inbox_wake.py stop command from your start message. "
+    "If something is still to do, carry on, and run that command once it is done."
 )
 STARTUP_TAIL_BYTES = 64 * 1024
 # The name goes into paths, a branch, a tmux session and scoped event keys. A longer one is

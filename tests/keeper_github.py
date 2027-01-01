@@ -16,12 +16,19 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import subprocess
 import sys
 from pathlib import Path
 from typing import Any
 
-from harness import keeper_driver, lane_dialogue, lane_watchdog, run_record
+from harness import (
+    keeper_driver,
+    lane_dialogue,
+    lane_watchdog,
+    persistent_lane,
+    run_record,
+)
 from harness.keeper import FactoryDriver, Keeper, StartBlocked
 from tests.keeper_support import REPO_ROOT, World, git
 
@@ -144,6 +151,7 @@ class RealRuns(World):
         self.launches: list[str] = []
         self.signed_out = False
         self.validators: list[subprocess.Popen[bytes]] = []
+        self.sessions: list[subprocess.Popen[bytes]] = []
 
     def keeper(self, **settings: Any) -> Keeper:
         settings.setdefault("allow_temporary_home", True)
@@ -171,11 +179,47 @@ class RealRuns(World):
         with (root / keeper_driver.defaults.VALIDATOR_EVENTS).open("a") as events:
             events.write('{"event": "Stop"}\n')
 
+    def reports(self, name: str, phase: str, *, background: int = 0) -> None:
+        """What the Validator's session last said of itself, such as that its turn is over.
+
+        Its wrapper and its program are real processes, because a report counts only from those."""
+        root = self.root_of(name)
+        if not (root / "validator-persistent.json").exists():
+            self.crash()
+            wrapper = subprocess.Popen(["sh", "-c", "sleep 600 & echo $!; wait"],
+                                       stdout=subprocess.PIPE, start_new_session=True)
+            assert wrapper.stdout
+            worker = int(wrapper.stdout.readline())
+            self.sessions.append(wrapper)
+            table = lane_watchdog.process_snapshot()
+            assert table
+            seat = {key: {"pid": pid, "started": table[pid]["started"]}
+                    for key, pid in (("worker", worker), ("wrapper", wrapper.pid))}
+            (root / "validator-process.json").write_text(json.dumps({
+                "schema": "factory-worker-process/1", "slot": "validator", "status": "running",
+                **seat}))
+        else:
+            seat = json.loads((root / "validator-persistent.json").read_text())
+        (root / "validator-persistent.json").write_text(json.dumps({
+            **seat, "schema": persistent_lane.SCHEMA, "root": str(root.resolve()),
+            "slot": "validator", "phase": phase, "background": background}))
+
+    def ends_turn(self, name: str) -> None:
+        """The Validator's turn ends with nothing of its own left running."""
+        with (self.root_of(name) / keeper_driver.defaults.VALIDATOR_EVENTS).open("a") as events:
+            events.write('{"event": "Stop"}\n')
+        self.reports(name, "stop-reported")
+
     def crash(self) -> None:
         """Every process of the run is gone at once, as after a power cut."""
         for process in self.validators:
             process.kill()
             process.wait()
+        while self.sessions:
+            session = self.sessions.pop()
+            if session.poll() is None:
+                os.killpg(session.pid, signal.SIGKILL)
+            session.communicate()
 
     def root_of(self, name: str) -> Path:
         return self.home / "runs" / name

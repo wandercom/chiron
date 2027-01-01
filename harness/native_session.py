@@ -1261,6 +1261,13 @@ def record_hook(journal: pathlib.Path, payload: Mapping[str, object],
     if event == "Stop" and dialect in ("claude", "muse", "codex"):
         # True when this stop ends a continuation another stop hook asked for.
         row["stop_hook_active"] = payload.get("stop_hook_active") is True
+    if event == "Stop" and dialect == "claude":
+        # What will wake the session by itself: its background work and its own wake-ups. Only
+        # how many, since each entry carries its command or prompt. Older versions name neither.
+        given = (payload.get(key) for key in ("background_tasks", "session_crons"))
+        named = [len(entries) for entries in given if isinstance(entries, list)]
+        if named:
+            row["background"] = sum(named)
     if event == "Stop":
         if isinstance(payload.get("last_assistant_message"), str):
             row["last_assistant_message"] = str(payload["last_assistant_message"])[:MESSAGE_LIMIT]

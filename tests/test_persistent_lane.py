@@ -39,6 +39,8 @@ assert '-p' not in args and '--print' not in args
 assert '--input-format' not in args and '--output-format' not in args
 (folder / 'argv.json').write_text(json.dumps(args))
 def hook(event, **fields):
+    if event == 'Stop' and (folder / 'stop-fields.json').exists():
+        fields.update(json.loads((folder / 'stop-fields.json').read_text()))
     payload = dict(hook_event_name=event, session_id=session, cwd=os.getcwd(), **fields)
     for group in settings['hooks'][event]:
         for entry in group['hooks']:
@@ -259,6 +261,38 @@ def test_claude_prompt_observation_is_not_completion_and_native_queue_remains_av
     assert len(lane.received()) == 3
     with pytest.raises(ValueError):
         lane.driver.interrupt(lane.root, "coder")
+
+
+@pytest.mark.parametrize("claude_terminal", ["validator"], indirect=True)
+def test_a_stop_says_how_much_of_the_sessions_own_work_still_runs(claude_terminal):
+    """Claude Code's Stop input, as 2.1.332 sent it with a shell in the background.
+
+    Falsifier: a turn that waits for its own check looks over, a finished check still counts, or
+    a version without these fields is taken to wait. The command itself is never kept."""
+    from harness import run_record
+
+    seat = claude_terminal
+    shell = {"id": "b1", "type": "shell", "status": "running", "description": "checks",
+             "command": "private-command --watch"}
+    wake = {"id": "c1", "schedule": "5 9 1 1 *", "recurring": False, "prompt": "private-prompt"}
+    assert run_record.seat_status(seat.root, "validator")["background"] == 0, "no such fields"
+    for fields, expected in (
+        ({"background_tasks": [shell], "session_crons": []}, 1),
+        ({"background_tasks": [], "session_crons": []}, 0),
+        ({"background_tasks": [], "session_crons": [wake]}, 1),
+        ({"background_tasks": "unknown"}, 0),
+        ({"background_tasks": [shell, shell], "session_crons": [wake]}, 3),
+        ({}, 0),
+    ):
+        stops = seat.raw()["stop_reports"]
+        (seat.folder / "stop-fields.json").write_text(json.dumps(fields))
+        (seat.folder / "emit-stop").touch()
+        eventually(lambda stops=stops: seat.raw()["stop_reports"] > stops)
+        status = run_record.seat_status(seat.root, "validator")
+        assert (status["phase"], status["background"]) == ("stop-reported", expected)
+    kept = "".join(path.read_text() for path in seat.root.glob("*.json*")
+                   if path.name != "stop-fields.json")
+    assert "private-command" not in kept and "private-prompt" not in kept
 
 
 def test_claude_retry_never_retypes_unobserved_or_observed_input(claude_terminal):

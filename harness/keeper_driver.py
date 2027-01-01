@@ -48,6 +48,10 @@ class Observation:
     completion_issue: str | None = None
     # Whether the Validator can have explained the job back. None if the driver can't tell.
     explained: bool | None = None
+    # Whether the Validator's own session says that its turn is over, and that none of its own
+    # background work is left to start the next one.
+    turn_over: bool = False
+    idle: bool = False
 
 
 @dataclass(frozen=True)
@@ -354,8 +358,11 @@ class FactoryDriver:
         coverage, report = run_lifecycle._native_asking(root, "validator")
         asked = coverage == "reported" and report and report[-1] in defaults.EXPLAINING
         explained = bool(asked) or _turns(root) > 0
+        seat = run_record.seat_status(root, "validator")
+        turn_over = alive and seat.get("phase") in lane_watchdog.TURN_END_PHASES
         return Observation(
-            alive, False, _progress(root, doc), question, limited, explained=explained
+            alive, False, _progress(root, doc), question, limited, explained=explained,
+            turn_over=turn_over, idle=turn_over and not seat.get("background"),
         )
 
     def pull_request(self, name: str) -> keeper_pull.PullRequest | None:
@@ -384,11 +391,20 @@ class FactoryDriver:
     def validation(self, name: str, commit: str) -> keeper_validation.Validation:
         return keeper_validation.recorded(run_record.run_root(self.runs, name), commit)
 
-    def _adopt(self, name: str) -> keeper_pull.PullRequest | None:
+    def draft(self, name: str) -> keeper_pull.PullRequest | None:
+        """The open draft of a run that still goes on, without changing the run's record."""
+        root = run_record.run_root(self.runs, name)
+        found = None
+        if keeper_pull.lost(root) or not (root / run_lifecycle.TRACK).exists():
+            found = self._adopt(name, keep=False)
+        found = found or keeper_pull.recorded(root)
+        return found if found and found.draft and found.state == "OPEN" else None
+
+    def _adopt(self, name: str, *, keep: bool = True) -> keeper_pull.PullRequest | None:
         if not (run_record.run_root(self.runs, name) / defaults.RECORD).exists():
             return None
         root, doc = run_record.load(self.runs, name)
-        return keeper_pull.adopt(root, doc, defaults.BRANCH_PREFIX + name)
+        return keeper_pull.adopt(root, doc, defaults.BRANCH_PREFIX + name, keep=keep)
 
     def recover(self, name: str) -> keeper_pull.PullRequest | None:
         """Look for a pull request only if the run asked for one and lost the answer."""

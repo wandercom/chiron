@@ -106,8 +106,13 @@ def on_branch(repo: str, head: str) -> list[dict[str, Any]]:
     ]
 
 
-def adopt(root: Path, doc: dict[str, Any], branch: str) -> PullRequest | None:
+def adopt(
+    root: Path, doc: dict[str, Any], branch: str, *, keep: bool = True
+) -> PullRequest | None:
     """Find the run's own pull request on GitHub, and write down the receipt it lost.
+
+    Without `keep` it only looks. A run that goes on may still push, and a receipt written now
+    would hold its pull request to an earlier commit than the one it ends with.
 
     Only proof makes it the run's own: the same branch, a head that is a commit this run made,
     and the run's name in that commit and in the pull request. A similar title is no proof."""
@@ -129,6 +134,8 @@ def adopt(root: Path, doc: dict[str, Any], branch: str) -> PullRequest | None:
         return None
     [row] = own
     url, commit = row["url"], row["headRefOid"]
+    if not keep:
+        return PullRequest(url, commit, row["state"], row["isDraft"])
     with alone(root):
         track = {"url": url, "head": commit, "expected_checks": asked["expected_checks"]}
         run_lifecycle.store(root / run_lifecycle.TRACK, track)

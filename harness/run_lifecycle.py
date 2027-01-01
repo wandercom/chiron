@@ -412,8 +412,10 @@ def _validator_terminal(
     """Call under lifecycle custody so a handoff cannot race a terminal decision."""
     if not kickoff:
         # This watcher stops the run first, even with no keeper running, and leaves it resumable.
+        # A Validator whose seat this watcher is handing on has not left the run.
+        moving = importlib.import_module("harness.seat_takeover").under_way(root, "validator")
         return ("validator-exited", {"validator": native}) if native is not None and (
-            not _alive(native, table) or claim_ending(root)
+            not _alive(native, table) and not moving or claim_ending(root)
         ) else None
     inbox = importlib.import_module("harness.inbox_wake")
     if inbox.stopped(root):
@@ -642,6 +644,123 @@ def _orchestrator_watch(root: Path, doc: dict[str, Any], state: dict[str, Any]) 
         state["dialog_told"] = digest
 
 
+def _seat_screen(root: Path, doc: dict[str, Any], role: str) -> tuple[tuple[Any, ...], str] | None:
+    """The seat's window generation and what it shows now, or None when that is not known."""
+    target = f"={root.name}:={role}"
+    generation = _screen_generation(doc, target, role)
+    if generation is None:
+        return None
+    # Capture the observed pane, then check that it is still the seat's.
+    shown = _tmux(doc, "capture-pane", "-pJ", "-t", generation[3], "-S", "-60")
+    if shown.returncode or _screen_generation(doc, target, role) != generation:
+        return None
+    return generation, shown.stdout
+
+
+def _limit_watch(root: Path, doc: dict[str, Any], kickoff: bool, limits: dict[str, Any],
+                 state: dict[str, Any]) -> str:
+    """Tell both coordinators and the person when one of them seems to have used up its plan,
+    and carry on a handoff one of them asked for (seat_takeover.py, docs/NEXT-BEST.md).
+
+    A screen is not proof, so nothing here ends or moves a seat by itself. A Validator that is
+    the conversation the run was started from is its owner's: nothing here sees it. Returns
+    what became of an open handoff at this check, or an empty string."""
+    if importlib.import_module("harness.inbox_wake").stopped(root):
+        return ""
+    next_best = importlib.import_module("harness.next_best")
+    takeover = importlib.import_module("harness.seat_takeover")
+    for role in ("orchestrator",) if kickoff else ("orchestrator", "validator"):
+        log = root / f"{role}-lane.log"
+        seat = limits.setdefault(role, {"limit": {}, "life": None})
+        limit = next_best.Limit(seat["limit"])
+        seen = _seat_screen(root, doc, role)
+        life = seen[0][:-1] if seen else None
+        if seen is None:
+            limit.unknown()  # neither a limit nor the end of one
+            takeover.standing(root, role, "")
+            continue
+        if seat["life"] != life:
+            # The log is one file for every life of the seat: what an earlier one ended at is
+            # past. A watcher that is new to a life it finds running reads the screen alone.
+            seat.update(life=life, log=_size(log))
+            limit.state.clear()
+        notice = (next_best.at_limit(seen[1])
+                  or lane_watchdog._log_limit({"lane_log": log}, seat["log"]))
+        own = takeover.selection(root, role) if notice else {"agent": "", "model": ""}
+        meaning = limit.see(
+            notice, hashlib.sha256(seen[1].encode()).hexdigest(),
+            bool(notice) and next_best.overage_approved(root, own), time.monotonic())
+        takeover.standing(root, role, limit.standing(time.monotonic()))
+        if notice is None or not meaning or takeover.under_way(root):
+            continue
+        who = f"the {role} ({next_best.spoken(own)})"
+        if meaning == "paid":
+            text = (f"{who} shows its plan's usage limit. Paid use past the plan is approved for "
+                    "this model, so it keeps its seat; do not stop the work for it. What the "
+                    "provider has charged is unknown here: look into the spend and tell the "
+                    "human. You are told again if the limit still stands in a few minutes.")
+        else:
+            left = takeover.following(root, role, [own])
+            command = run_record.operator_command(
+                "hand-on", root.name, root.parent, "--slot", role)
+            if why := takeover.held(root, doc, role):
+                way_on = f"Its seat is not handed on ({why}), so it waits for the limit to reset."
+            elif left:
+                way_on = ("Look at its window. If it has really stopped there, hand its seat on "
+                          f"now, without waiting for the reset and without asking: `{command}`. "
+                          f"{next_best.spoken(left[0])} takes it over, even if it already holds "
+                          "another role. If it is working, do nothing.")
+            else:
+                way_on = ("No other model is left to take its seat over, so it waits for the "
+                          "limit to reset. The work goes on sooner with another model named in "
+                          "[[next_best]] or paid use approved in [overage], and the run resumed "
+                          "(docs/NEXT-BEST.md).")
+            text = (f"{who} seems to have used up its plan. Its own output ends at: "
+                    f"{notice[0][:300]!r}. That is what the screen or log says, not a report from "
+                    f"the provider, so it keeps its seat. {way_on}")
+        _tell_both(root, doc, f"FACTORY_SEAT_LIMIT (from host): {text}")
+        limit.said(meaning)
+        if meaning == "possible":
+            _notify(f"Run {root.name}: {text}")
+
+    def look(role: str) -> tuple[str, str, str, int] | None:
+        """The seat as it is at this moment, against the limit this watcher has seen stand."""
+        seat, seen = limits.get(role, {}), _seat_screen(root, doc, role)
+        if seen is None or not seat or seen[0][:-1] != seat["life"]:
+            return None
+        notice = (next_best.at_limit(seen[1])
+                  or lane_watchdog._log_limit({"lane_log": root / f"{role}-lane.log"},
+                                              seat["log"]))
+        stand = next_best.Limit(seat["limit"]).standing(time.monotonic())
+        if (notice is None or not stand
+                or seat["limit"].get("screen") != hashlib.sha256(seen[1].encode()).hexdigest()):
+            return None
+        return stand, notice[0], seen[0][2], seen[0][4]
+
+    if not takeover.under_way(root):
+        return ""
+    phase: str = takeover.carry_on(root, doc, look)
+    ended = takeover.handoff(root)
+    if phase == "refused" and ended.get("observed") is False:
+        next_best.Limit(limits[ended["role"]]["limit"]).asked_too_early()
+    # An exit this watcher caused is not news to the Validator.
+    state["exits"] = _size(root / "orchestrator-exits.jsonl")
+    return phase
+
+
+def _size(path: Path) -> int:
+    try:
+        return path.stat().st_size
+    except OSError:
+        return 0
+
+
+def _tell_both(root: Path, doc: dict[str, Any], text: str) -> None:
+    for role in ("validator", "orchestrator"):
+        run_record.message(root, role, "host", text, log=doc.get("log") or os.devnull,
+                           wait_s=run_record.SUPERVISOR_WAIT_S)
+
+
 def _tell(root: Path, doc: dict[str, Any], text: str) -> None:
     # Bounded like the lane watchdog's notices: a held inbox lock never stalls this watcher.
     run_record.message(root, "validator", "host", text, log=doc.get("log") or os.devnull,
@@ -713,17 +832,21 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
     noted: list[dict[str, Any]] = []
     seen = told = False
     unattended: dict[str, Any] = {}
-    orchestrator: dict[str, Any]
-    try:
-        orchestrator = {"exits": (root / "orchestrator-exits.jsonl").stat().st_size}
-    except OSError:
-        orchestrator = {"exits": 0}
+    orchestrator: dict[str, Any] = {"exits": _size(root / "orchestrator-exits.jsonl")}
+    limits: dict[str, Any] = {}
+
+    def own_generation() -> bool:
+        """Whether this watcher still answers for the run. While it hands the Validator's seat
+        on, that seat is empty or new by this watcher's own hand (seat_takeover.py)."""
+        takeover = importlib.import_module("harness.seat_takeover")
+        return takeover.under_way(root, "validator") or _same_validator_generation(
+            root, kickoff, validator)
 
     def publish(text: str, report: tuple[Any, ...] | None) -> bool:
         # The read-only observation can take time. Hold custody only at
         # publication, where replacement startup cannot race a confirmed notice.
         with run_storage_lock(root, lifecycle=True):
-            if not _same_validator_generation(root, kickoff, validator):
+            if not own_generation():
                 return False
             if report is not None and not _native_report_current(root, report):
                 return False
@@ -738,7 +861,7 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
                 with run_storage_lock(root, lifecycle=True):
                     terminal = run_record.read_json(root / TERMINAL)
                     if terminal["teardown"] != "stopped":
-                        if not _same_validator_generation(root, kickoff, validator):
+                        if not own_generation():
                             return
                         if (not kickoff and terminal.get("reason") == "validator-exited"
                                 and terminal.get("evidence", {}).get("validator") != validator):
@@ -757,6 +880,17 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
                     # Retried at the next check; never in the way of retiring the run below.
                     print(f"lifecycle: orchestrator notice not written: {error}",
                           file=sys.stderr, flush=True)
+                try:
+                    if (_limit_watch(root, doc, kickoff, limits, orchestrator) == "unresolved"
+                            and not kickoff):
+                        # A Validator this watcher failed to start is still its own to answer
+                        # for: the run is stopped below like any whose Validator ended.
+                        validator = _validator(root)
+                except BlockingIOError:
+                    pass  # another operation holds the run: the next check
+                except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+                    print(f"lifecycle: a seat at its usage limit: {error}", file=sys.stderr,
+                          flush=True)
             elif seen and not told and any(sign in session.stderr for sign in (
                     "no server running", "can't find session", "error connecting")):
                 told = True
@@ -790,7 +924,7 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
                         print(f"lifecycle: unattended check: {error}", file=sys.stderr,
                               flush=True)
                 with run_storage_lock(root, lifecycle=True):
-                    if not _same_validator_generation(root, kickoff, validator):
+                    if not own_generation():
                         return
                     finishing = _validator_terminal(root, kickoff, validator, table)
                 ci_evidence = None
@@ -801,7 +935,7 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
                     with run_storage_lock(root, lifecycle=True):
                         # Startup holds this same lock through replacement
                         # registration. An old watcher may not retire its successors.
-                        if not _same_validator_generation(root, kickoff, validator):
+                        if not own_generation():
                             return
                         if os.path.lexists(root / TERMINAL):
                             continue

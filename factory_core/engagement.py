@@ -148,7 +148,7 @@ class Routing:
     def blocks(self) -> bool:
         """Whether this item waits on the human. Only a genuine impasse ever does."""
 
-        return self.action == BLOCK_FOR_HUMAN
+        return self.action in (NOTIFY_CHANNEL, BLOCK_FOR_HUMAN)
 
 
 def route(engagement: str, item: Item) -> Routing:

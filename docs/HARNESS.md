@@ -66,7 +66,8 @@ the task. A live or unconfirmed previous owner holds the restart at that point.
 The task record pins the repository, commit, tree, task bytes and private tmux socket.
 An existing run is never silently overwritten or converted. Model selection follows
 explicit choices, project configuration and shipped defaults, in that order. A provider
-error does not authorize a model substitution. For a retired default, the Validator
+error does not authorize a model substitution; only a used-up plan does, when a coordinator
+[hands the role on](NEXT-BEST.md). For a retired default, the Validator
 verifies a current replacement and asks the user.
 
 The launcher creates resident Validator and Orchestrator conversations. A kickoff
@@ -1695,6 +1696,15 @@ task stays claimed, nobody builds it again and nothing that depends on it starts
 up its slot and has no process left. Each minute the keeper asks GitHub again. The task is done
 when the pull request is no draft and its required checks are green, and it fails when somebody
 closes the pull request.
+
+Only the Validator ends a run at its draft, with the `inbox_wake.py stop` command from its start
+message. If its turn is over and the run's own draft is open, the keeper reminds it of that
+command, once for each commit it publishes and again whenever the run goes quiet. The first
+reminder waits while Claude Code reports background work or a scheduled wake-up of the session's
+own, because those start its next turn. Until the Validator stops the run, its state stays
+`working` or `quiet`. The keeper never stops it on GitHub's word alone, because a Validator that
+waits for an author or a remote check looks the same. The draft must be at the commit that the run
+recorded, or proven to be the run's own as described below.
 
 Where the target branch has no required checks, GitHub names none, and the build would wait in
 `review` for ever. There the run has to name its checks when it publishes, with one

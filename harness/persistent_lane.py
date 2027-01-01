@@ -1444,6 +1444,9 @@ def run_terminal(
             # provider's own per-prompt id ties one to a message, and then it is recorded as
             # that and nothing more.
             state["stop_reports"] += 1
+            # Work of its own that the session said will wake it again. 0 when it said nothing.
+            running = row.get("background")
+            state["background"] = running if type(running) is int else 0
             seen["stop_at"] = time.time()
             generation = row.get("generation")
             for identifier, record in deliveries.items():

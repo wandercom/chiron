@@ -82,6 +82,7 @@ class RunDriver(Protocol):
     def resume(self, name: str) -> None: ...
     def observe(self, name: str) -> Observation: ...
     def pull_request(self, name: str) -> PullRequest | None: ...
+    def draft(self, name: str) -> PullRequest | None: ...
     def recover(self, name: str) -> PullRequest | None: ...
     def validation(self, name: str, commit: str) -> Validation: ...
     def built(self, repo: Path, branch: str) -> str | None: ...
@@ -680,17 +681,42 @@ class Keeper:
             self._restart(r, "no-progress")
         # A held run with no open question is waiting for nobody, so it is asked too.
         elif r["state"] in {"held", "working"} and age >= self.quiet and not slept:
-            text = defaults.ASK_HELD if held else defaults.ASK
-            self._deliver(r, text)
+            # Background work that never ends, such as a server left running, must not keep a
+            # finished run open. So this asks even then, and the Validator can still carry on.
+            draft = self._open_draft(r) if obs.turn_over and not held else None
+            self._ask(r, defaults.ASK_HELD if held else defaults.ASK, draft)
             self._state(r, "quiet")
-            self.event("question", r, **{"from": "keeper", "text": text})
-            # The keeper's own inbox append cannot answer its question.
-            r["progress"] = self._observe(r).progress
         elif r["state"] == "quiet" and age >= self.answer:
             self._own(r)
             self._stop(r)
             self._state(r, "dead")
             self._restart(r, "no-answer")
+        elif r["state"] == "working" and not changed and self.seconds >= r.get("look_at", 0):
+            # A finished Validator can forget to close its run. It hears this once for each commit.
+            r["look_at"] = self.seconds + defaults.LOOK
+            draft = self._open_draft(r) if obs.idle else None
+            if draft and r.get("reminded") != [draft.url, draft.head]:
+                self._ask(r, defaults.ASK, draft)
+
+    def _ask(self, r, text, draft=None):
+        if draft:
+            text = defaults.ASK_DRAFT.format(url=draft.url)
+        self._deliver(r, text)
+        if draft:
+            r["reminded"] = [draft.url, draft.head]
+        self.event("question", r, **{"from": "keeper", "text": text})
+        # The keeper's own inbox append cannot answer its question.
+        r["progress"] = self._observe(r).progress
+
+    def _open_draft(self, r):
+        """The open draft that this run is proven to have opened."""
+        try:
+            with self._step(r, "draft"):
+                return self.driver.draft(r["workstream"])
+        except Exception:
+            # Another commit, another run's, or no answer. `_step` noted anything unexpected, and
+            # none of it may keep a quiet run from being asked.
+            return None
 
     @staticmethod
     def _make_way(r):

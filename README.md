@@ -133,6 +133,18 @@ mode. Name the rules file in the same configuration, and see [Run rules](docs/RU
 file = "/path/to/runs.yaml"
 ```
 
+When a model uses up its plan, a coordinator hands its role to the next best one with one command,
+even if that one already holds another role, so the work goes on. The same configuration names
+who, and where paid use past a plan is approved, and then the model keeps its role. See [When a model is used up](docs/NEXT-BEST.md):
+
+```toml
+[[next_best]]
+agent = "claude"
+
+[overage]
+approved = ["codex"]
+```
+
 If a provider reports a model retired, the Validator checks that provider's current replacement guidance and asks whether to use the suggested replacement. It does not silently migrate models. Unknown names, authentication failures and exhausted quota are not proof of retirement. No static model allowlist or background availability polling is needed.
 
 | Role | Agents it can run | Naming a model (optional) |

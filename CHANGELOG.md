@@ -12,6 +12,14 @@ public API is still pre-1.0.
   without network or token, and records the receipt with which the keeper finishes the task. It
   refuses to start unless it can show that it is separate from the builder's account. See
   [Commit validator](docs/COMMIT-VALIDATOR.md).
+- When a model uses up its plan, the next best one can take its role over so the work goes on,
+  even if it already holds another role. Both coordinators are told that a seat looks used up, and
+  one of them hands it on with `factory hand-on RUN --slot SLOT`; a screen or log never ends a
+  seat by itself. `[[next_best]]` in the operator's configuration names who may take over;
+  without it the run's own other models are used, and `next_best = []` keeps the old waiting.
+  `[overage] approved` names the models whose paid use past a plan is approved for a run: they
+  keep their role past a limit or a spend cap, and the estimate is told. Explicit wall caps and
+  the caps of a qualification probe still hold. See [When a model is used up](docs/NEXT-BEST.md).
 - `[run_rules]` in the operator's configuration holds runs to rules they keep elsewhere: which
   models may start, for which project, person, run or machine, and who may use Fast mode.
   Factory asks a rules engine (`signet-eval judge`) before each new start, and records the
@@ -69,6 +77,7 @@ public API is still pre-1.0.
 
 ### Changed
 
+- The Tester is told to write each test for one behavior, so that a failure says which one broke.
 - The setup of the account for `factory receipts` proves the separation on a file without a secret.
   It tried to read the real token, which would have shown it where the separation failed. Making the
   token no longer writes over one that is there.
@@ -106,6 +115,11 @@ public API is still pre-1.0.
 
 ### Fixed
 
+- `factory keeper` no longer leaves a run in `working` when its Validator opened the draft and went
+  idle without closing the run. It reminds that Validator of the stop command, so the run reaches
+  `review` with nobody typing anything. The first reminder waits until the Validator's turn and its
+  own background work are over, and a pull request that is not proven to be the run's own is no
+  reason to send it.
 - `factory resume RUN --seat orchestrator` works from the `factory` command. Only
   `harness/run_record.py` took `--seat`.
 - When an Orchestrator ends or a run's session is gone, the restart command that the Validator is

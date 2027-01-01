@@ -232,6 +232,14 @@ def _parser(
     resume.add_argument("--runs", help="runs directory")
     resume.add_argument("--seat", choices=["orchestrator"],
                         help="start only this seat again, in the run's live session")
+    hand_on = commands.add_parser(
+        "hand-on", help="move a role whose model has used up its plan to the next best model")
+    hand_on.add_argument("run")
+    hand_on.add_argument("--slot", required=True,
+                         help="validator, orchestrator, or the author lane's slot")
+    hand_on.add_argument("--from", dest="sender", default="host",
+                         help="the role that asks")
+    hand_on.add_argument("--runs", help="runs directory")
     attach = commands.add_parser("attach", help="open a run's private tmux session")
     attach.add_argument("run")
     attach.add_argument("--runs", help="runs directory (default: $FACTORY_RUNS_DIR, "
@@ -1078,13 +1086,15 @@ def main(argv: list[str] | None = None) -> int:
                                        expected_digest=arguments.expect_digest)
             print(json.dumps(result, sort_keys=True, separators=(",", ":")))
             return 0
-        if arguments.command in {"attach", "resume"}:
+        if arguments.command in {"attach", "resume", "hand-on"}:
             script = Path(__file__).resolve().parents[1] / "harness/run_record.py"
             runs = arguments.runs or os.environ.get("FACTORY_RUNS_DIR") or ".factory/runs"
             seat = getattr(arguments, "seat", None)
             os.execv(sys.executable, [sys.executable, str(script), arguments.command,
                                      "--runs", runs, "--run", arguments.run,
-                                     *(["--seat", seat] if seat else [])])
+                                     *(["--seat", seat] if seat else []),
+                                     *(["--slot", arguments.slot, "--from", arguments.sender]
+                                       if arguments.command == "hand-on" else [])])
         if arguments.command == "run":
             import importlib.util
             import subprocess

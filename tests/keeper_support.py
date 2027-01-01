@@ -209,6 +209,9 @@ class ScriptedDriver:
                 completed_commit=script.completed_commit)
         return found
 
+    def draft(self, name: str) -> PullRequest | None:
+        return None  # its scripted runs never say that their Validator is idle
+
     def validation(self, name: str, commit: str) -> Validation:
         return Validation("not-validated")  # its scripted runs keep no results
 
