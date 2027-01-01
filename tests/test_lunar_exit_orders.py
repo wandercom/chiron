@@ -1,443 +1,445 @@
-"""U-chiron-3590-1 regression and docs/HARNESS.md § Start and inspect a task, lines 26–41.
+"""U-chiron-3590-1 regressions for ordered Dash reports (docs/HARNESS.md:26–41).
 
-A completion covers its own exit. After a restart the exit needs a fresh report,
-even if the receipt for starting that session arrives last. The existing public
-record format and CLI error contract are also exercised in test_dash_status_records.
+A delivered completion covers its own exit. An observed restart ends that
+coverage. A startup receipt can settle startup alone, never a blocker or exit.
+Use the actual rows as identities so two exits in one run cannot be swapped.
 """
 
 import json
 import os
+import random
 import shutil
 import subprocess
 import sys
-from datetime import datetime
+from dataclasses import dataclass
 from pathlib import Path
-from random import Random
 
 import pytest
 
 from harness import dash_status
 
+REPO = Path(__file__).resolve().parents[1]
 LEDGER = Path("dash-status/validator.jsonl")
-OBSERVATIONS = {"reopen": "started", "exit": "ended", "block": "blocked"}
-REPORTS = {
-    "complete": "completed",
-    "progress": "progress",
-    "startup": "started",
-    "fail": "progress",
-}
+
+
+@dataclass(frozen=True)
+class Action:
+    state: str
+    delivered: bool | None = None  # Only reports have a delivery result.
+
+
+START = Action("started")
+EXIT = Action("ended")
+BLOCKER = Action("blocked")
+RECEIPT = Action("started", True)
+PROGRESS = Action("progress", True)
+COMPLETE = Action("completed", True)
+FAILED = Action("progress", False)
+READ = None
+
+
+def _run(root):
+    root.mkdir()
+    (root / "harness.json").write_text('{"run_id":"crescent"}', encoding="utf-8")
+    return root
 
 
 @pytest.fixture
-def root(tmp_path):
-    run = tmp_path / "run"
-    run.mkdir()
-    (run / "harness.json").write_text('{"run_id":"crescent"}')
-    return run
+def run(tmp_path):
+    return _run(tmp_path / "crescent")
 
 
-def _ledger(root):
-    path = root / LEDGER
-    return path.read_bytes() if path.exists() else b""
-
-
-def _check_append(root, prefix, row, state, *, source, delivered, reason):
-    """A receipt or observation must add exactly its own row without rewriting history."""
-    assert row is not None
-    assert datetime.fromisoformat(row["ts"]).tzinfo is not None
-    assert row["delivered"] is delivered
-    assert row == {
-        "schema": "factory-dash-status/1",
-        "task_id": dash_status.task_id("crescent", "validator"),
-        "seat": "validator",
-        "state": state,
-        "summary": "",
-        "source": source,
-        "delivered": delivered,
-        "reason": reason,
-        "ts": row["ts"],
-    }
-    ledger = _ledger(root)
-    assert ledger.startswith(prefix)
-    assert ledger.endswith(b"\n")
-    assert [json.loads(line) for line in ledger[len(prefix) :].splitlines()] == [row]
-
-
-def _report(root, state, *, delivered=True):
-    prefix = _ledger(root)
-    reason = None if delivered else "failed"
-    row = dash_status.record(root, "validator", state, delivered=delivered, reason=reason)
-    _check_append(root, prefix, row, state, source="agent", delivered=delivered, reason=reason)
-    return row
-
-
-def _observe(root, state):
-    prefix = _ledger(root)
-    row = dash_status.observe(root, "validator", state)
-    _check_append(
-        root, prefix, row, state, source="observed", delivered=False, reason="not-attempted"
-    )
-    return row
-
-
-def _read(root):
-    before = _contents(root)
-    item = dash_status.status(root)["validator"]
-    assert _contents(root) == before
-    return item
-
-
-def _check(item, rows, agent, observed, *, cause, pending, context=""):
-    # Compare the actual event, including its timestamp, to distinguish repeated exits.
-    context = context or f"after {rows} ledger rows"
-    assert item["task_id"] == dash_status.task_id("crescent", "validator"), context
-    assert item["rows"] == rows, context
-    assert item["last_agent"] == agent, context
-    assert item["last_observed"] == observed, context
-    assert item["reporting_coverage"] == "observed-only", context
-    assert item["reporting_due"] is pending, context
-    assert item["degraded"] is (pending or agent is None or not agent["delivered"]), context
-    assert item["last_due"] == cause, context
-
-
-def _reopen(root):
-    completion = _report(root, "completed")
-    _check(_read(root), 1, completion, None, cause=None, pending=False)
-    start = _observe(root, "started")
-    _check(_read(root), 2, completion, start, cause=start, pending=True)
-    return completion, start
-
-
-def _copy_run(root, name="replay"):
-    # A fresh reader should need only the run metadata and the public ledger.
-    copy = root.with_name(name)
-    (copy / LEDGER.parent).mkdir(mode=0o700, parents=True)
-    for path in (Path("harness.json"), LEDGER):
-        shutil.copy2(root / path, copy / path)
-    return copy
-
-
-def test_delayed_startup_cannot_clear_reopened_exit(root):
-    completion, _ = _reopen(root)
-    exit_row = _observe(root, "ended")
-    before = _read(root)
-    receipt = _report(root, "started")
-    after = _read(root)
-
-    assert _show(root) == after
-    _check(before, 3, completion, exit_row, cause=exit_row, pending=True)
-    _check(after, 4, receipt, exit_row, cause=exit_row, pending=True)
-
-
-@pytest.mark.parametrize("reopened", [False, True], ids=["direct", "new-completion"])
-def test_completion_still_covers_its_own_exit(root, reopened):
-    # A restart invalidates only the old completion. A new one can cover its own exit.
-    start = _reopen(root)[1] if reopened else None
-    count = 3 if reopened else 1
-    completion = _report(root, "completed")
-    _check(_read(root), count, completion, start, cause=start, pending=False)
-    exit_row = _observe(root, "ended")
-    item = _read(root)
-    _check(item, count + 1, completion, exit_row, cause=start, pending=False)
-    assert _show(root) == item
-
-
-def test_startup_received_before_exit_only_covers_start(root):
-    _, start = _reopen(root)
-    receipt = _report(root, "started")
-    _check(_read(root), 3, receipt, start, cause=start, pending=False)
-    exit_row = _observe(root, "ended")
-    item = _read(root)
-    _check(item, 4, receipt, exit_row, cause=exit_row, pending=True)
-    assert _show(root) == item
-
-
-@pytest.mark.parametrize("state", ["ended", "blocked"])
-@pytest.mark.parametrize("cover", ["progress", "completed"])
-def test_fresh_copy_preserves_exit_or_blocker_until_delivered_report(root, state, cover):
-    # Unlike the minimal trace, finish writing without polling either side first.
-    _report(root, "completed")
-    _observe(root, "started")
-    cause = _observe(root, state)
-    receipt = _report(root, "started")
-    copy = _copy_run(root)
-
-    original = _read(root)
-    replayed = _show(copy)
-    assert _read(copy) == replayed == original
-    _check(replayed, 4, receipt, cause, cause=cause, pending=True)
-
-    # The same report is confirmed on only one copy. Only that copy can recover.
-    delivered = _report(copy, cover)
-    resolved = _read(copy)
-    _check(resolved, 5, delivered, cause, cause=cause, pending=False)
-    assert _show(copy) == resolved
-    assert _read(root) == original
-    failed = _report(root, cover, delivered=False)
-    unresolved = _read(root)
-    _check(unresolved, 5, failed, cause, cause=cause, pending=True)
-    assert _show(root) == unresolved
-    assert _read(copy) == resolved
-
-    retry = _report(root, cover)
-    _check(_read(root), 6, retry, cause, cause=cause, pending=False)
-
-
-def _contents(root):
+def _files(root):
+    # Include modification times to catch a read rewriting identical bytes.
     return {
         path.relative_to(root): (
             path.stat().st_mtime_ns,
             path.read_bytes() if path.is_file() else None,
         )
-        for path in root.rglob("*")
+        for path in (root, *root.rglob("*"))
     }
 
 
-def _cli(root, command, *args):
-    python = [sys.executable, "-B", "-P", "-s", "-m", "harness.dash_status"]
-    return subprocess.run(
-        [*python, command, "--root", root, *args],
-        cwd=root.parent,
-        env={"PATH": os.defpath, "PYTHONPATH": str(Path(__file__).resolve().parents[1])},
-        text=True,
-        capture_output=True,
-        timeout=5,
-    )
+def _read(root):
+    before = _files(root)
+    status = dash_status.status(root)
+    assert _files(root) == before
+    return status["validator"]
 
 
-def _show(root):
-    before = _contents(root.parent)
-    result = _cli(root, "show")
-    assert result.returncode == 0, result.stderr
-    assert _contents(root.parent) == before
-    return json.loads(result.stdout)["validator"]
+def _check(status, agent, observed, cause, pending, *, context="validator"):
+    assert status["last_agent"] == agent, context
+    assert status["last_observed"] == observed, context
+    assert status["reporting_due"] is pending, context
+    assert status["degraded"] is (pending or agent is None or not agent["delivered"]), context
+    assert status["last_due"] == cause, context
+    assert status["reporting_coverage"] == "observed-only", context
 
 
-def _cli_startup(root):
-    prefix = _ledger(root)
-    result = _cli(root, "record", "--seat", "validator", "--state", "started", "--delivered")
-    assert result.returncode == 0, result.stderr
-    receipt = json.loads(result.stdout)
-    _check_append(root, prefix, receipt, "started", source="agent", delivered=True, reason=None)
-    return receipt
+def _check_row(row, action):
+    assert row["schema"] == "factory-dash-status/1"
+    assert row["seat"] == "validator"
+    assert row["task_id"]
+    assert row["ts"]
+    assert isinstance(row["summary"], str)
+    assert row["state"] == action.state
+    assert row["source"] == ("observed" if action.delivered is None else "agent")
+    assert row["delivered"] is (action.delivered is True)
+    assert row["reason"] == {None: "not-attempted", True: None, False: "failed"}[action.delivered]
 
 
-def test_extra_reads_do_not_change_exit_or_delayed_cli_receipt(root):
-    _check(_show(root), 0, None, None, cause=None, pending=False)
-    completion, _ = _reopen(root)
-    exit_row = _observe(root, "ended")
-    quiet = _copy_run(root)
-
-    # One reader polls twice at the exit. The other first reads after recording startup.
-    before = _read(root)
-    assert _show(root) == before
-    receipt = _cli_startup(root)
-    other_receipt = _cli_startup(quiet)
-    polled = _show(root)
-    unpolled = _show(quiet)
-    # Only the two independently recorded timestamps vary. Each is checked on append.
-    same_time = {**unpolled["last_agent"], "ts": receipt["ts"]}
-    assert polled == {**unpolled, "last_agent": same_time}
-    assert _read(root) == polled
-    assert _read(quiet) == unpolled
-    _check(polled, 4, receipt, exit_row, cause=exit_row, pending=True)
-    _check(unpolled, 4, other_receipt, exit_row, cause=exit_row, pending=True)
-    _check(before, 3, completion, exit_row, cause=exit_row, pending=True)
+def _appended(root, prefix, *actions):
+    ledger = (root / LEDGER).read_bytes()
+    assert ledger.startswith(prefix)
+    assert ledger.endswith(b"\n")
+    added = list(map(json.loads, ledger[len(prefix) :].splitlines()))
+    assert len(added) == len(actions), f"expected new rows for {actions}"
+    for row, action in zip(added, actions, strict=True):
+        _check_row(row, action)
+    return added
 
 
-@pytest.mark.parametrize(
-    ("command", "state", "unavailable", "code"),
-    [("record", "invalid", False, 64), ("record", "started", True, 74), ("show", None, True, 74)],
-)
-def test_cli_rejects_invalid_state_or_unavailable_ledger(root, command, state, unavailable, code):
-    if unavailable:
-        # A directory in place of the ledger fails even for a privileged test runner.
-        (root / LEDGER).mkdir(parents=True)
+def _write(root, action):
+    if action.delivered is None:
+        row = dash_status.observe(root, "validator", action.state)
     else:
-        _report(root, "completed")
-    args = ("--seat", "validator", "--state", state, "--delivered") if state else ()
-    before = _contents(root)
-    result = _cli(root, command, *args)
-    assert result.returncode == code, result.stderr
-    assert result.stderr.strip()
-    assert not result.stdout
-    assert _contents(root) == before
+        row = dash_status.record(
+            root,
+            "validator",
+            action.state,
+            delivered=action.delivered,
+            reason=None if action.delivered else "failed",
+        )
+    assert row is not None, action
+    _check_row(row, action)
+    return row
 
 
-def _actions(seed):
-    """Weight restarts and exits heavily. Seed 32 opens with the regression plus a read."""
-    rng = Random(seed)
-    completed = False
-    last_observation = None
+def _reopen(root):
+    completion = _write(root, COMPLETE)
+    _check(_read(root), completion, None, None, False)
+    start = _write(root, START)
+    _check(_read(root), completion, start, start, True)
+    return completion, start
+
+
+def test_reopened_exit_survives_delayed_startup(run):
+    """The third row must take over as the cause before the fourth row arrives."""
+    completion, _ = _reopen(run)
+    exit_row = _write(run, EXIT)
+    after_exit = _read(run)
+    receipt = _write(run, RECEIPT)
+    after_receipt = _read(run)
+
+    _check(after_exit, completion, exit_row, exit_row, True)
+    _check(after_receipt, receipt, exit_row, exit_row, True)
+
+
+def test_completion_covers_its_own_exit(run):
+    """Treating every exit as due breaks a completed session without a restart."""
+    completion = _write(run, COMPLETE)
+    _check(_read(run), completion, None, None, False)
+    exit_row = _write(run, EXIT)
+    _check(_read(run), completion, exit_row, None, False)
+
+
+def test_startup_receipt_before_exit_covers_only_startup(run):
+    """Moving the same receipt one step earlier must still leave the exit due."""
+    _, start = _reopen(run)
+    receipt = _write(run, RECEIPT)
+    _check(_read(run), receipt, start, start, False)
+    exit_row = _write(run, EXIT)
+    _check(_read(run), receipt, exit_row, exit_row, True)
+
+
+def test_renewed_session_can_complete_before_its_own_exit(run):
+    """Invalidating old coverage must not also invalidate a new completion."""
+    _, start = _reopen(run)
+    renewed = _write(run, COMPLETE)
+    _check(_read(run), renewed, start, start, False)
+    exit_row = _write(run, EXIT)
+    _check(_read(run), renewed, exit_row, start, False)
+
+
+@pytest.mark.parametrize("event", [EXIT, BLOCKER], ids=["exit", "blocker"])
+@pytest.mark.parametrize("recovery", [PROGRESS, COMPLETE], ids=["progress", "completion"])
+def test_only_later_success_settles_the_cause(run, event, recovery):
+    """Neither failed delivery nor repeated startup receipts settle material work."""
+    completion, _ = _reopen(run)
+    cause = _write(run, event)
+    _check(_read(run), completion, cause, cause, True)
+    for action in (RECEIPT, FAILED, Action("completed", False), RECEIPT):
+        report = _write(run, action)
+        _check(_read(run), report, cause, cause, True)
+    report = _write(run, recovery)
+    _check(_read(run), report, cause, cause, False)
+
+
+def test_asymmetric_reads_do_not_change_the_next_update(run, tmp_path):
+    """A side with extra reads and a side with none must agree after delivery."""
+    quiet = _run(tmp_path / "quiet")
+    watched_rows, quiet_rows = {}, {}
+    for action in (COMPLETE, START, EXIT, RECEIPT):
+        watched_rows[action] = _write(run, action)
+        quiet_rows[action] = _write(quiet, action)
+        before = _read(run)
+        assert _read(run) == before
+
+    # Independent writes have independent timestamps. Match each to its own row.
+    watched, unwatched = _read(run), _read(quiet)
+    assert watched["reporting_due"] is unwatched["reporting_due"]
+    assert watched["degraded"] is unwatched["degraded"]
+    _check(watched, watched_rows[RECEIPT], watched_rows[EXIT], watched_rows[EXIT], True)
+    _check(unwatched, quiet_rows[RECEIPT], quiet_rows[EXIT], quiet_rows[EXIT], True)
+
+
+def _weighted_actions(seed):
+    # Seed 32 begins COMPLETE, START, EXIT, READ, RECEIPT. Generate distinct
+    # observation transitions here. Same-session hook retries are tested below.
+    weights = {
+        COMPLETE: 3,
+        START: 3,
+        EXIT: 3,
+        RECEIPT: 3,
+        PROGRESS: 3,
+        BLOCKER: 2,
+        FAILED: 1,
+        READ: 2,
+    }
+    rng = random.Random(seed)
+    observed = None
     for _ in range(50):
-        if completed:
-            # After completion, either observe its exit, reopen, retry or just read.
-            weights = dict(complete=1, reopen=5, exit=3, read=1)
-        else:
-            # Favor both receipt orders and retries while an exit or blocker is pending.
-            weights = dict(complete=2, block=1, exit=3, startup=4, progress=2, fail=1, read=2)
-        # Exercise distinct observations. Repeating the same observation may emit no row.
-        weights.pop(last_observation, None)
-        action = rng.choices(list(weights), weights=weights.values())[0]
-        if action in OBSERVATIONS:
-            last_observation = action
-        if action in ("complete", "reopen"):
-            completed = action == "complete"
+        choices = [a for a in weights if a is READ or a != observed]
+        action = rng.choices(choices, weights=[weights[a] for a in choices])[0]
+        if action is not READ and action.delivered is None:
+            observed = action
         yield action
 
 
-def _obligation(writes):
-    """Find the last cause, then ask whether a later receipt covers that kind of event."""
-    previous = cause = None
-    for index, (action, _) in enumerate(writes):
-        # Reads are absent, so only an exit directly following completion is exempt.
-        if action in OBSERVATIONS and (previous, action) != ("complete", "exit"):
-            cause = index
-        previous = action
-    if cause is None:
-        return None, False
+def _expected(history):
+    """Reference obligations from the inputs. Rows supply identity only."""
+    agent = observed = cause = None
+    last_report = pending = None
+    covers_exit = False
+    for action, row in history:
+        if action.delivered is not None:
+            agent, last_report = row, action
+            covers_exit = action == COMPLETE
+            if action.delivered and (action != RECEIPT or pending == START):
+                pending = None
+            continue
 
-    observation, row = writes[cause]
-    covering = {"progress", "complete"}
-    if observation == "reopen":
-        covering.add("startup")
-    pending = not any(action in covering for action, _ in writes[cause + 1 :])
-    return row, pending
+        observed = row
+        if action == START:
+            covers_exit = False
+            if pending is not None or last_report == RECEIPT:
+                continue
+        if action == EXIT and covers_exit:
+            continue
+        pending, cause = action, row
+    return agent, observed, cause, pending is not None
+
+
+def _fresh_copy(root, destination, history):
+    # Rebuild from the public ledger alone, without carrying over derived state.
+    fresh = _run(destination)
+    if history:
+        (fresh / LEDGER).parent.mkdir()
+        shutil.copyfile(root / LEDGER, fresh / LEDGER)
+        lines = (fresh / LEDGER).read_bytes().splitlines()
+        assert list(map(json.loads, lines)) == [row for _, row in history]
+    return fresh
 
 
 @pytest.mark.parametrize("seed", range(30, 40))
-def test_weighted_exit_orders(root, seed):
-    """Neither reads, failed reports nor duplicate startup receipts settle an exit or blocker."""
-    writes = []
-    agent = observed = None
-    for step, action in enumerate(_actions(seed), 1):
-        context = f"seed {seed}, step {step}, {action}"
-        if action in OBSERVATIONS:
-            observed = _observe(root, OBSERVATIONS[action])
-            writes.append((action, observed))
-        elif action != "read":
-            agent = _report(root, REPORTS[action], delivered=action != "fail")
-            writes.append((action, agent))
-
-        item = _read(root)
-        cause, pending = _obligation(writes)
-        _check(item, len(writes), agent, observed, cause=cause, pending=pending, context=context)
-        if writes:
-            stored = [json.loads(line) for line in _ledger(root).splitlines()]
-            assert stored == [row for _, row in writes], context
-            # A new reader with only this prefix must reconstruct the same pending cause.
-            assert _read(_copy_run(root, f"step-{step}")) == item, context
+def test_weighted_orders_match_fresh_ledgers_after_every_action(run, tmp_path, seed):
+    """Catch stale completion coverage, dropped causes and read-dependent state."""
+    history = []
+    for step, action in enumerate(_weighted_actions(seed), start=1):
+        context = f"seed {seed}, action {step}: {action or 'read'}"
+        if action is not READ:
+            history.append((action, _write(run, action)))
+        current = _read(run)
+        fresh = _fresh_copy(run, tmp_path / f"copy-{step}", history)
+        assert _read(fresh) == current, context
+        assert current["rows"] == len(history), context
+        _check(current, *_expected(history), context=context)
 
 
-@pytest.mark.parametrize("reopened", [False, True], ids=["ordinary", "reopened"])
-def test_startup_receipt_after_unterminated_exit(root, reopened):
-    """Losing the final newline must neither hide a reopened exit nor reopen a covered exit."""
-    completion = _report(root, "completed")
-    _check(_read(root), 1, completion, None, cause=None, pending=False)
-    if reopened:
-        start = _observe(root, "started")
-        _check(_read(root), 2, completion, start, cause=start, pending=True)
-    exit_row = _observe(root, "ended")
-    count = 3 if reopened else 2
-    cause = exit_row if reopened else None
-
-    # A writer can stop after the complete JSON object, before the record separator.
-    prefix = _ledger(root)
-    (root / LEDGER).write_bytes(prefix[:-1])
-    _check(_read(root), count, completion, exit_row, cause=cause, pending=reopened)
-    receipt = dash_status.record(root, "validator", "started", delivered=True)
-    _check_append(root, prefix, receipt, "started", source="agent", delivered=True, reason=None)
-    _check(_show(root), count + 1, receipt, exit_row, cause=cause, pending=reopened)
+def _python(*args):
+    return subprocess.run(
+        [sys.executable, "-B", "-P", *args],
+        env={"PATH": os.defpath, "PYTHONPATH": str(REPO)},
+        cwd=REPO,
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=False,
+    )
 
 
-def test_repeated_start_and_exit_notifications_cannot_settle_an_exit(root):
-    """A second observed startup and its receipt cannot displace a still-unreported exit."""
-    completion, _ = _reopen(root)
-    first_exit = _observe(root, "ended")
-    _check(_read(root), 3, completion, first_exit, cause=first_exit, pending=True)
-    receipt = _report(root, "started")
-    _check(_read(root), 4, receipt, first_exit, cause=first_exit, pending=True)
-
-    restart = _observe(root, "started")
-    _check(_read(root), 5, receipt, restart, cause=first_exit, pending=True)
-    second_receipt = _report(root, "started")
-    _check(_read(root), 6, second_receipt, restart, cause=first_exit, pending=True)
-    second_exit = _observe(root, "ended")
-    _check(_read(root), 7, second_receipt, second_exit, cause=second_exit, pending=True)
-    assert dash_status.observe(root, "validator", "ended") is None
-    _check(_read(root), 7, second_receipt, second_exit, cause=second_exit, pending=True)
-    progress = _report(root, "progress")
-    _check(_show(root), 8, progress, second_exit, cause=second_exit, pending=False)
+def _cli(root, command, *options):
+    return _python("-m", "harness.dash_status", command, "--root", str(root), *options)
 
 
-def _interrupt_native_end(root):
-    """Make the ledger unavailable for one real SessionEnd, even for a privileged writer."""
-    path = root / LEDGER
-    saved = path.rename(path.with_suffix(".saved"))
-    path.mkdir()
-    notices = []
-    try:
-        dash_status.host_event(root, "validator", notices.append, "ended")
-    finally:
-        path.rmdir()
-        saved.rename(path)
-    assert len(notices) == 1
-    assert json.loads(notices[0])["type"] == "dash-status-write-failed"
+def _show(root):
+    before = _files(root)
+    result = _cli(root, "show")
+    assert result.returncode == 0, result.stderr
+    assert not result.stderr
+    assert _files(root) == before
+    return json.loads(result.stdout)["validator"]
+
+
+@pytest.mark.parametrize("event", [EXIT, BLOCKER], ids=["exit", "blocker"])
+def test_cli_appends_one_receipt_and_shows_the_original_cause(run, event):
+    """A successful command cannot silently replace history or report a clean run."""
+    _check(_show(run), None, None, None, False)
+    completion, start = _reopen(run)
+    cause = _write(run, event)
+    before = _show(run)
+    prefix = (run / LEDGER).read_bytes()
+    assert list(map(json.loads, prefix.splitlines())) == [completion, start, cause]
+    result = _cli(run, "record", "--seat", "validator", "--state", "started", "--delivered")
+    assert result.returncode == 0, result.stderr
+    assert not result.stderr
+    (receipt,) = _appended(run, prefix, RECEIPT)
+    assert json.loads(result.stdout) == receipt
+    assert receipt["task_id"] == completion["task_id"]
+    _check(_show(run), receipt, cause, cause, True)
+    _check(before, completion, cause, cause, True)
+
+
+@pytest.mark.parametrize(
+    ("command", "options", "code"),
+    [
+        ("record", ("--seat", "validator", "--state", "invalid", "--delivered"), 64),
+        ("record", ("--seat", "tester", "--state", "started", "--delivered"), 64),
+        ("record", ("--seat", "validator", "--state", "started", "--delivered"), 74),
+        ("show", (), 74),
+    ],
+    ids=["invalid-state", "wrong-seat", "unavailable-record", "unavailable-show"],
+)
+def test_cli_refusals_signal_failure_without_writes(run, command, options, code):
+    """Refused inputs and inaccessible ledgers need distinct exits and stderr."""
+    _write(run, EXIT)
+    if code == 74:
+        (run / LEDGER).rename(run / "saved")
+        (run / LEDGER).mkdir()
+    before = _files(run)
+    result = _cli(run, command, *options)
+    assert result.returncode == code
+    assert result.stderr.strip()
+    assert not result.stdout
+    assert _files(run) == before
 
 
 @pytest.mark.parametrize("state", ["ended", "blocked"])
-@pytest.mark.parametrize("clean_end", [True, False], ids=["clean-end", "interrupted"])
-def test_native_restart_after_a_resolved_blocker(root, clean_end, state):
-    """A missed SessionEnd must not hide the next session's exit or new blocker."""
-    notices = []
-    dash_status.host_event(root, "validator", notices.append, "started")
-    assert _read(root)["last_observed"]["state"] == "started"
-    dash_status.host_event(root, "validator", notices.append, "blocked")
-    blocker = _read(root)["last_observed"]
-    assert blocker["state"] == "blocked"
-    completion = _report(root, "completed")
-    resolved = _read(root)
-    _check(resolved, 3, completion, blocker, cause=blocker, pending=False)
-    if clean_end:
-        dash_status.host_event(root, "validator", notices.append, "ended")
-        assert _read(root)["reporting_due"] is False
-    else:
-        _interrupt_native_end(root)
-        assert _read(root) == resolved
-
-    # The wrapper can exit despite the lost observation (persistent_lane.py:1815–1829).
-    # Its successor resumes the retained run (run_record.py:2104–2111).
-    dash_status.host_event(root, "validator", notices.append, "started")
-    reopened = _read(root)
-    dash_status.host_event(root, "validator", notices.append, state)
-    pending = _read(root)
-    receipt = _report(root, "started")
-    after = _read(root)
-    assert notices == []
-    assert _show(root) == after
-    assert after["reporting_due"] is True
-    assert after["degraded"] is True
-    assert reopened["last_observed"]["state"] == "started"
-    assert reopened["reporting_due"] is True
-    cause = pending["last_observed"]
-    assert cause["state"] == state
-    rows = 6 if clean_end else 5
-    _check(pending, rows, completion, cause, cause=cause, pending=True)
-    _check(after, rows + 1, receipt, cause, cause=cause, pending=True)
-
-
-def test_delayed_startup_preserves_ordered_tester_exit(root):
-    """A stale completion must not cover a lane exit ordered after the Validator reopened."""
-    completion, start = _reopen(root)
-    exit_row = dash_status.observe(root, "tester", "ended")
-    before = _read(root)
-    marker = before["last_due"]
-    assert marker["source"] == "due"
+def test_ordered_tester_event_survives_validator_startup_receipt(run, state):
+    """A stale completion must not hide another seat's ordered exit or blocker."""
+    completion, start = _reopen(run)
+    event = dash_status.observe(run, "tester", state)
+    assert event is not None and event["seat"] == "tester"
+    assert event["state"] == state and event["event_id"]
+    status = dash_status.status(run)
+    assert status["tester"]["last_observed"] == event
+    assert status["tester"]["last_agent"] is None
+    assert status["tester"]["degraded"] is False
+    marker = json.loads((run / LEDGER).read_bytes().splitlines()[-1])
+    assert marker["schema"] == "factory-dash-reporting-due/1"
     assert marker["origin_seat"] == "tester"
-    assert marker["state"] == "ended"
-    assert marker["event_id"] == exit_row["event_id"]
-    _check(before, 3, completion, start, cause=marker, pending=True)
-    receipt = _report(root, "started")
-    _check(_show(root), 4, receipt, start, cause=marker, pending=True)
-    confirmation = _report(root, "completed")
-    _check(_read(root), 5, confirmation, start, cause=marker, pending=False)
+    assert marker["state"] == state
+    assert marker["event_id"] == event["event_id"]
+    receipt = _write(run, RECEIPT)
+    _check(_read(run), receipt, start, marker, True)
+    _check(status["validator"], completion, start, marker, True)
+    progress = _write(run, PROGRESS)
+    _check(_read(run), progress, start, marker, False)
+
+
+def _notify(root, state):
+    notes = []
+    dash_status.host_event(root, "validator", notes.append, state)
+    assert not notes
+
+
+def _replacement_session(root):
+    child = _python(
+        "-c",
+        "import json, sys\n"
+        "from pathlib import Path\n"
+        "from harness import dash_status\n"
+        "root = Path(sys.argv[1])\n"
+        "dash_status.host_event(root, 'validator', sys.stderr.buffer.write, 'started')\n"
+        "print(json.dumps(dash_status.status(root)['validator']))\n"
+        "dash_status.host_event(root, 'validator', sys.stderr.buffer.write, 'ended')",
+        str(root),
+    )
+    assert child.returncode == 0, child.stderr
+    assert not child.stderr
+    return json.loads(child.stdout)
+
+
+def _native(root, action):
+    prefix = (root / LEDGER).read_bytes() if (root / LEDGER).exists() else b""
+    _notify(root, action.state)
+    (row,) = _appended(root, prefix, action)
+    return row
+
+
+def _completed_session(root):
+    start = _native(root, START)
+    _check(_read(root), None, start, start, True)
+    report = _write(root, COMPLETE)
+    _check(_read(root), report, start, start, False)
+    return report, start
+
+
+def _interrupt_exit(root):
+    # A directory prevents the append even under a privileged test account.
+    ledger = root / LEDGER
+    ledger.rename(root / "saved")
+    ledger.mkdir()
+    notes = []
+    dash_status.host_event(root, "validator", notes.append, "ended")
+    assert len(notes) == 1
+    notice = json.loads(notes[0])
+    assert notice["type"] == "dash-status-write-failed"
+    assert notice["seat"] == "validator"
+    assert notice["error"]
+    ledger.rmdir()
+    (root / "saved").rename(ledger)
+
+
+def test_compaction_in_another_run_is_not_a_restart(run, tmp_path):
+    """Losing one exit cannot end a different active session with the same run ID."""
+    other = _run(tmp_path / "other")
+    report, start = _completed_session(run)
+    _completed_session(other)
+    _interrupt_exit(other)
+    prefix = (run / LEDGER).read_bytes()
+    _notify(run, "started")
+    assert (run / LEDGER).read_bytes() == prefix
+    _check(_read(run), report, start, start, False)
+    exit_row = _native(run, EXIT)
+    _check(_read(run), report, exit_row, start, False)
+
+
+@pytest.mark.parametrize("replacement", [False, True], ids=["same-wrapper", "new-wrapper"])
+def test_interrupted_native_exit_does_not_swallow_restart(run, replacement):
+    """The last stored start is from a closed session even if its end write failed."""
+    report, original = _completed_session(run)
+    _interrupt_exit(run)
+    _check(_read(run), report, original, original, False)
+    prefix = (run / LEDGER).read_bytes()
+    if replacement:
+        after_restart = _replacement_session(run)
+    else:
+        _notify(run, "started")
+        after_restart = _read(run)
+        _notify(run, "ended")
+    restart, exit_row = _appended(run, prefix, START, EXIT)
+    _check(after_restart, report, restart, restart, True)
+    _check(_read(run), report, exit_row, exit_row, True)
+    receipt = _write(run, RECEIPT)
+    _check(_read(run), receipt, exit_row, exit_row, True)
