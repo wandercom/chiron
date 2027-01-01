@@ -776,14 +776,18 @@ def _holds(rows: bytes, sender: str, text: str, digest: str | None = None) -> bo
 
 
 #: The Kindex tools a coordinator calls (observed on Antigravity seats in two runs, each asking
-#: a person every time; `status` in the d07-kit run): reads and its own session tag. Other
-#: writes still ask.
-AGY_SEAT_KINDEX_TOOLS = ("search", "show", "context", "list_nodes", "watch_list", "status",
+#: a person every time; `status` in the d07-kit run): reads, Kindex's own reads of company
+#: knowledge, its session tag, and saving what it learned. Changing or removing what is
+#: already there still asks.
+AGY_SEAT_KINDEX_TOOLS = ("search", "show", "context", "ask", "list_nodes", "watch_list", "status",
+                         "kinbase_status", "kinbase_explain", "add", "learn",
                          "tag_start", "tag_update", "tag_resume")
+#: The same reads as typed commands (an Antigravity Orchestrator typed `kin search`).
+AGY_SEAT_KINDEX_COMMANDS = ("search", "show", "context")
 #: The harness programs a coordinator runs (prompts/orchestrate.md, the dispatcher loop and
 #: inbox_wake stop in the start prompt, status.sh in the field runs).
 AGY_SEAT_SCRIPTS = ("dispatcher.py", "run_record.py", "inbox_wake.py", "tmux_lane_message.sh",
-                    "status.sh", "git_read.py")
+                    "status.sh", "git_read.py", "dash_status.py")
 
 
 def agy_seat_settings(repository: str, root: Path, tools: Path, python: str) -> str:
@@ -797,6 +801,7 @@ def agy_seat_settings(repository: str, root: Path, tools: Path, python: str) -> 
     folders and reads outside the workspace (Factory's prompts, the lane clones it reviews)."""
 
     allow = [f"mcp(kindex/{tool})" for tool in AGY_SEAT_KINDEX_TOOLS] + ["command(ls)"]
+    allow += [f"command(kin {name})" for name in AGY_SEAT_KINDEX_COMMANDS]
     for script in AGY_SEAT_SCRIPTS:
         path = tools / script
         # The model sometimes writes `python3 <script>` instead of the full interpreter path,
@@ -2078,7 +2083,7 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
                 seat_settings = agy_seat_settings(doc["repository"], root, tools, sys.executable)
                 print(f"Factory {run}: the {role} seat is Antigravity's own interactive session. "
                       "It reads its inbox through its own dispatcher loop; its harness commands "
-                      "and read-only Kindex and git reads are allowed for this session only.")
+                      "Kindex, and git reads are allowed for this session only.")
         if native_stream:
             extra = ["--add-dir", str(root)]
             if os.environ.get("FACTORY_LANE_SANDBOX", "on") == "off":

@@ -9,10 +9,10 @@ and how to read the final message, session id and cost back out of its output.
 
 Claude Code is never a headless turn (founder, 2026-11-13). Its entry builds the arguments of
 the operator's own interactive session, which ``native_session.py`` hosts on a terminal: no
-print mode, no API key, and nothing that replaces or discards the operator's settings, hooks,
-plugins or MCP servers. The lane's scoped Kindex is added beside them. One exception: a Claude
-lane disables the operator's Kindex plugin, whose session-start prime reads the operator's own
-graph, and is primed from its scoped Kindex instead.
+print mode, no API key, and nothing that replaces or discards the operator's settings, hooks
+or plugins. An author lane leaves out every other memory than its own scoped Kindex: the
+operator's MCP servers and home instructions (``author_config``), and their Kindex plugin, whose
+session-start prime reads the operator's own graph.
 
 Each harness is data here; launchers (``tmux_lane.sh``, ``factory.sh``,
 ``tmux_lane_message.sh``) ask the registry instead of carrying per-vendor branches, and a new
@@ -809,8 +809,8 @@ def describe_lane(name: str) -> tuple[Harness, str, bool]:
     chosen = harness(base)
     return chosen, chosen.native_blocker if blocker is None else blocker, resumable
 
-_CODEX_KINDEX = (f"- Your Kindex is the MCP server named {LANE_SERVER} (its tools may be shown under "
-                 f"{LANE_SERVER.replace('-', '_')}).\n")
+_CODEX_KINDEX = (f"- Your Kindex is the MCP server named {LANE_SERVER} (its tools may be shown "
+                 f"under {LANE_SERVER.replace('-', '_')}).\n")
 
 HARNESSES: Mapping[str, Harness] = {
     "claude": ClaudeCode("claude", "claude", ("CLAUDE_CONFIG_DIR", "IS_SANDBOX"), True,

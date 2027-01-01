@@ -1442,8 +1442,8 @@ PY
   [ "${FACTORY_LANE_SANDBOX:-on}" != off ] || CODEX_SANDBOX_ARG="--dangerously-bypass-approvals-and-sandbox"
   # Codex refuses --ask-for-approval together with the bypass flag (rc=2), so the TUI takes one or the other.
   CODEX_POLICY_ARG="${CODEX_SANDBOX_ARG:---ask-for-approval never}"
-  # The operator's Codex configuration, rules, apps and MCP servers stay as they are. The lane
-  # adds its permission profile, shell policy and scoped Kindex as -c overrides beside them.
+  # The operator's Codex configuration and rules stay as they are. Their MCP servers, connectors
+  # and memories are left out of an author lane (harness/author_config.py). The lane adds its permission profile, shell policy and scoped Kindex as -c overrides beside them.
   # Both Codex lanes also pass allow_login_shell=false: a login shell (the operator's zsh) runs
   # their profile, which can rebuild PATH and drop the lane's tools (booking#199:
   # `zsh:3: command not found: git` in one shell after a commit had worked in another).
@@ -1470,7 +1470,8 @@ PY
       # Kindex) and its variables are built under the slot's agent home; the variables reach the
       # lane through an owner-only file the wrapper loads, never through this launch string. A
       # plan lane admits no API key, and the wrapper stops it if the harness reports per-use
-      # billing anyway. Claude Code keeps every operator setting, hook, plugin and MCP server.
+      # billing anyway. Claude Code keeps every operator setting, hook and plugin, and no other
+      # MCP server or instructions than the project's (harness/author_config.py).
       BILLING=plan
       [ "$METERED" != true ] || BILLING=metered
       CREDENTIALS="$TMUX_ROOT/$SLOT-credentials.env"

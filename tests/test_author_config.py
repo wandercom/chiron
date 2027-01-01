@@ -112,5 +112,6 @@ def test_the_lanes_kindex_keeps_its_rules_under_its_own_codex_name():
     """Rules are written for `kindex`; the lane's server carries another name in Codex."""
     shown = signet_hooks.normalize("codex", {
         "hook_event_name": "PreToolUse", "tool_name": "mcp__lane-kindex__add",
-        "tool_input": {"title": "x"}, "session_id": "s", "cwd": "/"}, {"session": "s", "project": "/"})
+        "tool_input": {"title": "x"}, "session_id": "s", "cwd": "/"},
+        {"session": "s", "project": "/"})
     assert "mcp__kindex__add" in json.dumps(shown) and "lane-kindex" not in json.dumps(shown)

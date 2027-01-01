@@ -7,6 +7,13 @@ public API is still pre-1.0.
 
 ### Added
 
+- The Coder and the Tester each start from the `.kin` at their checkout and change it in their
+  own copy, with Kindex's background guidance on. Neither sees the other's records or advice
+  while they work. `harness/lane_kin.py combine` brings both together for the Validator. A
+  reviewer the operator is signed in to gives the guidance; `FACTORY_LANE_GUIDANCE` names one or
+  turns it `off`. See [A lane's own Kindex](docs/HARNESS.md#a-lanes-own-kindex).
+- An Antigravity coordinator saves to the operator's Kindex, reads company knowledge through it,
+  types `kin search`, and runs `dash_status.py` without asking a person each time.
 - When a model uses up its plan, the next best one can take its role over so the work goes on,
   even if it already holds another role. Both coordinators are told that a seat looks used up, and
   one of them hands it on with `factory hand-on RUN --slot SLOT`; a screen or log never ends a
@@ -68,6 +75,13 @@ public API is still pre-1.0.
 
 ### Removed
 
+- No run reads a shell start-up file. Claude Code's launcher is looked up as an executable:
+  `cl` when `PATH` has one, otherwise `claude`. A `cl` that is only a shell function is no
+  longer used, so Claude starts with the permissions of its own settings. To keep it, put it on
+  `PATH` as a script, name a script in `FACTORY_CLAUDE_LAUNCHER`, or set
+  `FACTORY_LANE_SANDBOX=off`. System One checks take their key only from the environment of the
+  process that makes the check, and say they are unavailable without it. A `[system_one] profile`
+  setting is still accepted and has no effect.
 - Setup no longer installs signet-eval: the `policy` component is gone, no agent gets its
   hooks or its MCP server, and the devshell need not carry it. **A machine set up from now
   on has no tool-call guard until you register one**; nessus takes its place, and setup does
@@ -82,6 +96,10 @@ public API is still pre-1.0.
 
 ### Changed
 
+- Claude Code and Codex author lanes start without the operator's MCP servers, connectors and
+  session memory, and Claude Code without the instruction files of the home folder and the
+  folders above the project. Cursor's hook refuses calls to any server but the lane's. See
+  [Memory isolation](docs/HARNESS.md#memory-isolation-said-plainly).
 - The Tester is told to write each test for one behavior, so that a failure says which one broke.
 - The setup of the account for `factory receipts` proves the separation on a file without a secret.
   It tried to read the real token, which would have shown it where the separation failed. Making the

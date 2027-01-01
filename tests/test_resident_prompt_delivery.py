@@ -28,7 +28,7 @@ def test_claude_prompt_survives_variadic_directory_argument(
     assert list(map(Path, parsed.add_dir)) == [tmp_path]
 
 
-def test_agy_seat_settings_allow_only_the_seat_harness_and_read_only_kindex(tmp_path):
+def test_agy_seat_settings_allow_only_the_seat_harness_and_kindex(tmp_path):
     # Field runs: an Antigravity Orchestrator asked a person for every dispatcher call and
     # every Kindex read, so its polling loop (and so its inbox) stalled with nobody at the pane.
     from harness.run_record import AGY_SEAT_KINDEX_TOOLS, agy_seat_settings
@@ -41,6 +41,10 @@ def test_agy_seat_settings_allow_only_the_seat_harness_and_read_only_kindex(tmp_
     assert f"command(bash {tools / 'tmux_lane_message.sh'})" in allow
     assert sorted(rule for rule in allow if rule.startswith("mcp(")) == sorted(
         f"mcp(kindex/{tool})" for tool in AGY_SEAT_KINDEX_TOOLS)
+    assert not {"edit", "supersede", "invalidate", "ingest"} & set(AGY_SEAT_KINDEX_TOOLS)
+    # A field run stopped at these two, with nobody at the pane.
+    assert f"command(/py {tools / 'dash_status.py'})" in allow
+    assert "command(kin search)" in allow
     assert settings["enableTerminalSandbox"] is False
     # Git is read only through git_read.py: no rule names git itself, so `git -C X push`,
     # `commit` or `config` cannot match (Antigravity rules are literal prefixes, no wildcard).
@@ -52,7 +56,7 @@ def test_agy_seat_settings_allow_only_the_seat_harness_and_read_only_kindex(tmp_
     assert not any("*" in rule or rule.startswith(("write_file(", "command(bash)"))
                for rule in allow)
     assert all(rule == "command(ls)" or rule.startswith(
-        ("mcp(kindex/", f"command(/py {tools}/", f"command(python3 {tools}/",
+        ("mcp(kindex/", "command(kin ", f"command(/py {tools}/", f"command(python3 {tools}/",
          f"command(python {tools}/", f"command(bash {tools}/", f"command({tools}/"))
         for rule in allow)
 
