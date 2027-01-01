@@ -15,7 +15,9 @@ import os
 import re
 import stat
 import tempfile
+from _thread import start_new_thread
 from collections.abc import Mapping, Sequence
+from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any, Literal
@@ -909,35 +911,43 @@ def _all_evidence(report: Mapping[str, Any]) -> Sequence[Mapping[str, Any]]:
     return references
 
 
-def _review_content_digest(
+def _review_generation_model(
     document: dict[str, Any], generation_schema: Literal["pattern-catalog", "build-plan"] | None
-) -> str:
+) -> type[PatternCatalog | BuildPlan] | None:
     """Use generation's canonical ordering only for complete generation documents."""
 
     if generation_schema is None:
-        return digest_obj(document)
+        return None
     try:
         validate_document(generation_schema, document)
     except DocumentValidationError:
         # Reviews can also bind partial JSON. Hash every field in those inputs because
         # from_dict would discard unknown fields and supply defaults for missing ones.
-        return digest_obj(document)
-    model: type[PatternCatalog] | type[BuildPlan]
-    if generation_schema == "pattern-catalog":
-        model, entries, payload = PatternCatalog, "patterns", "mechanism"
-    else:
-        model, entries, payload = BuildPlan, "steps", "configuration"
+        return None
+    return PatternCatalog if generation_schema == "pattern-catalog" else BuildPlan
 
-    # The renderer orders declarations but leaves their arbitrary JSON payloads intact.
-    # Carry source positions through that ordering so freezing a deeply nested payload
-    # a second time cannot exhaust the reviewer's stack. Include every value in the hash.
-    source = document[entries]
-    indexed = [{**row, payload: {"source_index": i}} for i, row in enumerate(source)]
-    body = model.from_dict({**document, entries: indexed}).body()
-    for row in body[entries]:
-        source_index = row[payload]["source_index"]
-        row[payload] = source[source_index][payload]
-    return digest_obj(body)
+
+def _generation_content_digest(
+    model: type[PatternCatalog | BuildPlan], document: dict[str, Any]
+) -> str:
+    """Keep the renderer's recursion budget independent of the reviewer's call depth."""
+
+    try:
+        return model.from_dict(document).content_digest
+    except RecursionError:
+        # Reopening a review adds frames that generation didn't need. Retry the same
+        # renderer at thread entry, where even a thread pool's frames would consume
+        # part of that budget. Leave the process recursion limit unchanged.
+        result: Future[str] = Future()
+
+        def render() -> None:
+            try:
+                result.set_result(model.from_dict(document).content_digest)
+            except BaseException as exc:
+                result.set_exception(exc)
+
+        start_new_thread(render, ())
+        return result.result()
 
 
 def _verify_bound_json_input(
@@ -960,8 +970,11 @@ def _verify_bound_json_input(
     if expected_content_digest is None:
         return document
     try:
-        content_digest = _review_content_digest(document, generation_schema)
-    except (ValueError, RecursionError) as exc:
+        model = _review_generation_model(document, generation_schema)
+        content_digest = (
+            digest_obj(document) if model is None else _generation_content_digest(model, document)
+        )
+    except (ValueError, RuntimeError) as exc:
         raise AdversarialReviewError(f"{label} content cannot be verified: {exc}") from exc
     if content_digest != expected_content_digest:
         raise AdversarialReviewError(f"{label} content does not match the review subject")
