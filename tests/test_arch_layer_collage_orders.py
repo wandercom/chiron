@@ -3,6 +3,8 @@
 Our declaration puts paper outside cut (ARCH-LAYER-SCAN, lines 23–43).
 Each literal import is an occurrence (ARCH-SCAN, lines 47–56). An empty
 base makes each distinct source/target pair a new relationship.
+The same pinned inputs must repeat exactly (test_independent_arch_layer_cli,
+lines 148–150). Save evidence before the next call can change it.
 """
 
 import json
@@ -14,6 +16,7 @@ from argparse import Namespace
 from contextlib import contextmanager
 from copy import copy, deepcopy
 from hashlib import sha256
+from typing import NamedTuple
 
 import pytest
 
@@ -21,6 +24,7 @@ from factory_runtime import arch_layers, arch_scan
 from tests.arch_scan_support import (
     REPO_ROOT,
     assert_summary_counts,
+    blob_id,
     checkout,
     commit_all,
     default_policy_obj,
@@ -28,6 +32,7 @@ from tests.arch_scan_support import (
     init_repo,
     parse_report,
     specifier_span,
+    tree_id,
     write_files,
     write_policy,
 )
@@ -94,6 +99,32 @@ def assert_config(scanner):
     assert config["max_file_bytes"] == MIB
 
 
+class RetainedScan(NamedTuple):
+    args: Namespace
+    report: dict
+    saved: dict
+
+
+def retain_scan(command, args, files, targets):
+    report = REPORTS[command](args)
+    assert_scan(report, command, args, files, targets)
+    return RetainedScan(args, report, deepcopy(report))
+
+
+def assert_unchanged(report, saved):
+    # Show lost relationships separately from stale digests. Recomputing the
+    # digest over changed settings must not make the evidence look intact.
+    assert report["summary"] == saved["summary"]
+    assert_config(report["scanner"])
+    assert report == saved
+
+
+def assert_rescan(command, original, retained=()):
+    assert_unchanged(REPORTS[command](original.args), original.saved)
+    for scan in retained:
+        assert_unchanged(scan.report, scan.saved)
+
+
 def by_source(rows):
     # Each source imports one target. A duplicate row must not disappear on indexing.
     indexed = {row["identity"]["source_path"]: row for row in rows}
@@ -120,7 +151,7 @@ def assert_scan(report, command, args, files, targets):
     head = snapshot(report, command, "head")
     assert head["commit"] == args.head
     assert head["scope"] == {"files_scanned": len(files), "partial": [], "status": "conclusive"}
-    assert_relationships(report, head, RULES[command], files, targets)
+    assert_relationships(report, command, args, files, targets)
     if command == LAYER:
         assert_layers(report, args.declaration_sha256, files, targets)
     else:
@@ -146,10 +177,13 @@ def assert_layers(report, pin, files, targets):
     assert review.keys() == rows.keys()
     for path, row in review.items():
         assert row["identity"] == rows[path]["identity"]
+        assert row["status"] == rows[path]["status"]
         assert row["classification"] == "new_exact_rule_match"
 
 
-def assert_relationships(report, head, rule, files, targets):
+def assert_relationships(report, command, args, files, targets):
+    head = snapshot(report, command, "head")
+    assert head["tree"] == tree_id(args.repo, args.head, home=args.repo.parent)
     assert report["summary"]["new"] == len(targets)
     assert_summary_counts(report)
     rows = by_source(report["differential"])
@@ -158,15 +192,18 @@ def assert_relationships(report, head, rule, files, targets):
     for source, (target, count) in targets.items():
         row, finding = rows[source], findings[source]
         expected = identity(
-            source_path=source, target="path:" + target, edge_kind="import", rule_id=rule,
+            source_path=source, target="path:" + target, edge_kind="import", rule_id=RULES[command],
         )
         assert row["identity"] == finding["identity"] == expected
         assert row["status"] == "new"
         assert row["base_occurrences"] == 0
         assert row["head_occurrences"] == len(finding["occurrences"]) == count
         spec = "../" + target
+        blob = blob_id(args.repo, args.head, source, home=args.repo.parent)
         for index, occurrence in enumerate(finding["occurrences"]):
-            assert occurrence["commit"] == head["commit"]
+            assert occurrence["commit"] == args.head
+            assert occurrence["tree"] == head["tree"]
+            assert occurrence["blob"] == blob
             assert occurrence["specifier"] == spec
             assert occurrence["span"] == specifier_span(files[source], spec, occurrence=index)
 
@@ -188,37 +225,29 @@ def display_in_mib(report):
 def test_minimum_rescan_keeps_the_import(minimum, command):
     """A one-byte limit would silently drop the only import from this pinned head."""
     args = pinned_args(command, *minimum)
-    original = REPORTS[command](args)
-    assert_scan(original, command, args, PAIR, PAIR_TARGETS)
-    scanner = deepcopy(original["scanner"])
-    with display_in_mib(original):
-        again = REPORTS[command](args)
-        assert_scan(again, command, args, PAIR, PAIR_TARGETS)
-        assert again["scanner"] == scanner
+    original = retain_scan(command, args, PAIR, PAIR_TARGETS)
+    with display_in_mib(original.report):
+        assert_rescan(command, original)
 
 
 @pytest.mark.parametrize("detached", [False, True], ids=["returned", "detached-copy"])
 def test_retained_evidence_survives_display_edits(minimum, command, detached):
     """Catch stale digests immediately, even if the next call resets the limit."""
-    args = {name: pinned_args(name, *minimum) for name in REPORTS}
-    retained = {name: produce(args[name]) for name, produce in REPORTS.items()}
-    saved = {name: deepcopy(report["scanner"]) for name, report in retained.items()}
-    local = REPORTS[command](args[command])
-    assert_scan(local, command, args[command], PAIR, PAIR_TARGETS)
+    retained = {
+        name: retain_scan(name, pinned_args(name, *minimum), PAIR, PAIR_TARGETS)
+        for name in REPORTS
+    }
+    original = retained[command]
+    local = REPORTS[command](original.args)
+    assert_unchanged(local, original.saved)
     with display_in_mib(deepcopy(local) if detached else local):
-        for name, report in retained.items():
-            assert_config(report["scanner"])
-            assert report["scanner"] == saved[name]
+        for scan in retained.values():
+            assert_unchanged(scan.report, scan.saved)
         if detached:
-            assert local["scanner"] == saved[command]
+            assert_unchanged(local, original.saved)
         other = STANDALONE if command == LAYER else LAYER
         for name in (other, command):
-            again = REPORTS[name](args[name])
-            assert_scan(again, name, args[name], PAIR, PAIR_TARGETS)
-            assert again["scanner"] == saved[name]
-        for name, report in retained.items():
-            assert_scan(report, name, args[name], PAIR, PAIR_TARGETS)
-            assert report["scanner"] == saved[name]
+            assert_rescan(name, retained[name], retained.values())
 
 
 def collage(rng):
@@ -226,8 +255,37 @@ def collage(rng):
     targets = {first: (FOIL, 1), second: (CARD, 2)}
     files = {FOIL: b"export const foil = 1;", CARD: b"export const card = 2;"}
     for source, (target, count) in targets.items():
-        files[source] = f'import "../{target}";\n'.encode() * count
+        indent = b" " * rng.randrange(8)
+        files[source] = (indent + f'import "../{target}";\n'.encode()) * count
     return files, targets
+
+
+def stage_collage(command, batch, files, targets, rng):
+    """Retain each smaller scan so a later display edit cannot rewrite its history."""
+    repo = batch.repo
+    checkout(repo, batch.base, home=repo.parent)
+    present, earlier = {}, []
+    # Interleave the pairs, adding each target before its importer. This
+    # keeps even the intermediate trees fully resolvable under both policies.
+    for source in rng.sample(list(targets) * 2, len(files)):
+        target, _ = targets[source]
+        path = source if target in present else target
+        present[path] = files[path]
+        staged = copy(batch)
+        staged.head = commit(repo, {path: files[path]})
+        if len(present) < len(files):
+            expected = {src: pair for src, pair in targets.items() if src in present}
+            earlier.append(retain_scan(command, staged, present, expected))
+    return staged, earlier
+
+
+def assert_same_collage(command, initial, alternate):
+    # The commits differ, so occurrence provenance can differ between
+    # histories. Both histories end in the same tree and relationships.
+    tree = snapshot(initial, command, "head")["tree"]
+    assert snapshot(alternate, command, "head")["tree"] == tree
+    assert initial["scanner"] == alternate["scanner"]
+    assert by_source(initial["differential"]) == by_source(alternate["differential"])
 
 
 @pytest.mark.parametrize("seed", range(10))
@@ -237,35 +295,19 @@ def test_staged_and_batch_collage_orders(empty_repo, command, seed):
     files, targets = collage(rng)
     repo, base = empty_repo
     batch = pinned_args(command, repo, base, commit(repo, files))
-    # Different histories must give the same evidence for the same final tree.
-    checkout(repo, base, home=repo.parent)
-    staged = copy(batch)
-    for path in rng.sample(list(files), len(files)):
-        staged.head = commit(repo, {path: files[path]})
+    staged, earlier = stage_collage(command, batch, files, targets, rng)
 
-    produce = REPORTS[command]
-    first, second = rng.sample([staged, batch], 2)
-    initial = produce(first)
-    assert_scan(initial, command, first, files, targets)
-    tree = snapshot(initial, command, "head")["tree"]
-    scanner = deepcopy(initial["scanner"])
-    with display_in_mib(deepcopy(initial)):
-        alternate = produce(second)
-        assert_scan(alternate, command, second, files, targets)
-        assert alternate["scanner"] == initial["scanner"] == scanner
-        assert by_source(alternate["differential"]) == by_source(initial["differential"])
-        assert snapshot(alternate, command, "head")["tree"] == tree
+    first, second = [
+        retain_scan(command, args, files, targets) for args in rng.sample([staged, batch], 2)
+    ]
+    assert_same_collage(command, first.saved, second.saved)
+    for scan in (first, second):
+        with display_in_mib(deepcopy(scan.report)):
+            assert_rescan(command, scan, [first, second, *earlier])
 
-    for args, local, other, retained in (
-        (first, initial, second, alternate),
-        (second, alternate, first, initial),
-    ):
-        with display_in_mib(local):
-            again = produce(args)
-            assert_scan(again, command, args, files, targets)
-            assert_scan(retained, command, other, files, targets)
-            assert snapshot(again, command, "head")["tree"] == tree
-            assert again["scanner"] == retained["scanner"] == scanner
+    for local, other in ((first, second), (second, first)):
+        with display_in_mib(local.report):
+            assert_rescan(command, local, [other, *earlier])
 
 
 def test_display_edit_preserves_the_file_limit(empty_repo, command):
@@ -276,18 +318,21 @@ def test_display_edit_preserves_the_file_limit(empty_repo, command):
     args = pinned_args(command, repo, base, commit(repo, files))
     produce = REPORTS[command]
     original = produce(args)
-    assert_file_limit(original, command, files)
+    assert_file_limit(original, command, args, files)
+    saved = deepcopy(original)
     with display_in_mib(original):
-        assert_file_limit(produce(args), command, files)
+        again = produce(args)
+        assert_file_limit(again, command, args, files)
+        assert_unchanged(again, saved)
 
 
-def assert_file_limit(report, command, files):
+def assert_file_limit(report, command, args, files):
     head = snapshot(report, command, "head")
     scope = head["scope"]
     assert scope["status"] == "partial"
     assert scope["files_scanned"] == 2
     assert [(p["path"], p["reason"]) for p in scope["partial"]] == [(RIGHT, "too-large")]
-    assert_relationships(report, head, RULES[command], files, PAIR_TARGETS)
+    assert_relationships(report, command, args, files, PAIR_TARGETS)
     assert_config(report["scanner"])
 
 
