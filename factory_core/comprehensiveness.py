@@ -39,6 +39,7 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from numbers import Number
 from typing import Any
 
 # The verdicts. Generic factory vocabulary, not target-specific.
@@ -172,6 +173,8 @@ class SubstanceRequirement:
 
 
 def _norm(value: Any) -> str:
+    if isinstance(value, Number) and not isinstance(value, bool):
+        value = str(value)
     return value.strip().casefold() if isinstance(value, str) else ""
 
 
