@@ -2,6 +2,9 @@
 
 The Validator chooses the public interface paths and withheld tests. This code
 enforces that selection; it cannot judge whether a document leaks implementation.
+Both authors also get the repository's own ``.kin`` as the pinned commit holds it, each in its
+own copy and its own to change. Neither sees what the other makes of it while they work;
+``lane_kin.py`` brings both together for the Validator afterwards.
 The receipt records bytes, not permission or user approval.
 """
 
@@ -116,6 +119,11 @@ def _tree(repository: Path) -> _Tree:
     tree.digest = digest.hexdigest()
     return tree
 
+
+#: The repository's knowledge, which each author gets as it was at the pinned commit.
+KIN = PurePosixPath(".kin")
+#: A person's live graph. It is never part of a commit that an author should see.
+KIN_LOCAL = KIN / "local"
 
 #: How many paths of each kind a refusal names before it counts the rest.
 NAMED_PATHS = 5
@@ -269,9 +277,10 @@ def prepare(runs: Path, run: str, role: str, destination: Path,
     if role == "tester" and excludes:
         raise ValueError("Tester receives only --include interface/specification paths")
     selected, withheld = paths(includes), paths(excludes)
-    # A live or historical shared knowledge graph can disclose either author's work.
-    # lane_kindex supplies the Validator's curated shared seed later.
-    withheld.append(PurePosixPath(".kin"))
+    # The knowledge committed with the code is an input like the code itself: both authors start
+    # from it, and it can hold nothing of this run. A live graph could, so it stays out.
+    withheld.append(KIN_LOCAL)
+    given = [*selected, KIN]
     withheld.append(PurePosixPath(NO_INDEX_MARKER))
     root, task = record.load(runs, run)
     destination = destination.absolute()
@@ -297,7 +306,7 @@ def prepare(runs: Path, run: str, role: str, destination: Path,
         def select(path: PurePosixPath) -> bool:
             listed.append(path)
             return (NO_INDEX_MARKER not in path.parts and not within(path, withheld)
-                    and (role == "coder" or within(path, selected)))
+                    and (role == "coder" or within(path, given)))
 
         def directory_link(path: PurePosixPath) -> None:
             if within(path, selected):
@@ -316,7 +325,13 @@ def prepare(runs: Path, run: str, role: str, destination: Path,
         files = [p for p in source.rglob("*") if p.is_file() or p.is_symlink()]
         kept = {p.relative_to(source).as_posix() for p in files
                 if not within(PurePosixPath(p.relative_to(source)), withheld)
-                and (role == "coder" or within(PurePosixPath(p.relative_to(source)), selected))}
+                and (role == "coder" or within(PurePosixPath(p.relative_to(source)), given))}
+        # Nobody chose what .kin links to, so a link in it is left out rather than followed:
+        # it could name the very file that was withheld from this author.
+        kin_links = sorted(name for name in kept if (source / name).is_symlink()
+                           and within(PurePosixPath(name), [KIN])
+                           and not within(PurePosixPath(name), selected))
+        kept -= set(kin_links)
         for name in kept:
             item = source / name
             # exists() follows the link as the author's OS will; resolve() alone is lexical
@@ -334,14 +349,15 @@ def prepare(runs: Path, run: str, role: str, destination: Path,
     run_host_git(destination, ["init", "-q", "-b", f"lane/{role}"])
     # The marker is local runtime state, never part of an author's work product.
     with (destination / ".git/info/exclude").open("a", encoding="utf-8") as stream:
-        stream.write(f"\n/{NO_INDEX_MARKER}\n")
+        stream.write(f"\n/{NO_INDEX_MARKER}\n/{KIN_LOCAL}/\n")
     run_host_git(destination, ["add", "-f", "--", ".", f":(top,exclude){NO_INDEX_MARKER}"])
     run_host_git(destination, ["-c", "user.name=Factory", "-c", "user.email=factory@local",
                                "commit", "--allow-empty", "-qm", f"{role} input projection"])
     initial = run_host_git(destination, ["rev-parse", "HEAD"]).decode().strip()
     result = dict(role=role, repository=str(destination), source_commit=task["resolved_commit"],
                   initial_commit=initial, includes=includes, excludes=excludes,
-                  files=sorted(kept), omitted_directory_links=omitted)
+                  files=sorted(kept), omitted_directory_links=omitted,
+                  omitted_kin_links=kin_links)
     result["tree_digest"] = tree_digest(destination)
     record.write_new(receipt_path, (json.dumps(result, indent=2) + "\n").encode())
     return result

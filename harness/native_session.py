@@ -446,13 +446,17 @@ class Plan:
 
 def plan(arguments: Sequence[str], *, launcher: Launcher, directory: pathlib.Path, slot: str,
          name: str, python: str = sys.executable,
-         pre_tool: Mapping[str, Sequence[object]] | None = None) -> Plan:
+         pre_tool: Mapping[str, Sequence[object]] | None = None,
+         confine: Mapping[str, object] | None = None) -> Plan:
     """Turn the registry's Claude arguments into a native start.
 
     ``arguments`` exclude the executable. A ``--resume <id>`` among them continues that
     conversation; otherwise a new session id is chosen here, so identity never has to be read
     back out of the program's own files. ``pre_tool`` is an author lane's project-boundary
-    hook (``project_boundary.entries``), added beside the lifecycle hooks.
+    hook (``project_boundary.entries``), added beside the lifecycle hooks. ``confine`` holds the
+    settings that keep an author lane to its project (``author_config.claude_settings``); with
+    it Claude also takes MCP servers from the lane's own configuration only. That option stays
+    refused in ``arguments``: an operator's or coordinator's session keeps its servers.
     """
 
     args = list(arguments)
@@ -502,6 +506,9 @@ def plan(arguments: Sequence[str], *, launcher: Launcher, directory: pathlib.Pat
             raise ValueError("lane settings file is not an object")
         settings = merge_settings(existing, settings)
         del args[index:index + 2]
+    if confine is not None:
+        settings = {**settings, **confine}
+        args.append("--strict-mcp-config")
     target = directory / f"{slot}-native-settings.json"
     _write_private(target, json.dumps(settings, sort_keys=True))
     # First, and in one word: a launcher that reads its first argument as a session name still

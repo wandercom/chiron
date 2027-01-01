@@ -975,6 +975,8 @@ PY
     "$REPOSITORY" "$BRIEF_MANIFEST" "$ROOT" "$D" <<'PY'
 import hashlib, json, os, pathlib, sys
 
+import author_config
+
 source, destination = map(pathlib.Path, sys.argv[1:3])
 role, slot, standard, environment, wall, wrap, review, resumable, clock = sys.argv[3:12]
 repository, manifest = pathlib.Path(sys.argv[12]), pathlib.Path(sys.argv[13])
@@ -1024,7 +1026,7 @@ if environment:
     protocol += "- Your shell commands run with this environment:\n" + environment + "\n"
 # What this lane's provider needs said (harness/agents.py protocol_note), e.g. which MCP
 # server is the lane's own Kindex.
-protocol += os.environ.get("LANE_PROTOCOL_NOTE", "")
+protocol += os.environ.get("LANE_PROTOCOL_NOTE", "") + author_config.NOTE
 git_dir = repository / ".git"
 if not git_dir.is_dir() or git_dir.is_symlink():
     raise SystemExit("tmux-lane: the lane repository has no .git directory to hold its brief")
@@ -1147,7 +1149,7 @@ PY
   [ -z "$KINDEX_BRIEF" ] || BRIEFING_ARGS=(--briefing "$REPOSITORY/.git/factory-brief/kindex.md")
   KINDEX=$("$FACTORY_PYTHON" "$D/lane_kindex.py" prepare --repo "$REPOSITORY" \
     --home "$KINDEX_HOME" ${SEED_ARGS[@]+"${SEED_ARGS[@]}"} \
-    ${BRIEFING_ARGS[@]+"${BRIEFING_ARGS[@]}"}) || exit 70
+    ${BRIEFING_ARGS[@]+"${BRIEFING_ARGS[@]}"} --guide "$AGENT") || exit 70
   # The seed may not move between the check above and the load: the store must hold what was checked.
   printf '%s' "$KINDEX" | "$FACTORY_PYTHON" -c '
 import json, sys
@@ -1286,7 +1288,8 @@ print(json.dumps({
     "kindex": json.loads(kindex),
     # "lane-only": the lane sees its scoped Kindex and none of the operator's MCP servers.
     # "beside-operator": the operator's settings and servers are intact and the lane's Kindex
-    # is added beside them, so memory is not a boundary between the lanes.
+    # is added beside them: the project boundary refuses their tools where the provider shows a
+    # call before making it, and the lane's protocol says they are not the lane's.
     "memory_isolation": os.environ["LANE_MEMORY_ISOLATION"],
     # Why this provider still runs in print mode with a private configuration, or null.
     "native_blocker": os.environ["LANE_NATIVE_BLOCKER"] or None,
@@ -1365,9 +1368,15 @@ PY
   fi
   THREAD_FILE="$TMUX_ROOT/$SLOT-thread-id"
   CODEX_EVENTS="$TMUX_ROOT/$SLOT-codex-events.jsonl"
+  # A `kin` typed in the lane's shell is the lane's own (harness/lane_kindex.py), and any other
+  # Kindex a rebuilt PATH still finds opens this copy's store, never the operator's graph. With a
+  # kernel boundary the lane can write that folder, so it stays off the trusted programs' PATH.
+  KINDEX_COMMAND=""
+  [ "$BOUNDARY_RECORD" != null ] || KINDEX_COMMAND=$(printf '%s' "$KINDEX" | "$FACTORY_PYTHON" -c \
+    'import json,sys; print(json.load(sys.stdin)["command_path"])')
   factory_otel_env
   printf -v ENV_PREFIX '%s HOME=%q USER=%q PATH=%q TMPDIR=%q TERM=%q SHELL=%q LANG=%q CODEX_HOME=%q FACTORY_RUNS_DIR=%q HARNESS_RUN_ROOT=%q' \
-    "$FACTORY_OTEL_ENV_PREFIX" "$SAFE_HOME" "$SAFE_USER" "$LANE_PATH" "$SAFE_TMPDIR" "$SAFE_TERM" "$SAFE_SHELL" "$SAFE_LANG" "$SAFE_CODEX_HOME" \
+    "$FACTORY_OTEL_ENV_PREFIX" "$SAFE_HOME" "$SAFE_USER" "${KINDEX_COMMAND:+$KINDEX_COMMAND:}$LANE_PATH" "$SAFE_TMPDIR" "$SAFE_TERM" "$SAFE_SHELL" "$SAFE_LANG" "$SAFE_CODEX_HOME" \
     "$FACTORY_RUNS_ROOT" "$ROOT"
   for CA_SETTING in ${FACTORY_CA_ENV[@]+"${FACTORY_CA_ENV[@]}"}; do
     printf -v CA_QUOTED ' %q' "$CA_SETTING"
@@ -1385,8 +1394,13 @@ PY
   # stay silent under KINDEX_REVIEW_WORKER=1; the lane is briefed from its own scoped Kindex
   # instead (.git/factory-brief/kindex.md, or a Claude lane's own SessionStart hook, which starts
   # from env -i). Only Kindex's hook commands read it; its MCP servers and every other hook
-  # are unchanged.
+  # are unchanged. The lane's own guidance hooks start from an empty environment as well
+  # (harness/lane_guidance.py): the wrapper is told here where they are.
   ENV_PREFIX+=" KINDEX_REVIEW_WORKER=1"
+  printf -v KINDEX_ENV ' KIN_PROJECT_PATH=%q FACTORY_LANE_KINDEX_HOOKS=%q' "$REPOSITORY" \
+    "$(printf '%s' "$KINDEX" | "$FACTORY_PYTHON" -c \
+      'import json,sys; print((json.load(sys.stdin).get("guidance") or {}).get("command") or "")')"
+  ENV_PREFIX+="$KINDEX_ENV"
   case "$AGENT:$POLICY_FAST" in claude:off|claude-ollama:off)
     ENV_PREFIX+=" CLAUDE_CODE_DISABLE_FAST_MODE=1" ;;
   esac
@@ -1610,7 +1624,7 @@ PY
   append_event "$(mark active)"
   echo "tmux-lane: launched $AGENT${MODEL:+ ($MODEL)} in $RUN:$LANE as $SLOT"
   if [ "$MEMORY_ISOLATION" = beside-operator ]; then
-    echo "tmux-lane: memory: the operator's own settings and MCP servers are intact and the lane's Kindex is added beside them. Any memory server the operator configured is visible to this lane, so Coder/Tester independence rests on their separate inputs and clones, not on memory."
+    echo "tmux-lane: memory: the operator's own settings and MCP servers are intact and the lane's Kindex is added beside them. Any memory server the operator configured is visible to this lane; its protocol says it is not the lane's, and the project boundary refuses its tools wherever $AGENT shows a call before making it."
   fi
   [ -z "$NATIVE_BLOCKER" ] || echo "tmux-lane: open for this provider: $NATIVE_BLOCKER"
   [ -z "$START_REQUIRES" ] || echo "tmux-lane: this start asks you: $START_REQUIRES"

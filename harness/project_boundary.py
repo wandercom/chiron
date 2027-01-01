@@ -194,6 +194,8 @@ def hook_command(python: str, *, dialect: str, role: str, boundary: Boundary,
         argv += ["--readable", value]
     for value in boundary.closed:
         argv += ["--closed", value]
+    for value in boundary.lane_servers:
+        argv += ["--server", value]
     if root is not None:
         argv += ["--root", str(root)]
     return shlex.join(argv)
@@ -218,9 +220,11 @@ def entries(dialect: str, command: str) -> dict[str, list[dict[str, Any]]]:
 
 
 def lane_boundary(project: pathlib.Path, run_root: pathlib.Path | None,
-                  environ: Mapping[str, str]) -> Boundary:
+                  environ: Mapping[str, str], *,
+                  lane_servers: Sequence[str] = ()) -> Boundary:
     """One lane's boundary: its project; other runs' work readable (the runs folder and any
-    ``FACTORY_READABLE_ROOTS`` the operator names); its own run's record closed."""
+    ``FACTORY_READABLE_ROOTS`` the operator names); its own run's record closed.
+    ``lane_servers`` are the names its client shows the lane's own MCP servers under."""
 
     readable = [value for value in environ.get("FACTORY_READABLE_ROOTS", "").split(os.pathsep)
                 if value and os.path.isabs(value)]
@@ -228,7 +232,8 @@ def lane_boundary(project: pathlib.Path, run_root: pathlib.Path | None,
     if run_root is not None:
         readable.append(str(run_root.resolve().parent))
         closed.append(str(run_root.resolve()))
-    return boundary_from(str(project.resolve()), readable=readable, closed=closed)
+    return boundary_from(str(project.resolve()), readable=readable, closed=closed,
+                         lane_servers=lane_servers)
 
 
 def prepare(workspace: pathlib.Path) -> pathlib.Path:
@@ -265,6 +270,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     run.add_argument("--project", required=True)
     run.add_argument("--readable", action="append", default=[])
     run.add_argument("--closed", action="append", default=[])
+    run.add_argument("--server", action="append", default=[])
     run.add_argument("--spool", type=pathlib.Path)
     run.add_argument("--root", type=pathlib.Path)
     ready = sub.add_parser("prepare")
@@ -274,7 +280,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         print(prepare(args.workspace))
         return 0
     try:
-        boundary = boundary_from(args.project, readable=args.readable, closed=args.closed)
+        boundary = boundary_from(args.project, readable=args.readable, closed=args.closed,
+                                 lane_servers=args.server)
         raw = sys.stdin.buffer.read(8 * 1024 * 1024)
         output = hook(args.dialect, args.role, boundary, raw, spool=args.spool,
                       root=args.root, home=os.environ.get("HOME", ""))

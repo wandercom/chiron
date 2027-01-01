@@ -275,7 +275,9 @@ if native is not None and not (
         isinstance(native, dict) and isinstance(native.get("dir"), str) and native["dir"]
         and (native.get("claude_launcher") is None or isinstance(native["claude_launcher"], str))):
     raise SystemExit("lane-message: retained native session fields are malformed")
-values += ((native or {}).get("dir", ""), (native or {}).get("claude_launcher") or "",
+values += ((active[0].get("kindex") or {}).get("command_path", ""),
+           ((active[0].get("kindex") or {}).get("guidance") or {}).get("command") or "",
+           (native or {}).get("dir", ""), (native or {}).get("claude_launcher") or "",
            active[0].get("prompt_path") or "")
 # The Codex config overrides that selected the lane model (launches before 0.8.15 have none).
 config = active[0].get("model_config") or []
@@ -312,6 +314,12 @@ IFS= read -r -d '' BOUNDARY_RECORD <&3 || {
 }
 IFS= read -r -d '' WALL_CAP_S <&3 || {
   echo "lane-message: retained wall cap is missing or malformed" >&2; exit 70;
+}
+IFS= read -r -d '' KINDEX_COMMAND <&3 || {
+  echo "lane-message: retained Kindex command is missing or malformed" >&2; exit 70;
+}
+IFS= read -r -d '' KINDEX_HOOKS <&3 || {
+  echo "lane-message: retained Kindex guidance is missing or malformed" >&2; exit 70;
 }
 IFS= read -r -d '' NATIVE_DIR <&3 || {
   echo "lane-message: retained native session directory is missing or malformed" >&2; exit 70;
@@ -952,9 +960,11 @@ PY
   # The resumed lane gets the same scoped Kindex it launched with (launches before 0.8.8 had none).
   KINDEX_C=""
   [ -z "$KINDEX_OVERRIDE" ] || printf -v KINDEX_C -- '-c %q' "$KINDEX_OVERRIDE"
+  # As at launch: the lane's own `kin` first, except within a kernel boundary (tmux_lane.sh).
+  [ "$BOUNDARY_RECORD" = null ] || KINDEX_COMMAND=""
   factory_otel_env
   printf -v ENV_PREFIX '%s HOME=%q USER=%q PATH=%q TMPDIR=%q TERM=%q SHELL=%q LANG=%q CODEX_HOME=%q FACTORY_RUNS_DIR=%q HARNESS_RUN_ROOT=%q' \
-    "$FACTORY_OTEL_ENV_PREFIX" "$SAFE_HOME" "$SAFE_USER" "$LANE_PATH" "$SAFE_TMPDIR" "$SAFE_TERM" "$SAFE_SHELL" "$SAFE_LANG" "$SAFE_CODEX_HOME" \
+    "$FACTORY_OTEL_ENV_PREFIX" "$SAFE_HOME" "$SAFE_USER" "${KINDEX_COMMAND:+$KINDEX_COMMAND:}$LANE_PATH" "$SAFE_TMPDIR" "$SAFE_TERM" "$SAFE_SHELL" "$SAFE_LANG" "$SAFE_CODEX_HOME" \
     "$FACTORY_RUNS_ROOT" "$ROOT"
   for CA_SETTING in ${FACTORY_CA_ENV[@]+"${FACTORY_CA_ENV[@]}"}; do
     printf -v CA_QUOTED ' %q' "$CA_SETTING"
@@ -967,6 +977,8 @@ PY
   ENV_PREFIX+="$STARTUP_ENV"
   # As at launch (tmux_lane.sh): the operator's Kindex hooks stay silent in a resumed lane too.
   ENV_PREFIX+=" KINDEX_REVIEW_WORKER=1"
+  printf -v KINDEX_ENV ' KIN_PROJECT_PATH=%q FACTORY_LANE_KINDEX_HOOKS=%q' "$REPOSITORY" "$KINDEX_HOOKS"
+  ENV_PREFIX+="$KINDEX_ENV"
   case "$AGENT:$POLICY_FAST" in claude:off|claude-ollama:off)
     ENV_PREFIX+=" CLAUDE_CODE_DISABLE_FAST_MODE=1" ;;
   esac

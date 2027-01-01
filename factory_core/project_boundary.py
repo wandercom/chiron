@@ -294,10 +294,12 @@ def decide(boundary: Boundary, tool_name: str, tool_input: Mapping[str, object],
 
 
 def boundary_from(project: str, *, readable: Iterable[str] = (), closed: Iterable[str] = (),
-                  system: Sequence[str] | None = None) -> Boundary:
+                  system: Sequence[str] | None = None,
+                  lane_servers: Iterable[str] = ()) -> Boundary:
     """A boundary from configuration values; empty entries are ignored."""
 
     return Boundary(project=project,
                     readable=tuple(root for root in readable if root),
                     closed=tuple(root for root in closed if root),
-                    system=tuple(system) if system is not None else DEFAULT_SYSTEM_ROOTS)
+                    system=tuple(system) if system is not None else DEFAULT_SYSTEM_ROOTS,
+                    lane_servers=tuple(lane_servers) or DEFAULT_LANE_SERVERS)

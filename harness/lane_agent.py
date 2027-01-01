@@ -1150,23 +1150,32 @@ def run_lane(
             # decision, given to each as its own pre-tool hook or permission answer
             # (harness/project_boundary.py). Its scratch folder is made in the project and
             # kept out of commits.
+            import author_config
+            import lane_guidance
             import project_boundary
 
+            dialect = chosen.dialect if chosen is not None else "claude"
+            guidance = os.environ.get(lane_guidance.ENV, "")
             lane_role = slot.split(".", 1)[0]
             author_bound = None
             pre_tool = None
             if project_boundary.is_author(lane_role):
                 project_boundary.prepare(pathlib.Path.cwd())
-                bound = project_boundary.lane_boundary(pathlib.Path.cwd(), run_root, child_env)
+                bound = project_boundary.lane_boundary(
+                    pathlib.Path.cwd(), run_root, child_env,
+                    lane_servers=author_config.lane_servers(dialect))
                 spool = (native_dir or log.parent) / f"{slot}-needs-spool.jsonl"
                 author_bound = {"role": lane_role, "project": bound.project,
                                 "readable": list(bound.readable), "closed": list(bound.closed),
+                                "servers": list(bound.lane_servers),
                                 "spool": str(spool), "root": str(run_root)}
-                dialect = chosen.dialect if chosen is not None else "claude"
                 if dialect in ("claude", "codex", "cursor"):
-                    pre_tool = project_boundary.entries(dialect, project_boundary.hook_command(
-                        sys.executable, dialect=dialect, role=lane_role, boundary=bound,
-                        spool=spool, root=run_root))
+                    # Its own Kindex's guidance comes after the boundary at every event.
+                    pre_tool = lane_guidance.merged(
+                        project_boundary.entries(dialect, project_boundary.hook_command(
+                            sys.executable, dialect=dialect, role=lane_role, boundary=bound,
+                            spool=spool, root=run_root)),
+                        lane_guidance.entries(dialect, guidance) if guidance else {})
             if chosen is not None and chosen.dialect in ("muse", "agy"):
                 # Muse and Antigravity are hosted through their own session servers
                 # (protocol_host): no terminal UI is driven and nothing is written into the
@@ -1191,7 +1200,8 @@ def run_lane(
                                     session_file.parent.resolve(),
                                     (run_root / "tmux-lanes").resolve()})
                     if boundary_record is not None and session_file is not None else (),
-                    author_boundary=author_bound)
+                    author_boundary=author_bound,
+                    guidance=guidance if author_bound else "")
             elif chosen is not None and chosen.dialect == "codex":
                 # Codex runs lane hooks from its workspace, takes its first message as its
                 # launch argument and later ones through its own queue command.
@@ -1218,7 +1228,20 @@ def run_lane(
                 native_plan = native_session.plan(
                     argv[1:], launcher=launcher, directory=native_dir or log.parent,
                     slot=slot, name=f"{run_root.name}-{slot}", python=sys.executable,
-                    pre_tool=pre_tool)
+                    pre_tool=pre_tool,
+                    confine=author_config.claude_settings(pathlib.Path.cwd(), child_env)
+                    if author_bound and dialect == "claude" else None)
+            if author_bound and dialect == "codex":
+                # An author gets its lane's server alone; the operator's stay configured for
+                # their own sessions. What Codex will not leave out, the boundary refuses.
+                options, left = author_config.codex_arguments(
+                    launcher.path, pathlib.Path.cwd(), child_env)
+                at = 2 if native_plan.resumed else 1
+                native_plan = dataclasses.replace(native_plan, argv=(
+                    *native_plan.argv[:at], *options, *native_plan.argv[at:]))
+                for what in left:
+                    _append(log, f"lane-agent: still loaded, refused when used: {what}\n"
+                            .encode())
             # The seat's own folder, and for Codex the lane's own report hooks, are trusted in
             # the agent's own configuration, so the seat does not wait at a trust question.
             import seat_trust
@@ -1811,7 +1834,7 @@ def run_lane(
 CORE_SHELL_POLICY = 'shell_environment_policy={inherit="core",ignore_default_excludes=false}'
 RESERVED_ENV = frozenset({"HOME", "USER", "PATH", "TMPDIR", "TERM", "SHELL", "LANG", "CODEX_HOME",
                           "FACTORY_RUNS_DIR", "HARNESS_RUN_ROOT", "KINDEX_REVIEW_WORKER",
-                          PROVIDER_ENV})
+                          "KIN_PROJECT_PATH", "FACTORY_LANE_KINDEX_HOOKS", PROVIDER_ENV})
 
 
 @dataclass(frozen=True)

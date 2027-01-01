@@ -110,12 +110,11 @@ class Harness:
     api_env: tuple[str, ...] = ()  # variables that switch the harness to per-use API billing
     plan: bool = True  # the harness has a signed-in plan path
     metered: bool = True  # the Factory may launch it on per-use billing; False: plan only
-    # Whether a lane's memory is its own. "lane-only": the lane sees its scoped Kindex and no
-    # MCP server of the operator's (a private configuration; the operator's settings are not
-    # loaded). "beside-operator": the operator's settings and MCP servers are intact and the
-    # lane's Kindex is added beside them, so any memory server the operator configured is
-    # visible to the lane too. Independence of Coder and Tester then rests on their separate
-    # inputs and clones, not on memory, and a launch says so.
+    # Whether a lane's memory is its own. "lane-only": the lane's scoped Kindex is its one MCP
+    # server; the operator's own servers, connectors and session memory are left out by the
+    # client's own launch options (author_config). "beside-operator": the client has no such
+    # option, so the operator's servers load beside the lane's Kindex. The project boundary
+    # refuses their tools wherever the client shows a call before making it, and a launch says so.
     memory: str = "lane-only"
     # How this provider's interactive program reports its lifecycle to the lane wrapper
     # (native_session.DIALECTS), or "" when it is not hosted as a native session.
@@ -810,11 +809,14 @@ def describe_lane(name: str) -> tuple[Harness, str, bool]:
     chosen = harness(base)
     return chosen, chosen.native_blocker if blocker is None else blocker, resumable
 
+_CODEX_KINDEX = (f"- Your Kindex is the MCP server named {LANE_SERVER} (its tools may be shown under "
+                 f"{LANE_SERVER.replace('-', '_')}).\n")
+
 HARNESSES: Mapping[str, Harness] = {
     "claude": ClaudeCode("claude", "claude", ("CLAUDE_CONFIG_DIR", "IS_SANDBOX"), True,
                          api_env=("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
                                   "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK",
-                                  "CLAUDE_CODE_USE_VERTEX"), memory="beside-operator",
+                                  "CLAUDE_CODE_USE_VERTEX"), memory="lane-only",
                          dialect="claude",
                          start_requires=(
                              "Claude Code asks its own folder-trust question for a directory "
@@ -823,11 +825,11 @@ HARNESSES: Mapping[str, Harness] = {
                              "to it."),
                          metered=False, coordinator_inbox=True),
     "claude-ollama": ClaudeOllama("claude-ollama", "claude", ("IS_SANDBOX",), True,
-                                  memory="beside-operator", dialect="claude"),
+                                  memory="lane-only", dialect="claude"),
     # `codex exec`, with the operator's whole configuration. Only the lane agent `codex-ollama`
     # still runs on this entry; the lane agent `codex` is `codex-interactive` (LANE_VARIANTS).
     "codex": Codex("codex", "codex", ("CODEX_HOME",), True, api_env=("OPENAI_API_KEY",),
-                   memory="beside-operator", native_blocker=_BLOCKERS["codex"]),
+                   native_blocker=_BLOCKERS["codex"], protocol_note=_CODEX_KINDEX),
     # Not resumable by the Factory yet, for the reasons its blocker gives. Antigravity's own
     # resume is untouched: `turn(resume=<id>)` builds `--conversation <id>`.
     # Resumable by the Factory: a lane message to an ended session restarts it with Codex's
@@ -835,7 +837,7 @@ HARNESSES: Mapping[str, Harness] = {
     # was run against Codex itself, and what only against a stand-in, is in its blocker.
     "codex-interactive": CodexInteractive(
         "codex-interactive", "codex", ("CODEX_HOME",), True, api_env=("OPENAI_API_KEY",),
-        memory="beside-operator", dialect="codex",
+        dialect="codex", protocol_note=_CODEX_KINDEX,
         native_blocker=_BLOCKERS["codex-interactive"],
         start_requires=(
             "The lane is launched trusting its own folder and its own report hooks (the "

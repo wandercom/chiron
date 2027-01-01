@@ -467,7 +467,8 @@ def plan(arguments: Sequence[str], *, dialect: str, executable: str,
          environ: Mapping[str, str] | None = None,
          boundary_record: object = None, boundary_role: str = "",
          control: Sequence[pathlib.Path] = (),
-         author_boundary: Mapping[str, Any] | None = None) -> native_session.Plan:
+         author_boundary: Mapping[str, Any] | None = None,
+         guidance: str = "") -> native_session.Plan:
     """A start of a hosted session, as the lane wrapper's terminal driver takes any start.
 
     The program the wrapper runs is this file; the provider's server is its child. The
@@ -477,6 +478,8 @@ def plan(arguments: Sequence[str], *, dialect: str, executable: str,
     Nothing is written into the lane's repository. ``author_boundary`` holds a Coder or
     Tester to its project: a permission request for something outside it is declined at
     once, recorded as a need for the Validator, and never shown as a question that waits.
+    ``guidance`` is the lane's own Kindex command: what it advises goes to the session beside
+    the next message, as text of its own, so the message itself is given unchanged.
     """
 
     refuse_guarded(os.environ if environ is None else environ, dialect=dialect,
@@ -543,6 +546,9 @@ def plan(arguments: Sequence[str], *, dialect: str, executable: str,
             command += ["--control", str(extra)]
     if author_boundary:
         command += ["--author-boundary", json.dumps(dict(author_boundary), sort_keys=True)]
+    if guidance and boundary_record is None:
+        # Within a kernel boundary the lane can write that command, and this program is trusted.
+        command += ["--guidance", guidance]
     command += ["--message", given, "--", executable, *settings["server"]]
     name = pathlib.Path(executable).name
     return native_session.Plan(
@@ -668,6 +674,7 @@ class Host:
         self.asking: dict | None = None
         self.foreign = 0
         self.ended = False
+        self.advised = ""  # what the lane's own Kindex said and no message has carried yet
         self.pane = bytearray()
         os.set_blocking(sys.stdout.fileno(), False)
         # The provider's server never has an API-routing variable, whoever started this
@@ -988,6 +995,7 @@ class Host:
                 self.report("Stop", turn_id=turn.get("turn") or str(params.get("turnId")),
                             last_assistant_message=turn.get("reply", ""), status=terminal)
                 self.say(f"\n[turn {terminal}]")
+                self.guide(str(turn.get("reply", "")))
         elif method == "approval/request" and "id" in frame:
             # The answer to the request is only that it was shown; the decision is separate.
             self.write({"jsonrpc": "2.0", "id": frame["id"], "result": {}})
@@ -1047,7 +1055,7 @@ class Host:
         self.turns.setdefault(command, {"text": text, "observed": False})
         result = self.call("turn/start", {
             "sessionId": self.session, "commandId": command, "ifBusy": "queue",
-            "input": [{"type": "text", "text": text}],
+            "input": self.content(text),
             **({"reasoningEffort": self.args.effort} if self.args.effort else {})}, 30)
         if result.get("status") != "accepted" or not isinstance(result.get("turnId"), str):
             raise Refused(f"turn/start was not accepted: {json.dumps(result)[:200]}")
@@ -1120,6 +1128,7 @@ class Host:
         self.report("Stop", turn_id=flight["turn"],
                     last_assistant_message="".join(flight["reply"]), status=status)
         self.say(f"\n[turn {status}]")
+        self.guide("".join(flight["reply"]))
         self.next_acp()
 
     def next_acp(self) -> None:
@@ -1133,7 +1142,7 @@ class Host:
                            "mark": marks[-1] if marks else "",
                            "reply": [], "request": self.request("session/prompt", {
                                "sessionId": self.session,
-                               "prompt": [{"type": "text", "text": text}]})}
+                               "prompt": self.content(text)})}
 
     # -- a question to the operator ------------------------------------------------------
 
@@ -1145,6 +1154,29 @@ class Host:
         self.say(f"\n[asking the operator] {question['what']}\n"
                  "  press a to allow this once, d to deny it. Nothing is decided for you, "
                  "and no choice that lasts beyond this request is offered here.")
+
+    def guide(self, said: str) -> None:
+        """Show the lane's own Kindex what was said here; keep its advice for the next message."""
+
+        kin = getattr(self.args, "guidance", "")
+        if kin:
+            import lane_guidance
+
+            found = lane_guidance.advice(
+                kin, dialect="muse" if self.protocol == "msp" else "agy", session=self.session,
+                workspace=pathlib.Path(self.workspace), text=said)
+            if found:
+                self.advised = found
+                self.say(f"\n[guidance from this lane's Kindex] {found[:300]}")
+
+    def content(self, text: str) -> list[dict[str, str]]:
+        """A message as the provider takes it: its own text unchanged, then any advice."""
+
+        self.guide(text)
+        advice, self.advised = self.advised, ""
+        return [{"type": "text", "text": text},
+                *([{"type": "text", "text": "Advice from this lane's own Kindex, not a message "
+                    f"from anyone: {advice}"}] if advice else [])]
 
     def outside_project(self, question: dict) -> bool:
         """For a Coder or Tester: decline at once a request that reaches outside its project,
@@ -1159,7 +1191,7 @@ class Host:
 
         boundary = project_boundary.boundary_from(
             str(bound.get("project")), readable=bound.get("readable") or (),
-            closed=bound.get("closed") or ())
+            closed=bound.get("closed") or (), lane_servers=bound.get("servers") or ())
         tool, parameters = request
         decision = project_boundary.decide(boundary, tool, parameters,
                                            cwd=str(self.args.workspace),
@@ -1575,6 +1607,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     runner.add_argument("--unset", action="append", default=[])
     runner.add_argument("--message", required=True)
     runner.add_argument("--author-boundary", type=json.loads, default=None)
+    runner.add_argument("--guidance", default="")
     bounded(runner)
     runner.add_argument("provider", nargs=argparse.REMAINDER)
     prober = sub.add_parser("probe", help="handshake (and resume, with --resume) only: no "
