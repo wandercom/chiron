@@ -3,7 +3,8 @@
 import json
 from collections import ChainMap
 from collections.abc import Mapping
-from operator import delitem, setitem
+from contextlib import suppress
+from operator import delitem, ior, methodcaller, setitem
 from random import Random
 from types import MappingProxyType
 from typing import Any
@@ -34,13 +35,14 @@ def _snapshot(
     links: int = 3,
     issues: tuple[str, ...] = (),
     *,
+    catalog: str = "a",
     plan: str = "b",
     copy_input: bool = False,
 ) -> tuple[BuildPlanReport, dict[str, Any]]:
     # Read by key before construction. dict(phases) can bypass a subclass's pending edits.
     expected = {
         "ready": not issues,
-        "catalog_digest": _digest("a"),
+        "catalog_digest": _digest(catalog),
         "plan_digest": _digest(plan),
         "phase_artifact_digests": {phase: phases[phase] for phase in phases},
         "verified_step_ids": list(step_ids),
@@ -51,7 +53,7 @@ def _snapshot(
     if copy_input:
         phases = dict(phases.items())
     report = BuildPlanReport(
-        not issues, _digest("a"), _digest(plan), phases, step_ids, covered, links, issues
+        not issues, _digest(catalog), _digest(plan), phases, step_ids, covered, links, issues
     )
     assert dict(phases.items()) == expected["phase_artifact_digests"]
     return report, expected
@@ -71,6 +73,8 @@ def _assert_snapshot(
     assert report.catalog_digest == expected["catalog_digest"]
     assert report.plan_digest == expected["plan_digest"]
     assert report.phase_artifact_digests == expected["phase_artifact_digests"], context
+    for phase, digest in expected["phase_artifact_digests"].items():
+        assert report.phase_artifact_digests[phase] == digest, context
     assert report.verified_step_ids == tuple(expected["verified_step_ids"])
     assert report.covered_expectation_count == expected["covered_expectation_count"]
     assert report.verified_oracle_link_count == expected["verified_oracle_link_count"]
@@ -89,12 +93,22 @@ def test_architecture_digest_survives_draft_revision(before, after, copy_input):
     _assert_snapshot(report, expected)
 
 
-def test_read_only_input_view_is_captured_at_construction():
-    """Even a read-only view follows its owner's edits unless the report takes a copy."""
+@pytest.mark.parametrize("copy_input", [False, True], ids=["reused", "copied"])
+def test_read_only_input_view_is_captured_at_construction(copy_input):
+    """A live view loses both versions if its owner clears it before the first read."""
     draft = _phases("2")
-    report, expected = _snapshot(MappingProxyType(draft))
+    view = MappingProxyType(draft)
+    original = _snapshot(view, copy_input=copy_input)
+
+    # A phase can disappear, and two different phases can have the same digest.
+    del draft["operational-maturity"]
+    draft["sound-check"] = draft["architecture"]
+    revised = _snapshot(
+        view, catalog="c", plan="d", issues=("missing phase",), copy_input=copy_input
+    )
     draft.clear()
-    _assert_snapshot(report, expected)
+    _assert_snapshot(*original, context="original before the phase change")
+    _assert_snapshot(*revised, context="revised with a different set of phases")
 
 
 def test_empty_phase_snapshot_stays_empty_and_read_only():
@@ -170,11 +184,45 @@ def test_report_rejects_direct_phase_edits(edit, args):
     _assert_snapshot(report, expected)
 
 
+@pytest.mark.parametrize(
+    "edit",
+    [
+        pytest.param(methodcaller("update", {"architecture": _digest("4")}), id="update"),
+        pytest.param(methodcaller("setdefault", "sound-check", _digest("5")), id="setdefault"),
+        pytest.param(methodcaller("pop", "architecture"), id="pop"),
+        pytest.param(methodcaller("popitem"), id="popitem"),
+        pytest.param(methodcaller("clear"), id="clear"),
+        pytest.param(lambda phases: ior(phases, {"architecture": _digest("4")}), id="merge"),
+    ],
+)
+def test_dictionary_operations_cannot_change_report_phases(edit):
+    """A dict can reject item assignment and deletion while still allowing bulk edits."""
+    draft = _phases("2")
+    report, expected = _snapshot(draft, issues=("missing cue",))
+    phases = report.phase_artifact_digests
+    # A read-only mapping may omit the method, reject the edit, or return a new mapping.
+    with suppress(AttributeError, TypeError):
+        edit(phases)
+    assert phases == expected["phase_artifact_digests"]
+    assert draft == expected["phase_artifact_digests"]
+    _assert_snapshot(report, expected)
+
+
+def test_report_rejects_replacing_the_entire_phase_mapping():
+    """Rebinding the field would bypass the read-only view of a frozen report."""
+    report, expected = _snapshot(_phases("2"))
+    with pytest.raises(AttributeError):
+        report.phase_artifact_digests = _phases("4")
+    _assert_snapshot(report, expected)
+
+
 def test_editing_export_cannot_rewrite_report():
     """A caller changing one to_dict result must leave subsequent exports intact."""
-    report, expected = _snapshot(_phases("2"))
+    draft = _phases("2")
+    report, expected = _snapshot(draft)
     exported = report.to_dict()
     exported["phase_artifact_digests"]["architecture"] = _digest("4")
+    assert draft == expected["phase_artifact_digests"]
     _assert_snapshot(report, expected)
 
 
@@ -190,31 +238,35 @@ def _edit_draft(draft: dict[str, str], rng: Random) -> None:
     elif rng.randrange(3) == 0:
         del draft[rng.choice(tuple(draft))]
     else:
-        # A new phase must stay out of both reports even if all original keys are intact.
+        # Adding a phase must leave each earlier report's set of keys intact.
         draft[rng.choice((*_PHASES, "sound-check"))] = _random_digest(rng)
 
 
 @pytest.mark.parametrize("seed", range(10))
 @pytest.mark.parametrize("copy_input", [False, True], ids=["reused", "copied"])
 def test_original_and_revised_reports_survive_draft_reuse(seed, copy_input):
-    """Neither a lazy copy nor a shared snapshot can retain both versions through 50 edits."""
+    """Lazy or shared copies lose earlier rehearsals as the same draft changes."""
     rng = Random(seed)
     instrument = rng.choice(("flute", "horn", "viola"))
+    # The same instrument returns under a distinct step ID. Keep both in rehearsal order.
     step_ids = (f"{instrument}-tune", "drum-blend", f"{instrument}-return")
     draft = {phase: _random_digest(rng) for phase in _PHASES}
     original = _snapshot(draft, step_ids, copy_input=copy_input)
     draft[rng.choice(_PHASES)] = _random_digest(rng)
-    revised = _snapshot(
-        draft,
-        (*reversed(step_ids), "drum-reprise"),
-        covered=seed,
-        links=2 * seed,
-        issues=("return cue missing", "blend cue missing"),
-        copy_input=copy_input,
-    )
 
-    # A report that waits until first read to copy the draft has already lost its version.
+    revisions = []
     for action in range(1, 51):
+        revised = _snapshot(
+            draft,
+            (*reversed(step_ids), f"drum-reprise-{action}"),
+            covered=seed,
+            links=2 * seed,
+            issues=("return cue missing", "blend cue missing"),
+            copy_input=copy_input,
+        )
+        revisions.append(revised)
+        # Edit before the first read so a copy deferred to serialization is already too late.
         _edit_draft(draft, rng)
         _assert_snapshot(*original, context=f"original after edit {action}")
-        _assert_snapshot(*revised, context=f"revised after edit {action}")
+        for number, snapshot in enumerate(revisions, start=1):
+            _assert_snapshot(*snapshot, context=f"revision {number} after edit {action}")
