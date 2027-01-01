@@ -794,7 +794,53 @@ AGY_SEAT_SCRIPTS = ("dispatcher.py", "run_record.py", "inbox_wake.py", "tmux_lan
                     "status.sh", "git_read.py", "dash_status.py", "lane_needs.py")
 
 
-def agy_seat_settings(repository: str, root: Path, tools: Path, python: str) -> str:
+def agy_kindex_servers(home: Path, repository: Path,
+                       authorized: Sequence[str]) -> tuple[list[str], list[str]]:
+    """Which Kindex connections a seat may use without asking, and why any other is left to ask.
+
+    The operator says which they are (``[antigravity] kindex``, `model_settings.kindex`): a name
+    that merely looks like Kindex's gets nothing. One of the operator's own two Antigravity lists
+    has to define each. The plugins of the repository the seat trusts (native_session.AGY_PLUGIN)
+    load too, and can only take a name away, by defining it differently. A list or plugin folder
+    that can't be read leaves it unknown which server a name reaches, so every name asks."""
+
+    own = [home / ".gemini/config/mcp_config.json",
+           home / ".gemini/antigravity-cli/mcp_config.json"]
+    plugins = repository / ".agents/plugins"
+    try:
+        # Not glob, which passes over a folder it may not open.
+        theirs = [plugins / name / "mcp_config.json" for name in sorted(os.listdir(plugins))]
+    except FileNotFoundError:
+        theirs = []
+    except OSError:
+        return [], [f"{plugins} can't be read, so every Kindex call asks"]
+    found: dict[str, list[object]] = {}
+    mine: set[str] = set()
+    for path in [*own, *theirs]:
+        try:
+            servers = json.loads(path.read_text(encoding="utf-8")).get("mcpServers", {})
+            for name, server in servers.items():
+                found.setdefault(name, []).append(server)
+                if path in own and isinstance(server, dict) and server:
+                    mine.add(name)
+        except (FileNotFoundError, NotADirectoryError):
+            continue
+        except (OSError, ValueError, AttributeError, RecursionError):
+            return [], [f"{path} can't be read, so every Kindex call asks"]
+    allowed, asks = [], []
+    for name in authorized:
+        entries = found.get(name, [])
+        if name not in mine:
+            asks.append(f"your own Antigravity lists define no connection named {name}")
+        elif any(entry != entries[0] for entry in entries):
+            asks.append(f"Antigravity's lists disagree about {name}, so its calls ask")
+        else:
+            allowed.append(name)
+    return allowed, asks
+
+
+def agy_seat_settings(repository: str, root: Path, tools: Path, python: str,
+                      kindex: Sequence[str] = ("kindex",)) -> str:
     """Antigravity's own per-session settings (`--settings`, never saved) for a coordinator
     seat, so its dispatcher loop (which is how it reads its inbox) runs with nobody at the pane.
 
@@ -802,9 +848,12 @@ def agy_seat_settings(repository: str, root: Path, tools: Path, python: str) -> 
     Auto mode runs an allowed command inside it, so the seat runs in accept-edits mode with the
     sandbox off (resident_command): exactly the commands listed here run without asking, as a
     person approved them in the field runs; every other command asks. It trusts the run's
-    folders and reads outside the workspace (Factory's prompts, the lane clones it reviews)."""
+    folders and reads outside the workspace (Factory's prompts, the lane clones it reviews).
 
-    allow = [f"mcp(kindex/{tool})" for tool in AGY_SEAT_KINDEX_TOOLS] + ["command(ls)"]
+    ``kindex`` names the operator's Kindex connections (agy_kindex_servers)."""
+
+    allow = [f"mcp({server}/{tool})" for server in kindex for tool in AGY_SEAT_KINDEX_TOOLS]
+    allow.append("command(ls)")
     allow += [f"command(kin {name})" for name in AGY_SEAT_KINDEX_COMMANDS]
     for script in AGY_SEAT_SCRIPTS:
         path = tools / script
@@ -890,8 +939,10 @@ def resident_command(agent: str, model: str, effort: str, prompt: str, root: Pat
         effort_args = ["--effort", effort] if effort else []
         head = [agent, "--add-dir", str(root),
                 *(["--dangerously-skip-permissions"] if unrestricted else []),
-                *(["--mode", "accept-edits", "--settings", settings]
-                  if agent == "agy" and settings else []),
+                # Without prompts the seat gets no mode: one started with both still asked.
+                *(["--mode", "accept-edits"]
+                  if agent == "agy" and settings and not unrestricted else []),
+                *(["--settings", settings] if agent == "agy" and settings else []),
                 *model_args, *effort_args]
         return [*head, *(["--prompt-interactive"] if agent == "agy" else ["--"]), prompt]
     if agent == "muse":
@@ -2086,7 +2137,17 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
                 print(f"Factory {run}: the {role} seat is Antigravity's own interactive session, "
                       f"started as before and worked by a person in its window: {why}.")
             else:
-                seat_settings = agy_seat_settings(doc["repository"], root, tools, sys.executable)
+                settings = (importlib.import_module("harness.model_settings") if __package__
+                            else importlib.import_module("model_settings"))
+                following = (importlib.import_module("harness.next_best") if __package__
+                             else importlib.import_module("next_best"))
+                kindex, asks = agy_kindex_servers(
+                    Path.home(), Path(doc["repository"]),
+                    settings.kindex(following.environment(root)))
+                for reason in asks:
+                    print(f"factory: warning: {role} seat: {reason}", file=sys.stderr)
+                seat_settings = agy_seat_settings(doc["repository"], root, tools, sys.executable,
+                                                  kindex)
                 print(f"Factory {run}: the {role} seat is Antigravity's own interactive session. "
                       "It reads its inbox through its own dispatcher loop; its harness commands "
                       "Kindex, and git reads are allowed for this session only.")
