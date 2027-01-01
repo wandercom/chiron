@@ -3,11 +3,18 @@
 verify_build_plan owns content identity. Only declaration order may change in
 the three reproductions. Each source and its cited lines have independent byte
 identities, even when the rendered plan and catalog stay the same.
+
+The round-three regression also covers values near the JSON processing limit.
+Review must accept generation-ready evidence and refuse excessive nesting with
+the public review error.
 """
 
 from __future__ import annotations
 
 import json
+import os
+import subprocess
+import sys
 from dataclasses import dataclass, replace
 from pathlib import Path
 from random import Random
@@ -52,7 +59,9 @@ Document = dict[str, Any]
 PLAN = "build-plan"
 CATALOG = "pattern-catalog"
 ORDERS = ((PLAN, "steps"), (CATALOG, "patterns"), (PLAN, "oracle_links"))
+NESTED_FIELDS = ((PLAN, "steps", "configuration"), (CATALOG, "patterns", "mechanism"))
 PARTS = ("antenna,+!", "wing:[?]")
+LEAF = "inner:[!],+?"
 RUN = "parts-1"
 REVIEWER = "validator"
 TARGET = digest_obj("parts")
@@ -175,7 +184,8 @@ def _assert_same_content(batch: BuildPlanBundle, variant: BuildPlanBundle) -> No
 
 
 def _source(document: Document) -> bytes:
-    return (json.dumps(document, indent=2) + "\n").encode()
+    # Keep separate lines for citations without quadratic padding at depth 495.
+    return (json.dumps(document, indent=0) + "\n").encode()
 
 
 def _citation(source: str, path: str, data: bytes) -> Document:
@@ -201,11 +211,13 @@ class Review:
     def bind(self, documents: dict[str, Document]) -> None:
         """Refresh only source addresses and evidence, leaving verified content fixed."""
         for name, document in documents.items():
-            path = self.root / f"{name}.json"
-            data = _source(document)
-            path.write_bytes(data)
-            self.subject["artifacts"][name + "-source"] = digest_bytes(data)
-            self.citation(name).update(_citation(name, path.name, data))
+            self.bind_source(name, _source(document))
+
+    def bind_source(self, name: str, data: bytes) -> None:
+        path = self.root / f"{name}.json"
+        path.write_bytes(data)
+        self.subject["artifacts"][name + "-source"] = digest_bytes(data)
+        self.citation(name).update(_citation(name, path.name, data))
 
     def citation(self, name: str) -> Document:
         return next(c for c in self.report["completeness"]["evidence"] if c["source"] == name)
@@ -384,10 +396,7 @@ def _assert_content_change(
     review.assert_clean()
 
 
-@pytest.mark.parametrize(
-    ("name", "field", "settings"),
-    [(PLAN, "steps", "configuration"), (CATALOG, "patterns", "mechanism")],
-)
+@pytest.mark.parametrize(("name", "field", "settings"), NESTED_FIELDS)
 @pytest.mark.parametrize("edit", ["literal", "inner-order"])
 def test_nested_lists_remain_content(
     tmp_path: Path, batch: BuildPlanBundle, name: str, field: str, settings: str, edit: str
@@ -400,6 +409,123 @@ def test_nested_lists_remain_content(
     else:
         values.reverse()
     _assert_content_change(tmp_path, batch, documents, name)
+
+
+def _nested_batch(name: str, depth: int) -> BuildPlanBundle:
+    """Change one value and carry the pattern and catalog identities into the plan."""
+    value: Any = LEAF
+    for _ in range(depth):
+        value = [value]
+    batch = _batch(PARTS)
+    first, second = batch.plan.steps
+    catalog = batch.catalog
+    if name == PLAN:
+        first = replace(first, configuration={**first.configuration, "layers": value})
+    else:
+        pattern, other = catalog.patterns
+        pattern = replace(pattern, mechanism={**pattern.mechanism, "layers": value})
+        catalog = replace(catalog, patterns=(pattern, other))
+        first = replace(first, pattern_digest=pattern.content_digest)
+    plan = replace(
+        batch.plan, steps=(first, second), pattern_catalog_digest=catalog.content_digest
+    )
+    return replace(batch, plan=plan, catalog=catalog, trusted_catalog_digest=catalog.content_digest)
+
+
+def _deep_review(root: Path, name: str, depth: int) -> Review:
+    # Pytest's call stack can exhaust the model constructor's recursion budget
+    # at 495. Prepare evidence at script depth with the default recursion limit.
+    script = Path(__file__).resolve()
+    result = subprocess.run(
+        [sys.executable, "-B", "-P", str(script), name, str(depth)],
+        cwd=root,
+        env={"PATH": os.defpath, "PYTHONPATH": str(script.parents[1])},
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode == 0, result.stderr
+    return Review(root, **json.loads(result.stdout))
+
+
+@pytest.mark.parametrize(("name", "field", "settings"), NESTED_FIELDS)
+@pytest.mark.parametrize("depth", [494, 495])
+@pytest.mark.parametrize("reverse", [False, True], ids=["sorted", "reversed"])
+def test_deep_values_qualify_and_bind_the_innermost_literal(
+    tmp_path: Path, name: str, field: str, settings: str, depth: int, reverse: bool
+) -> None:
+    """Rejecting a ready input or overlooking one edited leaf breaks the depth contract."""
+    review = _deep_review(tmp_path, name, depth)
+    document = json.loads((tmp_path / f"{name}.json").read_bytes())
+    if reverse:
+        document[field].reverse()
+        review.bind({name: document})
+    review.assert_clean()
+
+    (layers,) = (
+        entry[settings]["layers"] for entry in document[field] if "layers" in entry[settings]
+    )
+    for _ in range(depth - 1):
+        (layers,) = layers
+    assert layers == [LEAF]
+    layers[0] += "!"
+    review.bind({name: document})
+    with pytest.raises(AdversarialReviewError, match="content"):
+        review.verify()
+
+
+def _wrap_leaf(data: bytes, depth: int) -> bytes:
+    """Construct balanced JSON without requiring the fixture to parse it."""
+    literal = json.dumps(LEAF).encode()
+    assert data.count(literal) == 1
+    return data.replace(literal, b"[" * depth + literal + b"]" * depth)
+
+
+def _wrapped_digest(document: Document, depth: int) -> str:
+    # The control is already in generation order. Adding arrays around a single
+    # literal leaves every other byte of its compact, sorted-key rendering intact.
+    canonical = json.dumps(document, sort_keys=True, separators=(",", ":")).encode()
+    assert digest_bytes(canonical) == digest_obj(document)
+    return digest_bytes(_wrap_leaf(canonical, depth))
+
+
+def _bind_wrapped_leaf(review: Review, batch: BuildPlanBundle, name: str, depth: int) -> None:
+    documents = _documents(batch)
+    artifacts = review.subject["artifacts"]
+    artifacts[name] = _wrapped_digest(documents[name], depth)
+    review.bind_source(name, _wrap_leaf(_source(documents[name]), depth))
+
+    # Keep the plan's references current so a stale binding cannot explain refusal.
+    if name == CATALOG:
+        plan = documents[PLAN]
+        pattern = next(p for p in documents[CATALOG]["patterns"] if "layers" in p["mechanism"])
+        step = next(s for s in plan["steps"] if s["pattern_id"] == pattern["pattern_id"])
+        step["pattern_digest"] = _wrapped_digest(pattern, depth)
+        plan["pattern_catalog_digest"] = artifacts[CATALOG]
+        artifacts[PLAN] = digest_obj(plan)
+        review.bind({PLAN: plan})
+
+
+@pytest.mark.parametrize("name", [PLAN, CATALOG])
+@pytest.mark.parametrize("depth", [2048, 16384])
+def test_excessive_nesting_raises_review_error(tmp_path: Path, name: str, depth: int) -> None:
+    """Neither processing a decoded value nor decoding the source may leak RecursionError."""
+    batch = _nested_batch(name, 0)
+    review = _review(tmp_path, batch)
+    # Check the byte-level construction against generation at a processable depth.
+    _bind_wrapped_leaf(review, batch, name, 1)
+    control = _verified(_nested_batch(name, 1))
+    assert review.subject["artifacts"][PLAN] == control.plan_digest
+    assert review.subject["artifacts"][CATALOG] == control.catalog_digest
+    review.assert_clean()
+
+    _bind_wrapped_leaf(review, batch, name, depth)
+    try:
+        with pytest.raises(AdversarialReviewError):
+            review.verify()
+    except RecursionError as error:
+        # Keep the failing input visible without formatting a thousand frames.
+        raise AssertionError(f"{name} at depth {depth} leaked {error!r}") from None
 
 
 def test_changing_oracle_pairings_changes_plan_identity(
@@ -796,3 +922,14 @@ def _report(
         },
         "verdict": "CLEAN_QUALIFIED",
     }
+
+
+if __name__ == "__main__":
+    # Only prepare the generation-verified fixture. Pytest runs the actual review.
+    prepared = _review(Path.cwd(), _nested_batch(sys.argv[1], int(sys.argv[2])))
+    payload = {
+        "subject": prepared.subject,
+        "report": prepared.report,
+        "observations": prepared.observations,
+    }
+    print(json.dumps(payload))
