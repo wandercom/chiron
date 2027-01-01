@@ -547,6 +547,11 @@ def _binding_summary(row: Mapping[str, Any]) -> str:
     return "[]"
 
 
+def _indent_detail_continuations(text: str) -> str:
+    """Keep bullets inside their architecture field so they cannot start a new row."""
+    return "    ".join(text.splitlines(keepends=True))
+
+
 def render_sections(plan: GuidancePlan) -> dict[str, str]:
     common = [
         f"Selection: `{plan.selected.selection_digest}`",
@@ -593,15 +598,13 @@ def render_sections(plan: GuidancePlan) -> dict[str, str]:
         elif obligation["subject_class"] == "behavioral":
             product.append(f"- `{obligation_id}` not applicable — {row['basis']} ({base})")
         if "architecture" in obligation["authority_targets"]:
-            # Keep continuation bullets nested under Obligation so they cannot start a new row.
-            obligation_text = "    ".join(obligation["text"].splitlines(keepends=True))
             architecture.extend(
                 [
                     f"- **{obligation_id}** — {base}",
-                    f"  - Obligation: {obligation_text}",
+                    f"  - Obligation: {_indent_detail_continuations(obligation['text'])}",
                     f"  - Roles: {', '.join(obligation['roles'])}",
                     f"  - Classification basis: {obligation['classification_basis']}",
-                    f"  - Application basis: {row['basis']}",
+                    f"  - Application basis: {_indent_detail_continuations(row['basis'])}",
                     f"  - Bindings: {_binding_summary(row)}",
                     f"  - Independent review: `{row['independent_review']['digest']}`",
                     "",
