@@ -445,12 +445,14 @@ class Plan:
 
 
 def plan(arguments: Sequence[str], *, launcher: Launcher, directory: pathlib.Path, slot: str,
-         name: str, python: str = sys.executable) -> Plan:
+         name: str, python: str = sys.executable,
+         pre_tool: Mapping[str, Sequence[object]] | None = None) -> Plan:
     """Turn the registry's Claude arguments into a native start.
 
     ``arguments`` exclude the executable. A ``--resume <id>`` among them continues that
     conversation; otherwise a new session id is chosen here, so identity never has to be read
-    back out of the program's own files.
+    back out of the program's own files. ``pre_tool`` is an author lane's project-boundary
+    hook (``project_boundary.entries``), added beside the lifecycle hooks.
     """
 
     args = list(arguments)
@@ -490,6 +492,8 @@ def plan(arguments: Sequence[str], *, launcher: Launcher, directory: pathlib.Pat
     if journal.is_symlink():
         raise ValueError("symlinked native event journal")
     settings = hook_settings(journal, python)
+    if pre_tool:
+        settings = merge_settings(settings, {"hooks": dict(pre_tool)})
     if "--settings" in args:
         # One --settings reaches the program: fold the lane's existing file into ours.
         index = args.index("--settings")
@@ -811,7 +815,8 @@ def approve_lane_kindex(executable: str, workspace: pathlib.Path) -> None:
 
 def cursor_plan(arguments: Sequence[str], *, executable: str, directory: pathlib.Path,
                 slot: str, workspace: pathlib.Path, python: str = sys.executable,
-                prompt: str = "", message_id: str = "") -> Plan:
+                prompt: str = "", message_id: str = "",
+                pre_tool: Mapping[str, Sequence[object]] | None = None) -> Plan:
     """A native start of Cursor's interactive agent.
 
     ``arguments`` exclude the executable. The lane's observation hooks, any required hook
@@ -874,6 +879,9 @@ def cursor_plan(arguments: Sequence[str], *, executable: str, directory: pathlib
             if not isinstance(entries, list):
                 raise ValueError("required Cursor hook file is malformed")
             hooks[event] = [*entries, *hooks.get(event, [])]
+    for event, entries in (pre_tool or {}).items():
+        # The project boundary first: its deny stands whatever a later hook answers.
+        hooks[event] = [*entries, *hooks.get(event, [])]
     files = {CURSOR_HOOKS: json.dumps({"version": 1, "hooks": hooks}, sort_keys=True).encode()}
     for source, relative in (("cursor-mcp.json", CURSOR_MCP), ("cursor-cli.json", CURSOR_CLI)):
         if (directory / source).exists():
@@ -1083,7 +1091,8 @@ _CODEX_SESSION_WORDS = ("resume",)
 
 def codex_plan(arguments: Sequence[str], *, executable: str, directory: pathlib.Path,
                slot: str, workspace: pathlib.Path, prompt: str,
-               python: str = sys.executable, message_id: str = "") -> Plan:
+               python: str = sys.executable, message_id: str = "",
+               pre_tool: Mapping[str, Sequence[object]] | None = None) -> Plan:
     """A native start of Codex's interactive session.
 
     ``arguments`` exclude the executable. The shape follows what was observed of codex-cli
@@ -1132,8 +1141,10 @@ def codex_plan(arguments: Sequence[str], *, executable: str, directory: pathlib.
     if journal.is_symlink():
         raise ValueError("symlinked native event journal")
     command = hook_command(python, journal, "codex")
-    hooks = {event: [{"hooks": [{"type": "command", "command": command}]}]
-             for event in CODEX_EVENTS}
+    hooks: dict[str, list[object]] = {
+        event: [{"hooks": [{"type": "command", "command": command}]}] for event in CODEX_EVENTS}
+    for event, entries in (pre_tool or {}).items():
+        hooks[event] = [*entries, *hooks.get(event, [])]
     manifest = directory / f"{slot}-project-files.json"
     install_project_files(
         workspace, {CODEX_HOOKS: json.dumps({"hooks": hooks}, sort_keys=True).encode()},

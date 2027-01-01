@@ -20,10 +20,10 @@ unset _factory_harness
 # shellcheck source=harness/factory_python.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/factory_python.sh"
 
-RUN="${1:?usage: tmux_lane_message.sh <run> <validator|orchestrator|watchdog> <slot: coder|tester[-instance][.round]> <status|answer|review|wrapup|idle> [options]}"
+RUN="${1:?usage: tmux_lane_message.sh <run> <validator|orchestrator|watchdog> <slot: coder|tester[-instance][.round]> <status|answer|need|review|wrapup|idle> [options]}"
 SENDER="${2:?sender}"
 SLOT="${3:?slot}"
-KIND="${4:?status|answer|review|wrapup|idle}"
+KIND="${4:?status|answer|need|review|wrapup|idle}"
 shift 4
 case "$SENDER" in validator|orchestrator|watchdog) ;; *) echo "lane-message: invalid sender" >&2; exit 64 ;; esac
 # A slot names one launched round of a lane exactly as tmux_lane.sh printed it: the role, an
@@ -33,10 +33,10 @@ case "$SENDER" in validator|orchestrator|watchdog) ;; *) echo "lane-message: inv
 }
 LANE="${BASH_REMATCH[1]}"
 WINDOW="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
-case "$KIND" in status|answer|review|wrapup|idle) ;; *) echo "lane-message: kind must be status|answer|review|wrapup|idle" >&2; exit 64 ;; esac
+case "$KIND" in status|answer|need|review|wrapup|idle) ;; *) echo "lane-message: kind must be status|answer|need|review|wrapup|idle" >&2; exit 64 ;; esac
 case "$SENDER:$KIND" in
   watchdog:wrapup|watchdog:idle) ;;
-  watchdog:*|*:wrapup|orchestrator:review) echo "lane-message: $SENDER may not send $KIND" >&2; exit 77 ;;
+  watchdog:*|*:wrapup|orchestrator:review|orchestrator:need) echo "lane-message: $SENDER may not send $KIND" >&2; exit 77 ;;
 esac
 
 # The lane's pane, found by exact window name first: tmux resolves a missing "$RUN:$WINDOW" to
@@ -59,6 +59,7 @@ lane_pane_state() {
 
 RUNS_ARG="${FACTORY_RUNS_DIR:-${HARNESS_DIR:-.factory}/runs}"
 QUESTION_ID=""
+NEED_ID=""
 ANSWER_FILE=""
 BASIS=""
 AUTHORITY=""
@@ -75,6 +76,7 @@ while [ "$#" -gt 0 ]; do
       echo "lane-message: --native-session-file is no longer accepted: an interactive Codex lane is never continued through \`codex exec\`. A hosted codex-interactive lane whose session has ended is restarted by an ordinary lane message, with Codex's own resume, and needs no option. A Codex TUI that an earlier Factory started with nothing hosting it is not continued by the Factory: continue it yourself with \`codex resume <session id>\` in a window of your own, or start a hosted session with tmux_lane.sh launch --agent codex-interactive --replace-session '<why>'" >&2
       exit 64 ;;
     --question-id) QUESTION_ID="$2"; shift 2 ;;
+    --need-id) NEED_ID="$2"; shift 2 ;;
     --answer-file) ANSWER_FILE="$2"; shift 2 ;;
     --basis) BASIS="$2"; shift 2 ;;
     --authority) AUTHORITY="$2"; shift 2 ;;
@@ -449,6 +451,33 @@ PY
     else
       SUFFIX=$'\n'"Weigh it against the specification's own words. If it shows your approach will miss a requirement, change course now; if you are certain it misreads the specification, say so in one sentence, or ask your one question in the protocol's question form. Whatever you change, keep what already works: rerun the checks that passed before and restore any you break. Then continue the assigned work."$'\n'
     fi
+  elif [ "$KIND" = "need" ]; then
+    # The Validator's answer to a need (harness/lane_needs.py): a request the lane made, or
+    # was refused, for something outside its project. The decision is recorded there first,
+    # after the Orchestrator's diagnosis; this only carries it to the lane.
+    [ -z "$VERDICT$REVIEW_FILE$QUESTION_ID$AUTHORITY" ] || {
+      echo "lane-message: need takes --need-id and --answer-file" >&2; exit 64; }
+    [ -n "$NEED_ID" ] && [ -n "$ANSWER_FILE" ] || {
+      echo "lane-message: need requires --need-id and --answer-file" >&2; exit 64; }
+    DECISION=$("$FACTORY_PYTHON" - "$D" "$ROOT" "$NEED_ID" "$WINDOW" <<'PY'
+import pathlib, sys
+sys.path.insert(0, sys.argv[1])
+import lane_needs
+answer = lane_needs.answered(pathlib.Path(sys.argv[2]), sys.argv[3])
+if answer is None:
+    raise SystemExit("lane-message: the Validator has not recorded a decision on this need "
+                     "(lane_needs.py answer)")
+if answer.get("lane") != sys.argv[4]:
+    raise SystemExit("lane-message: this need is not this lane's")
+print(answer["decision"])
+PY
+    ) || exit 77
+    BODY_FILE="$ANSWER_FILE"
+    AUTHORITY="validator-decision"
+    BASIS="Validator decision on need $NEED_ID"
+    MESSAGE_KIND="need-answer"
+    PREFIX="FACTORY_NEED_ANSWER need_id=$NEED_ID decision=$DECISION"$'\n'"The Validator's answer to a request for something outside your project. Carry on with the task inside the project."$'\n'
+    SUFFIX=""
   else
     [ -z "$VERDICT$REVIEW_FILE" ] || { echo "lane-message: --verdict and --review-file belong to review" >&2; exit 64; }
     [ "$SENDER" = "validator" ] || {

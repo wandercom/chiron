@@ -7,6 +7,16 @@ public API is still pre-1.0.
 
 ### Added
 
+- The Coder and the Tester work in the project itself, on every model. A request of theirs for
+  anything outside the run's own repository working tree gets a plain no and the run carries
+  on; it is never an approval question and never ends the run. Reading other runs' work stays
+  allowed. Scratch goes in `.factory-scratch/`, kept out of commits. The refusal becomes a
+  need for the Validator (so does a `FACTORY_NEED:` ask); the Orchestrator diagnoses it first,
+  starting from the view that it was misunderstood or imagined, and the Validator does it or
+  declines it (`harness/lane_needs.py`, `tmux_lane_message.sh ... need`). Enforced by one
+  decision (`factory_core/project_boundary.py`) given to Claude Code, Codex and Cursor lanes as
+  a pre-tool hook and to Muse and Antigravity lanes through their permission requests. See
+  [The project boundary and the ask channel](docs/SOFTWARE-FACTORY.md#the-project-boundary-and-the-ask-channel).
 - `[run_rules]` in the operator's configuration holds runs to rules they keep elsewhere: which
   models may start, for which project, person, run or machine, and who may use Fast mode.
   Factory asks a rules engine (`signet-eval judge`) before each new start, and records the

@@ -91,3 +91,7 @@ State whether the candidate satisfies the requested behavior, which checks ran, 
 actual results, remaining gaps and residual risk. Review evidence does not itself merge,
 publish, deploy or grant a platform permission. The Validator owns task acceptance and
 the resident Orchestrator provides independent oversight.
+
+## The project boundary
+
+Check that a Coder's or Tester's work stays in its project and commits no scratch from `.factory-scratch/`; an outside dependency is a finding and a need for the Validator (`$FACTORY_HOME/docs/SOFTWARE-FACTORY.md` § The project boundary and the ask channel).
