@@ -790,7 +790,7 @@ AGY_SEAT_SCRIPTS = ("dispatcher.py", "run_record.py", "inbox_wake.py", "tmux_lan
                     "status.sh", "git_read.py", "lane_needs.py")
 
 
-def agy_seat_settings(repository: str, root: Path, tools: Path, python: str) -> str:
+def agy_seat_settings(repository: str, root: Path, tools: Path, python: str, role: str) -> str:
     """Antigravity's own per-session settings (`--settings`, never saved) for a coordinator
     seat, so its dispatcher loop (which is how it reads its inbox) runs with nobody at the pane.
 
@@ -809,14 +809,17 @@ def agy_seat_settings(repository: str, root: Path, tools: Path, python: str) -> 
         allow += ([f"command(bash {path})", f"command({path})"] if script.endswith(".sh")
                   else [f"command({python} {path})", f"command(python3 {path})",
                         f"command(python {path})"])
-    # Its instructions have it check the Validator's report delivery in local run status. Two
-    # reads of dash_status.py are allowed, not the program: its other commands write a report
-    # or prepare one, and ask. What follows an allowed prefix can neither make a read write nor
-    # point `show` at another run. Antigravity matches word by word, so a folder whose name has
-    # a space is quoted here as a shell command has to quote it.
-    status, run = (shlex.quote(str(path)) for path in (tools / "dash_status.py", root))
-    allow += [f"command({name} {status} {read})" for read in (f"show --root {run}", "--help")
-              for name in (python, "python3", "python")]
+    # dash_status.py is allowed by command, not as a program. Either seat reads this run's report
+    # status, and the Validator, whose instructions have it report, also prepares its arguments:
+    # `update` prints them and writes nothing. `record` writes the report's row, and asks. What
+    # follows an allowed prefix can neither make these write nor point them at another run.
+    # Antigravity matches word by word, so a path with a space is quoted as a shell command has to.
+    native, status, run = (shlex.quote(str(path))
+                           for path in (python, tools / "dash_status.py", root))
+    reads = [f"show --root {run}", "--help"]
+    reads += [f"update --root {run}"] if role == "validator" else []
+    allow += [f"command({name} {status} {read})" for read in reads
+              for name in (native, "python3", "python")]
     return json.dumps({"trustedWorkspaces": [repository, str(root)],
                        "allowNonWorkspaceAccess": True, "enableTerminalSandbox": False,
                        "permissions": {"allow": allow}})
@@ -2090,7 +2093,8 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
                 print(f"Factory {run}: the {role} seat is Antigravity's own interactive session, "
                       f"started as before and worked by a person in its window: {why}.")
             else:
-                seat_settings = agy_seat_settings(doc["repository"], root, tools, sys.executable)
+                seat_settings = agy_seat_settings(doc["repository"], root, tools, sys.executable,
+                                                  role)
                 print(f"Factory {run}: the {role} seat is Antigravity's own interactive session. "
                       "It reads its inbox through its own dispatcher loop; its harness commands "
                       "Kindex, and git reads are allowed for this session only.")

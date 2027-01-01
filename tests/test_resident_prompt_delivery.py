@@ -38,7 +38,8 @@ def test_agy_seat_settings_allow_only_the_seat_harness_and_kindex(tmp_path):
     from harness.run_record import AGY_SEAT_KINDEX_TOOLS, agy_seat_settings
 
     tools = tmp_path / "tools"
-    settings = json.loads(agy_seat_settings("/repo", tmp_path / "run", tools, "/py"))
+    settings = json.loads(
+        agy_seat_settings("/repo", tmp_path / "run", tools, "/py", "orchestrator"))
     assert settings["trustedWorkspaces"] == ["/repo", str(tmp_path / "run")]
     allow = settings["permissions"]["allow"]
     assert f"command(/py {tools / 'dispatcher.py'})" in allow
@@ -46,7 +47,7 @@ def test_agy_seat_settings_allow_only_the_seat_harness_and_kindex(tmp_path):
     assert sorted(rule for rule in allow if rule.startswith("mcp(")) == sorted(
         f"mcp(kindex/{tool})" for tool in AGY_SEAT_KINDEX_TOOLS)
     assert not {"edit", "supersede", "invalidate", "ingest"} & set(AGY_SEAT_KINDEX_TOOLS)
-    # A field run stopped at these two, with nobody at the pane. Only the reads of
+    # A field run stopped at these two, with nobody at the pane. Only commands of
     # dash_status.py are allowed: the program itself would admit its report writes.
     assert f"command(/py {tools / 'dash_status.py'} show --root {tmp_path / 'run'})" in allow
     assert f"command(/py {tools / 'dash_status.py'})" not in allow
@@ -94,15 +95,24 @@ def test_an_agy_seat_reads_report_status_without_asking_and_asks_for_every_repor
     from harness.run_record import agy_seat_settings
 
     tools, run = tmp_path / "tools", tmp_path / "runs" / "r1"
-    allow = json.loads(agy_seat_settings("/repo", run, tools, "/py"))["permissions"]["allow"]
+    allow, validator = (
+        json.loads(agy_seat_settings("/repo", run, tools, "/py", role))["permissions"]["allow"]
+        for role in ("orchestrator", "validator"))
     status = f"{tools}/dash_status.py"
+    prepare = f"{status} update --root {run} --seat validator --state started"
     for python in ("/py", "python3", "python"):
-        assert not _asks(allow, f"{python} {status} show --root {run}")
-        assert not _asks(allow, f"{python} {status} --help")
+        for rules in (allow, validator):
+            assert not _asks(rules, f"{python} {status} show --root {run}")
+            assert not _asks(rules, f"{python} {status} --help")
+        # Only the Validator is told to report: it prepares the arguments unasked too.
+        assert not _asks(validator, f"{python} {prepare}")
+        assert _asks(allow, f"{python} {prepare}")
     show, report = f"/py {status} show --root {run}", f"/py {status} record --root {run}"
     for command in (
         f"{report} --seat validator --state completed --delivered",
-        f"/py {status} update --root {run} --seat validator --state started",
+        f"/py {status} update --seat validator --root {run} --state started",
+        f"/py {status} update --root {tmp_path}/runs/r2 --seat validator --state started",
+        f"/py {prepare} && {report} --seat validator --state started --delivered",
         f"/py {status} creation --root {run} --seat validator",
         f"/py {status} task-id --root {run} --seat validator",
         f"/py {status}",
@@ -117,25 +127,28 @@ def test_an_agy_seat_reads_report_status_without_asking_and_asks_for_every_repor
         f"/py {status} --help\n{report} --seat validator --state completed --delivered",
         f"{show} $({report} --seat validator --state completed --delivered)",
     ):
-        assert _asks(allow, command), command
+        assert _asks(allow, command) and _asks(validator, command), command
 
 
-def test_an_agy_seats_status_read_is_allowed_for_a_run_folder_with_a_space(tmp_path):
+def test_an_agy_seats_status_read_is_allowed_for_paths_with_a_space(tmp_path):
     from harness.run_record import agy_seat_settings
 
     tools, run = tmp_path / "the tools", tmp_path / "my runs" / "r1"
-    allow = json.loads(agy_seat_settings("/repo", run, tools, "/py"))["permissions"]["allow"]
+    python = f"{tmp_path}/the runtime/python3"
+    settings = json.loads(agy_seat_settings("/repo", run, tools, python, "validator"))
+    allow = settings["permissions"]["allow"]
     for quote in ("'", '"'):
-        status = f"{quote}{tools}/dash_status.py{quote}"
-        assert not _asks(allow, f"/py {status} show --root {quote}{run}{quote}")
-        assert not _asks(allow, f"/py {status} --help")
-        assert _asks(allow, f"/py {status} show --root {quote}{tmp_path}/my runs/r2{quote}")
-        assert _asks(allow, f"/py {status} show --root {quote}{tmp_path}/my{quote}")
-        assert _asks(allow, f"/py {status} record --root {quote}{run}{quote} --seat validator")
+        status = f"{quote}{python}{quote} {quote}{tools}/dash_status.py{quote}"
+        assert not _asks(allow, f"{status} show --root {quote}{run}{quote}")
+        assert not _asks(allow, f"{status} update --root {quote}{run}{quote} --seat validator")
+        assert not _asks(allow, f"{status} --help")
+        assert _asks(allow, f"{status} show --root {quote}{tmp_path}/my runs/r2{quote}")
+        assert _asks(allow, f"{status} show --root {quote}{tmp_path}/my{quote}")
+        assert _asks(allow, f"{status} record --root {quote}{run}{quote} --seat validator")
 
 
-def test_nothing_added_to_an_allowed_status_read_makes_it_write_or_read_another_run(tmp_path):
-    # A prefix rule also admits what follows it, so the program itself has to stay a read.
+def test_nothing_added_to_an_allowed_status_command_makes_it_write_or_read_another_run(tmp_path):
+    # A prefix rule also admits what follows it, so the command itself must not write.
     script = Path(__file__).resolve().parents[1] / "harness" / "dash_status.py"
     root, other = tmp_path / "r1", tmp_path / "r2"
     for run in (root, other):
@@ -160,6 +173,12 @@ def test_nothing_added_to_an_allowed_status_read_makes_it_write_or_read_another_
         refused = call(*show, *extra)
         assert (refused.returncode, refused.stdout) == (64, ""), extra
         assert call("--help", *extra).stdout == call("--help").stdout
+    update = ["update", "--root", str(root), "--seat", "validator", "--state", "started"]
+    assert json.loads(call(*update).stdout)["status"] == "in_progress"
+    for extra in (["record"], ["--delivered"], ["--root", str(other)], [f"--root={other}"],
+                  ["--run", "r2"], ["--seat", "validator", *report]):
+        refused = call(*update, *extra)
+        assert (refused.returncode, refused.stdout) == (64, ""), extra
     assert files() == before
     assert call(*report).returncode == 0  # the same arguments, as their own command, do write
     assert files() != before

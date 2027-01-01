@@ -241,12 +241,13 @@ window_id() {
 }
 
 # Every refusal after the run root resolves leaves one events.jsonl row (refusal-tmux-lane).
+# A fourth argument is another program's own words: shown here, never kept with the run.
 refuse() {
-  local code="$1" message="$2" remediation="${3:-}"
+  local code="$1" message="$2" remediation="${3:-}" said="${4:-}"
   "$FACTORY_PYTHON" "$D/attention_gate.py" refusal-event --root "$ROOT" \
     --kind refusal-tmux-lane --source tmux_lane.sh --detail "$SLOT: $message" \
     --exit-code "$code" >/dev/null 2>&1 || echo "tmux-lane: refusal event could not be recorded" >&2
-  echo "tmux-lane: $message" >&2
+  echo "tmux-lane: $message${said:+: $said}" >&2
   [ -z "$remediation" ] || echo "tmux-lane: remediation: $remediation" >&2
   exit "$code"
 }
@@ -881,7 +882,7 @@ PY_NATIVE
     REMEDIATION=$(printf '%s\n' "$AUTH" | sed -n 's/^lane-agent: remediation: //p' | head -1)
     REASON=$(printf '%s\n' "$AUTH" | grep -v '^lane-agent: remediation: ' | head -1 | sed 's/^lane-agent: //')
     # 69: the program on this PATH is not available to the run, which says nothing of its sign-in.
-    [ "$AUTH_RC" -ne 69 ] || refuse 69 "$AGENT cannot start: $REASON" "$REMEDIATION"
+    [ "$AUTH_RC" -ne 69 ] || refuse 69 "$AGENT cannot start: unavailable in this run" "$REMEDIATION" "$REASON"
     refuse 77 "AUTH: $AGENT cannot start non-interactively: $REASON" "$REMEDIATION"
   fi
 

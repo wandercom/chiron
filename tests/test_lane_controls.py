@@ -673,8 +673,14 @@ def test_an_agent_this_run_cannot_start_is_not_reported_as_signed_out(tmp_path: 
     assert "signed in" not in refused.stderr and "AUTH:" not in refused.stderr
     assert "codex login" not in refused.stderr
     assert lanes.windows("tester") == []
-    assert [row["exit_code"] for row in lanes.refusals()] == [69]
-    assert "hunter2" not in refused.stderr + json.dumps(lanes.refusals())
+    assert "hunter2" not in refused.stderr
+    # The run keeps the refusal, not the program's words: they could hold anything.
+    [row] = lanes.refusals()
+    assert row["exit_code"] == 69
+    assert str(row["detail"]).endswith("cannot start: unavailable in this run")
+    kept = "".join(path.read_text(errors="replace") for path in lanes.root.rglob("*")
+                   if path.is_file())
+    assert "not set up" not in kept and "hunter2" not in kept
 
 
 @pytest.mark.parametrize("name", ["codex", "codex-interactive", "claude", "cursor-agent", "agy",

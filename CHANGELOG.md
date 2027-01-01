@@ -141,10 +141,11 @@ public API is still pre-1.0.
 ### Fixed
 
 - An Antigravity coordinator seat reads the run's report status (`dash_status.py show` on its
-  own run, and `--help`) without waiting for a person. The commands that write a report still ask.
+  own run, and `--help`) without waiting for a person, and as Validator prepares a report's
+  arguments (`update`, which writes nothing). Recording a report (`record`) asks.
 - A lane's sign-in check tells an unavailable agent, such as one the run was not set up with, from
-  a signed-out one. The launch is refused with exit 69 and the program's own message. It was
-  reported as not signed in, with instructions to log in.
+  a signed-out one. The launch is refused with exit 69 and shows the program's own message,
+  which the run's records leave out. It was reported as not signed in, with instructions to log in.
 - `factory keeper` no longer leaves a run in `working` when its Validator opened the draft and went
   idle without closing the run. It reminds that Validator of the stop command, so the run reaches
   `review` with nobody typing anything. The first reminder waits until the Validator's turn and its

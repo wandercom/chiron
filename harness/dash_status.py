@@ -612,8 +612,8 @@ class _Parser(argparse.ArgumentParser):
 
 
 class _OneRoot(argparse.Action):
-    """An Antigravity seat may run `show --root <its run>` unasked, and that rule is a prefix:
-    a second --root after it would read another run."""
+    """An Antigravity seat may run `show --root <its run>` unasked, and its Validator `update`
+    too. Those rules are prefixes: a second --root after one would read another run."""
 
     def __call__(self, parser, namespace, values, option_string=None):
         if namespace.root is not None:
@@ -631,7 +631,7 @@ def main() -> int:
         else:
             target = sub.add_mutually_exclusive_group(required=True)
             target.add_argument("--run")
-            target.add_argument("--root")
+            target.add_argument("--root", action=_OneRoot)
             sub.add_argument("--seat", required=True)
         if name == "update":
             sub.add_argument("--expected-version", type=int)
