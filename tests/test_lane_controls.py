@@ -52,8 +52,8 @@ def _codex_stub(directory: Path, *, signed_in: bool) -> None:
     _stub(directory, "codex", (
         'if [ "${1:-}" = "--version" ]; then echo "codex-cli 0.162.0-test"; exit 0; fi\n'
         # What its operator configured: nothing, so there is nothing to keep from an author.
-        'if [ "${1:-}" = features ]; then exit 0; fi\n'
-        'if [ "${1:-}" = mcp ]; then echo "[]"; exit 0; fi\n'
+        'case "$*" in *"features list") echo "apps stable false"; exit 0;;\n'
+        '  *"mcp list --json") echo "[]"; exit 0;; esac\n'
         'if [ "${1:-}" = login ] && [ "${2:-}" = status ]; then '
         + ('echo "Logged in using ChatGPT"; exit 0; fi\n' if signed_in
            else 'echo "Not logged in"; exit 1; fi\n')

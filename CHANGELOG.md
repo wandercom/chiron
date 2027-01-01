@@ -11,8 +11,8 @@ public API is still pre-1.0.
   own copy, with Kindex's background guidance on. Neither sees the other's records or advice
   while they work. The Validator can withhold a record or a file of it from either
   (`role_inputs.py --exclude-record`, `--exclude`). `harness/lane_kin.py combine` brings both
-  together for the Validator, and takes nothing it withheld as removed. A reviewer the operator
-  is signed in to gives the guidance; `FACTORY_LANE_GUIDANCE` names one or turns it `off`. See
+  together for the Validator, and takes nothing it withheld as removed. A reviewer on
+  the operator's plan gives the guidance, never one that bills an API key; `FACTORY_LANE_GUIDANCE` names one or turns it `off`. See
   [A lane's own Kindex](docs/HARNESS.md#a-lanes-own-kindex).
 - An Antigravity coordinator saves to the operator's Kindex, reads company knowledge through it,
   types `kin search`, and runs `dash_status.py` without asking a person each time.

@@ -61,6 +61,16 @@ import native_session  # noqa: E402
 import signet_hooks  # noqa: E402
 
 BILLINGS = ("plan", "metered")
+
+
+def codex_bills_key(said: str) -> bool:
+    """Whether ``codex login status`` says that Codex is signed in with an API key."""
+    return "api key" in said.lower()
+
+
+def claude_bills_key(status: Mapping[str, object]) -> bool:
+    """Whether ``claude auth status --json`` does not say that the subscription pays."""
+    return status.get("authMethod") in ("api_key", None) or bool(status.get("apiKeySource"))
 TURN_RECORD = "factory-lane-turn/1"
 # The address Ollama serves its Anthropic-compatible Messages API on; claude-ollama talks to
 # nothing else, so no Anthropic key can leave the machine through it.

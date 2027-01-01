@@ -25,13 +25,17 @@ def machine(tmp_path):
     tools = tmp_path / "tools"
     tools.mkdir()
 
-    def install(*names, status=0):
+    def install(*names, status=0, plan=True):
         for name in names:
             # Asked for its sign-in, each answers as the real one does.
+            said = {"codex": "Logged in using " + ("ChatGPT" if plan else "an API key - fixture"),
+                    "agy": "Authentication: " + ("Google account" if plan else "Gemini API key"),
+                    }.get(name, json.dumps({
+                        "loggedIn": not status, "authMethod": "claude.ai" if plan else "api_key",
+                        "apiKeySource": None if plan else "/login managed key"}))
             (tools / name).write_text(
                 f"#!/bin/sh\n/usr/bin/env > {tmp_path}/{name}.environment\n"
-                f'echo \'{{"loggedIn": {"false" if status else "true"}}}\'\n'
-                f"exit {0 if name == 'claude' else status}\n")
+                f"echo '{said}'\nexit {0 if 'claude' in name else status}\n")
             (tools / name).chmod(0o755)
 
     install("tmux")
@@ -72,6 +76,27 @@ def test_a_program_nobody_is_signed_in_to_is_not_a_reviewer(machine):
     machine.install("agy", status=1)
     record = machine.prepare("claude")
     assert record["reviewer"] is None and "signed in" in record["missing"]
+
+
+def test_a_program_that_would_bill_a_key_is_not_a_reviewer(machine):
+    """Signed in is not enough: advice runs on the operator's plan or not at all."""
+    machine.install("codex", "claude", plan=False)
+    machine.install("agy")
+    assert machine.prepare("codex")["reviewer"] == "antigravity"
+    machine.install("agy", plan=False)
+    for choice in ("auto", "codex", "claude", "antigravity"):
+        record = machine.prepare("codex", FACTORY_LANE_GUIDANCE=choice)
+        assert record["reviewer"] is None and "not to a plan" in record["missing"]
+        assert "enabled: false" in settings(machine.home)
+
+
+def test_antigravity_set_to_a_key_in_its_own_settings_is_not_a_reviewer(machine):
+    machine.install("agy")
+    chosen = machine.tmp / "operator/.gemini/antigravity-cli/settings.json"
+    chosen.parent.mkdir(parents=True)
+    chosen.write_text('{"modelProvider": "gemini"}')
+    record = machine.prepare("agy")
+    assert record["reviewer"] is None and "not to a plan" in record["missing"]
 
 
 def test_asking_for_a_sign_in_shows_the_program_no_key(machine):

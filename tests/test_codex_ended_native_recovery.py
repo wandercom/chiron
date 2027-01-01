@@ -25,9 +25,12 @@ if '--help' in args:
           '--no-alt-screen --no-daemon --add-dir --model --message'); raise SystemExit
 if 'app-server' in args: raise SystemExit(2)  # no app-server: the lane starts untrusted
 if args[-2:] == ['features', 'list'] or args[-3:] == ['mcp', 'list', '--json']:
-    if (folder/'lists-nothing').exists(): raise SystemExit(2)
+    if (folder/'lists').exists():  # the exit status, and what it says instead of its lists
+        status, _, said = (folder/'lists').read_text().partition(' ')
+        print(said); raise SystemExit(int(status))
     off = any('"hosted"={enabled=false}' in option for option in args)
     if args[-1] == '--json': print(json.dumps([dict(name='hosted', enabled=not off)]))
+    else: print('apps', 'stable', str('features.apps=false' not in args).lower())
     raise SystemExit
 if args and args[0] == 'queue':
     record(queue=args)
@@ -300,9 +303,11 @@ def test_old_exec_codex_lane_is_not_silently_converted_or_resumed(tmp_path):
     assert launch_file.read_bytes() == before
 
 
-def test_an_author_is_not_started_when_codex_cannot_say_what_it_would_load(owned_codex, tmp_path):
+@pytest.mark.parametrize("lists", ["2 ", "0 ", "0 {}", "0 apps stable"])
+def test_an_author_is_not_started_when_codex_cannot_say_what_it_would_load(
+        owned_codex, tmp_path, lists):
     case = owned_codex
-    (case["bin_dir"] / "lists-nothing").touch()
+    (case["bin_dir"] / "lists").write_text(lists)
     result, _ = _launch_author(case, tmp_path, "codex")
     lanes = case["runs"] / "native-acceptance/tmux-lanes"
     log = wait_for(lambda: text if "__LANE_EXIT__" in (

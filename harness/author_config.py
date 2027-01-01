@@ -85,9 +85,9 @@ def codex_arguments(executable: str, cwd: pathlib.Path, environ: Mapping[str, st
     Codex itself is asked what it has: it stops at a feature or a server it does not know, and
     its own list is the only one that counts every place a server can come from. It is then
     asked again with the options, so what counts is what this launch would load. ``within`` puts
-    the questions where the lane's Codex will run (a boundary). Where Codex does not answer, or
-    still has one of them, the author does not start: by the time it calls a tool it could
-    already have read what these bring."""
+    the questions where the lane's Codex will run (a boundary). Where Codex does not answer,
+    answers with anything but those two lists, or still has one of them, the author does not
+    start: by the time it calls a tool it could already have read what these bring."""
 
     def ask(*argv: str) -> str:
         said = f"`codex {' '.join(argv[-3:] if argv[-1] == '--json' else argv[-2:])}`"
@@ -103,19 +103,27 @@ def codex_arguments(executable: str, cwd: pathlib.Path, environ: Mapping[str, st
         return done.stdout
 
     def features(*options: str) -> dict[str, bool]:
-        rows = [line.split() for line in ask(*options, "features", "list").splitlines()]
-        return {row[0]: row[-1] != "false" for row in rows if row and row[0] in CODEX_FEATURES}
+        rows = [line.split() for line in ask(*options, "features", "list").splitlines()
+                if line.strip()]
+        if not rows or any(len(row) < 3 or row[-1] not in ("true", "false") for row in rows):
+            raise NotConfined("`codex features list` gave no list of features")
+        found = {row[0]: row[-1] == "true" for row in rows if row[0] in CODEX_FEATURES}
+        if not found:
+            raise NotConfined(f"`codex features list` names none of {', '.join(CODEX_FEATURES)}")
+        return found
 
     def servers(*options: str) -> list[str]:
+        said = ask(*options, "mcp", "list", "--json")
         try:
-            return [str(entry["name"]) for entry in json.loads(
-                        ask(*options, "mcp", "list", "--json"))
-                    if entry.get("enabled") is not False
-                    and entry["name"] not in OTHER_LANE_SERVERS]
-        except (ValueError, KeyError, TypeError, AttributeError) as error:
-            if isinstance(error, NotConfined):
-                raise
-            raise NotConfined("`codex mcp list --json` gave no list of servers") from error
+            rows = json.loads(said)
+        except ValueError:
+            rows = None
+        if not isinstance(rows, list) or not all(
+                isinstance(row, dict) and isinstance(row.get("name"), str) and row["name"]
+                and isinstance(row.get("enabled"), bool) for row in rows):
+            raise NotConfined("`codex mcp list --json` gave no list of servers")
+        return [row["name"] for row in rows
+                if row["enabled"] and row["name"] not in OTHER_LANE_SERVERS]
 
     options = [part for name in features() for part in ("-c", f"features.{name}=false")]
     # One table, not a dotted path for each: a path has no way to write a name with a dot.

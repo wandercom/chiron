@@ -120,24 +120,27 @@ def _records(name: str, raw: bytes | None) -> dict[str, dict[str, Any]]:
 
 def _knowledge(name: str, base: Files, authors: Sequence[Author]) -> tuple[bytes, list[int]]:
     """Every record an author added, without those one removed; and how many each added."""
-    kept = _records(name, base.get(name))
+    original = _records(name, base.get(name))
+    kept = dict(original)
     fresh: dict[str, dict[str, Any]] = {}
     added = []
     for author in authors:
         end = _records(name, author.files.get(name))
         # Each record it was given, as it was given it, by the digest the repository has it under.
         given = {role_inputs.record_digest(row): digest
-                 for digest, whole in _records(name, base.get(name)).items()
+                 for digest, whole in original.items()
                  if name in author.given
                  and (row := role_inputs.visible(whole, list(author.withheld))) is not None}
         # Links to a withheld record were not its to drop: a new version of theirs keeps them.
+        # They are read from the repository's record, which the other author may have replaced too.
         unseen = {}
         for shown, digest in given.items():
             if shown not in end:
-                gone = kept.pop(digest, None)
-                if gone is not None and shown != digest:
-                    unseen[role_inputs.record_name(gone)] = [
-                        link for link in gone["connections"]
+                kept.pop(digest, None)
+                whole = original[digest]
+                if shown != digest:
+                    unseen[role_inputs.record_name(whole)] = [
+                        link for link in whole["connections"]
                         if role_inputs.link_names(link) & set(author.withheld)]
         new = [row for digest, row in end.items() if digest not in given]
         added.append(len(new))

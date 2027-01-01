@@ -113,7 +113,7 @@ def _linked(name: str, *targets: str) -> str:
 @pytest.fixture
 def prepared(tmp_path):
     """Both authors, each prepared from a repository's .kin with what is withheld from it."""
-    def prepare(files, *, coder=(), tester=(), records=()):
+    def prepare(files, *, coder=(), tester=(), records=None):
         source = tmp_path / "source"
         for name, text in {"src/app.py": "code\n", **files}.items():
             (source / name).parent.mkdir(parents=True, exist_ok=True)
@@ -124,9 +124,9 @@ def prepared(tmp_path):
             subprocess.run(["git", "-C", str(source), *command], check=True)
         runs = tmp_path / "runs"
         run_record.create(runs, "task", source, b"Implement public behavior")
-        role_inputs.prepare(runs, "task", "coder", tmp_path / "coder", [], list(coder))
-        role_inputs.prepare(runs, "task", "tester", tmp_path / "tester", [], list(tester),
-                            list(records))
+        for role, without in (("coder", coder), ("tester", tester)):
+            role_inputs.prepare(runs, "task", role, tmp_path / role, [], list(without),
+                                (records or {}).get(role, []))
         for role in lane_kin.AUTHORS:
             role_inputs.verify(runs, "task", role, tmp_path / role)
         return runs, source, tmp_path / "coder", tmp_path / "tester"
@@ -163,7 +163,7 @@ def test_a_withheld_record_stays_out_of_sight_and_in_the_repository(prepared, na
     if name.endswith(".json"):
         text = json.dumps({"schema": "kindex-evidence/1", "records": rows}, indent=2,
                           sort_keys=True) + "\n"
-    runs, source, coder, tester = prepared({name: text}, records=["b-how-it-works"])
+    runs, source, coder, tester = prepared({name: text}, records={"tester": ["b-how-it-works"]})
     assert "b-how-it-works" not in (tester / name).read_text()
     assert (coder / name).read_text() == text
     assert _combine(runs, source)["changed"] == []
@@ -179,6 +179,34 @@ def test_a_withheld_record_stays_out_of_sight_and_in_the_repository(prepared, na
     assert set(after) == {"a-rule", "b-how-it-works"}
     assert after["a-rule"]["title"] == "corrected"
     assert "b-how-it-works" in [link["target"] for link in after["a-rule"]["connections"]]
+
+
+@pytest.mark.parametrize("name", [EXPORT, ".kin/knowledge.json"])
+@pytest.mark.parametrize("narrowed", ["coder", "tester"])
+def test_both_authors_changing_one_record_loses_no_link_withheld_from_one(
+        prepared, name, narrowed):
+    """Whichever of them is read first, the other's version keeps the link it never saw."""
+    text = _linked("a-rule", "b-how-it-works", "d-plain") + _note("b-how-it-works") + _note(
+        "d-plain")
+    if name.endswith(".json"):
+        rows = {role_inputs.record_digest(row): row for row in map(json.loads, text.splitlines())}
+        text = json.dumps({"schema": "kindex-evidence/1", "records": rows}) + "\n"
+    runs, source, coder, tester = prepared({name: text}, records={narrowed: ["b-how-it-works"]})
+    for role, clone in (("coder", coder), ("tester", tester)):
+        shown = lane_kin._records(name, (clone / name).read_bytes()).values()
+        rows = [{**row, "title": f"by the {role}"} if row["id"] == "a-rule" else row
+                for row in shown]
+        (clone / name).write_bytes(role_inputs.knowledge_bytes(name, rows, text.encode()))
+
+    result = _combine(runs, source)
+
+    after = lane_kin._records(name, (source / name).read_bytes()).values()
+    versions = {row["title"]: {link["target"] for link in row["connections"]}
+                for row in after if row["id"] == "a-rule"}
+    assert versions == dict.fromkeys(("by the coder", "by the tester"),
+                                     {"b-how-it-works", "d-plain"})
+    assert {row["id"] for row in after} == {"a-rule", "b-how-it-works", "d-plain"}
+    assert result["conflicts"] == []
 
 
 def test_a_withheld_file_an_author_wrote_anew_is_left_to_the_validator(prepared):

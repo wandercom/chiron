@@ -1346,8 +1346,9 @@ starts without it.
 **Guidance** (`harness/lane_guidance.py`) is Kindex's own hooks run for that lane alone. A
 reviewer reads the lane's conversation in the background, against the lane's Kindex, and its
 advice comes back at the next prompt or tool call. The reviewer is a program the operator is
-already signed in to, by that program's own word: the lane's own first, then another. It is
-shown no API key. `FACTORY_LANE_GUIDANCE` names one
+signed in to on a plan, by that program's own word: the lane's own first, then another. One
+signed in with an API key is passed over, so advice never costs per use, and it is shown no
+key. `FACTORY_LANE_GUIDANCE` names one
 (`claude`, `codex` or `antigravity`) or turns it `off`. Its use counts against that plan. A
 relaunch keeps what the lane started with. Without a reviewer the hooks stay, and the launch
 says what is missing.

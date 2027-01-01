@@ -624,7 +624,7 @@ def preflight(
                 + (f" ({said[0][:120]})" if said else ""),
                 remediation,
             )
-        if billing == "plan" and "api key" in (result.stdout + result.stderr).lower():
+        if billing == "plan" and agents.codex_bills_key(result.stdout + result.stderr):
             raise PreflightRefused(
                 f"Codex is signed in with an API key for CODEX_HOME={home}, not the ChatGPT plan",
                 f"CODEX_HOME={quoted} codex login --device-auth   (or launch the lane --metered)",
@@ -686,8 +686,7 @@ def preflight(
             document = None
         if not isinstance(document, dict) or document.get("loggedIn") is not True:
             raise PreflightRefused("Claude Code is not signed in", remediation)
-        on_key = document.get("authMethod") in ("api_key", None) or document.get("apiKeySource")
-        if billing == "plan" and on_key:
+        if billing == "plan" and agents.claude_bills_key(document):
             raise PreflightRefused(
                 f"Claude Code would bill an API key ({document.get('apiKeySource')}), "
                 "not the plan",

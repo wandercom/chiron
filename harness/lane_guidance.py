@@ -9,13 +9,13 @@ short advice back to the same agent. In a lane they run on the lane's own store 
   environment with the lane's private home and project. The operator's own Kindex hooks stay
   silent in the lane (``KINDEX_REVIEW_WORKER=1``, ``tmux_lane.sh``).
 - The reviewer reads only the conversation window and this store's notes. It is one of the
-  programs the operator is signed in to, run by Kindex's own bounded review (no tools, no
+  programs the operator is signed in to on a plan, run by Kindex's own bounded review (no tools, no
   project or home instructions, its own limits on reviews). It is never given an API key, and
   the operator's own reviewer command, which may hold what they know, is never used.
 
 ``FACTORY_LANE_GUIDANCE`` chooses the reviewer: ``auto`` (default: the lane's own program,
-else the first of Codex, Claude and Antigravity, where it says it is signed in), one of those
-by name, or ``off`` for hooks without a reviewer. Guidance is advice: where it cannot run, the
+else the first of Codex, Claude and Antigravity that is signed in to a plan), one of those by
+name, or ``off`` for hooks without a reviewer. Guidance is advice: where it cannot run, the
 lane starts without it and its launch record says why.
 """
 
@@ -30,6 +30,8 @@ import subprocess
 from collections.abc import Mapping
 from typing import Any
 
+import agents
+import agy_billing
 import native_session
 import trusted_start
 
@@ -68,20 +70,32 @@ def _own(environ: Mapping[str, str]) -> dict[str, str]:
             **{name: environ[name] for name in SIGN_IN_FOLDERS if environ.get(name)}}
 
 
-def _signed_in(name: str, program: str, environ: Mapping[str, str]) -> bool:
-    """Whether the program says that the operator is signed in to it, asked as it will run. A
-    wrapper that refuses its agent, or a program nobody is signed in to, is not a reviewer."""
+def _unusable(name: str, program: str, environ: Mapping[str, str]) -> str:
+    """Why this program cannot review, or nothing. It is asked as it will run, and has to be
+    signed in to the operator's plan, by the same word that a lane on that plan starts on
+    (``lane_agent.preflight``): background advice never bills an API key. A wrapper that
+    refuses its agent reads as not signed in."""
 
+    own = _own(environ)
     try:
         asked = subprocess.run(
             [program, *STATUS[name]], timeout=PROBE_S, stdin=subprocess.DEVNULL,
             capture_output=True, text=True, check=False,
-            env={**_own(environ), "USER": environ.get("USER", ""),
+            env={**own, "USER": environ.get("USER", ""),
                  "LANG": environ.get("LANG") or "C"})
-        return asked.returncode == 0 and (
-            name != "claude" or json.loads(asked.stdout).get("loggedIn") is True)
+        said = asked.stdout + asked.stderr
+        status = json.loads(asked.stdout) if name == "claude" else {"loggedIn": True}
+        if asked.returncode != 0 or status.get("loggedIn") is not True:
+            return "not signed in"
     except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
-        return False
+        return "not signed in"
+    if name == "antigravity":
+        on_key = "incompatible" in (agy_billing.inspect_plan_routes(own).state,
+                                    agy_billing.status_route(said).state)
+    else:
+        on_key = agents.claude_bills_key(status) if name == "claude" \
+            else agents.codex_bills_key(said)
+    return "signed in, but not to a plan" if on_key else ""
 
 
 def _program(name: str, environ: Mapping[str, str]) -> str | None:
@@ -109,11 +123,14 @@ def _reviewer(agent: str, environ: Mapping[str, str]) -> tuple[str, str, str]:
         return "", "", "Kindex runs its reviewer in tmux, which is not on PATH"
     order = [wanted] if wanted != "auto" else list(dict.fromkeys(
         [*([OWN[agent]] if agent in OWN else []), *REVIEWERS]))
+    why = []
     for name in order:
         program = _program(name, environ)
-        if program and _signed_in(name, program, environ):
+        missing = _unusable(name, program, environ) if program else "not found"
+        if program and not missing:
             return name, os.path.abspath(program), ""
-    return "", "", "no reviewer is signed in here: " + ", ".join(REVIEWERS[name] for name in order)
+        why.append(f"{REVIEWERS[name]} is {missing}")
+    return "", "", "no reviewer here runs on the operator's plan: " + ", ".join(why)
 
 
 def prepare(kin: pathlib.Path, repo: pathlib.Path, home: pathlib.Path, agent: str,

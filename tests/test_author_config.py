@@ -35,11 +35,14 @@ if given[args[0]] in (None, "null"): sys.exit(3)
 if not {obeys!r}: said = {{"features": {{}}, "mcp_servers": {{}}}}
 if args == ["features", "list"]:
     for line in given["features"].splitlines():
-        name, stage, on = line.split()
-        print(name, stage, str(said["features"].get(name, on == "true")).lower())
+        name, *stage, on = line.split() or [""] * 2
+        print(name, *stage, str(said["features"].get(name, on == "true")).lower()
+              if on in ("true", "false") else on)
 elif args == ["mcp", "list", "--json"]:
     rows = json.loads(given["mcp"])
-    print(json.dumps([{{**row, **said["mcp_servers"].get(row["name"], {{}})}} for row in rows]
+    if rows == "": sys.exit()
+    print(json.dumps([{{**row, **said["mcp_servers"].get(row.get("name"), {{}})}}
+                      if isinstance(row, dict) else row for row in rows]
                      if isinstance(rows, list) else rows))
 else: sys.exit(64)
 """)
@@ -67,8 +70,19 @@ def test_codex_is_never_given_a_feature_it_does_not_know(tmp_path):
 @pytest.mark.parametrize("answers, named", [
     ({"features": None, "servers": [{"name": "kindex"}]}, "`codex features list` ended with 3"),
     ({"servers": None}, "`codex mcp list --json` ended with 3"),
+    # Codex ended well and said nothing that shows its wider settings are off.
+    ({"features": ""}, "`codex features list` gave no list of features"),
+    ({"features": "No features."}, "`codex features list` gave no list of features"),
+    ({"features": "apps stable true\nmemories beta maybe"}, "gave no list of features"),
+    ({"features": "web_search stable true"}, "names none of apps, memories"),
+    ({"servers": ""}, "gave no list of servers"),
+    ({"servers": {}}, "gave no list of servers"),
     ({"servers": {"not": "a list"}}, "gave no list of servers"),
-    ({"servers": [{"name": "kindex"}], "obeys": False}, "keeps 'apps', 'memories', 'kindex' on"),
+    ({"servers": ["kindex"]}, "gave no list of servers"),
+    ({"servers": [{"name": "kindex"}]}, "gave no list of servers"),
+    ({"servers": [{"enabled": True}]}, "gave no list of servers"),
+    ({"servers": [{"name": "kindex", "enabled": True}], "obeys": False},
+     "keeps 'apps', 'memories', 'kindex' on"),
 ])
 def test_an_author_does_not_start_where_codex_cannot_show_what_it_loads(tmp_path, answers, named):
     with pytest.raises(author_config.NotConfined, match="None was started") as refused:
@@ -85,10 +99,14 @@ def test_codex_is_asked_where_the_lane_will_run(tmp_path):
     assert len(asked) == 4
 
 
-def test_a_recorded_codex_lane_that_cannot_be_confined_starts_no_codex(tmp_path, monkeypatch):
+@pytest.mark.parametrize("answers", [
+    {"servers": None}, {"servers": ""}, {"servers": {}}, {"features": ""},
+    {"features": "No features."}])
+def test_a_recorded_codex_lane_that_cannot_be_confined_starts_no_codex(
+        tmp_path, monkeypatch, answers):
     """The unattended Codex lane (harness/codex_lane_session.py); the interactive one is in
     test_codex_ended_native_recovery.py."""
-    program = codex(tmp_path, servers=None)
+    program = codex(tmp_path, **answers)
     monkeypatch.chdir(tmp_path)
     (tmp_path / "prompt").write_text("Implement the change.")
     events = tmp_path / "events.jsonl"
