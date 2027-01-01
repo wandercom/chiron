@@ -478,7 +478,10 @@ def _status(argv: Sequence[str], *, timeout: float, runner: Runner, remediation:
     if result.returncode == os.EX_UNAVAILABLE:
         # A packaged run stands a program that only says this in for each agent it was not set
         # up with. Read as an answer about the sign-in, it sent a signed-in operator to log in.
-        said = " ".join((result.stderr.strip() or result.stdout.strip()).split())[:400]
+        # The refusal is kept with the run, so the program's words are scrubbed like a report's.
+        from dash_status import scrub
+
+        said = scrub(result.stderr.strip() or result.stdout.strip())
         raise AgentUnavailable(
             f"the {label} CLI is unavailable in this run" + (f": {said}" if said else ""),
             "make that agent available to the run, or choose another for this lane; "

@@ -822,7 +822,8 @@ def agy_seat_settings(repository: str, root: Path, tools: Path, python: str) -> 
                         f"command(python {path})"])
     # Its instructions have it check the Validator's report delivery in local run status. Two
     # reads of dash_status.py are allowed, not the program: its other commands write a report
-    # or prepare one, and ask. What follows an allowed prefix cannot make either read write.
+    # or prepare one, and ask. What follows an allowed prefix can neither make a read write nor
+    # point `show` at another run.
     status = tools / "dash_status.py"
     allow += [f"command({name} {status} {read})" for read in (f"show --root {root}", "--help")
               for name in (python, "python3", "python")]

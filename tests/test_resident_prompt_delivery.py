@@ -101,7 +101,7 @@ def test_an_agy_seat_reads_report_status_without_asking_and_asks_for_every_repor
         assert _asks(allow, command), command
 
 
-def test_nothing_added_to_an_allowed_status_read_makes_it_write(tmp_path):
+def test_nothing_added_to_an_allowed_status_read_makes_it_write_or_read_another_run(tmp_path):
     # A prefix rule also admits what follows it, so the program itself has to stay a read.
     script = Path(__file__).resolve().parents[1] / "harness" / "dash_status.py"
     root, other = tmp_path / "r1", tmp_path / "r2"
@@ -123,9 +123,10 @@ def test_nothing_added_to_an_allowed_status_read_makes_it_write(tmp_path):
     assert call(*show).returncode == 0
     assert call("--help").returncode == 0
     for extra in (report, report[3:], ["--state", "completed"], ["--root", str(other)],
-                  ["--root", str(other), *report]):
-        call(*show, *extra)
-        call("--help", *extra)
+                  [f"--root={other}"], ["--root", str(other), *report], ["--", str(other)]):
+        refused = call(*show, *extra)
+        assert (refused.returncode, refused.stdout) == (64, ""), extra
+        assert call("--help", *extra).stdout == call("--help").stdout
     assert files() == before
     assert call(*report).returncode == 0  # the same arguments, as their own command, do write
     assert files() != before

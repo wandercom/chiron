@@ -662,7 +662,8 @@ def test_an_agent_this_run_cannot_start_is_not_reported_as_signed_out(tmp_path: 
     # agent it was not set up with. A Tester moved to signed-in Codex was told to sign in.
     lanes = Lanes(tmp_path)
     _stub(lanes.stub, "codex",
-          'printf "codex was not set up for this run.\\nAdd it to new ones.\\n" >&2\nexit 69\n')
+          "cat >&2 <<'SAID'\ncodex was not set up for this run.\nAdd it to new ones.\n"
+          "api_key=hunter2hunter2\nSAID\nexit 69\n")
     refused = lanes.lane("tester", "--agent", "codex")
     assert refused.returncode == 69, refused.stdout + refused.stderr
     assert "codex was not set up for this run. Add it to new ones." in refused.stderr
@@ -670,6 +671,7 @@ def test_an_agent_this_run_cannot_start_is_not_reported_as_signed_out(tmp_path: 
     assert "codex login" not in refused.stderr
     assert lanes.windows("tester") == []
     assert [row["exit_code"] for row in lanes.refusals()] == [69]
+    assert "hunter2" not in refused.stderr + json.dumps(lanes.refusals())
 
 
 @pytest.mark.parametrize("name", ["codex", "codex-interactive", "claude", "cursor-agent", "agy",
