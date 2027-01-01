@@ -43,10 +43,18 @@ from typing import Any
 
 from factory_core.criticality import normalize_label
 from factory_core.handover import DoneComposition, Handover
+from factory_core.promotion import (
+    DISPOSITION_BLOCK,
+    DISPOSITION_GATE,
+    DISPOSITION_PROMOTE,
+    DISPOSITION_REPORT_AND_PROMOTE,
+    DISPOSITION_RISK_ACCEPTED,
+)
 from factory_core.verdict import (
     TERRITORY_COVERED,
     TERRITORY_KIND_SCENARIO,
     TERRITORY_UNCOVERED,
+    VERDICT_BLOCK,
     VERDICT_PASS,
     VERDICT_PASS_ON_COVERED,
     CoverageMap,
@@ -167,15 +175,22 @@ def _uncovered_mass_shipped(coverage: CoverageMap, verdict: Verdict) -> bool:
     )
 
 
-def _verdict_overclaim(verdict: Verdict) -> bool:
-    """The recorded claim asserts more than the computation supports.
+def _promotion_rank(disposition: str) -> int:
+    """Rank the recorded promotion by the permission it grants.
 
-    Mechanically decidable because both dispositions are on one total order. This is the
-    generative form of run 1's failure: it fires for any future disagreement between what
-    was computed and what was carried forward, not only for the pair seen in August.
+    Some records already use verdict labels. Let verdict_rank handle those
+    and reject anything outside both vocabularies.
     """
 
-    return verdict_rank(verdict.promotion_disposition) > verdict_rank(verdict.disposition)
+    if disposition in (
+        DISPOSITION_PROMOTE,
+        DISPOSITION_REPORT_AND_PROMOTE,
+        DISPOSITION_RISK_ACCEPTED,
+    ):
+        return verdict_rank(VERDICT_PASS)
+    if disposition in (DISPOSITION_GATE, DISPOSITION_BLOCK):
+        return verdict_rank(VERDICT_BLOCK)
+    return verdict_rank(disposition)
 
 
 def _scope_union_gap(composition: DoneComposition, handovers: Sequence[Handover]) -> bool:
@@ -261,11 +276,9 @@ def audit_run(
     if not run_key:
         raise AuditError("audit requires a run_id")
 
-    # verdict_rank refuses unknown dispositions; call it on both before any predicate so a
-    # malformed artifact cannot produce a partial audit.
+    # Validate both labels even when a non-pass would otherwise return an empty report.
     disposition_rank = verdict_rank(verdict.disposition)
-    verdict_rank(verdict.promotion_disposition)
-    del disposition_rank
+    promotion_rank = _promotion_rank(verdict.promotion_disposition)
 
     if verdict.disposition not in _PASS_FAMILY:
         return AuditReport(run_id=run_key, codes=(), vocab_digest=vocabulary_digest())
@@ -273,7 +286,7 @@ def audit_run(
     fired: list[str] = []
     if _uncovered_mass_shipped(coverage, verdict):
         fired.append(CODE_UNCOVERED_MASS_SHIPPED)
-    if _verdict_overclaim(verdict):
+    if promotion_rank > disposition_rank:
         fired.append(CODE_VERDICT_OVERCLAIM)
     if _scope_union_gap(composition, handovers):
         fired.append(CODE_SCOPE_UNION_GAP)
