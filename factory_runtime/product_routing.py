@@ -122,6 +122,26 @@ def _current(row: dict[str, Any], as_of: int, age: int) -> bool:
     )
 
 
+def _retired_predecessors(
+    indexed: dict[tuple[str, int], dict[str, Any]],
+    successors: dict[tuple[str, int], tuple[str, int]],
+    as_of: int,
+) -> set[tuple[str, int]]:
+    """Retirement passes through scheduled revisions and survives replacement expiry."""
+    retired: set[tuple[str, int]] = set()
+    for predecessor, successor in successors.items():
+        if not _begun(indexed[successor], as_of):
+            continue
+        key = predecessor
+        while key not in retired:
+            retired.add(key)
+            link = indexed[key]["supersedes"]
+            if link is None:
+                break
+            key = _key(link)
+    return retired
+
+
 def _select(
     rows: list[dict[str, Any]], as_of: int, age: int,
 ) -> tuple[dict[str, Any] | None, str, str]:
@@ -153,7 +173,7 @@ def _select(
             return None, "conflict", "forked-assignment-replacement"
         successors[old_key] = key
 
-    retired = {old for old, successor in successors.items() if _begun(indexed[successor], as_of)}
+    retired = _retired_predecessors(indexed, successors, as_of)
     current = [row for key, row in indexed.items()
                if key not in retired and _current(row, as_of, age)]
     if len(current) > 1:
