@@ -15,8 +15,10 @@ cd "$work/factory" && .venv/bin/python -m sampler.weekly run --home ~/Code/facto
 
 It prints the week's verdict. `--home` keeps each week's run, `verdict.md` with every check and its
 proof, and `verdict.json`, which the next week compares itself to. The clone can go afterwards.
-`--config FILE` takes a Factory configuration file, to choose other agents. `check --week DIR`
-reads a kept week again without running anything.
+`--config FILE` takes a Factory configuration file, to choose other agents, and to name the
+machine's Kindex for Antigravity where it isn't called `kindex`
+([`[antigravity] kindex`](../docs/HARNESS.md)). `check --week DIR` reads a kept week again without
+running anything.
 
 It needs macOS or Linux with tmux, `kindex-lite`, and the agents signed in that the configuration
 names. Two checks also run what the agents wrote, and need macOS for it (see below). Start it from a shell outside any sandbox. It uses the seats' own subscriptions, as any run
