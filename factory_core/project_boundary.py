@@ -86,6 +86,10 @@ _SCP_LIKE = re.compile(r"^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:")
 _LOOPBACK = re.compile(
     r"^(?:https?|ftp)://(?:[^/@]*@)?(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1\])"
     r"(?=[:/?#]|$)", re.IGNORECASE)
+_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://|//")
+#: A host, and after its colon a port or the path of ``host:path``.
+_HOST = re.compile(
+    r"(\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9_](?:[A-Za-z0-9._-]{0,252}[A-Za-z0-9_])?)(:.*)?", re.DOTALL)
 _HOST_PATH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*:")
 _LOCAL_HOST = re.compile(
     r"^(?:[^/@]*@)?(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[?::1\]?)(?=[:/?#]|$)",
@@ -141,7 +145,7 @@ class Decision:
     def named(self) -> str:
         """What was reached for, without what an address can carry besides its place."""
 
-        return "; ".join(f"{access.kind} {_place(access.target)}" for access in self.outside[:4])
+        return "; ".join(f"{access.kind} {_place(access)}" for access in self.outside[:4])
 
     def refusal(self) -> str:
         """The plain text the model reads. It says no, says why, and says what to do next;
@@ -160,12 +164,42 @@ class Decision:
         )
 
 
-def _place(target: str) -> str:
-    """``target`` for a record: an address loses its sign-in, query and fragment."""
+def _place(access: Access) -> str:
+    """The target for a record. An address is cleaned whole and only then cut to length."""
 
-    if _URL.match(target):
-        target = re.sub(r"^([^:]+://)[^/@?#]*@", r"\1", re.split(r"[?#]", target, maxsplit=1)[0])
+    target = access.target
+    if access.kind == "network" or _URL.match(target):
+        target = _address(target) or "(an address not shown: it may hold a sign-in)"
     return target if len(target) <= 300 else target[:300] + "[...]"
+
+
+def _address(text: str) -> str:
+    """The host, port and path of an address, without its sign-in, parameters, query and
+    fragment. Empty when its parts cannot be told apart for certain, since what looks like a
+    host or a path could then be a piece of the sign-in."""
+
+    before, *query = re.split(r"[?#]", text, maxsplit=1)
+    scheme = _SCHEME.match(before)
+    start = scheme.group() if scheme else ""
+    authority, slash, rest = before[len(start):].partition("/")
+    signed_in, _, place = authority.rpartition("@")
+    host = _HOST.fullmatch(place)
+    path = slash + rest
+    if host is None or re.search(r"[\s\\]", authority + path):
+        return ""
+    name, after = host.group(1), host.group(2) or ""
+    dotted = "." in name or ":" in name
+    if after and not re.fullmatch(r":\d+", after) and (
+            start or not (signed_in or after == ":" and path)):
+        return ""  # neither a port nor the path of `host:path`
+    if not start and (path.startswith("//") or "@" in signed_in
+                      or ":" in signed_in and not dotted):
+        return ""
+    if "@" in path + "".join(query) and (after or not slash or not dotted):
+        return ""  # the address may go on past what looks like its host
+    if re.search(r"[^/]@|%40", path, re.IGNORECASE):
+        return ""
+    return start + name + after + path.split(";", 1)[0]
 
 
 def _inside(path: str, root: str) -> bool:
@@ -224,6 +258,12 @@ _CONNECTS = {
     "ssh": "BbcDEeFIiJLlmOoPpQRSWw", "sftp": "BbcDFiJloPRSsX", "telnet": "belnSX",
     "nc": "IiMmOPpqsTVwXx", "ncat": "cegGiIoxpswm", "netcat": "IiMmOPpqsTVwXx",
 }
+_WEB = ("curl", "wget")
+#: Their options whose value is an address, also one written without its scheme.
+_ADDRESS_OPTIONS = frozenset({
+    "--url", "--proxy", "-x", "--preproxy", "--referer", "-e", "--doh-url", "--base", "-B",
+    "--socks4", "--socks4a", "--socks5", "--socks5-hostname", "--proxy1.0",
+})
 #: Their long options that take no value; any other takes the word after it.
 _NO_VALUE = frozenset({
     "silent", "show-error", "fail", "fail-with-body", "fail-early", "location", "insecure",
@@ -353,7 +393,7 @@ def _hosts(name: str, arguments: Sequence[str]) -> Iterator[str]:
     """The places a connecting command names without an address's scheme (``curl host/path``,
     ``ssh host``). This host's loopback is none, nor is a name only the shell knows (``$URL``)."""
 
-    valued, after = _CONNECTS[name], False
+    valued, after, web = _CONNECTS[name], False, name in _WEB
     for word in arguments:
         if after:
             after = False
@@ -364,9 +404,10 @@ def _hosts(name: str, arguments: Sequence[str]) -> Iterator[str]:
             after = letter == len(word) - 1  # otherwise its value is glued to it
         else:
             if not (_LOCAL_HOST.match(word) or _URL.match(word) or _SCP_LIKE.match(word)
-                    or word.startswith(("$", "/", "."))):
+                    or word.startswith(("$", "/", "."))
+                    and not (web and word.startswith("//"))):
                 yield word
-            if name not in ("curl", "wget"):
+            if not web:
                 return
 
 
@@ -400,8 +441,8 @@ def _shell_targets(command: object, at: str = "") -> Iterator[Access]:
             redirected = not redirect.group(1)
             if target and not target.startswith("&"):  # "&" names another open stream
                 yield Access("write" if ">" in word else "use", _from(moved, target))
-        if name in _CONNECTS:
-            yield from (Access("network", host) for host in _hosts(name, arguments))
+        hosts = list(_hosts(name, arguments)) if name in _CONNECTS else []
+        yield from (Access("network", host) for host in hosts)
         if name in _PRINTS and not any("`" in word for word in arguments):
             arguments = []  # words to print, not places
         changed = _changed(name, arguments)
@@ -414,9 +455,15 @@ def _shell_targets(command: object, at: str = "") -> Iterator[Access]:
             if index == pattern or (index > 0 and name in _PATTERN_FIRST
                                     and arguments[index - 1] in _PATTERN_OPTIONS):
                 continue
+            if word.startswith("//") and word in hosts:
+                continue  # an address without its scheme, not a path
             kind = "write" if index in changed else "use"
+            option = arguments[index - 1] if index > 0 else ""
             for part in (word, *word.split("=", 1)[1:]):
-                if _URL.match(part) or _SCP_LIKE.match(part) or (
+                if name in _WEB and part.startswith("//") and (
+                        word.split("=", 1)[0] if part != word else option) in _ADDRESS_OPTIONS:
+                    yield Access("network", part)
+                elif _URL.match(part) or _SCP_LIKE.match(part) or (
                         name in ("scp", "rsync") and _HOST_PATH.match(part)):
                     if not (_LOOPBACK.match(part) or _LOCAL_HOST.match(part)):
                         yield Access("network", part)
@@ -448,7 +495,7 @@ def _accesses(tool_name: str, tool_input: Mapping[str, object]) -> list[Access]:
         target = str(tool_input.get("url") or "")
         if not _LOOPBACK.match(target):
             # A search's own words are the model's text, so the record names only the tool.
-            found.append(Access("network", target[:200] or name))
+            found.append(Access("network", target or name))
     if lowered in _SHELL_TOOLS:
         at = next((value for key, value in tool_input.items() if key.lower() in _RUN_IN
                    and isinstance(value, str) and value), "")

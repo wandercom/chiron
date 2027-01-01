@@ -1843,6 +1843,9 @@ Claude Code does, and the default is Codex. So on the keeper's account set `agen
 agent that lacks either, the keeper claims nothing new, and builds that are going go on. It says so
 once, in a `start-refused` event with `validator-unsupported` and the agent's name. Work starts at
 the next pass after the setting in the file is right.
+A distribution that wraps the driver can refuse the same way: its `check()` raises
+`StartBlocked("setup-refused")`. It has to be `check()`, which the keeper calls before it claims a
+task. `start()` runs when the task is already claimed.
 
 Unattended startup of each fresh clone depends on the operator's existing
 seat-trust setting (`FACTORY_SEAT_TRUST`) for the configured agents. The keeper
