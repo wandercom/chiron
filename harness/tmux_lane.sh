@@ -138,6 +138,7 @@ if [ "$ACTION" = retire-probe ]; then
 fi
 if [ "$ACTION" = launch ] || [ "$ACTION" = qualify ]; then
   CHOICE_ARGS=()
+  MODEL_NAMED="$MODEL_ARG"
   [ -z "$AGENT_ARG" ] || CHOICE_ARGS+=(--agent "$AGENT_ARG")
   [ -z "$MODEL_ARG" ] || CHOICE_ARGS+=(--model "$MODEL_ARG")
   [ -z "$EFFORT" ] || CHOICE_ARGS+=(--effort "$EFFORT")
@@ -145,6 +146,15 @@ if [ "$ACTION" = launch ] || [ "$ACTION" = qualify ]; then
   { IFS= read -r -d '' AGENT <&4 && IFS= read -r -d '' MODEL_ARG <&4 &&
     IFS= read -r -d '' EFFORT <&4; } || exit 64
   exec 4<&-
+  # A selection this run has used up gives way to the operator's next choice, so the work goes
+  # on (harness/next_best.py). A named --agent or --model is the operator's own word and stays.
+  if [ "$ACTION" = launch ] && [ -z "$AGENT_ARG$MODEL_NAMED" ] && [ -s "$RUNS_ARG/$RUN/used-up.jsonl" ]; then
+    exec 4< <("$FACTORY_PYTHON" "$(dirname "${BASH_SOURCE[0]}")/next_best.py" current \
+      --root "$RUNS_ARG/$RUN" --role "$ROLE" --agent "$AGENT" --model "$MODEL_ARG" --effort "$EFFORT")
+    { IFS= read -r -d '' AGENT <&4 && IFS= read -r -d '' MODEL_ARG <&4 &&
+      IFS= read -r -d '' EFFORT <&4; } || exit 64
+    exec 4<&-
+  fi
   # An author lane on Codex is Codex's own interactive session, hosted by the lane wrapper: the
   # adapter the lane agent `codex-interactive` names. `codex`, the default, is that adapter, and
   # everything from here on, the launch record included, says `codex-interactive`. No author
@@ -527,17 +537,27 @@ PY
     fi
   fi
 
+  # What the operator approved for this selection past its plan or its caps, and what may take
+  # the role over when it is used up. Both are recorded in the launch, the watcher's only input.
+  # A qualification probe is always held to its caps, so no approval reaches it.
+  OVERAGE=off
+  [ "$ACTION" = qualify ] || \
+    OVERAGE=$("$FACTORY_PYTHON" "$D/next_best.py" overage --root "$ROOT" --role "$ROLE" \
+      --agent "$AGENT" --model "$MODEL_ARG") || refuse 64 "the overage setting could not be read"
+  NEXT_BEST=$("$FACTORY_PYTHON" "$D/next_best.py" listed --root "$ROOT" --role "$ROLE") || \
+    refuse 64 "the next-best choices could not be read"
+
   # Caps, in one place. A metered agent needs a per-round spend cap AND the rate it bills at:
   # no agent we run exposes live spend, so the watchdog enforces the cap as wall-clock time
   # (cap / rate) and reports spend as rate x active time. A qualification probe is always
   # wall-capped. Each field prints on its own line; an error prints the refusal.
   CAPS=$("$FACTORY_PYTHON" - "$METERED" "$ACTION" "$SPEND_CAP" "$RATE" "$WALL_CAP_MINUTES" \
     "$READ_ALLOWANCE_MINUTES" "$STALL_WINDOW_MINUTES" "$FIRST_COMMIT_MINUTES" "$MIN_COMMITS" \
-    "$ROLE" "$WRAP_UP_MINUTES" "$REVIEW_EVERY_MINUTES" "$AGENT_RESUMABLE" <<'PY'
+    "$ROLE" "$WRAP_UP_MINUTES" "$REVIEW_EVERY_MINUTES" "$AGENT_RESUMABLE" "$OVERAGE" <<'PY'
 import decimal, sys
 
 (metered, action, cap, rate, wall, allowance, window, first, minimum,
- role, wrap, review, resumable_flag) = sys.argv[1:]
+ role, wrap, review, resumable_flag, overage) = sys.argv[1:]
 
 def amount(text, label):
     try:
@@ -563,7 +583,10 @@ if wall and metered != "true" and action != "qualify":
     )
 if wall:
     caps_s.append(amount(wall, "--wall-cap-minutes") * 60)
-if spend_cap is not None and per_hour is not None:
+# Where the operator approved overage, a spend cap is what gets reported, never a stop: the
+# work goes on (lane_watchdog.py tells both seats once it is passed). A named wall cap still
+# stops the lane, and a qualification probe is never given overage.
+if spend_cap is not None and per_hour is not None and overage != "approved":
     caps_s.append(spend_cap / per_hour * 3600)
 if action == "qualify" and not caps_s:
     caps_s.append(decimal.Decimal(30 * 60))
@@ -1074,7 +1097,8 @@ PY
     BUDGET_RESERVATION=$("$FACTORY_PYTHON" "$D/lane_budget.py" reserve \
       --metadata "$FACTORY_HARNESS_META" --ledger "$ROOT/budget-reservations.jsonl" \
       --requested-microusd "$CAP_MICROUSD" --run "$RUN" --role "$ROLE" \
-      --generation "$FACTORY_GENERATION" --reservation-id "$RUN:tmux:$SLOT" 2>&1) || \
+      --generation "$FACTORY_GENERATION" --reservation-id "$RUN:tmux:$SLOT" \
+      --overage "$OVERAGE" 2>&1) || \
       refuse 70 "BUDGET: the round's spend cap could not be reserved: $BUDGET_RESERVATION" \
         "ignite the run with harness/factory.sh <run> <task> --budget <usd>, or lower --spend-cap-usd"
   fi
@@ -1163,7 +1187,7 @@ PY
   fi
   DIALOGUE_BASELINE=$("$FACTORY_PYTHON" "$D/lane_admission.py" --root "$ROOT" --run "$RUN" \
     --role "$ROLE" --action baseline) || refuse 70 "cannot retain dialogue baseline"
-  PLANNED=$(LANE_POLICY="$POLICY_RECORD" LANE_START_REQUIRES="$START_REQUIRES" LANE_MEMORY_ISOLATION="$MEMORY_ISOLATION" LANE_NATIVE_BLOCKER="$NATIVE_BLOCKER" LANE_DIALOGUE_BASELINE="$DIALOGUE_BASELINE" LANE_PERSISTENT="$PERSISTENT" LANE_NATIVE_DIR="$AGENT_HOME" LANE_CLAUDE_LAUNCHER="${FACTORY_CLAUDE_LAUNCHER:-}" LANE_AUTHOR_CUSTODY="$AUTHOR_CUSTODY" LANE_KERNEL_BOUNDARY="$BOUNDARY_RECORD" LANE_INDEPENDENCE="$INDEPENDENCE" "$FACTORY_PYTHON" - "$RUN" "$ROLE" "$AGENT" "$REPOSITORY" \
+  PLANNED=$(LANE_POLICY="$POLICY_RECORD" LANE_OVERAGE="$OVERAGE" LANE_NEXT_BEST="$NEXT_BEST" LANE_START_REQUIRES="$START_REQUIRES" LANE_MEMORY_ISOLATION="$MEMORY_ISOLATION" LANE_NATIVE_BLOCKER="$NATIVE_BLOCKER" LANE_DIALOGUE_BASELINE="$DIALOGUE_BASELINE" LANE_PERSISTENT="$PERSISTENT" LANE_NATIVE_DIR="$AGENT_HOME" LANE_CLAUDE_LAUNCHER="${FACTORY_CLAUDE_LAUNCHER:-}" LANE_AUTHOR_CUSTODY="$AUTHOR_CUSTODY" LANE_KERNEL_BOUNDARY="$BOUNDARY_RECORD" LANE_INDEPENDENCE="$INDEPENDENCE" "$FACTORY_PYTHON" - "$RUN" "$ROLE" "$AGENT" "$REPOSITORY" \
     "$PROMPT" "$PROMPT_DIGEST" "$TASK_DIGEST" "$PROFILE_DIGEST" \
     "$REPOSITORY_RECEIPT" "$AGENT_VERSION" "$MODEL" "$KINDEX" \
     "$LANE" "$SLOT" "$INSTANCE" "$ROUND" "$ACTION" "$METERED" "$PROMPT_VIA" "$AGENT_TTY" \
@@ -1234,7 +1258,10 @@ print(json.dumps({
         "wall_cap_s": int(wall_cap) if wall_cap else None,
         "budget_reservation": reservation or None,
         "enforcement": "wall-clock-proxy" if wall_cap else "none",
+        **({"overage": True} if os.environ["LANE_OVERAGE"] == "approved" else {}),
     },
+    # What may take this role over when its model has used up its plan (harness/next_best.py).
+    "next_best": json.loads(os.environ["LANE_NEXT_BEST"]),
     "watch": {
         "read_allowance_s": int(read_allowance),
         "stall_window_s": int(stall_window),

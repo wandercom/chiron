@@ -66,7 +66,8 @@ the task. A live or unconfirmed previous owner holds the restart at that point.
 The task record pins the repository, commit, tree, task bytes and private tmux socket.
 An existing run is never silently overwritten or converted. Model selection follows
 explicit choices, project configuration and shipped defaults, in that order. A provider
-error does not authorize a model substitution. For a retired default, the Validator
+error does not authorize a model substitution; only a used-up plan does, when a coordinator
+[hands the role on](NEXT-BEST.md). For a retired default, the Validator
 verifies a current replacement and asks the user.
 
 The launcher creates resident Validator and Orchestrator conversations. A kickoff

@@ -1582,7 +1582,10 @@ def _coordinator_choices(root: Path) -> dict[str, dict[str, str]]:
         # Each coordinator's own last start speaks for it, and the newest for the other roles.
         return {**started[-1]["choices"],
                 **{row["role"]: row["choices"][row["role"]] for row in started}}
-    return {role: settings.resolve(role) for role in settings.ROLES}
+    # A coordinator whose model used up its plan stays on what took over, for the whole run.
+    next_best = (importlib.import_module("harness.next_best") if __package__
+                 else importlib.import_module("next_best"))
+    return {**{role: settings.resolve(role) for role in settings.ROLES}, **next_best.seats(root)}
 
 
 def coordinator_executable_on_path(
@@ -2000,7 +2003,7 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
     socket_env = ["env", f"TMUX_TMPDIR={socket_directory}"] if socket_directory else []
     retry = shlex.join([sys.executable, str(tools / "run_record.py"), "start",
                         "--runs", str(root.parent), "--run", run,
-                        *(["--seat", only] if only else [])])
+                        *(["--seat", only] if only == "orchestrator" else [])])
     if only:
         _require_restart_window(tmux, run, only, tmux_env, root.parent)
     elif dispatch is not None:
@@ -2040,6 +2043,10 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
         else:
             telemetry.close_abandoned(root)
     choices = readiness.choices if readiness else _coordinator_choices(root)
+    if not only:
+        importlib.import_module("harness.seat_takeover").supersede(root)
+    (importlib.import_module("harness.next_best") if __package__
+     else importlib.import_module("next_best")).keep(root, choices, whole=not only)
     selected = {role: choices[role]["agent"] for role in ("validator", "orchestrator")}
     # The task record stays immutable; startup records the actual selected adapter separately.
     lifecycle = importlib.import_module("harness.run_lifecycle")
@@ -2227,6 +2234,13 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
             # A kickoff Validator's human is told through the desktop session.
             "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR",
             "FACTORY_ATTACH_VIA_CLI",  # which command its notices name (operator_command)
+            # What a seat is started with: the watcher starts one again when its model has used
+            # up its plan (seat_takeover.py).
+            "FACTORY_CONFIG", "TERM", "SHELL", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
+            "FACTORY_CLAUDE_LAUNCHER", "FACTORY_OPERATOR_PATH", "FACTORY_SEAT_TRUST",
+            "FACTORY_PASS_CA_CERTS", "FACTORY_LANE_SANDBOX", "FACTORY_SEAT_BILLING",
+            *(f"FACTORY_{role}_{field}" for role in ("VALIDATOR", "ORCHESTRATOR", "CODER", "TESTER")
+              for field in ("AGENT", "MODEL", "EFFORT")),
         ) if key in os.environ}
         lifecycle_env.update(FACTORY_TMUX=tmux[0], PYTHONPATH=str(home))
         fd = os.open(root / "lifecycle.log", os.O_CREAT | os.O_APPEND | os.O_WRONLY
@@ -2349,7 +2363,9 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
                                 "-n", "inbox-wake", "-c", doc['repository'], wake],
                                check=True, env=tmux_env)
         if only:
-            # The host watcher is still running.
+            if only == "validator":
+                watcher()  # the one before it was bound to the Validator this one replaces
+            # Otherwise the host watcher is still running.
             print(f"Factory {run}: the {only} seat started again in the run's session")
             return
         if startup:
@@ -2452,11 +2468,16 @@ def _session_state(tmux: list[str], run: str, env: dict[str, str]) -> str:
     return "absent" if any(sign in (shown.stderr or "") for sign in gone) else "unknown"
 
 
+#: An author lane's slot: its role, an instance name and a round tag.
+AUTHOR_SLOT = (r"(?:coder|tester)(?:-[a-z0-9][a-z0-9-]{0,15})?"
+               r"(?:\.[A-Za-z0-9][A-Za-z0-9_-]{0,39})?")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["create", "start", "resume", "attach", "context",
                                            "status", "message", "notify", "capture", "provenance",
-                                           "pr", "validator-context", "dash-check"])
+                                           "pr", "validator-context", "dash-check", "hand-on"])
     parser.add_argument("--runs", type=Path, required=True)
     parser.add_argument("--run", required=True)
     parser.add_argument("--agent-entrypoints", action="store_true")
@@ -2486,7 +2507,8 @@ def main() -> int:
     parser.add_argument("--to", choices=["validator", "orchestrator"])
     parser.add_argument("--seat", choices=["orchestrator"],
                         help="start: start only this seat again, in the run's live session")
-    parser.add_argument("--slot", help="author slot for terminal output capture")
+    parser.add_argument("--slot", help="capture: the author slot; hand-on: the author slot or "
+                                       "coordinator whose model has used up its plan")
     parser.add_argument("--from", dest="sender", default="host")
     parser.add_argument("--message-file", type=Path)
     parser.add_argument("--kind", help=(
@@ -2585,16 +2607,22 @@ def main() -> int:
                     return 0 if report["status"] == "consistent" else 1
             elif args.action == "capture":
                 if args.slot is not None:
-                    if args.to or not re.fullmatch(
-                        r"(?:coder|tester)(?:-[a-z0-9][a-z0-9-]{0,15})?"
-                        r"(?:\.[A-Za-z0-9][A-Za-z0-9_-]{0,39})?", args.slot
-                    ):
+                    if args.to or not re.fullmatch(AUTHOR_SLOT, args.slot):
                         parser.error("capture requires one valid author slot or coordinator")
                     capture_output(root / "tmux-lanes", args.slot)
                 else:
                     if args.to is None:
                         parser.error("capture requires --to or --slot")
                     capture_output(root, args.to)
+            elif args.action == "hand-on":
+                if args.slot in ("validator", "orchestrator"):
+                    takeover = importlib.import_module("harness.seat_takeover")
+                    print(takeover.ask(root, doc, args.slot, args.sender))
+                elif args.slot and re.fullmatch(AUTHOR_SLOT, args.slot):
+                    watchdog = importlib.import_module("harness.lane_watchdog")
+                    print(watchdog.LaneWatch(root=root, slot=args.slot).hand_on(args.sender))
+                else:
+                    parser.error("hand-on requires --slot with one author slot or coordinator")
             elif args.action == "message":
                 if args.to is None or args.message_file is None:
                     parser.error("message requires --to and --message-file")
