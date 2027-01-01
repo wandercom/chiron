@@ -11,3 +11,7 @@ defined in `prompts/README.md`, Locations.
 The Factory has exactly four roles: Validator, Orchestrator, Coder, Tester. The Orchestrator
 is resident and always running for every run, watching every lane and speaking up without
 being asked. There is no one-shot, wake-only, or orchestrator-less mode.
+
+The Coder and Tester work only in their own project. Their outside requests are refused and
+become needs; the Orchestrator diagnoses each one (starting from the view that it was
+misunderstood or imagined) and the Validator decides. See `prompts/orchestrate.md`.

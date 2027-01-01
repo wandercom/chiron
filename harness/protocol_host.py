@@ -466,14 +466,17 @@ def plan(arguments: Sequence[str], *, dialect: str, executable: str,
          api_env: Sequence[str] = (),
          environ: Mapping[str, str] | None = None,
          boundary_record: object = None, boundary_role: str = "",
-         control: Sequence[pathlib.Path] = ()) -> native_session.Plan:
+         control: Sequence[pathlib.Path] = (),
+         author_boundary: Mapping[str, Any] | None = None) -> native_session.Plan:
     """A start of a hosted session, as the lane wrapper's terminal driver takes any start.
 
     The program the wrapper runs is this file; the provider's server is its child. The
     first message, or the message that restarts an ended session (``message_id``), is this
     program's launch argument, marked as a terminal session's would be, and the plan says
     so in ``launched`` so the wrapper records the hand-over before anything is spawned.
-    Nothing is written into the lane's repository.
+    Nothing is written into the lane's repository. ``author_boundary`` holds a Coder or
+    Tester to its project: a permission request for something outside it is declined at
+    once, recorded as a need for the Validator, and never shown as a question that waits.
     """
 
     refuse_guarded(os.environ if environ is None else environ, dialect=dialect,
@@ -538,6 +541,8 @@ def plan(arguments: Sequence[str], *, dialect: str, executable: str,
                     "--boundary-role", boundary_role]
         for extra in control:
             command += ["--control", str(extra)]
+    if author_boundary:
+        command += ["--author-boundary", json.dumps(dict(author_boundary), sort_keys=True)]
     command += ["--message", given, "--", executable, *settings["server"]]
     name = pathlib.Path(executable).name
     return native_session.Plan(
@@ -986,9 +991,12 @@ class Host:
         elif method == "approval/request" and "id" in frame:
             # The answer to the request is only that it was shown; the decision is separate.
             self.write({"jsonrpc": "2.0", "id": frame["id"], "result": {}})
+            raw = params.get("rawArgs")
             self.ask({"kind": "approval", "id": str(params.get("approvalId")),
                       "requirement": params.get("currentRequirementId"),
                       "choices": params.get("availableChoices"),
+                      "request": (str(params.get("toolName") or ""),
+                                  raw if isinstance(raw, dict) else {"command": raw}),
                       "what": f"{_dict(params.get('subject')).get('kind')} "
                               f"{params.get('toolName')}: {str(params.get('rawArgs'))[:400]}"})
         elif method == "approval/resolved":
@@ -1074,8 +1082,14 @@ class Host:
                              f" {str(update.get('status') or '')}")
         elif method == "session/request_permission" and "id" in frame:
             call = _dict(params.get("toolCall"))
+            raw = call.get("rawInput")
+            paths = [str(_dict(place).get("path")) for place in (call.get("locations") or [])
+                     if _dict(place).get("path")]
             self.ask({"kind": "permission", "id": frame["id"],
                       "choices": params.get("options"),
+                      "request": (str(call.get("kind") or call.get("title") or ""),
+                                  {**(raw if isinstance(raw, dict) else {}),
+                                   **({"paths": paths} if paths else {})}),
                       "what": f"{call.get('kind') or 'tool'} "
                               f"{str(call.get('title') or call.get('toolCallId') or '')[:400]}"})
         elif "id" in frame:
@@ -1124,11 +1138,43 @@ class Host:
     # -- a question to the operator ------------------------------------------------------
 
     def ask(self, question: dict) -> None:
+        if self.outside_project(question):
+            return
         self.asking = question
         self.report("Notification", notification_type="permission_prompt")
         self.say(f"\n[asking the operator] {question['what']}\n"
                  "  press a to allow this once, d to deny it. Nothing is decided for you, "
                  "and no choice that lasts beyond this request is offered here.")
+
+    def outside_project(self, question: dict) -> bool:
+        """For a Coder or Tester: decline at once a request that reaches outside its project,
+        record it as a need for the Validator, and let the turn go on. Never shown as a
+        question, so nothing waits on it."""
+
+        bound = getattr(self.args, "author_boundary", None)
+        request = question.get("request")
+        if not isinstance(bound, dict) or not isinstance(request, tuple):
+            return False
+        import project_boundary
+
+        boundary = project_boundary.boundary_from(
+            str(bound.get("project")), readable=bound.get("readable") or (),
+            closed=bound.get("closed") or ())
+        tool, parameters = request
+        decision = project_boundary.decide(boundary, tool, parameters,
+                                           cwd=str(self.args.workspace),
+                                           home=os.environ.get("HOME", ""))
+        if decision.allowed:
+            return False
+        project_boundary.refuse(
+            lane=str(bound.get("role")), tool=tool, parameters=parameters, decision=decision,
+            spool=pathlib.Path(bound["spool"]) if bound.get("spool") else None,
+            root=pathlib.Path(bound["root"]) if bound.get("root") else None)
+        self.asking = question
+        self.say(f"\n[outside the project: refused] {question['what']}")
+        self.decide("d")
+        self.asking = None
+        return True
 
     def decide(self, key: str) -> None:
         question = self.asking
@@ -1528,6 +1574,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     runner.add_argument("--mcp-file", type=pathlib.Path)
     runner.add_argument("--unset", action="append", default=[])
     runner.add_argument("--message", required=True)
+    runner.add_argument("--author-boundary", type=json.loads, default=None)
     bounded(runner)
     runner.add_argument("provider", nargs=argparse.REMAINDER)
     prober = sub.add_parser("probe", help="handshake (and resume, with --resume) only: no "

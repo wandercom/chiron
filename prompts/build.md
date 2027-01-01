@@ -510,3 +510,7 @@ If at any point:
 - **Scale the phases to the task** — say which you left out and why; if a tool is unavailable, do the work manually
 - **Never exceed scope** — note follow-ups instead
 - **Capture everything** — the graph is the memory
+
+## The project boundary
+
+Work only in the project itself: this repository's working tree. If it is not in the code base here, it does not exist for this task. Keep scratch files under `.factory-scratch/`, out of every commit. A request for something outside the project is refused with a plain no; carry on inside the project, and put any real outside need in your report for the person who assigned the work, as a question, not as something you obtained.

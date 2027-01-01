@@ -1146,6 +1146,27 @@ def run_lane(
             else:
                 # claude-ollama talks only to the loopback server its own variables name.
                 launcher = native_session.Launcher(argv[0], "executable", path=found)
+            # A Coder or Tester is held to its own project in every provider: the same
+            # decision, given to each as its own pre-tool hook or permission answer
+            # (harness/project_boundary.py). Its scratch folder is made in the project and
+            # kept out of commits.
+            import project_boundary
+
+            lane_role = slot.split(".", 1)[0]
+            author_bound = None
+            pre_tool = None
+            if project_boundary.is_author(lane_role):
+                project_boundary.prepare(pathlib.Path.cwd())
+                bound = project_boundary.lane_boundary(pathlib.Path.cwd(), run_root, child_env)
+                spool = (native_dir or log.parent) / f"{slot}-needs-spool.jsonl"
+                author_bound = {"role": lane_role, "project": bound.project,
+                                "readable": list(bound.readable), "closed": list(bound.closed),
+                                "spool": str(spool), "root": str(run_root)}
+                dialect = chosen.dialect if chosen is not None else "claude"
+                if dialect in ("claude", "codex", "cursor"):
+                    pre_tool = project_boundary.entries(dialect, project_boundary.hook_command(
+                        sys.executable, dialect=dialect, role=lane_role, boundary=bound,
+                        spool=spool, root=run_root))
             if chosen is not None and chosen.dialect in ("muse", "agy"):
                 # Muse and Antigravity are hosted through their own session servers
                 # (protocol_host): no terminal UI is driven and nothing is written into the
@@ -1169,7 +1190,8 @@ def run_lane(
                     control=sorted({log.parent.resolve(), exits.parent.resolve(),
                                     session_file.parent.resolve(),
                                     (run_root / "tmux-lanes").resolve()})
-                    if boundary_record is not None and session_file is not None else ())
+                    if boundary_record is not None and session_file is not None else (),
+                    author_boundary=author_bound)
             elif chosen is not None and chosen.dialect == "codex":
                 # Codex runs lane hooks from its workspace, takes its first message as its
                 # launch argument and later ones through its own queue command.
@@ -1180,7 +1202,7 @@ def run_lane(
                     argv[1:], executable=launcher.path, directory=native_dir or log.parent,
                     slot=slot, workspace=pathlib.Path.cwd(),
                     prompt=argv_prompt(prompt, pathlib.Path.cwd()), python=sys.executable,
-                    message_id=launch_message_id)
+                    message_id=launch_message_id, pre_tool=pre_tool)
             elif chosen is not None and chosen.dialect == "cursor":
                 # Cursor reads lane hooks and the lane's Kindex only from its workspace.
                 # A restart of an ended session carries the message that restarts it, as its
@@ -1189,12 +1211,14 @@ def run_lane(
                 native_plan = native_session.cursor_plan(
                     argv[1:], executable=launcher.path, directory=native_dir or log.parent,
                     slot=slot, workspace=pathlib.Path.cwd(), python=sys.executable,
+                    pre_tool=pre_tool,
                     **(dict(prompt=argv_prompt(prompt, pathlib.Path.cwd()),
                             message_id=launch_message_id) if launch_message_id else {}))
             else:
                 native_plan = native_session.plan(
                     argv[1:], launcher=launcher, directory=native_dir or log.parent,
-                    slot=slot, name=f"{run_root.name}-{slot}", python=sys.executable)
+                    slot=slot, name=f"{run_root.name}-{slot}", python=sys.executable,
+                    pre_tool=pre_tool)
             # The seat's own folder, and for Codex the lane's own report hooks, are trusted in
             # the agent's own configuration, so the seat does not wait at a trust question.
             import seat_trust

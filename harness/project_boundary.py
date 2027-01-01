@@ -1,0 +1,292 @@
+#!/usr/bin/env python3
+"""project_boundary — hold a Coder or Tester lane to its own project, in every provider.
+
+The invariant: **an author's request for something outside its project gets a plain no at
+once; the run carries on.** The decision is ``factory_core.project_boundary.decide``, the same
+for every model. This program is its adapter to the providers' own pre-tool hooks:
+
+  hook     run by the client before each tool call. Reads the client's payload on stdin and
+           answers in that client's dialect: nothing (Claude Code, Codex, Muse) or ``{}``
+           (Cursor) to let the call proceed under the client's usual rules, or an explicit
+           *deny* carrying the refusal text. A deny is never an *ask*: no approval dialog is
+           raised and nothing waits. The refusal is written to the lane's spool and, where
+           the hook can reach the run root, recorded as a need for the Validator
+           (``lane_needs.py``). Always exits 0, so a client never reads a hook failure as
+           "go ahead" or as a reason to stop.
+  prepare  create the project-local scratch folder and exclude it from commits through the
+           lane clone's own ``info/exclude`` (never the project's tracked ``.gitignore``).
+
+The hook entries for each client are built by ``entries``; ``native_session`` adds them
+beside the lane's lifecycle hooks, and ``protocol_host`` applies the same decision to a
+hosted session's permission requests. Reading other runs' work is allowed through the
+``--readable`` roots; this run's own coordination record is ``--closed`` so the Coder and
+Tester still cannot read each other's work through it.
+"""
+
+from __future__ import annotations
+
+import argparse
+import hashlib
+import json
+import os
+import pathlib
+import shlex
+import subprocess
+import sys
+from collections.abc import Mapping, Sequence
+from typing import TYPE_CHECKING, Any
+
+if not __package__:
+    _HARNESS = str(pathlib.Path(__file__).resolve().parent)
+    if _HARNESS not in sys.path:
+        sys.path.insert(1, _HARNESS)
+
+
+def _load_core() -> Any:
+    """The core decision module, loaded by file: the hook runs isolated (``-I -S``), without
+    site packages, so it must not import the ``factory_core`` package and its dependencies."""
+
+    if __package__:
+        from factory_core import project_boundary as core
+
+        return core
+    import importlib.util
+
+    path = pathlib.Path(__file__).resolve().parent.parent / "factory_core" / "project_boundary.py"
+    name = "_factory_project_boundary"
+    if name in sys.modules:
+        return sys.modules[name]
+    spec = importlib.util.spec_from_file_location(name, path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    sys.modules[name] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+if TYPE_CHECKING:
+    from factory_core.project_boundary import (
+        SCRATCH_DIR,
+        Access,
+        Boundary,
+        Decision,
+        boundary_from,
+        decide,
+        is_author,
+    )
+else:
+    _core = _load_core()
+    SCRATCH_DIR = _core.SCRATCH_DIR
+    Access = _core.Access
+    Boundary = _core.Boundary
+    Decision = _core.Decision
+    boundary_from = _core.boundary_from
+    decide = _core.decide
+    is_author = _core.is_author
+
+DIALECTS = ("claude", "codex", "muse", "cursor")
+#: Python's isolated, no-site start, as the lifecycle hooks use: the client runs the command
+#: in a workspace the model can write, so nothing there decides what the hook loads.
+HOOK_START = ("-I", "-S")
+HOOK_TIMEOUT_S = 10
+
+
+def request_from(dialect: str, payload: Mapping[str, Any]) -> tuple[str, dict[str, Any], str]:
+    """The tool name, its input and the working directory, from one client's payload."""
+
+    event = str(payload.get("hook_event_name") or "")
+    cwd = str(payload.get("cwd") or "")
+    if dialect == "cursor":
+        if event == "beforeShellExecution":
+            return "Bash", {"command": payload.get("command")}, cwd
+        if event == "beforeReadFile":
+            return "Read", {"file_path": payload.get("file_path")}, cwd
+        if event == "beforeMCPExecution":
+            return f"mcp__{payload.get('mcp_server_name')}__{payload.get('tool_name')}", {}, cwd
+    name = payload.get("tool_name")
+    parameters = payload.get("tool_input")
+    if isinstance(parameters, str):
+        try:
+            parameters = json.loads(parameters)
+        except json.JSONDecodeError:
+            parameters = {"command": parameters}
+    if not isinstance(name, str) or not isinstance(parameters, dict):
+        raise ValueError("the hook payload names no tool request")
+    return name, parameters, cwd
+
+
+def denial(dialect: str, text: str) -> dict[str, Any]:
+    if dialect == "cursor":
+        return {"permission": "deny", "user_message": text, "agent_message": text}
+    return {"hookSpecificOutput": {"hookEventName": "PreToolUse",
+                                   "permissionDecision": "deny",
+                                   "permissionDecisionReason": text}}
+
+
+def allowance(dialect: str) -> str:
+    """What lets a call proceed under the client's own rules: no decision at all."""
+
+    return "{}" if dialect == "cursor" else ""
+
+
+def _summary(tool: str, parameters: Mapping[str, Any], decision: Decision) -> str:
+    named = ", ".join(f"{access.kind} {access.target}" for access in decision.outside[:4])
+    shown = json.dumps(dict(parameters), sort_keys=True, default=str)[:600]
+    return f"{tool} reaching outside the project ({named}); request: {shown}"
+
+
+def refuse(*, lane: str, tool: str, parameters: Mapping[str, Any], decision: Decision,
+           spool: pathlib.Path | None, root: pathlib.Path | None) -> str:
+    """Record a refusal as a need and return the text the model reads. Recording is best
+    effort: the refusal itself never depends on a journal being writable."""
+
+    text = decision.refusal()
+    summary = _summary(tool, parameters, decision)
+    identifier = hashlib.sha256(
+        f"{lane}\0{summary}\0{os.getpid()}\0{os.times().elapsed}".encode()).hexdigest()[:16]
+    row = {"id": identifier, "lane": lane, "tool": tool, "text": summary, "refusal": text}
+    harness = str(pathlib.Path(__file__).resolve().parent)
+    if harness not in sys.path:
+        sys.path.append(harness)
+    try:
+        import lane_needs
+
+        if spool is not None:
+            lane_needs.spool(spool, row)
+        if root is not None:
+            lane_needs.record_need(root, lane=lane, origin="refused", text=summary, tool=tool,
+                                   refusal=text, source_id=identifier)
+    except Exception:  # noqa: BLE001 - the refusal stands whatever recording does
+        pass
+    return text
+
+
+def hook(dialect: str, role: str, boundary: Boundary, raw: bytes, *,
+         spool: pathlib.Path | None = None, root: pathlib.Path | None = None,
+         home: str = "") -> str:
+    """The client's answer to one pre-tool payload, as text to print."""
+
+    if not is_author(role):
+        return allowance(dialect)
+    try:
+        payload = json.loads(raw)
+        if not isinstance(payload, dict):
+            raise ValueError("payload is not an object")
+        tool, parameters, cwd = request_from(dialect, payload)
+    except (ValueError, UnicodeDecodeError):
+        # A payload the hook cannot read names nothing it can place inside the project.
+        decision = Decision(False, (Access("use", "a tool request the hook cannot read"),))
+        return json.dumps(denial(dialect, decision.refusal()))
+    decision = decide(boundary, tool, parameters, cwd=cwd or None, home=home)
+    if decision.allowed:
+        return allowance(dialect)
+    text = refuse(lane=role, tool=tool, parameters=parameters, decision=decision, spool=spool,
+                  root=root)
+    return json.dumps(denial(dialect, text))
+
+
+def hook_command(python: str, *, dialect: str, role: str, boundary: Boundary,
+                 spool: pathlib.Path, root: pathlib.Path | None) -> str:
+    argv = [python, *HOOK_START, str(pathlib.Path(__file__).resolve()), "hook",
+            "--dialect", dialect, "--role", role, "--project", boundary.project,
+            "--spool", str(spool)]
+    for value in boundary.readable:
+        argv += ["--readable", value]
+    for value in boundary.closed:
+        argv += ["--closed", value]
+    if root is not None:
+        argv += ["--root", str(root)]
+    return shlex.join(argv)
+
+
+def entries(dialect: str, command: str) -> dict[str, list[dict[str, Any]]]:
+    """The pre-tool hook entries, in the client's own configuration shape."""
+
+    if dialect == "cursor":
+        base = {"command": command, "timeout": HOOK_TIMEOUT_S}
+        # Shell and MCP calls have their own events; the general one takes the rest, so each
+        # call is judged once.
+        return {"preToolUse": [{**base, "matcher": r"^(?!(?:Shell$|MCP:|mcp__))"}],
+                "beforeShellExecution": [base], "beforeReadFile": [base],
+                "beforeMCPExecution": [base]}
+    handler = {"type": "command", "command": command, "timeout": HOOK_TIMEOUT_S}
+    if dialect == "muse":
+        return {"PreToolUse": [{"matcher": "*", "hooks": [handler]}]}
+    if dialect in ("claude", "codex"):
+        return {"PreToolUse": [{"hooks": [handler]}]}
+    raise ValueError(f"no pre-tool hook is known for {dialect}")
+
+
+def lane_boundary(project: pathlib.Path, run_root: pathlib.Path | None,
+                  environ: Mapping[str, str]) -> Boundary:
+    """One lane's boundary: its project; other runs' work readable (the runs folder and any
+    ``FACTORY_READABLE_ROOTS`` the operator names); its own run's record closed."""
+
+    readable = [value for value in environ.get("FACTORY_READABLE_ROOTS", "").split(os.pathsep)
+                if value and os.path.isabs(value)]
+    closed: list[str] = []
+    if run_root is not None:
+        readable.append(str(run_root.resolve().parent))
+        closed.append(str(run_root.resolve()))
+    return boundary_from(str(project.resolve()), readable=readable, closed=closed)
+
+
+def prepare(workspace: pathlib.Path) -> pathlib.Path:
+    """Create ``SCRATCH_DIR`` in the project and keep it out of every commit."""
+
+    scratch = workspace / SCRATCH_DIR
+    if scratch.is_symlink():
+        raise ValueError("the scratch folder is a symlink")
+    scratch.mkdir(exist_ok=True)
+    found = subprocess.run(["git", "-C", str(workspace), "rev-parse", "--git-path",
+                            "info/exclude"], capture_output=True, text=True, check=False)
+    if found.returncode != 0:
+        return scratch  # not a Git checkout: there is no commit to keep it out of
+    exclude = pathlib.Path(found.stdout.strip())
+    if not exclude.is_absolute():
+        exclude = workspace / exclude
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    line = f"/{SCRATCH_DIR}/"
+    present = exclude.read_text(encoding="utf-8").splitlines() if exclude.exists() else []
+    if line not in present:
+        with exclude.open("a", encoding="utf-8") as stream:
+            if present and present[-1] != "":
+                stream.write("\n")
+            stream.write(line + "\n")
+    return scratch
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=(__doc__ or "").splitlines()[0])
+    sub = parser.add_subparsers(dest="command", required=True)
+    run = sub.add_parser("hook")
+    run.add_argument("--dialect", choices=DIALECTS, required=True)
+    run.add_argument("--role", required=True)
+    run.add_argument("--project", required=True)
+    run.add_argument("--readable", action="append", default=[])
+    run.add_argument("--closed", action="append", default=[])
+    run.add_argument("--spool", type=pathlib.Path)
+    run.add_argument("--root", type=pathlib.Path)
+    ready = sub.add_parser("prepare")
+    ready.add_argument("--workspace", type=pathlib.Path, required=True)
+    args = parser.parse_args(argv)
+    if args.command == "prepare":
+        print(prepare(args.workspace))
+        return 0
+    try:
+        boundary = boundary_from(args.project, readable=args.readable, closed=args.closed)
+        raw = sys.stdin.buffer.read(8 * 1024 * 1024)
+        output = hook(args.dialect, args.role, boundary, raw, spool=args.spool,
+                      root=args.root, home=os.environ.get("HOME", ""))
+    except Exception:  # noqa: BLE001 - any failure to decide is a plain refusal, exit 0
+        output = "" if not is_author(args.role) else json.dumps(denial(
+            args.dialect, "No. The project-boundary check could not decide this request, so "
+            "it is refused. Carry on inside your project; ask the Validator with "
+            "FACTORY_NEED: <what and why> if you need it."))
+    if output:
+        sys.stdout.write(output)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

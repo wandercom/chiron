@@ -931,6 +931,7 @@ class LaneWatch:
         except OSError:
             state["log_drained"] = False
         self._forward_questions(launch, state, _questions_in(text))
+        self._record_needs(launch, text)
         if launch.get("terminal"):
             # Screen text cannot distinguish the assistant from a displayed tool fixture.
             # Its wrapper can prove exit, but cannot certify an agent completion claim.
@@ -2038,8 +2039,39 @@ class LaneWatch:
             if state.get("questions_owed"):
                 self._settle_questions(state)
                 self._write_state(state)
+        try:
+            self._ingest_needs(self.launch())
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+            pass  # a spool that cannot be read now is read at the next check
         self._deliver_notices()
         return verdict
+
+    def _record_needs(self, launch: Mapping[str, Any], text: str) -> None:
+        """An explicit ``FACTORY_NEED:`` ask in the lane's typed output goes to the Validator
+        through the needs channel (lane_needs.py); the lane is not paused for it."""
+        _lane_dialogue()  # puts the harness on the import path
+        import lane_needs
+
+        lane = str(launch.get("lane") or self.slot)
+        for need in lane_needs.needs_in(text):
+            try:
+                lane_needs.record_need(self.root, lane=lane, origin="asked", text=need)
+            except (OSError, lane_needs.NeedsError):
+                continue
+
+    def _ingest_needs(self, launch: Mapping[str, Any]) -> None:
+        """Record the refusals the lane's project-boundary hook spooled where it could write:
+        its private runtime, in the run's lane folder or in its clone's .git."""
+        _lane_dialogue()  # puts the harness on the import path
+        import lane_needs
+
+        name = f"{self.slot}-needs-spool.jsonl"
+        places = [self.lanes / f"{self.slot}-agent-home" / name]
+        if launch.get("repository"):
+            places.append(pathlib.Path(str(launch["repository"])) / ".git" / "factory-runtime"
+                          / self.slot / "agent" / name)
+        for spool in places:
+            lane_needs.ingest(self.root, spool)
 
     def _check(self) -> str:
         launch = self.launch()

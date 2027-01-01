@@ -1015,6 +1015,9 @@ def observe(root: pathlib.Path, previous: dict, inbox: str | None = None) -> dic
                       *(root / "tmux-lanes").glob("*-exits.jsonl"),
                       *(root / "tmux-lanes").glob("*-launch.jsonl"),
                       root / "validator" / "inbox.jsonl", root / "orchestrator" / "inbox.jsonl",
+                      # Coder and Tester needs (harness/lane_needs.py): the Orchestrator
+                      # diagnoses each one before the Validator answers it.
+                      root / "needs" / "journal.jsonl",
                       *(root / "provenance").glob("*.json")]
     entries, cursors = [], dict(previous)
     for path in sorted(set(candidates)):
