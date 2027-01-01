@@ -811,13 +811,15 @@ def agy_seat_settings(repository: str, root: Path, tools: Path, python: str, rol
                         f"command(python {path})"])
     # dash_status.py is allowed by command, not as a program. Either seat reads this run's report
     # status, and the Validator, whose instructions have it report, also prepares its arguments:
-    # `update` prints them and writes nothing. `record` writes the report's row, and asks. What
+    # `update` prints them and writes nothing (an older run is told to name the run, not its
+    # folder: dash_status.instruction). `record` writes the report's row, and asks. What
     # follows an allowed prefix can neither make these write nor point them at another run.
     # Antigravity matches word by word, so a path with a space is quoted as a shell command has to.
     native, status, run = (shlex.quote(str(path))
                            for path in (python, tools / "dash_status.py", root))
     reads = [f"show --root {run}", "--help"]
-    reads += [f"update --root {run}"] if role == "validator" else []
+    if role == "validator":
+        reads += [f"update --root {run}", f"update --run {root.name}"]
     allow += [f"command({name} {status} {read})" for read in reads
               for name in (native, "python3", "python")]
     return json.dumps({"trustedWorkspaces": [repository, str(root)],

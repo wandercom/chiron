@@ -1140,8 +1140,8 @@ and they are not the same thing:
   `tmux_lane_message.sh`, `status.sh`, `ls`, and Kindex: its reads (typed `kin search`,
   `kin show` and `kin context` too), its session tags, and saving what the seat learned.
   Changing or removing what is already there asks. Of `dash_status.py`, either seat may run
-  `show --root` with this run's folder and `--help`, and the Validator `update --root` with it,
-  which prints a report's arguments and writes nothing. `record`, which writes the report's row,
+  `show --root` with this run's folder and `--help`, and the Validator `update` for
+  this run, which prints a report's arguments and writes nothing. `record`, which writes the report's row,
   still asks. Antigravity
   rules are literal command prefixes with no wildcard, and each part of a compound command
   is checked separately; git on the run's repositories is read through `git_read.py`, which

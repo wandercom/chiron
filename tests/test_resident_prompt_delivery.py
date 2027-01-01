@@ -149,25 +149,29 @@ def test_an_agy_seats_status_read_is_allowed_for_paths_with_a_space(tmp_path):
 
 @pytest.mark.parametrize("instance", [None, "a" * 48])
 def test_an_agy_validator_is_told_the_status_command_it_may_run_unasked(tmp_path, instance):
-    # A run from before reporting identities was told `update --run RUN`, which would ask.
+    # A run from before reporting identities is told `update --run RUN`, later ones `--root`.
     from harness import dash_status
     from harness.run_record import agy_seat_settings
 
     run = tmp_path / "r1"
     settings = json.loads(agy_seat_settings("/repo", run, tmp_path, "/py", "validator"))
+    allow = settings["permissions"]["allow"]
     told = dash_status.instruction("r1", "validator", instance=instance)
     [said] = re.findall(r"dash_status\.py (update .*?) for scrubbed", told)
-    command = f"{tmp_path}/dash_status.py {said}".replace("RUN_DIRECTORY", str(run))
-    assert not _asks(settings["permissions"]["allow"], f"python3 {command}")
+    command = f"python3 {tmp_path}/dash_status.py {said}"
+    for word, value in (("RUN_DIRECTORY", str(run)), ("RUN", "r1"), ("STATE", "started")):
+        command = re.sub(rf"\b{word}\b", value, command)
+    assert not _asks(allow, command)
+    assert _asks(allow, command.replace("r1", "r2"))
     run.mkdir()
     kept = {"run_id": "r1"} | ({"dash_reporting_instance": instance} if instance else {})
     (run / "harness.json").write_text(json.dumps(kept))
-    script = Path(dash_status.__file__)
-    prepared = subprocess.run(
-        [sys.executable, str(script), *shlex.split(command.replace("STATE", "started"))[1:]],
-        capture_output=True, text=True, timeout=30)
+    before = {path: path.is_file() and path.read_bytes() for path in tmp_path.rglob("*")}
+    prepared = subprocess.run([sys.executable, dash_status.__file__, *shlex.split(command)[2:]],
+                              capture_output=True, text=True, timeout=30)
     assert json.loads(prepared.stdout) == dash_status.update(
         "r1", "validator", "started", instance=instance)
+    assert before == {path: path.is_file() and path.read_bytes() for path in tmp_path.rglob("*")}
 
 
 def test_nothing_added_to_an_allowed_status_command_makes_it_write_or_read_another_run(tmp_path):
@@ -196,12 +200,13 @@ def test_nothing_added_to_an_allowed_status_command_makes_it_write_or_read_anoth
         refused = call(*show, *extra)
         assert (refused.returncode, refused.stdout) == (64, ""), extra
         assert call("--help", *extra).stdout == call("--help").stdout
-    update = ["update", "--root", str(root), "--seat", "validator", "--state", "started"]
-    assert json.loads(call(*update).stdout)["status"] == "in_progress"
-    for extra in (["record"], ["--delivered"], ["--root", str(other)], [f"--root={other}"],
-                  ["--run", "r2"], ["--seat", "validator", *report]):
-        refused = call(*update, *extra)
-        assert (refused.returncode, refused.stdout) == (64, ""), extra
+    for named in (["--root", str(root)], ["--run", "r1"]):
+        update = ["update", *named, "--seat", "validator", "--state", "started"]
+        assert json.loads(call(*update).stdout)["status"] == "in_progress"
+        for extra in (["record"], ["--delivered"], ["--root", str(other)], [f"--root={other}"],
+                      ["--run", "r2"], ["--run=r2"], ["--seat", "validator", *report]):
+            refused = call(*update, *extra)
+            assert (refused.returncode, refused.stdout) == (64, ""), (named, extra)
     assert files() == before
     assert call(*report).returncode == 0  # the same arguments, as their own command, do write
     assert files() != before

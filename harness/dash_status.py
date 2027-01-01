@@ -138,6 +138,8 @@ def instruction(run: str, seat: str, *, binding: dict | None = None,
             "--not-delivered not-configured or --not-delivered failed and carry on. "
             "Do not replay uncertain writes. The controller's claim proves no delivery."
         ) + boundaries
+    # An older run keeps the words it was started with: its saved prompt is compared on resume.
+    update_target = "--root RUN_DIRECTORY" if instance is not None else "--run RUN"
     return (
         "Use your own already-configured Dash MCP connector for the run's one official "
         "outward report. Cover the whole run, including scrubbed summaries of author lanes' "
@@ -145,7 +147,7 @@ def instruction(run: str, seat: str, *, binding: dict | None = None,
         "(retry exactly), "
         "then update_task for actual start, material progress or blockers, and completion. "
         "Write only your task. Never list or read tasks. "
-        "Use dash_status.py update --root RUN_DIRECTORY "
+        f"Use dash_status.py update {update_target} "
         "--seat validator --state STATE for scrubbed arguments. Send no links, private evidence, "
         "test/oracle details, credentials or production/customer data. Record each result locally "
         f"with python3 dash_status.py record --root RUN_DIRECTORY --task-id {identifier} "
@@ -610,14 +612,15 @@ class _Parser(argparse.ArgumentParser):
         raise ValueError(message)
 
 
-class _OneRoot(argparse.Action):
+class _Once(argparse.Action):
     """An Antigravity seat may run `show --root <its run>` unasked, and its Validator `update`
-    too. Those rules are prefixes: a second --root after one would read another run."""
+    too. Those rules are prefixes: a second --root or --run after one would name another run."""
 
     def __call__(self, parser, namespace, values, option_string=None):
-        if namespace.root is not None:
+        given = vars(namespace)
+        if given[self.dest] is not None:
             raise argparse.ArgumentError(self, "given more than once")
-        namespace.root = values
+        given[self.dest] = values
 
 
 def main() -> int:
@@ -626,11 +629,11 @@ def main() -> int:
     for name in ("instruction", "creation", "update", "task-id", "record", "show"):
         sub = commands.add_parser(name, allow_abbrev=False)
         if name in ("record", "show"):
-            sub.add_argument("--root", required=True, action=_OneRoot)
+            sub.add_argument("--root", required=True, action=_Once)
         else:
             target = sub.add_mutually_exclusive_group(required=True)
-            target.add_argument("--run")
-            target.add_argument("--root", action=_OneRoot)
+            target.add_argument("--run", action=_Once)
+            target.add_argument("--root", action=_Once)
             sub.add_argument("--seat", required=True)
         if name == "update":
             sub.add_argument("--expected-version", type=int)
