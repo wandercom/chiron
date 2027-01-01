@@ -271,14 +271,15 @@ def _check_annotations(report, expected):
             assert record["reason"] == f"edit-{owner}-{index}"
 
 
-def test_cli_matches_complete_rejection_report_without_writing(tmp_path):
-    """A missing collision variant or changed receipt must fail CLI agreement."""
-    # Check the evidence against the input events even if both interfaces omit it.
-    fixture, expected = _mixed_report()
-    payload = json.dumps(fixture).encode()
+def _run_cli(tmp_path, payload, *, repeat=False):
     path = tmp_path / "case.json"
     path.write_bytes(payload)
-    before = path.stat()
+    # Make a same-byte rewrite visible even on a filesystem with coarse timestamps.
+    os.utime(path, (1, 1))
+    before = path.stat().st_mtime_ns
+    args = ["--fixture", path.name]
+    if repeat:
+        args.append(f"--fixture={path.name}")
 
     # Exercise a colon even in ordinary checkouts. A path list would split this name.
     source = tmp_path / "source:tree"
@@ -294,8 +295,7 @@ def test_cli_matches_complete_rejection_report_without_writing(tmp_path):
             "runpy.run_module('factory_runtime.cli', run_name='__main__', alter_sys=True)",
             source,
             "arch-feedback",
-            "--fixture",
-            path.name,
+            *args,
         ],
         cwd=tmp_path,
         env={"PATH": os.defpath, "HOME": str(tmp_path)},
@@ -303,12 +303,39 @@ def test_cli_matches_complete_rejection_report_without_writing(tmp_path):
         timeout=5,
         check=False,
     )
+    assert set(tmp_path.iterdir()) == {path, source}
+    assert path.read_bytes() == payload
+    assert path.stat().st_mtime_ns == before
+    return result
+
+
+def test_cli_matches_complete_rejection_report_without_writing(tmp_path):
+    """A missing collision variant or changed receipt must fail CLI agreement."""
+    # Check the evidence against the input events even if both interfaces omit it.
+    fixture, expected = _mixed_report()
+    result = _run_cli(tmp_path, json.dumps(fixture).encode())
     assert result.returncode == 0, result.stderr
     assert result.stderr == b""
     report = json.loads(result.stdout)
     assert report == expected
     # Python equates False with 0, but the receipt also binds the JSON types.
     assert _verifies(report, "receipt_digest")
-    assert set(tmp_path.iterdir()) == {path, source}
-    assert path.stat().st_mtime_ns == before.st_mtime_ns
-    assert path.read_bytes() == payload
+
+
+@pytest.mark.parametrize("fault", ["malformed-json", "v1", "unknown-mode", "repeated-fixture"])
+def test_cli_refusals_exit_two_without_writing(tmp_path, fault):
+    """A generic nonzero exit or a touched fixture would evade the other refusal checks."""
+    fixture = _bot_case()
+    if fault == "v1":
+        fixture["mode"] = "arch-feedback-fixture-v1"
+    elif fault == "unknown-mode":
+        fixture["mode"] = "unsupported"
+    payload = json.dumps(fixture).encode()
+    if fault == "malformed-json":
+        payload = payload[:-1]
+
+    result = _run_cli(tmp_path, payload, repeat=fault == "repeated-fixture")
+    assert result.returncode == 2, result.stderr
+    assert result.stdout == b""
+    assert result.stderr.strip()
+    assert b"traceback" not in result.stderr.lower()
