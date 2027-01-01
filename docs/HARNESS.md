@@ -1195,11 +1195,7 @@ and they are not the same thing:
   Python (`dispatcher.py`, `run_record.py`, `inbox_wake.py`, `git_read.py`),
   `dash_status.py`, `tmux_lane_message.sh`, `status.sh`, `ls`, and Kindex: its reads (typed
   `kin search`, `kin show` and `kin context` too), its session tags, and saving what the seat
-  learned. Changing or removing what is already there asks. These settings stand in for the
-  operator's saved permissions, so Kindex is allowed under each name that `agy mcp list` gives
-  it (`kindex`, `kindex-home`, `team_kindex`), and under `kindex` when it gives none. With
-  `FACTORY_LANE_SANDBOX=off` the seat gets Antigravity's own bypass instead of
-  `--mode accept-edits`, because a seat given both still asked. Antigravity
+  learned. Changing or removing what is already there asks. Antigravity
   rules are literal command prefixes with no wildcard, and each part of a compound command
   is checked separately; git on the run's repositories is read through `git_read.py`, which
   runs only `log`, `show`, `diff`, `status`, `rev-parse`, `merge-base`, `ls-files` and

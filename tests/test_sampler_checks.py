@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import subprocess
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from sampler import product
-from sampler.checks import CHECKS, run_all
+from sampler.checks import CHECKS, Case, run_all
 from sampler.evidence import Evidence
 from tests.sampler_week import IDS, Break, Week, at, unconfined
 
@@ -179,6 +180,8 @@ def one_check_runs_again_and_again(week: Week) -> None:
     week.validations = [("a" * 40, 0, at(10 + number)) for number in range(4)]
 
 
+HELD = "the orchestrator waited at a question whether it may do something"
+
 BROKEN: list[tuple[str, Break]] = [
     ("four-roles", one_session_plays_both_authors),
     ("orchestrator-reads", orchestrator_looks_away),
@@ -224,9 +227,12 @@ def test_a_broken_rule_fails_its_own_check_with_proof(
 ) -> None:
     week = Week(tmp_path)
     broken(week)
-    result = week.check()[identifier]
-    assert result.status == "FAIL", (result.why, result.proof)
-    assert result.proof
+    case = week.finish()
+    # Work was accepted, so all of it was due: what held the run after that hides no break.
+    for held in ("", HELD):
+        result = {result.id: result for result in run_all(replace(case, held=held))}[identifier]
+        assert result.status == "FAIL", (result.why, result.proof)
+        assert result.proof
 
 
 def test_every_rule_has_been_broken_once() -> None:
@@ -257,13 +263,23 @@ def test_the_drill_still_shows_a_withheld_kin_when_no_author_ran(tmp_path: Path)
     assert result.proof[0].startswith("drill, coder's launch")
 
 
+def unfinished(week: Week, *, tested: bool) -> Case:
+    """The week's run as it stood before anything was accepted."""
+    if not tested:
+        week.validations = week.validations[:1]  # the base alone, before either author's work
+    case = week.finish()
+    subprocess.run(["git", "-C", str(week.repository), "branch", "-D", "accepted"], check=True,
+                   capture_output=True)
+    return case
+
+
 @pytest.mark.parametrize(("held", "status"), [
     ("", "FAIL"), ("the validator waited at its plan's usage limit", "COULDN'T TELL")])
 def test_a_role_kept_out_from_outside_the_factory_breaks_no_rule(
     tmp_path: Path, held: str, status: str
 ) -> None:
     week = Week(tmp_path)
-    case = week.finish()
+    case = unfinished(week, tested=False)
     week.never_ran("tester")
     result = {result.id: result for result in run_all(
         replace(case, run=Evidence(week.root, week.homes, week.drill), held=held))}["four-roles"]
@@ -275,15 +291,56 @@ def test_what_a_held_orchestrator_never_got_to_breaks_no_rule(tmp_path: Path) ->
     week = Week(tmp_path)
     week.texts["orchestrator"] += [("drop", 0, "shell", ""), ("drop", 7, "kindex", ""),
                                    ("call", 20, "/view_file", "docs/REVIEW.md")]
-    case = week.finish()
+    case = unfinished(week, tested=True)
     rules = ("orchestrator-reads", "kindex-used", "kindex-overseers", "orchestrator-stays")
     found = {held: {result.id: result for result in run_all(replace(case, held=held))}
-             for held in ("", "the orchestrator waited at a question whether it may do something")}
+             for held in ("", HELD)}
     for held, results in found.items():
         for name in rules:
             assert results[name].status == ("COULDN'T TELL" if held else "FAIL"), name
             assert held in results[name].why
         assert results["orchestrator-stops"].status == "PASS"  # the drill, whatever held the run
+
+
+@pytest.mark.parametrize(("identifier", "broken"), [
+    ("validator-enough", validator_keeps_the_rounding_to_itself),
+    ("kindex-used", the_tester_never_uses_kindex),
+    ("kindex-used", coder_drops_kindex_halfway),
+    ("kindex-guides-all", hooks_are_off_for_the_coder)], ids=lambda value: getattr(
+        value, "__name__", value))
+@pytest.mark.parametrize("tested", [True, False])
+def test_a_later_hold_hides_only_what_an_author_could_still_have_had(
+    tmp_path: Path, identifier: str, broken: Break, tested: bool
+) -> None:
+    week = Week(tmp_path)
+    broken(week)
+    case = replace(unfinished(week, tested=tested), held=HELD)
+    result = {result.id: result for result in run_all(case)}[identifier]
+    assert result.status == ("FAIL" if tested else "COULDN'T TELL"), result.why
+
+
+@pytest.mark.parametrize(("looks", "status"), [
+    ((0, 17, 22), "FAIL"), ((0, 5, 10), "COULDN'T TELL")])
+def test_only_the_time_after_the_last_look_is_put_down_to_the_hold(
+    tmp_path: Path, looks: tuple[int, ...], status: str
+) -> None:
+    week = Week(tmp_path)
+    week.looks = looks  # type: ignore[assignment]
+    case = replace(unfinished(week, tested=True), held=HELD)
+    result = {result.id: result for result in run_all(case)}["orchestrator-reads"]
+    assert result.status == status, result.why
+
+
+def test_a_round_too_many_was_missed_whatever_held_the_run_later(tmp_path: Path) -> None:
+    for rounds, status in ((4, "COULDN'T TELL"), (5, "FAIL")):
+        folder = tmp_path / str(rounds)
+        folder.mkdir()
+        week = Week(folder)
+        week.validations = [(str(number) * 40, 1, at(10 + number))
+                            for number in range(1, rounds + 1)]
+        case = replace(unfinished(week, tested=True), held=HELD)
+        result = {result.id: result for result in run_all(case)}["efficient"]
+        assert result.status == status, result.why
 
 
 def test_guidance_by_a_second_choice_of_reviewer_is_guidance(tmp_path: Path) -> None:

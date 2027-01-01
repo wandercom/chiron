@@ -101,7 +101,9 @@ passes both on only when they are set, and sets neither.
   and nothing is counted in a record that isn't there.
 - **FAIL** comes with the line that broke the rule. A line that shows a break counts even when other
   logs are missing. A break that is only the lack of something counts when all of it could be read.
-  In a run that was cut short at a question or a limit it is COULDN'T TELL, since its time never came.
+  In a run that was cut short at a question or a limit, what could still have come is COULDN'T TELL.
+  What was due before that stays a FAIL: an author's part once its work was tested, and everyone's
+  once work was accepted.
 
 Code settles most checks. Four questions need a reader (`judge.py`): whether a text gives away how
 the code or the tests are made, whether a disagreement was settled by a reason, and whether two

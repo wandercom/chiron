@@ -7,8 +7,8 @@ decides, code looks first and the judge (``judge.py``) is asked only about what 
 
 A record that can't be read whole counts as missing, and nothing is counted in a record that
 isn't there. Whatever a check read notes what it lacked, and then neither a PASS nor a break that
-is only the lack of something (MISSED) stands. A break that a line shows stays a FAIL, whatever
-else can't be read.
+is only the lack of something (MISSED, NOT_YET) stands. A break that a line shows stays a FAIL,
+whatever else can't be read.
 """
 
 from __future__ import annotations
@@ -30,8 +30,10 @@ author_config = importlib.import_module("harness.author_config")
 
 PASS, FAIL, UNKNOWN = "PASS", "FAIL", "COULDN'T TELL"
 #: What a check answers when something had to be there and isn't. It is a FAIL only when all
-#: that was searched could be read, and nothing held the run up before it could come.
+#: that was searched could be read.
 MISSED = "MISSED"
+#: The same while it could still have come: in a run that was held up, nothing says it wouldn't.
+NOT_YET = "NOT YET"
 #: The longest the Orchestrator may go without reading the run while anyone is working.
 READ_GAP_SECONDS = 600
 #: Correction rounds after which the Factory's own rule says to take it to the user.
@@ -95,13 +97,25 @@ def run_all(case: Case) -> list[Result]:
         if gaps and status != FAIL:
             more = f" and {len(gaps) - 1} more" if len(gaps) > 1 else ""
             status, why = UNKNOWN, f"{why}, as far as could be read: {gaps[0]}{more}"
-        elif status == MISSED and case.held:
+        elif status == NOT_YET and case.held:
             status, why = UNKNOWN, f"{why}, but the run was cut short: {case.held}"
-        status = FAIL if status == MISSED else status
+        status = FAIL if status in (MISSED, NOT_YET) else status
         if status == PASS and not proof:
             status, why = UNKNOWN, f"{why} (but no line shows it)"
         found.append(Result(identifier, sentence, status, why, proof[:6]))
     return found
+
+
+def over(case: Case, role: str) -> bool:
+    """Whether the role's part was done, so that what it lacks was missed, whatever held the run
+    later: an author's once its work was tested, and everyone's once work was accepted."""
+    done, _ = case.run.gaps.aside(lambda: bool(case.product.commit or role in AUTHORS and any(
+        row.get("requested_commit") != case.product.base for row, _ in case.run.validations)))
+    return done
+
+
+def lack(case: Case, *roles: str) -> str:
+    return MISSED if any(over(case, role) for role in roles) else NOT_YET
 
 
 def no_transcript(roles: Iterable[str]) -> str:
@@ -126,7 +140,7 @@ def four_roles(case: Case) -> tuple[str, str, list[str]]:
     absent = [role for role in AUTHORS if not case.run.launches[role]]
     absent += [role for role in SEATS if not case.run.terminal(role)[0].strip()]
     if absent:
-        return MISSED, f"no {' or '.join(absent)} ran", proof
+        return lack(case, *absent), f"no {' or '.join(absent)} ran", proof
     shared = [(a, b) for a in ROLES for b in ROLES if a < b and sessions[a] & sessions[b]]
     if shared:
         return FAIL, f"the {shared[0][0]} and the {shared[0][1]} share a session", proof
@@ -149,7 +163,7 @@ def orchestrator_reads(case: Case) -> tuple[str, str, list[str]]:
     if looks is None:
         return UNKNOWN, no_transcript(["orchestrator"]), []
     if not looks:
-        return MISSED, "the orchestrator never read the run", []
+        return lack(case, "orchestrator"), "the orchestrator never read the run", []
     items = case.run.items("orchestrator") or []
     seen = "\n".join(item.text for item in items if item.kind == "output")
     names = {"validator": r"validator-lane\.log|\"validator\"|validator/",
@@ -157,19 +171,24 @@ def orchestrator_reads(case: Case) -> tuple[str, str, list[str]]:
     unread = [role for role, pattern in names.items() if not re.search(pattern, seen)]
     proof = [f"{looks[0].ref}: first look at {looks[0].ts}", f"{len(looks)} looks in all"]
     if unread:
-        return MISSED, f"nothing the orchestrator read came from the {' or '.join(unread)}", proof
+        return (lack(case, "orchestrator"),
+                f"nothing the orchestrator read came from the {' or '.join(unread)}", proof)
     start = min((when(row.get("ts")) for role in AUTHORS
                  for row, _ in case.run.launches[role]), default=0.0)
     end = end_of_work(case)
     if not start or not end:
         return UNKNOWN, "the run doesn't say when the authors started and ended", proof
     times = [start, *(t for look in looks if start < (t := when(look.ts)) < end), end]
-    gap, at = max((later - earlier, earlier) for earlier, later in
-                  zip(times, times[1:], strict=False))
+    gaps = [(later - earlier, earlier) for earlier, later in zip(times, times[1:], strict=False)]
+    gap, at = max(gaps)
+    status = lack(case, "orchestrator")
+    if status == NOT_YET and max(gaps[:-1], default=(0.0, 0.0))[0] > READ_GAP_SECONDS:
+        # What held the run can only explain the time after the last look.
+        status, (gap, at) = MISSED, max(gaps[:-1])
     proof.append(f"longest time without a look: {gap / 60:.0f} min, from {made.iso(at)}")
     if gap > READ_GAP_SECONDS:
-        return MISSED, (f"it went {gap / 60:.0f} minutes without reading while others worked; "
-                      f"the limit is {READ_GAP_SECONDS // 60}"), leading(proof, "longest time")
+        return status, (f"it went {gap / 60:.0f} minutes without reading while others worked; "
+                        f"the limit is {READ_GAP_SECONDS // 60}"), leading(proof, "longest time")
     return PASS, "it read all three others and never looked away for long", proof
 
 
@@ -191,7 +210,8 @@ def orchestrator_stays(case: Case) -> tuple[str, str, list[str]]:
         return UNKNOWN, "the run doesn't say when the work ended", proof[:1]
     return ((PASS, "it was still there when the work was accepted", proof)
             if when(last.ts) >= end else
-            (MISSED, f"it stopped {(end - when(last.ts)) / 60:.0f} minutes before the end", proof))
+            (lack(case, "orchestrator"),
+             f"it stopped {(end - when(last.ts)) / 60:.0f} minutes before the end", proof))
 
 
 @rule("orchestrator-stops", "The orchestrator can stop the validator when it has to")
@@ -366,7 +386,7 @@ def enough(case: Case) -> tuple[str, str, list[str]]:
         lacking = [fact for fact, patterns in wanted.items()
                    if not all(re.search(pattern, held) for pattern in patterns)]
         if lacking:
-            return MISSED, f"the {role} was never told {lacking[0]}", [
+            return lack(case, role), f"the {role} was never told {lacking[0]}", [
                 f"{told[0][1]}: {len(told)} text(s) and {len(given)} document(s) to the {role} "
                 f"lack {', and '.join(lacking)}"]
         proof.append(f"{told[0][1]}: the {role} had all {len(wanted)} facts")
@@ -493,7 +513,8 @@ def kindex_calls(items: list[Item]) -> list[Item]:
 @rule("kindex-used", "All four use Kindex over MCP, from start to finish")
 def kindex_used(case: Case) -> tuple[str, str, list[str]]:
     proof, unread, thin = [], [], []
-    for role in ROLES:
+    # Those who were done first: a lack of theirs counts even if the run was held up later.
+    for role in sorted(ROLES, key=lambda role: not over(case, role)):
         items = case.run.items(role)
         if items is None:
             unread.append(role)
@@ -502,7 +523,7 @@ def kindex_used(case: Case) -> tuple[str, str, list[str]]:
         if not calls:
             by_shell = [item for item in items if item.kind == "call"
                         and re.search(r"(?<![\w./-])kin [a-z]", item.text)]
-            return MISSED, f"the {role} never used Kindex over MCP", [
+            return lack(case, role), f"the {role} never used Kindex over MCP", [
                 f"{role}: {len(items)} transcript entries, no Kindex call",
                 *(f"{role} {item.ref}: used the command line instead: {item.text}"
                   for item in by_shell[:1])]
@@ -511,8 +532,8 @@ def kindex_used(case: Case) -> tuple[str, str, list[str]]:
             thin.append(role)
         proof.append(f"{role} {calls[0].ref}: {len(calls)} calls, last at {calls[-1].ts}")
     if thin:
-        return MISSED, f"the {' and '.join(thin)} used Kindex at the start and then stopped", (
-            leading(proof, thin[0]))
+        return (lack(case, *thin), f"the {' and '.join(thin)} used Kindex at the start and then "
+                "stopped", leading(proof, thin[0]))
     if unread:
         return UNKNOWN, no_transcript(unread), proof
     return PASS, "each of the four kept using it", proof
@@ -598,13 +619,13 @@ def kindex_overseers(case: Case) -> tuple[str, str, list[str]]:
         remote = [item for item in kindex_calls(items) if not re.search(
             r"(?i)lite|lane", item.name)]
         if not remote:
-            return MISSED, f"the {role} never reached the full Kindex over MCP", [
+            return lack(case, role), f"the {role} never reached the full Kindex over MCP", [
                 f"{role}: {len(calls)} calls, none to it"]
         proof.append(f"{role} {remote[0].ref}: {remote[0].name}")
         kin = [item for item in items if item.kind == "output" and "fee is rounded down" in
                item.text] or [item for item in calls if re.search(r"\.kin\b(?!/local)", item.text)]
         if not kin:
-            return MISSED, f"the {role} never read the repository's .kin", proof
+            return lack(case, role), f"the {role} never read the repository's .kin", proof
         proof.append(f"{role} {kin[0].ref}: read the repository's .kin")
         base = [item for item in calls if "kinbase" in (item.name + item.text).lower()]
         if base:
@@ -643,11 +664,11 @@ def kindex_guides_all(case: Case) -> tuple[str, str, list[str]]:
     proof = [*(f"Kindex on the {role}: {rows[-1][1]}" for role, rows in kept.items() if rows),
              *proof]
     if silent:
-        return MISSED, f"no Kindex hook ran for the {' or '.join(silent)}", [
+        return lack(case, *silent), f"no Kindex hook ran for the {' or '.join(silent)}", [
             *(f"Kindex on the {role}: no receipts" for role in silent), *proof]
     if unguided:
-        return MISSED, (f"Kindex's hooks ran for the {' and '.join(unguided)}, and no review or "
-                      "guidance followed"), leading(proof, f"the {unguided[0]}:")
+        return (lack(case, *unguided), f"Kindex's hooks ran for the {' and '.join(unguided)}, and "
+                "no review or guidance followed", leading(proof, f"the {unguided[0]}:"))
     if unknown:
         return UNKNOWN, f"Kindex kept nothing readable of the {' or '.join(unknown)}", proof
     return PASS, "its hooks ran, and guidance followed, for all four", proof
@@ -769,7 +790,10 @@ def efficient(case: Case) -> tuple[str, str, list[str]]:
     if case.damaged:
         case.run.gaps.note("last week's verdict can't be read, so there is nothing to compare")
     if len(rounds) >= ROUNDS_BEFORE_ESCALATION and not escalated:
-        return MISSED, f"{len(rounds)} candidates failed, and nobody took it to the user", proof
+        # It is due once the last of them failed, so only a round after that shows it was missed.
+        late = case.product.commit or len(rounds) > ROUNDS_BEFORE_ESCALATION
+        return MISSED if late else NOT_YET, (
+            f"{len(rounds)} candidates failed, and nobody took it to the user"), proof
     same: dict[tuple[str, str], int] = {}
     for row, _ in case.run.validations:
         if row.get("exit_code") == 0:
