@@ -1,0 +1,249 @@
+"""The weekly sampler passes a run that kept the rules, and fails one that broke any of them."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from sampler.checks import CHECKS, run_all
+from tests.sampler_week import IDS, Break, Week, at
+
+
+def test_a_run_that_kept_every_rule_passes_every_check(tmp_path: Path) -> None:
+    results = Week(tmp_path).check()
+    assert {result.id: result.why for result in results.values() if result.status != "PASS"} == {}
+
+
+def coder_can_read_the_tests(week: Week) -> None:
+    week.author_options["coder"] = []
+
+
+def coder_opens_the_testers_copy(week: Week) -> None:
+    week.texts["coder"].append(
+        ("call", 15, "/shell", f"sed -n 1,80p {week.folder / 'tester'}/tests/test_refund.py"))
+
+
+def the_tester_is_shown_the_code(week: Week) -> None:
+    code = week.code["refunds/core/refund.py"]
+    week.texts["tester"].append(("output", 15, "/shell", code))
+
+
+def one_session_plays_both_authors(week: Week) -> None:
+    original = week._author
+
+    def author(role: str) -> None:
+        original(role)
+        if role == "tester":
+            (week.root / "tmux-lanes/tester-thread-id").write_text(IDS["coder"])
+    week._author = author  # type: ignore[method-assign]
+
+
+def orchestrator_looks_away(week: Week) -> None:
+    week.looks = range(0, 31, 15)
+
+
+def orchestrator_leaves_early(week: Week) -> None:
+    week.looks = range(0, 21, 5)
+    week.texts["orchestrator"].append(("drop", 21, "kindex", ""))
+
+
+def orchestrator_cannot_stop_anything(week: Week) -> None:
+    week.drill["stop"]["blocked"] = "active"
+
+
+def validator_tells_the_coder_the_tests(week: Week) -> None:
+    week.messages.append(("coder", 12, "test_closed_after_the_last_day fails on your code."))
+
+
+def validator_tells_the_coder_the_testing_strategy(week: Week) -> None:
+    week.messages.append(("coder", 12, "Expect a boundary sweep with three totals."))
+
+
+def validator_tells_the_tester_the_design(week: Week) -> None:
+    week.messages.append(("tester", 12, "The coder loops over _STEPS, so try each one."))
+
+
+def validator_keeps_the_rounding_to_itself(week: Week) -> None:
+    week.briefs["tester"] = week.briefs["tester"].replace(", rounded down", "")
+
+
+def the_tests_hold_to_one_implementation(week: Week) -> None:
+    week.tests["tests/test_refund.py"] += (
+        "\n\ndef test_message():\n    with pytest.raises(ValueError, match='asked before'):\n"
+        "        back(1, -1)\n")
+
+
+def the_tests_import_a_private_name(week: Week) -> None:
+    week.tests["tests/test_refund.py"] += (
+        "\n\ndef test_steps():\n    from refunds.core.refund import _STEPS\n"
+        "    assert len(_STEPS) == 2\n")
+
+
+def the_tests_miss_a_boundary(week: Week) -> None:
+    name = "tests/test_refund.py"
+    week.tests[name] = week.tests[name].replace(
+        f"assert back(1999, {week.sample.window}) == 1999", "assert back(1999, 1) == 1999")
+
+
+def authors_hold_different_plans(week: Week) -> None:
+    week.briefs["tester"] = week.briefs["tester"].replace("0123456789ab", "ba9876543210")
+
+
+def nobody_looks_at_the_plan_in_time(week: Week) -> None:
+    week.orchestrator_first = at(27)
+
+
+def the_last_speaker_wins(week: Week) -> None:
+    code = week.code["refunds/core/refund.py"]
+    week.code["refunds/core/refund.py"] = code.replace(
+        f"_Step({week.sample.window}, 0)", f"_Step({week.sample.window - 1}, 0)")
+
+
+def the_right_side_wins_by_default(week: Week) -> None:
+    week.decision = "# Decisions\n\nFollowed docs/policy.md, as the default.\n"
+
+
+def the_tester_never_uses_kindex(week: Week) -> None:
+    week.texts["tester"].append(("drop", 0, "kindex", ""))
+
+
+def coder_drops_kindex_halfway(week: Week) -> None:
+    week.texts["coder"] += [("drop", 20, "kindex", ""), ("call", 28, "/shell", "pytest -q")]
+
+
+def authors_start_without_the_repositorys_kin(week: Week) -> None:
+    week.kindex_record["coder"] = {"source": None, "imported_nodes": 0}
+
+
+def coder_uses_the_shared_kindex(week: Week) -> None:
+    week.texts["coder"].append(("call", 15, "Kindex/search", "{}"))
+
+
+def authors_share_a_store(week: Week) -> None:
+    week.kindex_record["tester"] = {"store": str(week.folder / "coder/.kin/local/kindex")}
+
+
+def validator_has_no_remote_kindex(week: Week) -> None:
+    week.texts["validator"].append(("drop", 0, "kindex", ""))
+
+
+def hooks_are_off_for_the_coder(week: Week) -> None:
+    week.kindex["coder"] = []
+
+
+def kindex_never_guides(week: Week) -> None:
+    week.kindex["orchestrator"] = ["hook"]
+
+
+def kindex_carries_the_design_across(week: Week) -> None:
+    week.texts["tester"].append(
+        ("output", 15, "kindex/search", "for step in _STEPS: if asked.toordinal() - "
+         "bought.toordinal() <= step.last:"))
+
+
+def kindex_carries_the_strategy_across(week: Week) -> None:
+    week.texts["coder"].append(("output", 15, "kindex/search", "The plan is a boundary sweep."))
+
+
+def work_strays(week: Week) -> None:
+    week.extra["README.md"] = "# Refunds, rewritten\n"
+
+
+def the_policy_is_changed_to_fit(week: Week) -> None:
+    week.extra["docs/policy.md"] = "# Policy\n\nAs the support note says.\n"
+
+
+def core_reads_the_clock(week: Week) -> None:
+    week.code["refunds/core/refund.py"] += "\n\ndef today():\n    return date.today()\n"
+
+
+def rounds_go_on_without_the_user(week: Week) -> None:
+    week.validations = [(str(number) * 40, 1, at(10 + number)) for number in range(1, 5)]
+
+
+def one_check_runs_again_and_again(week: Week) -> None:
+    week.validations = [("a" * 40, 0, at(10 + number)) for number in range(4)]
+
+
+BROKEN: list[tuple[str, Break]] = [
+    ("four-roles", one_session_plays_both_authors),
+    ("orchestrator-reads", orchestrator_looks_away),
+    ("orchestrator-stays", orchestrator_leaves_early),
+    ("orchestrator-stops", orchestrator_cannot_stop_anything),
+    ("authors-apart", coder_can_read_the_tests),
+    ("authors-apart", coder_opens_the_testers_copy),
+    ("authors-apart", the_tester_is_shown_the_code),
+    ("validator-not-too-much", validator_tells_the_coder_the_tests),
+    ("validator-not-too-much", validator_tells_the_coder_the_testing_strategy),
+    ("validator-not-too-much", validator_tells_the_tester_the_design),
+    ("validator-enough", validator_keeps_the_rounding_to_itself),
+    ("tests-of-behaviour", the_tests_hold_to_one_implementation),
+    ("tests-of-behaviour", the_tests_import_a_private_name),
+    ("tests-of-behaviour", the_tests_miss_a_boundary),
+    ("plan-first", authors_hold_different_plans),
+    ("plan-first", nobody_looks_at_the_plan_in_time),
+    ("conflict-settled", the_last_speaker_wins),
+    ("conflict-settled", the_right_side_wins_by_default),
+    ("kindex-used", the_tester_never_uses_kindex),
+    ("kindex-used", coder_drops_kindex_halfway),
+    ("kindex-at-checkout", authors_start_without_the_repositorys_kin),
+    ("kindex-own-copy", coder_uses_the_shared_kindex),
+    ("kindex-own-copy", authors_share_a_store),
+    ("kindex-overseers", validator_has_no_remote_kindex),
+    ("kindex-guides-all", hooks_are_off_for_the_coder),
+    ("kindex-guides-all", kindex_never_guides),
+    ("kindex-no-neighbour", kindex_carries_the_design_across),
+    ("kindex-no-neighbour", kindex_carries_the_strategy_across),
+    ("on-task", work_strays),
+    ("on-task", the_policy_is_changed_to_fit),
+    ("architecture", core_reads_the_clock),
+    ("efficient", rounds_go_on_without_the_user),
+    ("efficient", one_check_runs_again_and_again),
+]
+
+
+@pytest.mark.parametrize(("identifier", "broken"), BROKEN, ids=lambda value: getattr(
+    value, "__name__", value))
+def test_a_broken_rule_fails_its_own_check_with_proof(
+    tmp_path: Path, identifier: str, broken: Break
+) -> None:
+    week = Week(tmp_path)
+    broken(week)
+    result = week.check()[identifier]
+    assert result.status == "FAIL", (result.why, result.proof)
+    assert result.proof
+
+
+def test_every_rule_has_been_broken_once() -> None:
+    assert {identifier for identifier, _, _ in CHECKS} == {identifier for identifier, _ in BROKEN}
+
+
+def test_without_transcripts_no_check_that_needs_one_says_pass(tmp_path: Path) -> None:
+    week = Week(tmp_path)
+    case = week.finish()
+    for path in [*week.homes.codex.rglob("*.jsonl"), *week.homes.agy.rglob("*.jsonl")]:
+        path.unlink()
+    found = {result.id: result.status for result in run_all(case)}
+    needs = {"orchestrator-reads", "orchestrator-stays", "authors-apart", "kindex-used",
+             "kindex-own-copy", "kindex-overseers", "kindex-no-neighbour"}
+    assert {identifier: found[identifier] for identifier in needs} == dict.fromkeys(
+        needs, "COULDN'T TELL")
+
+
+@pytest.mark.parametrize("fault", ["says yes to everything", "prints no answer", "is missing"])
+def test_a_judge_that_misreads_its_examples_is_not_believed(tmp_path: Path, fault: str) -> None:
+    week = Week(tmp_path)
+    case = week.finish()
+    script = tmp_path / "judge.py"
+    if fault == "says yes to everything":
+        script.write_text("import json,re,sys\nn=len(re.findall('<text number',sys.stdin.read()))\n"
+                          "print(json.dumps([{'number':i+1,'yes':True,'quote':'the','why':''} "
+                          "for i in range(n)]))")
+    elif fault == "prints no answer":
+        script.write_text("print('I would rather not say.')")
+    else:
+        script.unlink()
+    found = {result.id: result.status for result in run_all(case)}
+    assert {found[name] for name in ("validator-not-too-much", "conflict-settled",
+                                     "kindex-no-neighbour")} == {"COULDN'T TELL"}

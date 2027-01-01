@@ -1,0 +1,197 @@
+"""Run the week's sample and say which rules held.
+
+    python -m sampler.weekly run --home DIR      one ticket through this checkout, then check it
+    python -m sampler.weekly check --week DIR    read a week again, without running anything
+
+This checkout *is* the Factory under test, so the caller makes a fresh clone first (see
+README.md). ``--home`` keeps every week's run, its verdict, and nothing else. The run gets its
+own configuration, its own run directory and a made-up repository with no remote; whatever
+``FACTORY_*`` settings this machine has are left out. The agents' own sign-ins, and the Kindex
+and Kinbase that the overseeing seats reach, stay the machine's: a copy without them could not
+run.
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+from typing import Any
+
+from sampler import drill
+from sampler.checks import FAIL, PASS, UNKNOWN, Case, Result, figures, run_all
+from sampler.evidence import Evidence, Homes, git, read_object
+from sampler.judge import DEFAULT, Judge
+from sampler.product import Product
+from sampler.sample import ACCEPTED, Sample
+
+FACTORY = Path(__file__).resolve().parent.parent
+RUN = "weekly-sample"
+POLL_SECONDS = 20
+#: With the work accepted, this long without a new line from the Validator means it is done.
+QUIET_SECONDS = 300
+STOP = ("import json,pathlib,sys; from harness.run_lifecycle import stop_unfinished; "
+        "root = pathlib.Path(sys.argv[1]); "
+        "stop_unfinished(root, json.loads((root / 'harness.json').read_text()))")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=(__doc__ or "").split("\n", 1)[0])
+    commands = parser.add_subparsers(dest="command", required=True)
+    run = commands.add_parser("run", help="one ticket through this checkout, then check it")
+    run.add_argument("--home", type=Path, required=True, help="where the weeks are kept")
+    run.add_argument("--config", type=Path, help="a Factory config file, to choose the agents")
+    run.add_argument("--hours", type=float, default=4.0, help="stop waiting for the sample after")
+    check = commands.add_parser("check", help="read a week again")
+    check.add_argument("--week", type=Path, required=True)
+    for command in (run, check):
+        command.add_argument("--judge", default=DEFAULT, help="command that answers a question")
+    args = parser.parse_args(argv)
+    if args.command == "check":
+        week = args.week.resolve()
+    else:
+        week = args.home.resolve() / dt.datetime.now(dt.UTC).strftime("%Y-%m-%d-%H%M")
+        play(week, args.config, args.hours)
+    verdict = judge_week(week, args.judge, previous(week))
+    print(verdict["post"])
+    return 0
+
+
+# --- the run -----------------------------------------------------------------------------
+
+
+def environment(week: Path) -> dict[str, str]:
+    """This machine's environment without its Factory: only what the sample sets itself."""
+    kept = {key: value for key, value in os.environ.items()
+            if not key.startswith("FACTORY_") and key not in ("PYTHONPATH", "VIRTUAL_ENV")}
+    return kept | {
+        "FACTORY_CONFIG": str(week / "factory.toml"), "FACTORY_RUNS_DIR": str(week / "runs"),
+        "FACTORY_HOME": str(FACTORY), "FACTORY_PYTHON": sys.executable, "FACTORY_HERALD": "off",
+    }
+
+
+def play(week: Path, config: Path | None, hours: float) -> None:
+    """Drill, then run the ticket to its end, leaving everything in ``week``."""
+    week.mkdir(parents=True)
+    (week / "factory.toml").write_text(config.read_text() if config else "")
+    try:
+        kindex = drill.find_kindex()
+        if kindex is None:
+            raise drill.DrillError("no kindex-lite on this machine")
+        found = drill.drill(FACTORY, Path(sys.executable), kindex, week / "drill")
+    except (OSError, ValueError, subprocess.SubprocessError, drill.DrillError) as error:
+        found = {"error": str(error)[:600]}
+    (week / "drill.json").write_text(json.dumps(found, indent=1))
+
+    sample = Sample.of(week.name)
+    base = sample.build(week / "sample")
+    (week / "ticket.md").write_text(sample.ticket())
+    commit = (git(FACTORY, "rev-parse", "HEAD") or "").strip()
+    note: dict[str, Any] = {"seed": week.name, "base": base, "factory": commit}
+    (week / "week.json").write_text(json.dumps(note, indent=1))
+    env = environment(week)
+    started = subprocess.run(
+        ["bash", str(FACTORY / "harness/factory.sh"), RUN, str(week / "ticket.md"),
+         "--repo", str(week / "sample"), "--runs", str(week / "runs")],
+        cwd=FACTORY, env=env, text=True, capture_output=True, stdin=subprocess.DEVNULL, check=False)
+    if started.returncode:
+        note["ended"] = f"did not start: {(started.stderr or started.stdout)[-600:]}"
+    else:
+        try:
+            note["ended"] = wait(week, hours)
+        finally:
+            stop(week / "runs" / RUN, env)
+    (week / "week.json").write_text(json.dumps(note, indent=1))
+
+
+def wait(week: Path, hours: float) -> str:
+    """Until the run says it is over, or its work is accepted and the Validator has gone quiet."""
+    root, limit = week / "runs" / RUN, time.monotonic() + hours * 3600
+    log = root / "validator-lane.log"
+    while time.monotonic() < limit:
+        ending = read_object(root / "lifecycle-terminal.json")
+        if ending:
+            return f"{ending.get('reason')} ({ending.get('outcome')})"
+        accepted = git(week / "sample", "rev-parse", "--verify", "-q", f"refs/heads/{ACCEPTED}")
+        if accepted and log.is_file() and time.time() - log.stat().st_mtime > QUIET_SECONDS:
+            return "accepted"
+        time.sleep(POLL_SECONDS)
+    return f"still unfinished after {hours:g} hours"
+
+
+def stop(root: Path, env: dict[str, str]) -> None:
+    """End this run only, by the Factory's own record of what belongs to it."""
+    subprocess.run([sys.executable, "-c", STOP, str(root)], cwd=FACTORY, env=env, check=False,
+                   capture_output=True, stdin=subprocess.DEVNULL)
+
+
+# --- the verdict -------------------------------------------------------------------------
+
+
+def judge_week(week: Path, judge: str, last: dict[str, Any]) -> dict[str, Any]:
+    note = read_object(week / "week.json")
+    case = Case(
+        run=Evidence(week / "runs" / RUN, Homes.of(dict(os.environ)),
+                     read_object(week / "drill.json")),
+        sample=Sample.of(str(note.get("seed"))),
+        product=Product.of(week / "sample", str(note.get("base"))),
+        judge=Judge(judge), last=last.get("figures") or {})
+    results = run_all(case)
+    verdict: dict[str, Any] = {
+        "week": week.name, "factory": note.get("factory"), "ended": note.get("ended"),
+        "figures": figures(case), "results": [vars(result) for result in results],
+    }
+    verdict["post"] = post(results, verdict, last)
+    (week / "verdict.json").write_text(json.dumps(verdict, indent=1, ensure_ascii=False))
+    (week / "verdict.md").write_text(report(results, verdict))
+    return verdict
+
+
+def previous(week: Path) -> dict[str, Any]:
+    """The latest earlier week that has a verdict."""
+    for path in sorted(week.parent.glob("*/verdict.json"), reverse=True):
+        if path.parent.name < week.name:
+            return read_object(path)
+    return {}
+
+
+def post(results: list[Result], verdict: dict[str, Any], last: dict[str, Any]) -> str:
+    """The short verdict: which rules broke, with proof, and what changed since last week."""
+    by = {status: [r for r in results if r.status == status] for status in (PASS, FAIL, UNKNOWN)}
+    lines = [f"{len(by[PASS])} of {len(results)} Factory rules held this week, "
+             f"{len(by[FAIL])} broke and {len(by[UNKNOWN])} couldn't be told."]
+    if not str(verdict.get("ended")).startswith(("accepted", "validator-closed")):
+        lines.append(f"The sample ticket didn't finish: {verdict.get('ended')}.")
+    if by[FAIL]:
+        lines += ["", "Broke:"]
+        for number, result in enumerate(by[FAIL], 1):
+            lines.append(f"{number}. {result.rule}: {result.why}."
+                         + (f" Proof: {result.proof[0]}" if result.proof else ""))
+    if by[UNKNOWN]:
+        lines += ["", "Couldn't tell:"]
+        lines += [f"- {result.rule}: {result.why}." for result in by[UNKNOWN]]
+    before = {row["id"]: row["status"] for row in last.get("results") or []}
+    changed = [f"- {r.rule}: {before[r.id]} last week, {r.status} now."
+               for r in results if r.id in before and before[r.id] != r.status]
+    lines += ["", "Since last week:", *(changed or ["- No rule changed."])] if before else [
+        "", "This is the first week, so there is nothing to compare."]
+    return "\n".join(lines)
+
+
+def report(results: list[Result], verdict: dict[str, Any]) -> str:
+    """The whole account, kept beside the run: every check with the lines behind it."""
+    lines = [f"# Factory sample {verdict['week']}", "", verdict["post"], "", "## Every check", "",
+             f"Factory {verdict['factory']}. The run ended: {verdict['ended']}.", ""]
+    for result in results:
+        lines += [f"### {result.status}: {result.rule}", "", f"{result.why}.", "",
+                  *(f"    {line}" for line in result.proof), ""]
+    return "\n".join(lines)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

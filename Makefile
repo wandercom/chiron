@@ -185,7 +185,7 @@ test-tessera: check-python ## run every real-Tessera integration and denial proo
 			tests/test_promotion_delegation.py
 
 lint: check-python ## ruff over core/runtime/scripts/tests and executable Python harness controls
-	$(PY) -m ruff check factory_core factory_runtime scripts tests \
+	$(PY) -m ruff check factory_core factory_runtime sampler scripts tests \
 		harness/host_capacity.py harness/capacity_*.py \
 		harness/dash_admission.py harness/dash_client.py harness/dash_policy.py \
 		harness/agent_exec.py harness/agreement_contract.py harness/agreement_probe.py harness/run_report.py \
@@ -205,7 +205,7 @@ lint: check-python ## ruff over core/runtime/scripts/tests and executable Python
 		harness/ci_receipts.py harness/receipts_account.py harness/commit_validator_separation.py
 
 typecheck: check-python ## mypy over core/runtime/scripts and executable Python harness controls
-	$(PY) -m mypy factory_core factory_runtime scripts \
+	$(PY) -m mypy factory_core factory_runtime sampler scripts \
 		harness/dash_admission.py harness/dash_client.py harness/dash_policy.py \
 		harness/agent_exec.py harness/agreement_contract.py harness/agreement_probe.py harness/run_report.py \
 		harness/boundary_register.py harness/work_contract.py harness/claude_custody.py harness/author_custody.py \
