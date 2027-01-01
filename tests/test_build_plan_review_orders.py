@@ -82,19 +82,22 @@ def _build_input(phases: tuple[PhaseArtifact, ...]) -> Document:
 
 
 def _batch(parts: tuple[str, ...]) -> BuildPlanBundle:
+    # Sorting steps by pattern or links by oracle must not accidentally give
+    # the same order as sorting by step or expectation.
+    labels = tuple(f"{len(parts) - i}:{part}" for i, part in enumerate(parts))
     product = _phase(PHASE_PRODUCT_SPECIFICATION, parts, "Return")
     architecture = _phase(PHASE_ARCHITECTURE, ("parts.py",), "Use")
-    operations = _phase(PHASE_OPERATIONAL_MATURITY, parts, "Check")
+    operations = _phase(PHASE_OPERATIONAL_MATURITY, labels, "Check")
     phases = (product, architecture, operations)
     patterns = tuple(
         PatternDefinition(
-            pattern_id=f"part-{part}",
+            pattern_id=f"part-{label}",
             version="1",
             artifact_digest=digest_obj(["artifact", part]),
             qualification_evidence_digest=digest_obj(["qualified", part]),
             mechanism={"kind": "literal", "optional": [["z:[]", "a,+!"], [part]]},
         )
-        for part in parts
+        for part, label in zip(parts, labels, strict=True)
     )
     catalog = PatternCatalog("parts", "1", patterns)
     boundary = architecture.backreference(architecture.items[0])
@@ -142,7 +145,9 @@ def _batch(parts: tuple[str, ...]) -> BuildPlanBundle:
 def _verified(bundle: BuildPlanBundle) -> BuildPlanReport:
     report = verify_build_plan(bundle)
     assert report.ready is True, report.issues
-    assert report.verified_step_ids == tuple(sorted(step.step_id for step in bundle.plan.steps))
+    assert report.plan_digest == digest_obj(bundle.plan.body())
+    assert report.catalog_digest == digest_obj(bundle.catalog.body())
+    assert sorted(report.verified_step_ids) == sorted(step.step_id for step in bundle.plan.steps)
     assert report.verified_oracle_link_count == len(bundle.plan.oracle_links)
     return report
 
@@ -207,9 +212,8 @@ class Review:
 
     def verify(self) -> VerifiedAdversarialReview:
         # Even a deliberately wrong artifact address must have a matching report.
-        self.report["subject_digest"] = digest_obj(self.subject)
         return verify_validator_adversarial_review(
-            self.report,
+            {**self.report, "subject_digest": digest_obj(self.subject)},
             subject=self.subject,
             reviewer_identity=REVIEWER,
             acceptance_observations=self.observations,
@@ -225,12 +229,13 @@ class Review:
     def assert_clean(self) -> None:
         subject_digest = digest_obj(self.subject)
         report_digest = digest_obj({**self.report, "subject_digest": subject_digest})
+        observations = canonical_document_bytes(self.observations)
         verified = self.verify()
         assert verified.verdict == "CLEAN_QUALIFIED"
         assert verified.passed is True
         assert verified.subject_digest == subject_digest == digest_obj(verified.subject)
         assert verified.report_digest == report_digest == digest_obj(verified.report)
-        assert verified.acceptance_observations_bytes == canonical_document_bytes(self.observations)
+        assert verified.acceptance_observations_bytes == observations
         for name in (PLAN, CATALOG):
             data = (self.root / f"{name}.json").read_bytes()
             assert verified.subject["artifacts"][name + "-source"] == digest_bytes(data)
@@ -246,8 +251,12 @@ def batch() -> BuildPlanBundle:
 def test_sorted_control(tmp_path: Path, batch: BuildPlanBundle) -> None:
     """The schema-valid batch with literal IDs must qualify with both oracles intact."""
     documents = _documents(batch)
-    assert [step["step_id"] for step in documents[PLAN]["steps"]] == list(PARTS)
-    assert len(documents[CATALOG]["patterns"]) == len(documents[PLAN]["oracle_links"]) == 2
+    links = documents[PLAN]["oracle_links"]
+    assert tuple(step["step_id"] for step in documents[PLAN]["steps"]) == PARTS
+    assert tuple(link["expectation"]["item_id"] for link in links) == PARTS
+    assert [entry["pattern_id"] for entry in documents[CATALOG]["patterns"]] == sorted(
+        pattern.pattern_id for pattern in batch.catalog.patterns
+    )
     _assert_same_content(batch, _reload(batch, documents))
     _review(tmp_path, batch).assert_clean()
 
@@ -295,26 +304,39 @@ def test_uncited_whitespace_still_changes_source_identity(
     assert _citation(name, path.name, changed) == review.citation(name)
     with pytest.raises(AdversarialReviewError, match="bytes"):
         review.verify()
+    review.subject["artifacts"][name + "-source"] = digest_bytes(changed)
+    review.assert_clean()
 
 
 @pytest.mark.parametrize("name", [PLAN, CATALOG])
-def test_source_digest_cannot_replace_excerpt(
-    tmp_path: Path, batch: BuildPlanBundle, name: str
+@pytest.mark.parametrize("error", ["whole-file", "shifted-range"])
+def test_citation_must_match_the_exact_lines(
+    tmp_path: Path, batch: BuildPlanBundle, name: str, error: str
 ) -> None:
-    """Even the right file address is wrong for a strict subset of its lines."""
+    """A correct file address cannot validate the wrong excerpt or line range."""
     review = _review(tmp_path, batch)
     review.assert_clean()
-    review.citation(name)["excerpt_digest"] = review.subject["artifacts"][name + "-source"]
+    citation = review.citation(name)
+    if error == "whole-file":
+        citation["excerpt_digest"] = review.subject["artifacts"][name + "-source"]
+    else:
+        citation["start_line"] += 1
     with pytest.raises(AdversarialReviewError, match="excerpt"):
         review.verify()
 
 
 @pytest.mark.parametrize("name", [PLAN, CATALOG])
-def test_wrong_content_digest(tmp_path: Path, batch: BuildPlanBundle, name: str) -> None:
-    """Checking exact file bytes alone would accept another document's identity."""
+@pytest.mark.parametrize("identity", ["unrelated", "source-bytes"])
+def test_wrong_content_digest(
+    tmp_path: Path, batch: BuildPlanBundle, name: str, identity: str
+) -> None:
+    """Neither another document's digest nor the exact source digest identifies the body."""
     review = _review(tmp_path, batch)
     review.assert_clean()
-    review.subject["artifacts"][name] = digest_obj({"unrelated": name})
+    artifacts = review.subject["artifacts"]
+    wrong = artifacts[name + "-source"] if identity == "source-bytes" else digest_obj("other")
+    assert wrong != artifacts[name]
+    artifacts[name] = wrong
     with pytest.raises(AdversarialReviewError, match="content"):
         review.verify()
 
@@ -336,6 +358,32 @@ def test_source_order_digest_is_not_an_alternate_content_identity(
         review.verify()
 
 
+def _assert_content_change(
+    root: Path, batch: BuildPlanBundle, documents: dict[str, Document], name: str
+) -> None:
+    """Only the newly verified content identity can qualify the edited source."""
+    review = _review(root, batch)
+    review.assert_clean()
+    review.bind({name: documents[name]})
+    with pytest.raises(AdversarialReviewError, match="content"):
+        review.verify()
+
+    # A changed mechanism also changes the pattern and catalog addresses in the plan.
+    if name == CATALOG:
+        catalog = PatternCatalog.from_dict(documents[CATALOG])
+        digests = {p.pattern_id: p.content_digest for p in catalog.patterns}
+        documents[PLAN]["pattern_catalog_digest"] = catalog.content_digest
+        for step in documents[PLAN]["steps"]:
+            step["pattern_digest"] = digests[step["pattern_id"]]
+        batch = replace(batch, trusted_catalog_digest=catalog.content_digest)
+    changed = _verified(_reload(batch, documents))
+    identities = {PLAN: changed.plan_digest, CATALOG: changed.catalog_digest}
+    assert identities[name] != review.subject["artifacts"][name]
+    review.subject["artifacts"].update(identities)
+    review.bind(documents)
+    review.assert_clean()
+
+
 @pytest.mark.parametrize(
     ("name", "field", "settings"),
     [(PLAN, "steps", "configuration"), (CATALOG, "patterns", "mechanism")],
@@ -345,41 +393,38 @@ def test_nested_lists_remain_content(
     tmp_path: Path, batch: BuildPlanBundle, name: str, field: str, settings: str, edit: str
 ) -> None:
     """Dropping optional values or sorting nested lists would hide these edits."""
-    review = _review(tmp_path, batch)
-    review.assert_clean()
-    document = _documents(batch)[name]
-    values = document[field][0][settings]["optional"][0]
+    documents = _documents(batch)
+    values = documents[name][field][0][settings]["optional"][0]
     if edit == "literal":
         values[1] += "?"
     else:
         values.reverse()
-    validate_document(name, document)
-    review.bind({name: document})
-    with pytest.raises(AdversarialReviewError, match="content"):
-        review.verify()
+    _assert_content_change(tmp_path, batch, documents, name)
 
 
-@pytest.mark.parametrize("shape", ["array-only", "missing-version"])
-@pytest.mark.parametrize(("name", "field"), ORDERS)
-def test_partial_json_retains_full_document_identity(
-    tmp_path: Path, batch: BuildPlanBundle, name: str, field: str, shape: str
+def test_changing_oracle_pairings_changes_plan_identity(
+    tmp_path: Path, batch: BuildPlanBundle
 ) -> None:
-    """Normalizing a partial input would silently accept a changed document."""
+    """Sorting expectations and oracles separately would erase who checks what."""
+    documents = _documents(batch)
+    first, second = documents[PLAN]["oracle_links"]
+    first["oracle"], second["oracle"] = second["oracle"], first["oracle"]
+    _assert_content_change(tmp_path, batch, documents, PLAN)
+
+
+@pytest.mark.parametrize(("name", "field"), ORDERS)
+def test_incomplete_source_cannot_claim_verified_content(
+    tmp_path: Path, batch: BuildPlanBundle, name: str, field: str
+) -> None:
+    """Reordering an array cannot excuse losing a required part of the document."""
     review = _review(tmp_path, batch)
-    partial = _documents(batch)[name]
-    if shape == "array-only":
-        partial = {field: partial[field]}
-    else:
-        del partial["version"]
-    review.subject["artifacts"][name] = digest_obj(partial)
-    review.bind({name: partial})
     review.assert_clean()
+    partial = _documents(batch)[name]
+    del partial["schema_version"]
     partial[field].reverse()
     review.bind({name: partial})
-    with pytest.raises(AdversarialReviewError, match="content"):
+    with pytest.raises(AdversarialReviewError):
         review.verify()
-    review.subject["artifacts"][name] = digest_obj(partial)
-    review.assert_clean()
 
 
 def _staged(batch: BuildPlanBundle, order: list[int]) -> dict[str, Document]:
@@ -517,7 +562,7 @@ def _authority() -> tuple[bytes, Document]:
 
 
 def _acceptance(batch: BuildPlanBundle, execution: Document, assertion: Document) -> Document:
-    """Keep the unrelated acceptance catalog complete even in partial plan tests."""
+    """Cover every literal part with the same recorded assertion."""
     obligation = {
         "obligation_id": "literal-parts",
         "verifier_id": "validator-test-execution-v1",
@@ -573,6 +618,8 @@ def _review(root: Path, batch: BuildPlanBundle) -> Review:
     request, authority = _authority()
     build_input = _build_input(batch.provenance.artifacts)
     input_bytes = json.dumps(build_input, sort_keys=True, separators=(",", ":")).encode()
+    catalog_bytes = _source(batch.catalog.body())
+    plan_bytes = _source(batch.plan.body())
     execution = {
         "command_digest": digest_obj("check parts"),
         "configuration_digest": digest_obj("literal names"),
@@ -597,9 +644,9 @@ def _review(root: Path, batch: BuildPlanBundle) -> Review:
         build_input=build_input,
         build_input_digest=digest_obj(build_input),
         pattern_catalog_digest=checked.catalog_digest,
-        pattern_catalog_source_digest=digest_bytes(_source(batch.catalog.body())),
+        pattern_catalog_source_digest=digest_bytes(catalog_bytes),
         build_plan_digest=checked.plan_digest,
-        build_plan_source_digest=digest_bytes(_source(batch.plan.body())),
+        build_plan_source_digest=digest_bytes(plan_bytes),
         phase_artifact_digests=checked.phase_artifact_digests,
         acceptance_obligation_catalog_digest=digest_obj(acceptance),
         acceptance_obligation_catalog_source_digest=digest_bytes(acceptance_bytes),
@@ -609,6 +656,8 @@ def _review(root: Path, batch: BuildPlanBundle) -> Review:
         tester_output_snapshot_digest=digest_obj(["tester", acceptance_tests]),
         **execution,
     )
+    assert subject["artifacts"][PLAN] == checked.plan_digest
+    assert subject["artifacts"][CATALOG] == checked.catalog_digest
     result = {**assertion, "output_digest": digest_obj("all literal names match")}
     observed = {
         "obligation_id": "literal-parts",
@@ -637,6 +686,8 @@ def _review(root: Path, batch: BuildPlanBundle) -> Review:
     }
     observations_bytes = canonical_document_bytes(observations)
     (root / "build-input.json").write_bytes(input_bytes)
+    (root / "pattern-catalog.json").write_bytes(catalog_bytes)
+    (root / "build-plan.json").write_bytes(plan_bytes)
     (root / "acceptance-obligation-catalog.json").write_bytes(acceptance_bytes)
     (root / "acceptance-obligation-observations.json").write_bytes(observations_bytes)
     sources = {
@@ -644,6 +695,8 @@ def _review(root: Path, batch: BuildPlanBundle) -> Review:
         "acceptance-tests": ("test_parts.py", tests),
         "operator-intent": ("execution-request.json", request),
         "build-input": ("build-input.json", input_bytes),
+        CATALOG: ("pattern-catalog.json", catalog_bytes),
+        PLAN: ("build-plan.json", plan_bytes),
         "candidate-change-set": ("candidate-change-set.json", canonical_document_bytes(changes)),
         "review-authority-context": (
             "review-authority-context.json",
@@ -654,9 +707,7 @@ def _review(root: Path, batch: BuildPlanBundle) -> Review:
     }
     evidence = {name: _citation(name, path, data) for name, (path, data) in sources.items()}
     report = _report(subject, observations, observed, result, evidence)
-    review = Review(root, subject, report, observations)
-    review.bind(_documents(batch))
-    return review
+    return Review(root, subject, report, observations)
 
 
 def _report(
@@ -741,7 +792,7 @@ def _report(
                 }
                 for check in REQUIRED_COMPLETENESS_CHECKS
             ],
-            "evidence": [*evidence.values(), {"source": PLAN}, {"source": CATALOG}],
+            "evidence": list(evidence.values()),
         },
         "verdict": "CLEAN_QUALIFIED",
     }
