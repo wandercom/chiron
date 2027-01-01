@@ -4318,6 +4318,10 @@ def test_the_dispatcher_joins_wrapped_pane_rows_before_matching(
         ("coder", "Do you trust the contents of this directory?\n"
                   "› 1. Yes, allow Codex to work in this folder\n",
          "folder_trust"),
+        ("validator", "Folder access\n/work/clone\nTrust this folder? Codex can read, edit, and "
+                      "run files here.\n› 1. Trust and continue\n"
+                      "  2. Back to Agent Command Center\n",
+         "folder_trust"),
         ("validator", "Quick safety check: Is this a project you trust?\n"
                       " ❯ No, exit\n Yes, I trust this folder\n",
          "folder_trust"),

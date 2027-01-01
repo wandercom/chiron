@@ -7,6 +7,9 @@ public API is still pre-1.0.
 
 ### Added
 
+- A weekly sampler (`sampler/`) takes one made-up ticket through a fresh copy of the Factory and
+  says from the run's own logs which of its rules held, with the lines that show it. See
+  [The sampler](sampler/README.md).
 - A `cursor-agent` lane starts when Grok Build answers under that name. Its first prompt no longer
   waits for ever, and it does not read the operator's shell profile. A Coder or Tester starts on
   it only after it has shown, in a trial before the lane, that it obeys the project boundary on
@@ -153,6 +156,8 @@ public API is still pre-1.0.
 
 ### Fixed
 
+- The Factory recognises the folder-trust question Codex 0.180 asks ("Trust this folder?"), so a
+  seat that stands at it is reported again.
 - A refused request for a web address without a scheme (`user:password@host/path?token=...`) no
   longer leaves its sign-in, query or fragment in the refusal and the recorded need. An address is
   cleaned whole before it is cut to length, and one whose parts cannot be told apart is not shown.
