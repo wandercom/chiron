@@ -90,10 +90,10 @@ def advisory(
 
 
 def receipt(report: dict[str, Any]) -> dict[str, Any]:
-    """Bind all scanner findings without echoing source text or additional suggestions."""
-    return dict(
+    """Bind the full report and isolate each receipt without copying findings or suggestions."""
+    evidence = dict(
         schema=report["schema"],
-        scanner=deepcopy(report["scanner"]),
+        scanner=report["scanner"],
         digest=digest_obj(report),
         snapshots={
             label: {k: v for k, v in row.items() if k != "findings"}
@@ -105,6 +105,7 @@ def receipt(report: dict[str, Any]) -> dict[str, Any]:
             else dict(patch_count=len(report["patch_candidates"]))
         ),
     )
+    return deepcopy(evidence)
 
 
 def require_coverage(evidence: dict[str, Any]) -> None:
