@@ -381,12 +381,18 @@ CURSOR_CLI = ".cursor/cli.json"
 BANNED_CURSOR_FLAGS = ("-p", "--print", "--output-format")
 
 
-CURSOR_PROJECT_FILES = (CURSOR_HOOKS, CURSOR_MCP, CURSOR_CLI)
+#: ``cursor-agent`` may be Grok Build, which took over that command's name. It runs Cursor's own
+#: hook entries only when ``GROK_ENVIRONMENT`` asks, and then before a shell command, a file read
+#: and a server call alone. What an author may reach is asked before every one of its tools, and
+#: that it takes from a hook file of its own (run against Grok Build 1.0.122, 2027-01-01).
+GROK_HOOKS = ".grok/hooks/factory-lane.json"
+CURSOR_PROJECT_FILES = (CURSOR_HOOKS, CURSOR_MCP, CURSOR_CLI, GROK_HOOKS)
 #: Text only a lane's own generated file carries: the observation hook's command, and the
 #: lane server's name. A target project's own Cursor files hold neither.
 _LANE_MARKS = {CURSOR_HOOKS: (b"native_session.py", b"--dialect"),
                CURSOR_MCP: (b"lane-kindex",),
-               CURSOR_CLI: (b"Mcp(lane-kindex:",)}
+               CURSOR_CLI: (b"Mcp(lane-kindex:",),
+               GROK_HOOKS: (b"project_boundary.py", b"--dialect")}
 
 
 #: Muse Code runs a project's hooks from this file, beside the operator's own, once the
@@ -658,11 +664,72 @@ def approve_lane_kindex(executable: str, workspace: pathlib.Path) -> None:
         pass
 
 
+#: For the program behind ``cursor-agent``, whichever it is. The first has Grok Build run the
+#: lane's hooks: without it the lane never reports its start and its first message waits for
+#: ever. The others keep both programs' hooks and commands from a login shell, and so from
+#: reading the operator's shell profile; the lane's own environment already holds its PATH.
+#: Grok Build's own start needs ``grok_shell`` as well.
+GROK_ENVIRONMENT: Mapping[str, str] = {
+    "GROK_CURSOR_HOOK_ENTRIES": "1",
+    "CURSOR_LOGIN_SHELL": "0",
+    "GROK_CONFIG": json.dumps({"toolset": {"bash": {"login_shell_capture": False}}}),
+}
+
+
+#: Started in the shell's place: the same shell, never as a login shell.
+_NO_LOGIN = """#!/bin/sh
+# Written by the Factory for one lane. Grok Build asks its shell for a login environment at every
+# start, which would run the operator's shell profile. The lane already has its environment.
+case "$1" in
+  -lc) shift; set -- -c "$@" ;;
+  -ilc|-lic) shift; set -- -i -c "$@" ;;
+  -l|--login) shift ;;
+esac
+exec {shell} "$@"
+"""
+
+
+def grok_shell(directory: pathlib.Path, environ: Mapping[str, str]) -> str:
+    """A ``SHELL`` for a Grok Build lane that never starts as a login shell.
+
+    Grok Build knows its shell by the file's name and has no option for its own start, so the
+    stand-in keeps the name (run against Grok Build 1.0.122, 2027-01-01). It is written in
+    ``directory``, which is the run's and not the lane's workspace."""
+
+    shell = environ.get("SHELL") or "/bin/bash"
+    if not os.path.isabs(shell) or not os.access(shell, os.X_OK):
+        shell = "/bin/sh"
+    stand_in = directory / "shell" / pathlib.Path(shell).name
+    if pathlib.Path(shell) != stand_in:
+        stand_in.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        text = _NO_LOGIN.replace("{shell}", shlex.quote(shell))
+        if not stand_in.exists() or stand_in.read_text() != text:
+            stand_in.write_text(text)
+        stand_in.chmod(0o700)
+    return str(stand_in)
+
+
+def is_grok_build(executable: str, environ: Mapping[str, str]) -> bool:
+    """Whether this ``cursor-agent`` is Grok Build, by its own ``--version``."""
+
+    try:
+        said = subprocess.run([executable, "--version"], stdin=subprocess.DEVNULL,
+                              capture_output=True, text=True, timeout=20, check=False,
+                              env=dict(environ)).stdout
+    except (OSError, UnicodeDecodeError, subprocess.SubprocessError):
+        return False
+    return said.strip().lower().startswith("grok")
+
+
 def cursor_plan(arguments: Sequence[str], *, executable: str, directory: pathlib.Path,
                 slot: str, workspace: pathlib.Path, python: str = sys.executable,
                 prompt: str = "", message_id: str = "",
-                pre_tool: Mapping[str, Sequence[object]] | None = None) -> Plan:
-    """A native start of Cursor's interactive agent.
+                pre_tool: Mapping[str, Sequence[object]] | None = None,
+                grok: Mapping[str, Sequence[object]] | None = None) -> Plan:
+    """A native start of Cursor's interactive agent, or of Grok Build under its name.
+
+    ``grok`` is given when the program is Grok Build: the hooks that go in its own project
+    file (``GROK_HOOKS``), empty for a lane that has none.
 
     ``arguments`` exclude the executable. The lane's observation hooks, any required hook
     file the registry left in ``directory`` (``cursor-hooks.json``) and the lane's Kindex
@@ -716,6 +783,10 @@ def cursor_plan(arguments: Sequence[str], *, executable: str, directory: pathlib
     hooks: dict[str, list[object]] = {event: [{"command": command}] for event in CURSOR_EVENTS}
     extra = directory / "cursor-hooks.json"
     if extra.exists():
+        if grok is not None:
+            # Its guard asks before every tool; Grok Build runs Cursor's entries before three.
+            raise ValueError("this lane requires a guard that is not qualified with Grok "
+                             "Build, which now answers as cursor-agent: choose another agent")
         document = json.loads(extra.read_text(encoding="utf-8"))
         required = document.get("hooks") if isinstance(document, dict) else None
         if not isinstance(required, dict):
@@ -728,6 +799,8 @@ def cursor_plan(arguments: Sequence[str], *, executable: str, directory: pathlib
         # The project boundary first: its deny stands whatever a later hook answers.
         hooks[event] = [*entries, *hooks.get(event, [])]
     files = {CURSOR_HOOKS: json.dumps({"version": 1, "hooks": hooks}, sort_keys=True).encode()}
+    if grok:
+        files[GROK_HOOKS] = json.dumps({"hooks": dict(grok)}, sort_keys=True).encode()
     for source, relative in (("cursor-mcp.json", CURSOR_MCP), ("cursor-cli.json", CURSOR_CLI)):
         if (directory / source).exists():
             files[relative] = (directory / source).read_bytes()

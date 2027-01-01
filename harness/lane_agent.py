@@ -619,6 +619,16 @@ def preflight(
         )
         if result.returncode != 0:
             said = (result.stdout + result.stderr).strip().splitlines()
+            if "not logged in" not in " ".join(said).lower():
+                # A wrapper in front of Codex that refuses it, or a Codex that cannot start,
+                # says nothing about the sign-in: a new one would not help.
+                raise PreflightRefused(
+                    f"`{chosen.executable} login status` ended with {result.returncode} without "
+                    f"saying whether Codex is signed in for CODEX_HOME={home}"
+                    + (f" ({said[0][:200]})" if said else ""),
+                    f"do what that message says, or run `{chosen.executable} login status` "
+                    "yourself to see it",
+                )
             raise PreflightRefused(
                 f"Codex is not signed in for CODEX_HOME={home}"
                 + (f" ({said[0][:120]})" if said else ""),
@@ -1152,6 +1162,15 @@ def run_lane(
             lane_role = slot.split(".", 1)[0]
             author_bound = None
             pre_tool = None
+            grok: dict[str, list[dict[str, object]]] | None = None
+            if dialect == "cursor":
+                # Grok Build answers as `cursor-agent` once it is installed over Cursor's CLI.
+                for variable, value in native_session.GROK_ENVIRONMENT.items():
+                    child_env.setdefault(variable, value)
+                if native_session.is_grok_build(launcher.path, child_env):
+                    grok = {}
+                    child_env["SHELL"] = native_session.grok_shell(
+                        native_dir or log.parent, child_env)
             if project_boundary.is_author(lane_role):
                 bound = project_boundary.lane_boundary(
                     pathlib.Path.cwd(), run_root, child_env,
@@ -1162,12 +1181,16 @@ def run_lane(
                                 "servers": list(bound.lane_servers),
                                 "spool": str(spool)}
                 if dialect in ("claude", "codex", "cursor"):
+                    asks = "grok" if grok is not None else dialect
+                    held = project_boundary.entries(asks, project_boundary.hook_command(
+                        sys.executable, dialect=asks, role=lane_role, boundary=bound,
+                        spool=spool))
+                    if grok is not None:
+                        grok, held = held, {}
+                        child_env.update(author_config.grok_environment(child_env))
                     # Its own Kindex's guidance comes after the boundary at every event.
                     pre_tool = lane_guidance.merged(
-                        project_boundary.entries(dialect, project_boundary.hook_command(
-                            sys.executable, dialect=dialect, role=lane_role, boundary=bound,
-                            spool=spool)),
-                        lane_guidance.entries(dialect, guidance) if guidance else {})
+                        held, lane_guidance.entries(dialect, guidance) if guidance else {})
             if chosen is not None and chosen.dialect in ("muse", "agy"):
                 # Muse and Antigravity are hosted through their own session servers
                 # (protocol_host): no terminal UI is driven and nothing is written into the
@@ -1213,7 +1236,7 @@ def run_lane(
                 native_plan = native_session.cursor_plan(
                     argv[1:], executable=launcher.path, directory=native_dir or log.parent,
                     slot=slot, workspace=pathlib.Path.cwd(), python=sys.executable,
-                    pre_tool=pre_tool,
+                    pre_tool=pre_tool, grok=grok,
                     **(dict(prompt=argv_prompt(prompt, pathlib.Path.cwd()),
                             message_id=launch_message_id) if launch_message_id else {}))
             else:

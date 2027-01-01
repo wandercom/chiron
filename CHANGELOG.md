@@ -7,6 +7,12 @@ public API is still pre-1.0.
 
 ### Added
 
+- A `cursor-agent` lane starts when Grok Build answers under that name. Its first prompt no longer
+  waits for ever, the project boundary is asked before every one of its tools, and it does not
+  read the operator's shell profile. See
+  [`cursor-agent` may be Grok Build](docs/HARNESS.md#cursor-agent-may-be-grok-build). An `agent`
+  entry in `FACTORY_AGENT_BIN` is left alone instead of stopping the run, and a Codex wrapper that
+  refuses is reported with its own words instead of as a missing sign-in.
 - The Coder and the Tester each start from the `.kin` at their checkout and change it in their
   own copy, with Kindex's background guidance on. Neither sees the other's records or advice
   while they work. The Validator can withhold a record or a file of it from either

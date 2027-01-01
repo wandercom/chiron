@@ -447,6 +447,26 @@ reads the operator's own graph. The lane runs `kin prime` from its own instead.
 - **Interrupt** is refused for these sessions: Claude Code runs no stop hook for an
   interrupted turn, so the harness could not tell a stopped turn from a running one.
 
+### `cursor-agent` may be Grok Build
+
+Grok Build installs itself under Cursor's command name. Factory asks the program which one it is
+(`--version`) and starts either. What follows was run with Grok Build 1.0.122 on 2027-01-01,
+through a real lane with a local model: first prompt, messages, a restart of the ended session.
+
+- It runs the hooks of `.cursor/hooks.json` only when `GROK_CURSOR_HOOK_ENTRIES=1`, which the
+  lane sets. Without it the lane never reports its start and its first prompt waits for ever.
+- It runs Cursor's entries before a shell command, a file read and a server call alone. The
+  project boundary therefore goes in its own `.grok/hooks/factory-lane.json`, before every tool.
+  A write, read, listing, search, edit, shell command and monitor outside the project were each
+  refused there, and the session then wrote inside it.
+- A required guard (Signet) is given to Cursor as Cursor's entries, so a Grok Build lane that
+  needs one is refused.
+- At every start it asks its shell for a login environment, which would read the operator's shell
+  profile. It is given a shell of the same name that leaves the login option out.
+- For an author it takes nothing from the home folder's Claude Code and Cursor settings. It has no
+  switch for its own `~/.grok`: instructions there still reach it, and a call to a server named
+  there is refused by the boundary.
+
 ### Cursor lanes are Cursor's own interactive agent
 
 A `cursor-agent` lane runs `agent --workspace <clone>` interactively on the same terminal

@@ -571,7 +571,8 @@ CURSOR_LANE_SERVER = LANE_SERVER
 class CursorAgent(Harness):
     """Cursor's agent CLI, interactive (Grok and the other models Cursor serves): the
     operator's own sign-in, rules, hooks and MCP servers, all untouched and all still loaded.
-    The model name carries the reasoning effort (``grok-4.7-xhigh``).
+    The model name carries the reasoning effort (``grok-4.7-xhigh``). The command may be Grok
+    Build, which installs itself under this name: see ``native_session.GROK_ENVIRONMENT``.
 
     The lane's hooks and its Kindex reach it the one lane-scoped way Cursor offers: the
     project files ``.cursor/hooks.json`` and ``.cursor/mcp.json`` in the lane's own clone,

@@ -17,8 +17,10 @@ Claude Code takes all three as launch options (run against 2.1.358, 2027-01-01).
 the servers, the connectors and the memory (codex-cli 0.180.0, same day), and an author whose
 Codex cannot be shown to have left them out is not started. **Not enforced:** Codex has no
 option for the home folder's ``AGENTS.md``, so the lane's protocol says that such lines are not
-for it; and any other client loads what the operator gave it, held by the boundary and that
-protocol text alone.
+for it. Grok Build (1.0.122, same day) is kept from what it would borrow from the home folder's
+Claude Code and Cursor settings, and has no option for its own ``~/.grok``. Any other client
+loads what the operator gave it. All of these are held by the boundary and that protocol text
+alone.
 
 Nothing here writes the operator's configuration.
 """
@@ -75,6 +77,23 @@ def claude_settings(project: pathlib.Path, environ: Mapping[str, str]) -> dict[s
                 f"{at}/CLAUDE.md", f"{at}/CLAUDE.local.md", f"{at}/AGENTS.md",
                 f"{at}/.claude/CLAUDE.md", f"{at}/.claude/rules/**")))
     return {"claudeMdExcludes": list(patterns), "autoMemoryEnabled": False}
+
+
+def grok_environment(environ: Mapping[str, str]) -> dict[str, str]:
+    """Variables with which Grok Build reads none of what it would take from the home folder's
+    Claude Code and Cursor settings. Each switch covers the project's own files of that kind
+    too, so one is used only where the home folder holds something for it to keep out; the
+    project's ``AGENTS.md`` and ``CLAUDE.md`` are read whatever these say."""
+
+    home = pathlib.Path(environ.get("HOME") or pathlib.Path.home())
+    found = {"GROK_CLAUDE_MCPS_ENABLED": "false"}  # the home folder's servers, and no others
+    for vendor in ("claude", "cursor"):
+        folder = home / f".{vendor}"
+        for cell, names in (("AGENTS", ("AGENTS.md", "AGENT.md", "CLAUDE.md", "CLAUDE.local.md")),
+                            ("RULES", ("rules",)), ("SKILLS", ("skills", "commands"))):
+            if any((folder / name).exists() for name in names):
+                found[f"GROK_{vendor.upper()}_{cell}_ENABLED"] = "false"
+    return found
 
 
 def codex_arguments(executable: str, cwd: pathlib.Path, environ: Mapping[str, str], *,
