@@ -1,7 +1,8 @@
 """Regression tests for rejection evidence in docs/ARCH-FEEDBACK.md, Reading the report.
 
 A caller may annotate one rejection without changing any other projection
-or reissuing any receipt. The CLI must preserve the complete report.
+or reissuing any receipt. The CLI follow-up requires one complete report
+on success, a diagnostic with status 2 on refusal and no writes in either case.
 """
 
 import json
@@ -16,7 +17,16 @@ from pathlib import Path
 import pytest
 
 from factory_core.arch_feedback import evaluate
-from tests.test_independent_arch_feedback import case, event, inspect, label, pin, sha
+from tests.test_independent_arch_feedback import (
+    case,
+    event,
+    inspect,
+    label,
+    pin,
+    pred_key,
+    run,
+    sha,
+)
 from tests.test_independent_arch_feedback_amend03 import variant
 from tests.test_independent_arch_feedback_amend04 import bounded_fixture
 
@@ -165,9 +175,15 @@ def _mixed_report():
         "known_legitimate": 0,
         "incomplete": 0,
     }
+    observations = {label(o): o for o in fixture["observations"]}
     assert [row["label_key"] for row in report["rows"]] == sorted(expected)
     for row in report["rows"]:
         evidence, route = expected[row["label_key"]]
+        # A valid receipt can still bind the wrong observation to a collision.
+        observation = observations[row["label_key"]]
+        assert row["run_digest"] == run(observation)
+        assert row["prediction_key"] == pred_key(observation["prediction"])
+        assert row["prediction_digest"] == sha(observation["prediction"])
         assert row["rejected_dependencies"] == _ordered(evidence)
         assert (row["route"], row["reason"]) == route
         voted = row["label_key"] == vote["label_key"]
@@ -271,19 +287,23 @@ def _check_annotations(report, expected):
             assert record["reason"] == f"edit-{owner}-{index}"
 
 
+def _directory_entries(directory):
+    # Replacing case.json can preserve its name, bytes and even its mtime.
+    return {entry.name: entry.lstat().st_ino for entry in directory.iterdir()}
+
+
 def _run_cli(tmp_path, payload, *, repeat=False):
     path = tmp_path / "case.json"
     path.write_bytes(payload)
     # Make a same-byte rewrite visible even on a filesystem with coarse timestamps.
     os.utime(path, (1, 1))
     original_mtime = path.stat().st_mtime_ns
-    args = ["--fixture", path.name]
-    if repeat:
-        args.append(f"--fixture={path.name}")
+    args = ["--fixture", path.name] * (2 if repeat else 1)
 
     # Exercise a colon even in ordinary checkouts. A path list would split this name.
     source = tmp_path / "source:tree"
     source.symlink_to(Path(__file__).resolve().parents[1], target_is_directory=True)
+    entries = _directory_entries(tmp_path)
     result = subprocess.run(
         [
             sys.executable,
@@ -303,7 +323,7 @@ def _run_cli(tmp_path, payload, *, repeat=False):
         timeout=5,
         check=False,
     )
-    assert set(tmp_path.iterdir()) == {path, source}
+    assert _directory_entries(tmp_path) == entries
     assert path.read_bytes() == payload
     assert path.stat().st_mtime_ns == original_mtime
     return result
@@ -333,7 +353,7 @@ def test_cli_matches_complete_rejection_report_without_writing(tmp_path):
 
 @pytest.mark.parametrize("fault", ["malformed-json", "v1", "unknown-mode", "repeated-fixture"])
 def test_cli_refusals_exit_two_without_writing(tmp_path, fault):
-    """A generic nonzero exit or a touched fixture would evade the other refusal checks."""
+    """A missing command, generic nonzero exit or rewritten fixture is not a valid refusal."""
     # Start with the successful CLI input so only the selected fault can cause refusal.
     fixture, *_ = _mixed_case()
     if fault == "v1":
@@ -347,5 +367,8 @@ def test_cli_refusals_exit_two_without_writing(tmp_path, fault):
     result = _run_cli(tmp_path, payload, repeat=fault == "repeated-fixture")
     assert result.returncode == 2, result.stderr
     assert result.stdout == b""
-    assert result.stderr.strip()
-    assert b"traceback" not in result.stderr.lower()
+    diagnostic = result.stderr.strip().lower()
+    assert diagnostic
+    assert b"traceback" not in diagnostic
+    # The command parser can also exit 2 without ever reaching the fixture.
+    assert b"invalid choice: 'arch-feedback'" not in diagnostic
