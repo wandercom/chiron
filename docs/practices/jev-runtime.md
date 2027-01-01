@@ -32,13 +32,9 @@ messages, refuses linked evidence and reports absent context as uncovered. Avail
 are those declared by current questions; no extra document must be created merely to satisfy
 a field. Supply excerpts only when they are meaningful evidence for the current work.
 
-The run retains explicit profile permission from `[system_one] profile = true` in the normal
-Factory configuration, with `FACTORY_SYSTEM_ONE_PROFILE=1` or `0` taking precedence at creation.
-The default is false. Startup, resume and checkpoints use the retained choice. Only the
-existing bounded HTTP child sources the authorized profile and returns validated observations;
-provider keys do not enter agent or candidate environments. Without a usable key or service,
-checks are unavailable and ordinary work continues. No profile edit or automatic global
-profile sourcing is introduced.
+The key comes from the environment of the process that makes the check. No shell start-up file
+is read for one, and provider keys do not enter agent or candidate environments. Without a
+usable key or service, checks are unavailable and ordinary work continues.
 
 Artifact attribution also runs at endgame and after the ordinary `run_record.py pr` create/edit
 helper. The helper performs one authorized mutation, then fetches the actual PR head/body and

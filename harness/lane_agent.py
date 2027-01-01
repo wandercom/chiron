@@ -624,7 +624,7 @@ def preflight(
                 + (f" ({said[0][:120]})" if said else ""),
                 remediation,
             )
-        if billing == "plan" and "api key" in (result.stdout + result.stderr).lower():
+        if billing == "plan" and agents.codex_bills_key(result.stdout + result.stderr):
             raise PreflightRefused(
                 f"Codex is signed in with an API key for CODEX_HOME={home}, not the ChatGPT plan",
                 f"CODEX_HOME={quoted} codex login --device-auth   (or launch the lane --metered)",
@@ -674,12 +674,6 @@ def preflight(
             # is refused there with its fix, and never answered for from another PATH.
             launcher = None
         program = launcher.path if launcher is not None else chosen.executable
-        if launcher is not None and launcher.via in {"login-shell", "login-shell-executable"}:
-            # The operator's own function decides the account and configuration the session
-            # runs with. Asking a bare `claude` about its sign-in would answer for a different
-            # start than the one about to happen, and could refuse a launcher that works. The
-            # session shows its own sign-in state; until it reports started it is "starting".
-            return f"claude-launcher:{launcher.name}:sign-in-not-checked"
         remediation = "claude auth login   (once, as this user, with the Claude subscription)"
         # In the environment the lane will run in, not whatever this process inherited:
         # another PATH or profile could answer for a different program or account.
@@ -692,8 +686,7 @@ def preflight(
             document = None
         if not isinstance(document, dict) or document.get("loggedIn") is not True:
             raise PreflightRefused("Claude Code is not signed in", remediation)
-        on_key = document.get("authMethod") in ("api_key", None) or document.get("apiKeySource")
-        if billing == "plan" and on_key:
+        if billing == "plan" and agents.claude_bills_key(document):
             raise PreflightRefused(
                 f"Claude Code would bill an API key ({document.get('apiKeySource')}), "
                 "not the plan",
@@ -1145,7 +1138,36 @@ def run_lane(
                 raise ValueError(f"{argv[0]} is not on PATH")
             else:
                 # claude-ollama talks only to the loopback server its own variables name.
-                launcher = native_session.Launcher(argv[0], "executable", path=found)
+                launcher = native_session.Launcher(argv[0], found)
+            # A Coder or Tester is held to its own project in every provider: the same
+            # decision, given to each as its own pre-tool hook or permission answer
+            # (harness/project_boundary.py). Its scratch folder is already in the project
+            # (tmux_lane.sh), kept out of commits.
+            import author_config
+            import lane_guidance
+            import project_boundary
+
+            dialect = chosen.dialect if chosen is not None else "claude"
+            guidance = os.environ.get(lane_guidance.ENV, "")
+            lane_role = slot.split(".", 1)[0]
+            author_bound = None
+            pre_tool = None
+            if project_boundary.is_author(lane_role):
+                bound = project_boundary.lane_boundary(
+                    pathlib.Path.cwd(), run_root, child_env,
+                    lane_servers=author_config.lane_servers(dialect))
+                spool = (native_dir or log.parent) / f"{slot}-needs-spool.jsonl"
+                author_bound = {"role": lane_role, "project": bound.project,
+                                "readable": list(bound.readable), "closed": list(bound.closed),
+                                "servers": list(bound.lane_servers),
+                                "spool": str(spool)}
+                if dialect in ("claude", "codex", "cursor"):
+                    # Its own Kindex's guidance comes after the boundary at every event.
+                    pre_tool = lane_guidance.merged(
+                        project_boundary.entries(dialect, project_boundary.hook_command(
+                            sys.executable, dialect=dialect, role=lane_role, boundary=bound,
+                            spool=spool)),
+                        lane_guidance.entries(dialect, guidance) if guidance else {})
             if chosen is not None and chosen.dialect in ("muse", "agy"):
                 # Muse and Antigravity are hosted through their own session servers
                 # (protocol_host): no terminal UI is driven and nothing is written into the
@@ -1169,7 +1191,9 @@ def run_lane(
                     control=sorted({log.parent.resolve(), exits.parent.resolve(),
                                     session_file.parent.resolve(),
                                     (run_root / "tmux-lanes").resolve()})
-                    if boundary_record is not None and session_file is not None else ())
+                    if boundary_record is not None and session_file is not None else (),
+                    author_boundary=author_bound,
+                    guidance=guidance if author_bound else "")
             elif chosen is not None and chosen.dialect == "codex":
                 # Codex runs lane hooks from its workspace, takes its first message as its
                 # launch argument and later ones through its own queue command.
@@ -1180,7 +1204,7 @@ def run_lane(
                     argv[1:], executable=launcher.path, directory=native_dir or log.parent,
                     slot=slot, workspace=pathlib.Path.cwd(),
                     prompt=argv_prompt(prompt, pathlib.Path.cwd()), python=sys.executable,
-                    message_id=launch_message_id)
+                    message_id=launch_message_id, pre_tool=pre_tool)
             elif chosen is not None and chosen.dialect == "cursor":
                 # Cursor reads lane hooks and the lane's Kindex only from its workspace.
                 # A restart of an ended session carries the message that restarts it, as its
@@ -1189,12 +1213,30 @@ def run_lane(
                 native_plan = native_session.cursor_plan(
                     argv[1:], executable=launcher.path, directory=native_dir or log.parent,
                     slot=slot, workspace=pathlib.Path.cwd(), python=sys.executable,
+                    pre_tool=pre_tool,
                     **(dict(prompt=argv_prompt(prompt, pathlib.Path.cwd()),
                             message_id=launch_message_id) if launch_message_id else {}))
             else:
                 native_plan = native_session.plan(
                     argv[1:], launcher=launcher, directory=native_dir or log.parent,
-                    slot=slot, name=f"{run_root.name}-{slot}", python=sys.executable)
+                    slot=slot, name=f"{run_root.name}-{slot}", python=sys.executable,
+                    pre_tool=pre_tool,
+                    confine=author_config.claude_settings(pathlib.Path.cwd(), child_env)
+                    if author_bound and dialect == "claude" else None)
+            if author_bound and dialect == "codex":
+                # An author gets its lane's server alone; the operator's stay configured for
+                # their own sessions. A Codex that cannot be shown to leave them out is not started.
+                def within(asked: list[str]) -> list[str]:
+                    # As the lane itself will run: behind its boundary where it has one.
+                    bounded = validator_boundary.model_command(
+                        asked, boundary_record, boundary_role, pathlib.Path.cwd())
+                    return trusted_start.isolated(bounded) if bounded is not asked else asked
+
+                options = author_config.codex_arguments(
+                    launcher.path, pathlib.Path.cwd(), child_env, within=within)
+                at = 2 if native_plan.resumed else 1
+                native_plan = dataclasses.replace(native_plan, argv=(
+                    *native_plan.argv[:at], *options, *native_plan.argv[at:]))
             # The seat's own folder, and for Codex the lane's own report hooks, are trusted in
             # the agent's own configuration, so the seat does not wait at a trust question.
             import seat_trust
@@ -1263,12 +1305,14 @@ def run_lane(
                     pass
             # A guard or custody required of a hosted session is a refusal of the start as
             # such (77), not a start that could not be made (127).
+            import author_config
             import protocol_host
 
-            # A boundary that was handed over and cannot be relied on is a start that
-            # must not be made (70).
+            # A boundary that was handed over and cannot be relied on, or an author that
+            # could have the operator's own memory, is a start that must not be made (70).
             refused = (77 if isinstance(error, protocol_host.GuardRequired)
-                       else 70 if isinstance(error, protocol_host.BoundaryUnusable) else 127)
+                       else 70 if isinstance(error, (protocol_host.BoundaryUnusable,
+                                                     author_config.NotConfined)) else 127)
             _append(log, f"lane-agent: could not start {argv[0]}: {error}\n".encode())
             marker = f"__LANE_EXIT__ {slot} rc={refused}\n"
             _append(log, marker.encode())
@@ -1787,7 +1831,7 @@ def run_lane(
 CORE_SHELL_POLICY = 'shell_environment_policy={inherit="core",ignore_default_excludes=false}'
 RESERVED_ENV = frozenset({"HOME", "USER", "PATH", "TMPDIR", "TERM", "SHELL", "LANG", "CODEX_HOME",
                           "FACTORY_RUNS_DIR", "HARNESS_RUN_ROOT", "KINDEX_REVIEW_WORKER",
-                          PROVIDER_ENV})
+                          "KIN_PROJECT_PATH", "FACTORY_LANE_KINDEX_HOOKS", PROVIDER_ENV})
 
 
 @dataclass(frozen=True)

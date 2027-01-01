@@ -768,7 +768,6 @@ PY
   SAFE_SHELL="${SHELL:-/bin/bash}"
   # The generated lane commands are quoted for Bash, and tmux hands a one-string command to
   # its default-shell. Start them as "$LANE_BASH" -c <command>, on the Bash running this script.
-  # SAFE_SHELL stays the operator's login shell: the lane resolves their Claude launcher in it.
   LANE_BASH="$BASH"
   SAFE_LANG="${LANG:-en_US.UTF-8}"
   SAFE_CODEX_HOME="${CODEX_HOME:-$SAFE_HOME/.codex}"
@@ -975,6 +974,8 @@ PY
     "$REPOSITORY" "$BRIEF_MANIFEST" "$ROOT" "$D" <<'PY'
 import hashlib, json, os, pathlib, sys
 
+import author_config
+
 source, destination = map(pathlib.Path, sys.argv[1:3])
 role, slot, standard, environment, wall, wrap, review, resumable, clock = sys.argv[3:12]
 repository, manifest = pathlib.Path(sys.argv[12]), pathlib.Path(sys.argv[13])
@@ -1024,7 +1025,7 @@ if environment:
     protocol += "- Your shell commands run with this environment:\n" + environment + "\n"
 # What this lane's provider needs said (harness/agents.py protocol_note), e.g. which MCP
 # server is the lane's own Kindex.
-protocol += os.environ.get("LANE_PROTOCOL_NOTE", "")
+protocol += os.environ.get("LANE_PROTOCOL_NOTE", "") + author_config.NOTE
 git_dir = repository / ".git"
 if not git_dir.is_dir() or git_dir.is_symlink():
     raise SystemExit("tmux-lane: the lane repository has no .git directory to hold its brief")
@@ -1138,6 +1139,10 @@ PY
     # (The lane's Kindex home stays in the clone: the provider's own child server writes it.)
     [ "$AGENT" != agy ] || AGENT_HOME="$TMUX_ROOT/$SLOT-agent-home"
   fi
+  # An author works only in its project, so its throwaway files have a folder there, whichever
+  # model it runs on, and no commit carries it.
+  "$FACTORY_PYTHON" "$D/project_boundary.py" prepare --workspace "$REPOSITORY" >/dev/null || \
+    refuse 70 "the lane's scratch folder cannot be made in its project"
   # Kindex scoped to this lane's own copy of the target's .kin (harness/lane_kindex.py).
   SEED_ARGS=()
   [ ! -e "$ROOT/lane-seed.jsonl" ] || SEED_ARGS=(--seed "$ROOT/lane-seed.jsonl")
@@ -1147,7 +1152,7 @@ PY
   [ -z "$KINDEX_BRIEF" ] || BRIEFING_ARGS=(--briefing "$REPOSITORY/.git/factory-brief/kindex.md")
   KINDEX=$("$FACTORY_PYTHON" "$D/lane_kindex.py" prepare --repo "$REPOSITORY" \
     --home "$KINDEX_HOME" ${SEED_ARGS[@]+"${SEED_ARGS[@]}"} \
-    ${BRIEFING_ARGS[@]+"${BRIEFING_ARGS[@]}"}) || exit 70
+    ${BRIEFING_ARGS[@]+"${BRIEFING_ARGS[@]}"} --guide "$AGENT") || exit 70
   # The seed may not move between the check above and the load: the store must hold what was checked.
   printf '%s' "$KINDEX" | "$FACTORY_PYTHON" -c '
 import json, sys
@@ -1187,7 +1192,7 @@ PY
   fi
   DIALOGUE_BASELINE=$("$FACTORY_PYTHON" "$D/lane_admission.py" --root "$ROOT" --run "$RUN" \
     --role "$ROLE" --action baseline) || refuse 70 "cannot retain dialogue baseline"
-  PLANNED=$(LANE_POLICY="$POLICY_RECORD" LANE_OVERAGE="$OVERAGE" LANE_NEXT_BEST="$NEXT_BEST" LANE_START_REQUIRES="$START_REQUIRES" LANE_MEMORY_ISOLATION="$MEMORY_ISOLATION" LANE_NATIVE_BLOCKER="$NATIVE_BLOCKER" LANE_DIALOGUE_BASELINE="$DIALOGUE_BASELINE" LANE_PERSISTENT="$PERSISTENT" LANE_NATIVE_DIR="$AGENT_HOME" LANE_CLAUDE_LAUNCHER="${FACTORY_CLAUDE_LAUNCHER:-}" LANE_AUTHOR_CUSTODY="$AUTHOR_CUSTODY" LANE_KERNEL_BOUNDARY="$BOUNDARY_RECORD" LANE_INDEPENDENCE="$INDEPENDENCE" "$FACTORY_PYTHON" - "$RUN" "$ROLE" "$AGENT" "$REPOSITORY" \
+  PLANNED=$(LANE_POLICY="$POLICY_RECORD" LANE_OVERAGE="$OVERAGE" LANE_NEXT_BEST="$NEXT_BEST" LANE_START_REQUIRES="$START_REQUIRES" LANE_MEMORY_ISOLATION="$MEMORY_ISOLATION" LANE_NATIVE_BLOCKER="$NATIVE_BLOCKER" LANE_DIALOGUE_BASELINE="$DIALOGUE_BASELINE" LANE_PERSISTENT="$PERSISTENT" LANE_NATIVE_DIR="$AGENT_HOME" LANE_CLAUDE_LAUNCHER="${FACTORY_CLAUDE_LAUNCHER:-}" LANE_AUTHOR_CUSTODY="$AUTHOR_CUSTODY" LANE_KERNEL_BOUNDARY="$BOUNDARY_RECORD" LANE_READABLE_ROOTS="${FACTORY_READABLE_ROOTS:-}" LANE_INDEPENDENCE="$INDEPENDENCE" "$FACTORY_PYTHON" - "$RUN" "$ROLE" "$AGENT" "$REPOSITORY" \
     "$PROMPT" "$PROMPT_DIGEST" "$TASK_DIGEST" "$PROFILE_DIGEST" \
     "$REPOSITORY_RECEIPT" "$AGENT_VERSION" "$MODEL" "$KINDEX" \
     "$LANE" "$SLOT" "$INSTANCE" "$ROUND" "$ACTION" "$METERED" "$PROMPT_VIA" "$AGENT_TTY" \
@@ -1232,6 +1237,9 @@ print(json.dumps({
     **({"native": {"dir": os.environ["LANE_NATIVE_DIR"],
                    "claude_launcher": os.environ["LANE_CLAUDE_LAUNCHER"] or None}}
        if os.environ["LANE_PERSISTENT"] == "1" else {}),
+    # What else the operator lets an author read (harness/project_boundary.py); a resume
+    # keeps the launch's, whoever restarts the lane.
+    "readable_roots": os.environ["LANE_READABLE_ROOTS"],
     # What the lane actually ran, for provenance: the model, where it came from (operator,
     # codex-config, agy-config or agent), and config overrides, which a resume reuses.
     "model": model,
@@ -1286,7 +1294,8 @@ print(json.dumps({
     "kindex": json.loads(kindex),
     # "lane-only": the lane sees its scoped Kindex and none of the operator's MCP servers.
     # "beside-operator": the operator's settings and servers are intact and the lane's Kindex
-    # is added beside them, so memory is not a boundary between the lanes.
+    # is added beside them: the project boundary refuses their tools where the provider shows a
+    # call before making it, and the lane's protocol says they are not the lane's.
     "memory_isolation": os.environ["LANE_MEMORY_ISOLATION"],
     # Why this provider still runs in print mode with a private configuration, or null.
     "native_blocker": os.environ["LANE_NATIVE_BLOCKER"] or None,
@@ -1365,9 +1374,15 @@ PY
   fi
   THREAD_FILE="$TMUX_ROOT/$SLOT-thread-id"
   CODEX_EVENTS="$TMUX_ROOT/$SLOT-codex-events.jsonl"
+  # A `kin` typed in the lane's shell is the lane's own (harness/lane_kindex.py), and any other
+  # Kindex a rebuilt PATH still finds opens this copy's store, never the operator's graph. With a
+  # kernel boundary the lane can write that folder, so it stays off the trusted programs' PATH.
+  KINDEX_COMMAND=""
+  [ "$BOUNDARY_RECORD" != null ] || KINDEX_COMMAND=$(printf '%s' "$KINDEX" | "$FACTORY_PYTHON" -c \
+    'import json,sys; print(json.load(sys.stdin)["command_path"])')
   factory_otel_env
   printf -v ENV_PREFIX '%s HOME=%q USER=%q PATH=%q TMPDIR=%q TERM=%q SHELL=%q LANG=%q CODEX_HOME=%q FACTORY_RUNS_DIR=%q HARNESS_RUN_ROOT=%q' \
-    "$FACTORY_OTEL_ENV_PREFIX" "$SAFE_HOME" "$SAFE_USER" "$LANE_PATH" "$SAFE_TMPDIR" "$SAFE_TERM" "$SAFE_SHELL" "$SAFE_LANG" "$SAFE_CODEX_HOME" \
+    "$FACTORY_OTEL_ENV_PREFIX" "$SAFE_HOME" "$SAFE_USER" "${KINDEX_COMMAND:+$KINDEX_COMMAND:}$LANE_PATH" "$SAFE_TMPDIR" "$SAFE_TERM" "$SAFE_SHELL" "$SAFE_LANG" "$SAFE_CODEX_HOME" \
     "$FACTORY_RUNS_ROOT" "$ROOT"
   for CA_SETTING in ${FACTORY_CA_ENV[@]+"${FACTORY_CA_ENV[@]}"}; do
     printf -v CA_QUOTED ' %q' "$CA_SETTING"
@@ -1385,8 +1400,15 @@ PY
   # stay silent under KINDEX_REVIEW_WORKER=1; the lane is briefed from its own scoped Kindex
   # instead (.git/factory-brief/kindex.md, or a Claude lane's own SessionStart hook, which starts
   # from env -i). Only Kindex's hook commands read it; its MCP servers and every other hook
-  # are unchanged.
+  # are unchanged. The lane's own guidance hooks start from an empty environment as well
+  # (harness/lane_guidance.py): the wrapper is told here where they are.
   ENV_PREFIX+=" KINDEX_REVIEW_WORKER=1"
+  printf -v KINDEX_ENV ' KIN_PROJECT_PATH=%q FACTORY_LANE_KINDEX_HOOKS=%q' "$REPOSITORY" \
+    "$(printf '%s' "$KINDEX" | "$FACTORY_PYTHON" -c \
+      'import json,sys; print((json.load(sys.stdin).get("guidance") or {}).get("command") or "")')"
+  ENV_PREFIX+="$KINDEX_ENV"
+  printf -v READABLE_ENV ' FACTORY_READABLE_ROOTS=%q' "${FACTORY_READABLE_ROOTS:-}"
+  ENV_PREFIX+="$READABLE_ENV"
   case "$AGENT:$POLICY_FAST" in claude:off|claude-ollama:off)
     ENV_PREFIX+=" CLAUDE_CODE_DISABLE_FAST_MODE=1" ;;
   esac
@@ -1429,8 +1451,8 @@ PY
   [ "${FACTORY_LANE_SANDBOX:-on}" != off ] || CODEX_SANDBOX_ARG="--dangerously-bypass-approvals-and-sandbox"
   # Codex refuses --ask-for-approval together with the bypass flag (rc=2), so the TUI takes one or the other.
   CODEX_POLICY_ARG="${CODEX_SANDBOX_ARG:---ask-for-approval never}"
-  # The operator's Codex configuration, rules, apps and MCP servers stay as they are. The lane
-  # adds its permission profile, shell policy and scoped Kindex as -c overrides beside them.
+  # The operator's Codex configuration and rules stay as they are. Their MCP servers, connectors
+  # and memories are left out of an author lane (harness/author_config.py). The lane adds its permission profile, shell policy and scoped Kindex as -c overrides beside them.
   # Both Codex lanes also pass allow_login_shell=false: a login shell (the operator's zsh) runs
   # their profile, which can rebuild PATH and drop the lane's tools (booking#199:
   # `zsh:3: command not found: git` in one shell after a commit had worked in another).
@@ -1457,7 +1479,8 @@ PY
       # Kindex) and its variables are built under the slot's agent home; the variables reach the
       # lane through an owner-only file the wrapper loads, never through this launch string. A
       # plan lane admits no API key, and the wrapper stops it if the harness reports per-use
-      # billing anyway. Claude Code keeps every operator setting, hook, plugin and MCP server.
+      # billing anyway. Claude Code keeps every operator setting, hook and plugin, and no other
+      # MCP server or instructions than the project's (harness/author_config.py).
       BILLING=plan
       [ "$METERED" != true ] || BILLING=metered
       CREDENTIALS="$TMUX_ROOT/$SLOT-credentials.env"
@@ -1468,9 +1491,7 @@ PY
         refuse 70 "the agent registry could not prepare $AGENT's lane home"
       case "$AGENT" in claude|claude-ollama)
         # No permission mode is imposed on Claude Code. FACTORY_LANE_SANDBOX=off is the
-        # configuration that adds its native permissive flag, retained with the turn. A
-        # launcher that is a shell function carries its own flags, and the wrapper passes
-        # no permission argument over it.
+        # configuration that adds its native permissive flag, retained with the turn.
         if [ "${FACTORY_LANE_SANDBOX:-on}" = off ]; then
           printf '%s\0' '--dangerously-skip-permissions' >> "$SETUP_OUT"
         fi ;;
@@ -1610,13 +1631,13 @@ PY
   append_event "$(mark active)"
   echo "tmux-lane: launched $AGENT${MODEL:+ ($MODEL)} in $RUN:$LANE as $SLOT"
   if [ "$MEMORY_ISOLATION" = beside-operator ]; then
-    echo "tmux-lane: memory: the operator's own settings and MCP servers are intact and the lane's Kindex is added beside them. Any memory server the operator configured is visible to this lane, so Coder/Tester independence rests on their separate inputs and clones, not on memory."
+    echo "tmux-lane: memory: the operator's own settings and MCP servers are intact and the lane's Kindex is added beside them. Any memory server the operator configured is visible to this lane; its protocol says it is not the lane's, and the project boundary refuses its tools wherever $AGENT shows a call before making it."
   fi
   [ -z "$NATIVE_BLOCKER" ] || echo "tmux-lane: open for this provider: $NATIVE_BLOCKER"
   [ -z "$START_REQUIRES" ] || echo "tmux-lane: this start asks you: $START_REQUIRES"
   case "$AGENT" in claude|claude-ollama)
     if [ "${FACTORY_LANE_SANDBOX:-on}" = off ]; then
-      echo "tmux-lane: permissions: you selected FACTORY_LANE_SANDBOX=off, so Claude Code is given --dangerously-skip-permissions (not when your launcher is your own shell function, which decides for itself)."
+      echo "tmux-lane: permissions: you selected FACTORY_LANE_SANDBOX=off, so Claude Code is given --dangerously-skip-permissions."
     else
       echo "tmux-lane: permissions: yours. The Factory passes Claude Code no permission mode; your launcher and your Claude Code settings decide what this lane may do without asking. If they ask, the question waits in the lane's window."
     fi ;;

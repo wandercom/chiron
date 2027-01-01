@@ -217,6 +217,18 @@ def test_coordinators_carry_the_operator_path_for_endgame_without_using_it(
     assert "/operator/rustup/bin" not in environment["PATH"].split(os.pathsep)
 
 
+@pytest.mark.parametrize("name, value", [
+    ("FACTORY_LANE_GUIDANCE", "off"), ("FACTORY_READABLE_ROOTS", "/shared/notes")])
+@pytest.mark.parametrize("seat", ["validator", "orchestrator"])
+def test_what_the_operator_chose_for_the_lanes_reaches_the_seat_that_starts_them(
+    launch, monkeypatch, seat, name, value,
+):
+    _, _, _, capture, invocation, _ = launch
+    monkeypatch.setenv(name, value)
+    _, environment, _ = invocation(capture(), seat)
+    assert environment[name] == value
+
+
 def test_the_ollama_guard_asks_the_recorded_entry(
     tmp_path, monkeypatch, request, fixture_coordinator_env,
 ):

@@ -52,6 +52,7 @@ def configuration(env: Mapping[str, str]) -> dict:
                 raise ValueError(f"invalid settings for {name} in {path}")
             if any(not isinstance(v, str) or "\0" in v for v in settings.values()):
                 raise ValueError(f"role choices must be literal strings in {path}")
+        # Older files may still hold this; nothing reads a shell profile any more.
         screen = config.get("system_one", {})
         if (not isinstance(screen, dict) or screen.keys() - {"profile"}
                 or ("profile" in screen and not isinstance(screen["profile"], bool))):
@@ -77,19 +78,6 @@ def configuration(env: Mapping[str, str]) -> dict:
                              f"in {path}")
         return config
     return {}
-
-
-def system_one_profile(environ: Mapping[str, str] | None = None) -> bool:
-    """Resolve explicit profile permission; never inspect a profile or credential value."""
-    env = os.environ if environ is None else environ
-    configured = configuration(env).get("system_one", {}).get("profile", False)
-    if "FACTORY_SYSTEM_ONE_PROFILE" in env:
-        value = env["FACTORY_SYSTEM_ONE_PROFILE"]
-        if value not in {"0", "1"}:
-            raise ValueError("FACTORY_SYSTEM_ONE_PROFILE must be 0 or 1")
-        return value == "1"
-    return configured
-
 
 
 def _native_adapter(agent: str) -> str:

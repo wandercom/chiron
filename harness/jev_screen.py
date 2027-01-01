@@ -14,7 +14,6 @@ import json
 import math
 import os
 import pathlib
-import signal
 import stat
 import subprocess
 import sys
@@ -241,65 +240,28 @@ def project(root: pathlib.Path, activity: Mapping[str, Any]) -> dict[str, str]:
     return {k: v for k, v in state.items() if v.strip()}
 
 
-def _profile_call(argv: list[str], env: dict[str, str], raw: bytes) -> subprocess.CompletedProcess:
-    # Profile commands can spawn children holding the response pipe. Own this new group
-    # so timeout cleanup cannot signal another run, and never wait indefinitely on its pipe.
-    child = subprocess.Popen(argv, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                             stderr=subprocess.DEVNULL, start_new_session=True)
-    try:
-        output, _ = child.communicate(raw, timeout=TIMEOUT)
-    except subprocess.TimeoutExpired:
-        try:
-            os.killpg(child.pid, signal.SIGKILL)
-        except ProcessLookupError:
-            pass
-        for stream in (child.stdin, child.stdout):
-            if stream is not None:
-                stream.close()
-        child.wait(timeout=1)  # Bounded cleanup after the request deadline.
-        raise ScreenError("deadline") from None
-    return subprocess.CompletedProcess(argv, child.returncode, output)
+def request(payload: dict[str, Any]) -> dict[str, Any]:
+    """Run one HTTP child under a total deadline; secrets never return to the caller.
 
-
-def request(payload: dict[str, Any], *, profile: bool | None = None) -> dict[str, Any]:
-    """Run one HTTP child under a total deadline; secrets never return to the caller."""
+    The key comes from this process's own environment or not at all: no shell start-up file is
+    read for one. Without it the observation is unavailable and the run goes on.
+    """
     credential_names = ("TYPESAFE_API_KEY", "JMC_JEV_API_KEY")
-    direct_key = any(os.environ.get(name) for name in credential_names)
-    if profile is None:
-        profile = os.environ.get("FACTORY_SYSTEM_ONE_PROFILE") == "1"
-    if not direct_key and not profile:
+    if not any(os.environ.get(name) for name in credential_names):
         raise ScreenError("missing-key")
     script = str(pathlib.Path(__file__).resolve())
-    argv = [sys.executable, "-I", script, "--request"]
     env = {name: os.environ[name] for name in
            ("HOME", "USER", "LOGNAME", "PATH", "LANG", "LC_ALL", "TMPDIR", *credential_names)
            if name in os.environ}
-    if not direct_key and profile:
-        # Source the explicitly authorized fixed profile only in this short-lived child.
-        # Keep its noise/traps off the response pipe; preserve payload stdin for HTTP.
-        wrapper = """
-readonly factory_http_python="$1" factory_http_script="$2"
-exec 3>&1 >/dev/null 2>&1
-[ -r "$HOME/.profile" ] || exit 77
-. "$HOME/.profile" </dev/null
-set +x +v
-trap - DEBUG RETURN ERR EXIT
-builtin exec "$factory_http_python" -I "$factory_http_script" --request >&3 3>&-
-"""
-        argv = ["/bin/bash", "--noprofile", "--norc", "-c", wrapper,
-                "factory-system-one-profile", sys.executable, script]
     try:
-        if not direct_key and profile:
-            result = _profile_call(argv, env, canonical(payload))
-        else:
-            result = subprocess.run(
-                argv, env=env, input=canonical(payload), stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL, timeout=TIMEOUT, check=False,
-            )
+        result = subprocess.run(
+            [sys.executable, "-I", script, "--request"], env=env, input=canonical(payload),
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=TIMEOUT, check=False,
+        )
     except subprocess.TimeoutExpired:
         raise ScreenError("deadline") from None
-    if result.returncode in {77, 78}:
-        raise ScreenError("profile-unavailable" if result.returncode == 77 else "missing-key")
+    if result.returncode == 78:
+        raise ScreenError("missing-key")
     if result.returncode or len(result.stdout) > MAX_RESPONSE:
         raise ScreenError("provider-unavailable")
     try:
@@ -379,7 +341,7 @@ def builder_review(report: dict, call=None) -> dict:
         results = evaluate(payload, call or request)
     except (OSError, ValueError, RuntimeError) as error:
         reason = str(error) if isinstance(error, ScreenError) else "provider-unavailable"
-        if reason not in {"missing-key", "profile-unavailable", "deadline",
+        if reason not in {"missing-key", "deadline",
                           "provider-unavailable", "invalid-response", "model-or-answer-mismatch",
                           "answer-set-mismatch", "invalid-probability"}:
             reason = "provider-unavailable"
@@ -437,7 +399,7 @@ def screen_observation(root: pathlib.Path, observation: dict, call=None) -> dict
     This is called by the resident observer, not a worker. Missing context stays visible;
     neither scores nor cached receipts control agents or establish completed human review.
     """
-    from run_record import profile_for_run, read_json, write_new
+    from run_record import read_json, write_new
 
     activities = []
     for entry in observation["entries"]:
@@ -454,8 +416,6 @@ def screen_observation(root: pathlib.Path, observation: dict, call=None) -> dict
     if not activities:
         return dict(status="unavailable", reason=("no-screenable-activity"
                     if observation["entries"] else "no-new-activity"), results={}, coverage={})
-    doc = read_json(root / "harness.json")
-    profile = profile_for_run(doc)
     states = []
     for entry, activity in activities:
         state = project(root, activity)
@@ -475,7 +435,7 @@ def screen_observation(root: pathlib.Path, observation: dict, call=None) -> dict
     }} for rid, rule in RULES.items() if coverage[rid]["covered"]}
     payload = dict(model=MODEL_ID, state=dict(observations=states), questions=questions)
     key = digest(dict(entries=[{k: row[k] for k in ("source", "start", "end", "sha256")}
-                               for row, _ in activities], payload=payload, profile=profile))[7:]
+                               for row, _ in activities], payload=payload))[7:]
     directory = root / "orchestrator" / "system-one"
     if (root / "orchestrator").is_symlink() or directory.is_symlink():
         raise ValueError("System One observation directory is a symlink")
@@ -506,10 +466,10 @@ def screen_observation(root: pathlib.Path, observation: dict, call=None) -> dict
     else:
         try:
             result["results"].update(evaluate(
-                payload, call or (lambda value: request(value, profile=profile))))
+                payload, call or request))
         except (OSError, ValueError, RuntimeError) as error:
             reason = (str(error) if isinstance(error, ScreenError) and str(error) in {
-                "missing-key", "profile-unavailable", "deadline", "provider-unavailable",
+                "missing-key", "deadline", "provider-unavailable",
                 "invalid-response", "model-or-answer-mismatch", "answer-set-mismatch",
                 "invalid-probability"} else "provider-unavailable")
     if reason:
@@ -774,7 +734,7 @@ def validate_review(
 
 def _http_request() -> None:
     key = os.environ.get("TYPESAFE_API_KEY") or os.environ.get("JMC_JEV_API_KEY")
-    os.environ.clear()  # Only this HTTP child held profile exports; none reach other processes.
+    os.environ.clear()  # Only this HTTP child held a key; it reaches no other process.
     if not key:
         raise ScreenError("missing-key")
 

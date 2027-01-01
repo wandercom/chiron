@@ -188,15 +188,15 @@ _NEXT_ROUND = ("once this round has ended, the lane's next round is launched wit
 #: showing it. Never advice that does not clear that kind.
 DIALOG_STEPS = {
     # tmux_lane.sh adds --dangerously-skip-permissions to Claude Code only for
-    # FACTORY_LANE_SANDBOX=off; a launcher that is the operator's shell function adds its own.
+    # FACTORY_LANE_SANDBOX=off; the operator's own launcher may add it too.
     # "No, exit" ends Claude Code (its BypassPermissionsModeDialog, 2.1.336).
     "bypass_permissions": (
         "It is Claude Code's confirmation of --dangerously-skip-permissions, which the launcher "
         "passes only for FACTORY_LANE_SANDBOX=off. A person at the run must accept it, or "
         "choose 'No, exit', which ends the lane, in the lane's window. To not show it again, "
         f"{_NEXT_ROUND}, with FACTORY_LANE_SANDBOX on (unset): the agent then asks its own "
-        "permission questions instead. If the lane's launcher is the operator's own shell "
-        "function, it chooses its own flags and this does not apply."),
+        "permission questions instead. If the operator's own launcher passes that flag itself, "
+        "this does not apply."),
     # seat_trust.py, applied by lane_agent.py to Claude Code and Codex lanes.
     "folder_trust": (
         f"{_PERSON_AT_RUN} For a Claude Code or Codex lane, so its next round does not ask, "
@@ -426,6 +426,13 @@ def _lane_dialogue() -> Any:
     return lane_dialogue
 
 
+def _lane_needs() -> Any:
+    _lane_dialogue()  # puts the harness on the import path
+    import lane_needs
+
+    return lane_needs
+
+
 def _next_best() -> Any:
     harness = str(pathlib.Path(__file__).resolve().parent)
     if harness not in sys.path:
@@ -449,9 +456,8 @@ def _log_limit(launch: Mapping[str, Any], start: int) -> tuple[str, int] | None:
     return notice
 
 
-def _questions_in(text: str) -> list[str]:
-    """The ``FACTORY_QUESTION`` questions in typed response fields, never tool output."""
-    parse = _lane_dialogue().questions_in
+def _asked_in(text: str, parse: Callable[[str], list[str]]) -> list[str]:
+    """What ``parse`` finds in the agent's own typed response fields, never in tool output."""
     found: list[str] = []
     for line in text.splitlines():
         if not line.startswith("{"):
@@ -471,7 +477,7 @@ _TOLD_CAP = 200
 _OWED_CAP = 50
 
 _SCREEN_CHROME = re.compile(r"^[\s│┃|●⏺•>*-]+|[\s│┃|]+$")
-_SCREEN_MARKER = re.compile(r"FACTORY_QUESTION:[ \t]*(.*)")
+_SCREEN_MARKER = re.compile(r"FACTORY_(QUESTION|NEED):[ \t]*(.*)")
 #: A row that ends an agent's message block instead of continuing a question in it: a blank
 #: row (inside a box too), a prompt row, a new message's bullet, or box drawing alone.
 _SCREEN_BLOCK_END = re.compile(
@@ -482,8 +488,9 @@ QUESTION_SCREEN_ROWS = 12
 SCREEN_QUESTION_AGENTS = ("cursor-agent", "agy")
 
 
-def _screen_questions(screen: str) -> list[str]:
-    """The ``FACTORY_QUESTION`` questions a pane shows, past an agent UI's bullets and borders.
+def _screen_asks(screen: str, kind: str = "QUESTION") -> list[str]:
+    """The ``FACTORY_QUESTION`` questions, or with ``kind`` the ``FACTORY_NEED`` needs, a pane
+    shows, past an agent UI's bullets and borders.
 
     An agent's TUI wraps its own text at the pane's width, which capture-pane -J cannot
     rejoin, so a question is its marker row's text and the rows that continue it, up to the
@@ -494,9 +501,9 @@ def _screen_questions(screen: str) -> list[str]:
     found = []
     for index, line in enumerate(rows):
         marker = _SCREEN_MARKER.fullmatch(_SCREEN_CHROME.sub("", line))
-        if marker is None:
+        if marker is None or marker.group(1) != kind:
             continue
-        parts = [marker.group(1).strip()]
+        parts = [marker.group(2).strip()]
         for following in rows[index + 1:index + 1 + QUESTION_SCREEN_ROWS]:
             if _SCREEN_BLOCK_END.match(following) or _SCREEN_MARKER.search(following):
                 break
@@ -930,7 +937,8 @@ class LaneWatch:
                 and not state["discard_log_fragment"]
         except OSError:
             state["log_drained"] = False
-        self._forward_questions(launch, state, _questions_in(text))
+        self._forward_questions(launch, state, _asked_in(text, _lane_dialogue().questions_in))
+        self._owe_needs(state, _asked_in(text, _lane_needs().needs_in))
         if launch.get("terminal"):
             # Screen text cannot distinguish the assistant from a displayed tool fixture.
             # Its wrapper can prove exit, but cannot certify an agent completion claim.
@@ -1537,8 +1545,14 @@ class LaneWatch:
         except (OSError, subprocess.SubprocessError):
             shown = None
         if shown is not None and shown.returncode == 0:
-            self._forward_questions(launch, state, _screen_questions(shown.stdout),
-                                    screen=True)
+            self._forward_questions(launch, state, _screen_asks(shown.stdout), screen=True)
+            # Scrollback shows an old ask again, so each is recorded once, as a question is.
+            told = state.setdefault("needs_told", [])
+            fresh = [need for need in _screen_asks(shown.stdout, "NEED")
+                     if _question_key(need) not in told]
+            self._owe_needs(state, fresh)
+            told.extend(dict.fromkeys(_question_key(need) for need in fresh))
+            del told[:-_TOLD_CAP]
             self._write_state(state)
 
     def _deliver_notices(self) -> None:
@@ -1872,6 +1886,17 @@ class LaneWatch:
             "questions_told": [
                 key for key in prior.get("questions_told", []) if isinstance(key, str)
             ][-_TOLD_CAP:] if isinstance(prior.get("questions_told"), list) else [],
+            "needs_told": [
+                key for key in prior.get("needs_told", []) if isinstance(key, str)
+            ][-_TOLD_CAP:] if isinstance(prior.get("needs_told"), list) else [],
+            "needs_owed": [
+                need for need in prior.get("needs_owed", []) if isinstance(need, str)
+            ][-_OWED_CAP:] if isinstance(prior.get("needs_owed"), list) else [],
+            # How far each refusal spool has been read: a slot's spool outlives a life.
+            "needs_read": {
+                path: offset for path, offset in prior["needs_read"].items()
+                if type(offset) is int
+            } if isinstance(prior.get("needs_read"), dict) else {},
             "questions_owed": [
                 entry for entry in prior.get("questions_owed", [])
                 if isinstance(entry, dict) and isinstance(entry.get("key"), str)
@@ -2054,8 +2079,60 @@ class LaneWatch:
             if state.get("questions_owed"):
                 self._settle_questions(state)
                 self._write_state(state)
+        try:
+            self._settle_needs(self.launch(), _load_json(self.state_path))
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+            pass  # what could not be read, recorded or told now is at the next check
         self._deliver_notices()
         return verdict
+
+    def _owe_needs(self, state: dict[str, Any], needs: list[str]) -> None:
+        """Each ``FACTORY_NEED:`` the lane asked for, kept in the watch state with the place it
+        was read up to until it is recorded (``_settle_needs``). The lane is not paused for it."""
+        owed = state.setdefault("needs_owed", [])
+        # The refusal's own example of an ask, shown back on a screen, is none.
+        owed.extend(need for need in needs if not need.startswith("<") and need not in owed)
+        del owed[:-_OWED_CAP]
+
+    def _settle_needs(self, launch: Mapping[str, Any], state: dict[str, Any]) -> None:
+        """Record what the lane was refused, then what it asked for, and tell the coordinators
+        (lane_needs.py). In that order: a lane is refused first and asks for it after."""
+        channel = _lane_needs()
+        try:
+            self._ingest_needs(launch, state)
+            owed = state.get("needs_owed") or []
+            while owed:
+                try:
+                    channel.record_need(self.root, lane=str(launch.get("lane") or self.slot),
+                                        origin="asked", text=owed[0])
+                except channel.JournalUnusable:
+                    raise
+                except channel.NeedsError:
+                    pass  # it is no need this channel can hold
+                owed.pop(0)
+                self._write_state(state)
+        finally:
+            channel.tell_owed(self.root)
+
+    def _ingest_needs(self, launch: Mapping[str, Any], state: dict[str, Any]) -> None:
+        """Record the refusals the lane's project-boundary hook spooled where it could write:
+        its private runtime, in the run's lane folder or in its clone's .git. Whatever a row
+        says, it is this lane's."""
+        name = f"{self.slot}-needs-spool.jsonl"
+        places = [self.lanes / name, self.lanes / f"{self.slot}-agent-home" / name]
+        if launch.get("repository"):
+            places.append(pathlib.Path(str(launch["repository"])) / ".git" / "factory-runtime"
+                          / self.slot / "agent" / name)
+        read = dict(state.get("needs_read") or {})
+        for spool in places:
+            _, offset = _lane_needs().ingest(
+                self.root, spool, lane=str(launch.get("lane") or self.slot),
+                offset=int(read.get(str(spool), 0)))
+            if offset:
+                read[str(spool)] = offset
+        if state and read != (state.get("needs_read") or {}):
+            state["needs_read"] = read
+            self._write_state(state)
 
     def _check(self) -> str:
         launch = self.launch()

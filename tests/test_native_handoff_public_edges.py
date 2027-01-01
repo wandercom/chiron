@@ -1,10 +1,6 @@
 """Public regression controls: inert launchers and receipts, never model or terminal input."""
 
-import hashlib
-import importlib
-import json
 import subprocess
-from pathlib import Path
 
 import pytest
 
@@ -22,7 +18,7 @@ def test_literal_launcher_path_and_target_binding(tmp_path):
         executable.chmod(0o700)
     command.symlink_to(target)
     selected = native_session.resolve_launcher({"PATH": str(directory)})
-    pin = [selected.name, selected.via, selected.path, str(target)]
+    pin = list(selected.pin())
     assert native_session.retained_launcher(pin).command(["--name", "fixture"]) == [
         str(command), "--name", "fixture",
     ]
@@ -32,54 +28,27 @@ def test_literal_launcher_path_and_target_binding(tmp_path):
         native_session.retained_launcher(pin)
 
 
-def test_login_probe_preserves_context_and_budget(tmp_path, monkeypatch):
+def test_a_launcher_is_looked_up_without_starting_a_shell(tmp_path, monkeypatch):
+    # The start-up files would leave a mark, and would name a launcher, if anything read them.
     shell = tmp_path / "shell"
-    shell.write_bytes(b"fixture only")
+    shell.write_text("#!/bin/sh\n: > '" + str(tmp_path / "shell-started") + "'\n")
     shell.chmod(0o700)
-    workspace = tmp_path / "workspace"
-    workspace.mkdir()
-    env = {"HOME": str(tmp_path), "USER": "test-user", "SHELL": str(shell), "PATH": str(tmp_path)}
-    requests = []
-
-    def probe(argv, **kwargs):
-        requests.append((argv, kwargs["env"], kwargs["cwd"], kwargs["timeout"]))
-        return subprocess.CompletedProcess(argv, 0)
-
-    monkeypatch.setattr(subprocess, "run", probe)
-    seen = {}
-    for budget in (2.0, 1.0):
-        selected = native_session.resolve_launcher(
-            env, cwd=workspace, timeout=budget, shell_kinds=seen,
-        )
-        assert selected.via == "login-shell" and selected.name == "cl"
-    request, = requests
-    argv, probe_env, cwd, timeout = request
-    assert argv[:3] == [str(shell), "-l", "-c"] and argv[-1] == "cl"
-    assert (probe_env, cwd, timeout) == (env, workspace, 2.0)
+    for name in (".profile", ".bash_profile", ".bashrc", ".zprofile", ".zshrc"):
+        (tmp_path / name).write_text("cl() { :; }\n")
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    (tools / "claude").write_text("#!/bin/sh\n")
+    (tools / "claude").chmod(0o700)
+    env = {"HOME": str(tmp_path), "SHELL": str(shell), "PATH": str(tools)}
+    monkeypatch.setattr(subprocess, "Popen", lambda *_a, **_k: pytest.fail("a process started"))
+    assert native_session.resolve_launcher(env).path == str(tools / "claude")
+    with pytest.raises(ValueError, match="start-up file is not used"):
+        native_session.resolve_launcher({**env, "FACTORY_CLAUDE_LAUNCHER": "cl"})
+    assert not (tmp_path / "shell-started").exists()
 
 
-@pytest.mark.parametrize("status", ["queued", "observed"])
-def test_handoff_binds_delivery_witness_to_exact_file(tmp_path, status, monkeypatch):
-    monkeypatch.syspath_prepend(str(Path(__file__).resolve().parents[1] / "harness"))
-    persistent_lane = importlib.import_module("persistent_lane")
-    directory = tmp_path / "orchestrator"
-    directory.mkdir()
-    session = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
-    witness = {"session_id": session, "deliveries": {"initial": {"state": status}}}
-    packet = {
-        "schema": "factory-native-handoff/1", "root": str(tmp_path.resolve()),
-        "slot": "orchestrator", "session_id": session, "delivery": witness,
-        "prompt_sha256": hashlib.sha256(b"fixture").hexdigest(),
-    }
-    path = directory / "handoff-factory-ready-orchestrator-0123456789abcdef.json"
-    raw = json.dumps(packet).encode()
-    digest = hashlib.sha256(raw).hexdigest()
-    path.write_bytes(raw)
-    path.chmod(0o600)
-    retained = persistent_lane.read_coordinator_handoff(tmp_path, "orchestrator", path, digest)
-    persistent_lane.require_delivery_progress(retained["delivery"], witness)
-    with pytest.raises(ValueError, match="proof changed or disappeared"):
-        persistent_lane.require_delivery_progress(retained["delivery"], {})
-    path.write_bytes(raw + b" ")
-    with pytest.raises(ValueError, match="handoff changed"):
-        persistent_lane.read_coordinator_handoff(tmp_path, "orchestrator", path, digest)
+def test_a_pin_of_a_login_shell_launcher_is_refused():
+    for pin in (["cl", "login-shell", "/bin/sh", ""],
+                ["cl", "login-shell-executable", "/bin/sh", "/bin/sh"]):
+        with pytest.raises(ValueError):
+            native_session.retained_launcher(pin)

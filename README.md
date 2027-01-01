@@ -111,18 +111,11 @@ model = "your-selected-model"
 Changing the agent explicitly drops a different agent's model/effort defaults unless those are also assigned. Resuming a conversation preserves its recorded selection.
 
 System One observations run at ordinary artifact and resident activity checkpoints. Without
-usable credentials they report unavailable and work continues. Explicit permission to source
-your profile can be configured in the same local file:
-
-```toml
-[system_one]
-profile = true
-```
-
-`FACTORY_SYSTEM_ONE_PROFILE=1` or `0` overrides that setting when creating a run. The run
-retains this non-secret choice for startup, resume and checkpoints; later ambient changes
-do not silently grant profile access. The default is false. Only the bounded HTTP child
-sources `~/.profile`; keys never reach coordinator, author or candidate environments.
+a usable key they report unavailable and work continues. The key comes from the environment
+of the process that makes the check (`TYPESAFE_API_KEY` or `JMC_JEV_API_KEY`); coordinators
+and authors never hold it, so checks they start themselves are unavailable. No run reads
+`~/.profile` or any other shell start-up file, for a key or for anything else; an older
+`[system_one] profile` setting is accepted and has no effect.
 
 
 A machine can also hold its runs to rules: which models may start, and who may use Fast
@@ -417,9 +410,7 @@ unknown, not evidence that a user ran the latest Factory. Use
 `--repo REPO --commit SHA --pr URL` checks actual task commits and fetched GitHub head/body,
 retains the observation and queues it to the Orchestrator. Endgame and PR checks each invoke
 one bounded System One observation through the existing client, with attribution metadata only.
-For an explicitly authorized profile-backed check, set `FACTORY_SYSTEM_ONE_PROFILE=1` on the
-Factory invocation. Coordinators receive only this flag. When no direct provider key is present,
-the short-lived HTTP child sources `~/.profile` silently; no key is returned to the coordinator.
+The provider key comes only from the environment of the process that makes the check.
 Commit-only checks explicitly report `pr_verification: not-checked`; provider failures report
 `system_one.status: unavailable`. Neither changes test results or product acceptance.
 Recheck after artifact changes;

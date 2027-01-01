@@ -5,7 +5,8 @@ The Validator and the Orchestrator use the operator's full Kindex graph. A Coder
 must not: a shared graph is a channel between the lanes (Tester fixtures surfacing to the Coder
 retired three Coder seats in ci-r2). Removing Kindex from the lane is also wrong, because the lane
 prompts require it and a search-before-explore policy then deadlocks the seat. Scope the DATA,
-not the capability.
+not the capability. Each lane starts from the .kin its checkout holds and changes that, in its own
+copy; the Validator brings both together once the authors' work does (harness/lane_kin.py).
 
 Each lane's server is ``kindex-lite --repo <lane copy>`` (Kindex >= 0.48.0), which binds to that
 copy's ``.kin/local/kindex`` store, refuses global/profile/environment redirection, admits only
@@ -18,6 +19,12 @@ the copy's own .kin export (the working tree's, which git may not carry), the ru
 (identical for both lanes), and the repository's Kinbase evidence, verified from the copy's
 .kin/events in raw mode without the Kinbase binary. A copy that arrives already carrying a
 .kin/local store is refused: that is the operator's unreviewed graph, not shared context.
+Knowledge in the repository that Kindex cannot read never stops a run: the lane starts without it
+and the record says why.
+
+A `kin` typed in the lane's shell is the lane's too. The launcher puts ``bin`` of the private HOME
+first on the lane's PATH, and the one program in it runs the same installation's `kin` on this
+copy's store alone.
 
 Then the gate. The launch is refused, never downgraded to the full ``kin-mcp`` (which exposes
 ingest and exec tools), unless: the installation reports Kindex >= 0.48.0; the lane's own server,
@@ -35,6 +42,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -47,6 +55,8 @@ if not __package__:
 from factory_runtime.kindex_workspace import mark_no_index  # noqa: E402
 
 SCHEMA = "factory-lane-kindex/2"
+#: The lane's server in a Codex launch, as in every client but Claude (agents.LANE_SERVER).
+OVERRIDE_SERVER = "lane-kindex"
 MINIMUM_KINDEX = (0, 48, 0)
 SERVER_PATH = ("/usr/bin", "/bin")
 KNOWLEDGE_EXPORTS = ("knowledge.jsonl", "knowledge.json")
@@ -55,7 +65,12 @@ FORBIDDEN_TOOLS = ("kinbase_submit", "kinbase_status")
 VERSION_TIMEOUT_S = 10  # local version metadata; no store loading
 LOAD_TIMEOUT_S = 60  # each local load, matching discovery and briefing budgets
 DISCOVERY_TIMEOUT_S = 60
+COMMAND_HOME = ".git/factory-kindex"  # what the lane's own `kin` command may write: never work
 SEED_TAG = "lane-seed"  # how a lane finds the vital context first, above thousands of others
+
+
+class _Unread(SystemExit):
+    """Kindex ran and could not read a file it was given."""
 
 
 def _refuse(message: str) -> SystemExit:
@@ -229,9 +244,29 @@ def _importable_export(source: pathlib.Path, scratch: pathlib.Path) -> pathlib.P
     return scratch
 
 
+def _command(kin: pathlib.Path, repo: pathlib.Path, home: pathlib.Path) -> pathlib.Path:
+    """The folder that holds the lane's own `kin`, for the front of its PATH.
+
+    The program starts from an empty environment, so neither the operator's Kindex settings nor
+    their graph is in reach of it. It sits in the lane's private home, which the lane's sandbox
+    cannot write, since what comes first on PATH also answers for the programs around the lane.
+    """
+    folder = home / "bin"
+    folder.mkdir(mode=0o700, exist_ok=True)
+    settings = [f"HOME={repo / COMMAND_HOME}", f"KIN_PROJECT_PATH={repo}",
+                f"PATH={os.pathsep.join(SERVER_PATH)}"]
+    (folder / "kin").write_text(
+        "#!/bin/sh\n# This lane's own Kindex: the .kin of its own copy and nothing else.\n"
+        f"exec /usr/bin/env -i {shlex.join(settings)} \"LANG=${{LANG:-C}}\" "
+        f"{shlex.quote(str(kin))} \"$@\"\n", encoding="utf-8")
+    (folder / "kin").chmod(0o700)
+    (repo / COMMAND_HOME).mkdir(mode=0o700, parents=True, exist_ok=True)
+    return folder
+
+
 def prepare(
     repo: pathlib.Path, home: pathlib.Path, seed: pathlib.Path | None = None,
-    briefing: pathlib.Path | None = None,
+    briefing: pathlib.Path | None = None, guide: str | None = None,
 ) -> dict[str, object]:
     if repo.is_symlink():
         raise _refuse(f"lane repository must not be a symlink: {repo}")
@@ -284,8 +319,18 @@ def prepare(
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise _refuse(f"loading {what} failed: {exc}") from exc
         if done.returncode != 0:
-            raise _refuse(f"loading {what} failed: {done.stderr.strip()}")
+            raise _Unread(f"lane-kindex: loading {what} failed: {done.stderr.strip()}")
         return done.stdout
+
+    def offered(argv: list[str], what: pathlib.Path) -> str | None:
+        """What the repository itself brings: a file Kindex cannot read is said, never fatal.
+        (A load that hangs or cannot run is Kindex failing, and refuses the launch.)"""
+        try:
+            return load(argv, what)
+        except _Unread as error:
+            unread[what.relative_to(repo).as_posix()] = str(error).removeprefix("lane-kindex: ")
+            print(f"{error}; the lane starts without it", file=sys.stderr)
+            return None
 
     def created(out: str) -> int:
         match = re.search(r"(\d+) created", out)
@@ -295,6 +340,7 @@ def prepare(
                    if (repo / ".kin" / name).is_file()), None)
     imported = seed_imported = kinbase_imported = 0
     kinbase = None
+    unread: dict[str, str] = {}
     seeded = None if seed is None else {"path": str(seed.resolve()), "digest": _sha256(seed),
                                         "imported": 0}
     command = [str(lite), "--repo", str(repo)]
@@ -302,8 +348,8 @@ def prepare(
         if not relaunch:  # a relaunched lane keeps the store it built and its own captures
             if source is not None:
                 importable = _importable_export(source, home / "knowledge.import.json")
-                imported = created(load(["import", str(importable), "--project-path", str(repo)],
-                                        source))
+                imported = created(offered(["import", str(importable), "--project-path",
+                                            str(repo)], source) or "")
             # The run's shared seed: the vital context both lanes may read (research, standing
             # constraints, recorded decisions), the same file for both. Never implementation or
             # tests.
@@ -316,13 +362,14 @@ def prepare(
                 seeded["tag"] = SEED_TAG
             events = repo / ".kin" / "events"
             if events.is_dir() and not events.is_symlink():
-                synced = json.loads(load(["kinbase", "sync", "--repo", str(repo),
-                                          "--project-path", str(repo), "--mode", "raw",
-                                          "--json"], events))
+                synced = json.loads(offered(["kinbase", "sync", "--repo", str(repo),
+                                             "--project-path", str(repo), "--mode", "raw",
+                                             "--json"], events) or "{}")
                 kinbase_imported = int(synced.get("imported", 0))
                 kinbase = {"events": str(events), "imported": kinbase_imported,
                            "quarantined": synced.get("quarantined", 0),
                            "reads": "frozen-at-launch", "writes": "unavailable"}
+        commands = _command(kin, repo, home)
         discovered = _discover(command, environment, repo)
         _gate(discovered, repo)
     except BaseException:
@@ -344,8 +391,20 @@ def prepare(
     args = ",".join(_toml_string(part) for part in command[1:])
     # A Codex lane runs with --ask-for-approval never, which rejects every MCP tool call that
     # would ask; the lane's own Kindex is pre-approved so it is usable without anyone clicking.
-    override = (f"mcp_servers.kindex={{command={_toml_string(command[0])},args=[{args}],"
+    # Its own name, never `kindex`: on a host whose Codex settings hold a hosted `kindex`, the two
+    # entries would be read as one and Codex would not start.
+    override = (f"mcp_servers.{OVERRIDE_SERVER}={{command={_toml_string(command[0])},args=[{args}],"
                 f"env={{{env_table}}},default_tools_approval_mode=\"approve\"}}")
+    guidance = None
+    if guide is not None:
+        # Hooks and reviewer for this lane alone. Beside this file when it runs as a program.
+        import lane_guidance
+
+        if not relaunch or not (home / "hook-bin" / "kin").exists():
+            guidance = lane_guidance.prepare(kin, repo, home, guide, os.environ)
+            (home / "guidance.json").write_text(json.dumps(guidance), encoding="utf-8")
+        else:
+            guidance = json.loads((home / "guidance.json").read_text(encoding="utf-8"))
     return {
         "schema_version": SCHEMA,
         "scope": "lane-copy-of-target-kin",
@@ -360,6 +419,9 @@ def prepare(
         "source": str(source) if source is not None else None,
         "source_digest": _sha256(source) if source is not None else None,
         "imported_nodes": imported,
+        "unread": unread,
+        "command_path": str(commands),
+        "guidance": guidance,
         "seed": seeded,
         "kinbase": kinbase,
         "mcp_override": override,
@@ -407,10 +469,12 @@ def main(argv: list[str] | None = None) -> int:
     prep.add_argument("--home", required=True, help="the lane's private Kindex home")
     prep.add_argument("--seed", help="the run's shared seed (node JSONL), same for both lanes")
     prep.add_argument("--briefing", help="where to write the lane's Kindex briefing")
+    prep.add_argument("--guide", help="the lane's agent: prepare its background guidance")
     arguments = parser.parse_args(argv)
     record = prepare(pathlib.Path(arguments.repo), pathlib.Path(arguments.home),
                      pathlib.Path(arguments.seed) if arguments.seed else None,
-                     pathlib.Path(arguments.briefing) if arguments.briefing else None)
+                     pathlib.Path(arguments.briefing) if arguments.briefing else None,
+                     arguments.guide)
     print(json.dumps(record, sort_keys=True, separators=(",", ":")))
     return 0
 

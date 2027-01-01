@@ -1,4 +1,4 @@
-"""Independent ordinary-run contracts: retained permission, advisory batches and PR effects.
+"""Independent ordinary-run contracts: key custody, advisory batches and PR effects.
 
 Real local repositories, retained files and native CLI recorders are used. Provider responses
 are supplied at the existing request seam; they do not prove an actual model reviewed work.
@@ -32,60 +32,37 @@ def isolated_settings(tmp_path, monkeypatch):
         monkeypatch.delenv(name, raising=False)
 
 
-def test_create_retains_explicit_permission_over_local_config(builder_run, tmp_path, monkeypatch):
+def test_an_older_profile_setting_is_accepted_and_grants_nothing(
+    builder_run, tmp_path, monkeypatch,
+):
     runs, _, repo, _ = builder_run
     config = tmp_path / "config.toml"
-    cases = ((None, None, False), (True, None, True), (False, None, False),
-             (True, "0", False), (False, "1", True))
-    for index, (configured, explicit, expected) in enumerate(cases):
-        config.write_text("" if configured is None else
-                          f"[system_one]\nprofile = {str(configured).lower()}\n")
-        monkeypatch.setenv("FACTORY_CONFIG", str(config))
-        if explicit is None:
-            monkeypatch.delenv("FACTORY_SYSTEM_ONE_PROFILE", raising=False)
-        else:
-            monkeypatch.setenv("FACTORY_SYSTEM_ONE_PROFILE", explicit)
-        root = run_record.create(runs, f"permission-{index}", repo, b"Retain explicit permission")
-        saved = (root / "harness.json").read_bytes()
-        assert json.loads(saved)["system_one_profile"] is expected
-        monkeypatch.setenv("FACTORY_SYSTEM_ONE_PROFILE", "0" if expected else "1")
-        _, loaded = run_record.load(runs, f"permission-{index}")
-        assert loaded["system_one_profile"] is expected
-        assert (root / "harness.json").read_bytes() == saved
+    config.write_text("[system_one]\nprofile = true\n")
+    monkeypatch.setenv("FACTORY_CONFIG", str(config))
+    monkeypatch.setenv("FACTORY_SYSTEM_ONE_PROFILE", "1")
+    root = run_record.create(runs, "older-setting", repo, b"Keep an older configuration working")
+    assert "system_one_profile" not in json.loads((root / "harness.json").read_text())
 
 
-def test_retained_grant_reaches_startup_and_checkpoint_without_leaking_keys(
+def test_coordinators_never_hold_a_key_and_a_check_without_one_is_unavailable(
     launch, builder_run, monkeypatch,
 ):
-    seat_root, _, _, capture, _, execute = launch
-    runs, root, repo, _ = builder_run
-    for selected in (seat_root, root):
-        path = selected / "harness.json"
-        doc = json.loads(path.read_text())
-        doc["system_one_profile"] = True
-        path.write_text(json.dumps(doc))
+    _, _, _, capture, _, execute = launch
+    runs, _, repo, _ = builder_run
     for key in KEYS:
         monkeypatch.setenv(key, "dummy-" + key)
-    monkeypatch.delenv("FACTORY_SYSTEM_ONE_PROFILE", raising=False)
     calls = capture()
     for role in ("validator", "orchestrator"):
-        env = execute(calls, role)["env"]
-        assert env["FACTORY_SYSTEM_ONE_PROFILE"] == "1" and not set(KEYS) & env.keys()
-    profiles = []
-
-    def missing_key(payload, *, profile=None):
-        profiles.append(profile)
-        raise jev_screen.ScreenError("missing-key")
-
-    monkeypatch.setattr(jev_screen, "request", missing_key)
-    monkeypatch.setenv("FACTORY_SYSTEM_ONE_PROFILE", "0")  # Later ambient state cannot revoke it.
+        assert not set(KEYS) & execute(calls, role)["env"].keys()
+    for key in KEYS:
+        monkeypatch.delenv(key)
     candidate = commit(repo, "Real candidate\n\n" + TRAILERS)
     code, attempt = validate_candidate.validate(
         runs, "task", repo, candidate,
         [sys.executable, "-c", f"import os; assert not set({KEYS!r}) & os.environ.keys()"],
     )
     result = json.loads((attempt / "result.json").read_text())
-    assert code == 0 and profiles == [True]
+    assert code == 0
     assert result["builder_provenance"]["system_one"]["status"] == "unavailable"
     assert result["builder_provenance"]["system_one"]["reason"] == "missing-key"
 
