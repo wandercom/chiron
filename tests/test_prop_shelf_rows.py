@@ -7,15 +7,23 @@ from random import Random
 from typing import Any
 from unittest import TestCase
 
+import pytest
+
 from harness.run_guidance import (
     APPLICATION_SCHEMA,
+    CONTRACT_SCHEMA,
     SELECTION_SCHEMA,
     TARGETS,
     GuidancePlan,
     GuidanceSelection,
+    RunGuidanceError,
+    admit,
     projection,
     render_sections,
+    update_artifacts,
+    verify_plan,
 )
+from tests.test_run_guidance import digest, review_for, write_canonical
 
 DIGEST = "sha256:" + "0" * 64
 
@@ -246,3 +254,110 @@ def plan_for(*props: Prop) -> GuidancePlan:
         obligations=list(applications.values()),
     )
     return GuidancePlan(selected, application, DIGEST, applications)
+
+
+@pytest.mark.parametrize(
+    ("description", "printed"),
+    [
+        pytest.param(
+            "Paper lantern\n- **G-WICK** on loan",
+            "Paper lantern\n    - **G-WICK** on loan",
+            id="bullet-names-next-prop",
+        ),
+        pytest.param(
+            "Paper lantern - **G-WICK** on loan",
+            "Paper lantern - **G-WICK** on loan",
+            id="inline-dash",
+        ),
+        pytest.param(
+            "Lámpara\r\n+ cristal\u20281. mecha",
+            "Lámpara\n    + cristal\n    1. mecha",
+            id="mixed-line-breaks",
+        ),
+    ],
+)
+def test_description_cannot_claim_the_next_id(description: str, printed: str) -> None:
+    """Done 1–2. An inline dash stays literal and no continuation gets its own row."""
+    lantern = Prop("G-LAMP", tuple(description.split("\n")), "Assembly", "Display", "lamp")
+    wick = Prop(
+        "G-WICK",
+        ("Check wick",),
+        "Inspection",
+        "Opening",
+        "check",
+        shelf="shelf-2",
+        subject_class="procedural",
+    )
+    plan = plan_for(lantern, wick)
+    rows = printed_rows(render_sections(plan)["architecture.md"])
+    assert [row[0].split()[1] for row in rows] == ["**G-LAMP**", "**G-WICK**"]
+    assert rows[0][1:-1] == [
+        *f"  - Obligation: {printed}".splitlines(),
+        "  - Roles: coder",
+        "  - Classification basis: Assembly",
+        "  - Application basis: Display",
+        '  - Bindings: ["lamp"]',
+    ]
+    assert [
+        (row["obligation_id"], row["text"]) for row in projection(plan, "coder")["obligations"]
+    ] == [("G-LAMP", description), ("G-WICK", "Check wick")]
+
+
+def test_a_newly_frozen_hat_cannot_lose_its_indentation(tmp_path: Path) -> None:
+    """Stop and REVIEW.md § Always check. Freezing a new row must not relax verification."""
+    artifacts = reviewed_hat(tmp_path)
+    architecture = artifacts / "architecture.md"
+    original = architecture.read_bytes()
+    (artifacts / "architecture.md.digest").write_text(digest(original) + "\n")
+    assert verify_plan(tmp_path, artifacts) is not None
+
+    # Keep the original digest and change only the grouping of the printed description.
+    assert original.count(b"\n    - silver pin\n") == 1
+    architecture.write_bytes(original.replace(b"\n    - silver pin\n", b"\n- silver pin\n"))
+    with pytest.raises(RunGuidanceError):
+        verify_plan(tmp_path, artifacts)
+
+
+def reviewed_hat(root: Path) -> Path:
+    """Use the same synthetic run identity as review_for so the real verifier can read it."""
+    run_id = "guide-r1"
+    plan = plan_for(HAT)
+    source = root / HAT.shelf
+    source.write_text("\n".join(HAT.lines))
+    document = dict(plan.selected.documents[HAT.shelf], source_digest=digest(source.read_bytes()))
+    selector = root / "selection.json"
+    selection = dict(plan.selected.selection, run_id=run_id, documents=[document])
+    selection_digest = write_canonical(selector, selection)
+    inputs = {"factory-run-guidance": selector, HAT.shelf: source}
+    admission = admit(
+        root,
+        run_id=run_id,
+        generation=1,
+        config_sources=[f"{name}={path}" for name, path in inputs.items()],
+        config_digests=[f"{name}={digest(path.read_bytes())}" for name, path in inputs.items()],
+    )
+    write_canonical(
+        root / "harness.json",
+        {
+            "schema_version": "factory-harness/2",
+            "run_id": run_id,
+            "validator_agent": "validator",
+            "guidance_contract_version": CONTRACT_SCHEMA,
+            "guidance_generation": 1,
+            "guidance_state": "pending-application",
+            "guidance_selection_digest": selection_digest,
+            "guidance_source_digests": admission["source_digests"],
+        },
+    )
+    row = dict(plan.application_rows[HAT.obligation_id])
+    del row["independent_review"]
+    row["independent_review"] = review_for(root, selection_digest, HAT.obligation_id, row)
+    artifacts = root / "artifacts"
+    application = dict(
+        plan.application, run_id=run_id, selection_digest=selection_digest, obligations=[row]
+    )
+    write_canonical(artifacts / "guidance" / "application.json", application)
+    for name in ("product-specification.md", "architecture.md", "testing-strategy.md"):
+        (artifacts / name).write_text("# Props\n")
+    update_artifacts(root, artifacts)
+    return artifacts

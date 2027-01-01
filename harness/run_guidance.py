@@ -548,11 +548,6 @@ def _binding_summary(row: Mapping[str, Any]) -> str:
 
 
 def render_sections(plan: GuidancePlan) -> dict[str, str]:
-    """Keep continuation bullets under Obligation in every new architecture row."""
-    return _render_sections(plan, architecture_indent="    ")
-
-
-def _render_sections(plan: GuidancePlan, *, architecture_indent: str) -> dict[str, str]:
     common = [
         f"Selection: `{plan.selected.selection_digest}`",
         f"Application: `{plan.application_digest}`",
@@ -598,9 +593,8 @@ def _render_sections(plan: GuidancePlan, *, architecture_indent: str) -> dict[st
         elif obligation["subject_class"] == "behavioral":
             product.append(f"- `{obligation_id}` not applicable — {row['basis']} ({base})")
         if "architecture" in obligation["authority_targets"]:
-            obligation_text = architecture_indent.join(
-                obligation["text"].splitlines(keepends=True)
-            )
+            # Keep continuation bullets nested under Obligation so they cannot start a new row.
+            obligation_text = "    ".join(obligation["text"].splitlines(keepends=True))
             architecture.extend(
                 [
                     f"- **{obligation_id}** — {base}",
@@ -686,24 +680,10 @@ def verify_plan(root: pathlib.Path, artifacts: pathlib.Path) -> GuidancePlan | N
     if plan is None:
         return None
     for name, section in render_sections(plan).items():
-        path = artifacts / name
-        raw = _read_regular(path, ceiling=MAX_GUIDANCE_BYTES)
-        if _replace_region(raw, name=name, section=section) == raw:
-            continue
-        if name == "architecture.md" and _matches_frozen_architecture(plan, path, raw):
-            continue
-        raise RunGuidanceError(f"{name} guidance region differs from fresh derivation")
+        raw = _read_regular(artifacts / name, ceiling=MAX_GUIDANCE_BYTES)
+        if _replace_region(raw, name=name, section=section) != raw:
+            raise RunGuidanceError(f"{name} guidance region differs from fresh derivation")
     return plan
-
-
-def _matches_frozen_architecture(plan: GuidancePlan, path: pathlib.Path, raw: bytes) -> bool:
-    # Frozen runs cannot be rewritten. Until they retire, reproduce the literal
-    # obligation text from 2a17809:harness/run_guidance.py:599 for verification only.
-    digest_path = path.with_name(path.name + ".digest")
-    if digest_path.is_symlink() or not digest_path.is_file():
-        return False
-    legacy = _render_sections(plan, architecture_indent="")[path.name]
-    return _replace_region(raw, name=path.name, section=legacy) == raw
 
 
 def projection(plan: GuidancePlan, role: str) -> dict[str, Any]:
