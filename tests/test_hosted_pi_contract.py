@@ -206,6 +206,11 @@ def pi(tmp_path, monkeypatch, served):
         def delivery(self, name="initial"):
             return self.state().get("deliveries", {}).get(name, {})
 
+        def taken(self, name):
+            """The host has acknowledged the message into its queue."""
+
+            return self.delivery(name).get("queue_target") == self.state()["session_id"]
+
         def plan(self, text):
             return dialogue.plan_message(
                 root, sender="validator", lane="coder", message_kind="status-probe", text=text,
@@ -250,7 +255,7 @@ def test_a_message_during_a_turn_waits_for_it_to_settle(pi):
     until(lambda: pi.delivery().get("state") == "observed", child, pi.log)
     message = pi.plan("while busy")
     pi.send(message)
-    time.sleep(0.4)
+    until(lambda: pi.taken(message), child, pi.log)
     assert len(pi.prompts()) == 1
     (pi.folder / "hold").unlink()
     until(lambda: pi.delivery(message).get("response_stop"), child, pi.log)
@@ -265,9 +270,7 @@ def test_a_waiting_message_is_not_given_after_a_switch_during_the_turn(pi, chang
     until(lambda: pi.delivery().get("state") == "observed", child, pi.log)
     message = pi.plan("while busy")
     pi.send(message)
-    until(lambda: pi.delivery(message).get("state") == "submitted", child, pi.log)
-    until(lambda: sum(r.get("frame", {}).get("type") == "get_state" for r in pi.rows()) > 3)
-    time.sleep(0.3)
+    until(lambda: pi.taken(message), child, pi.log)
     if change == "session":
         (pi.folder / "switched").touch()
     else:
