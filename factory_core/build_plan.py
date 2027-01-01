@@ -331,6 +331,13 @@ class BuildPlanReport:
     verified_oracle_link_count: int
     issues: tuple[str, ...]
 
+    def __post_init__(self) -> None:
+        object.__setattr__(
+            self,
+            "phase_artifact_digests",
+            MappingProxyType(dict(self.phase_artifact_digests)),
+        )
+
     def to_dict(self) -> dict[str, Any]:
         return {
             "ready": self.ready,
