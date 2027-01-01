@@ -17,11 +17,12 @@ import pytest
 
 from factory_runtime.git_snapshot import ObjectSnapshot
 from factory_runtime.refactor_scan import architecture
-from tests.arch_scan_support import commit_all, git_text, init_repo, write_files
+from tests.arch_scan_support import commit_all, git_text, init_repo, specifier_span, write_files
 
 INK = "box/ink.ts"
 SHEET, LINE, SORT, GLYPH = "box/sheet.ts", "box/line.ts", "box/sort.ts", "set/glyph.ts"
 TS, JS = "box/vite.config.ts", "box/vite.config.js"
+SET_CONFIG = "set/vite.config.ts"
 EXTENSIONS = b'export default { resolve: { extensions: [".ts"] } };'
 ALIAS = b'export default { resolve: { alias: { "./line": "../set/glyph.ts" } } };'
 GAP = "unvalidated-consumer-or-config"
@@ -33,6 +34,7 @@ CONFIGS = {
     # Presence matters even when the file shares the entrypoint's blob and has no resolve key.
     "box/sub/vite.config.ts": b"export {};",
 }
+RESOLVER_PATHS = CONFIGS.keys() | {SET_CONFIG}
 
 
 def _policy(entrypoint):
@@ -73,18 +75,27 @@ def _scan(base, head, entrypoint=SHEET, *, with_reachability=True):
     return architecture(before.commit, before, _snapshot(head), policy)
 
 
-def _assert_unknown(reach, base, head):
+def _assert_lexical_unchanged(report, base, head, entrypoint):
+    # Requesting the optional closure cannot change the lexical evidence on the same objects.
+    lexical = _scan(base, head, entrypoint, with_reachability=False)
+    assert report["architecture"] == lexical["architecture"]
+    assert report["owner_drift"] == lexical["owner_drift"]
+
+
+def _assert_unknown(reach, base, head, entrypoint=SHEET):
     assert reach["disposition"] == "report-only"
     assert reach["status"] == "unknown"
-    assert "gained" not in reach and "lost" not in reach
+    assert "gained" not in reach
+    assert "lost" not in reach
     for label, files in (("base", base), ("head", head)):
         side = reach["snapshots"][label]
-        assert side["reasons"] == ([GAP] if files.keys() & CONFIGS else [])
+        assert side["reasons"] == ([GAP] if files.keys() & RESOLVER_PATHS else []), label
+        assert [root["path"] for root in side["entrypoints"]] == [entrypoint]
         # JavaScript contributes a coverage gap but is outside the TypeScript inventory.
         assert sorted(n["path"] for n in side["nodes"]) == sorted(files.keys() - {JS})
         for node in side["nodes"]:
-            assert node["status"] == "unknown"
-            assert "witness" not in node
+            assert node["status"] == "unknown", (label, node["path"])
+            assert "witness" not in node, (label, node["path"])
 
 
 def _assert_certified_side(side, files, entrypoint, reachable):
@@ -93,6 +104,7 @@ def _assert_certified_side(side, files, entrypoint, reachable):
     root, = side["entrypoints"]
     assert root["path"] == entrypoint
     edges = {edge["id"]: edge for edge in side["edges"]}
+    assert len(edges) == len(side["edges"])
     for node in side["nodes"]:
         path = node["path"]
         if path not in reachable:
@@ -118,17 +130,32 @@ def test_resolver_gap_is_local_but_withholds_both_classifications(config, sides)
     base = clean if sides == "head" else {**clean, config: CONFIGS[config]}
     head = clean if sides == "base" else {**clean, config: CONFIGS[config]}
     report = _scan(base, head, INK)
-    # Requesting the optional closure cannot change the lexical report on the same objects.
-    lexical = _scan(base, head, INK, with_reachability=False)
-    assert report["architecture"]["digest"] == lexical["architecture"]["digest"]
+    _assert_lexical_unchanged(report, base, head, INK)
     assert report["owner_drift"]["status"] == "no-new-findings"
     assert report["owner_drift"]["findings"] == []
+    assert report["owner_drift"]["reasons"] == []
     summary = report["architecture"]["summary"]
     assert summary["new"] == summary["inherited"] == sum(summary.values()) == 0
-    _assert_unknown(report["reachability"], base, head)
+    reach = report["reachability"]
+    assert reach["snapshots"]["base"]["edges"] == reach["snapshots"]["head"]["edges"] == []
+    _assert_unknown(reach, base, head, INK)
 
 
-@pytest.mark.parametrize("extra", [{}, {"box/options.ts": EXTENSIONS}])
+@pytest.mark.parametrize(("before", "after"), [(JS, TS), (TS, JS)], ids=["js-to-ts", "ts-to-js"])
+def test_resolver_rename_preserves_the_gap_on_each_side(before, after):
+    """JavaScript alone forces unknown, which can conceal the missing TypeScript reason."""
+    base = {INK: b"export {};", before: EXTENSIONS}
+    head = {INK: b"export {};", after: EXTENSIONS}
+    report = _scan(base, head, INK)
+    _assert_lexical_unchanged(report, base, head, INK)
+    _assert_unknown(report["reachability"], base, head, INK)
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [{}, {"box/options.ts": EXTENSIONS}, {"box/options.ts": ALIAS}],
+    ids=["entrypoint-only", "extensions", "alias"],
+)
 def test_clean_box_is_certified_even_with_the_same_bytes_in_an_ordinary_module(extra):
     """A blanket ban on TypeScript files or a search for 'resolve' would lose this proof."""
     base = {INK: b"export {};"}
@@ -136,6 +163,7 @@ def test_clean_box_is_certified_even_with_the_same_bytes_in_an_ordinary_module(e
     reach = _scan(base, head, INK)["reachability"]
     assert reach["status"] == "complete" and reach["disposition"] == "report-only"
     assert reach["gained"] == reach["lost"] == []
+    assert reach["snapshots"]["base"]["edges"] == reach["snapshots"]["head"]["edges"] == []
     _assert_certified_side(reach["snapshots"]["base"], base, INK, {INK})
     _assert_certified_side(reach["snapshots"]["head"], head, INK, {INK})
 
@@ -153,6 +181,27 @@ REVERSE = {
 }
 
 
+def _assert_new_import(drift, source, data, specifier, target):
+    assert drift["status"] == "owner-drift"
+    assert drift["reasons"] == []
+    finding, = drift["findings"]
+    assert finding["status"] == "new"
+    assert finding["rule_id"] == "set-to-box" and finding["edge_kind"] == "import"
+    assert (finding["source_owner"], finding["target_owner"]) == ("set", "box")
+    assert finding["base"]["occurrences"] == []
+    assert finding["base"]["scanner_count"] == 0
+    head = finding["head"]
+    assert head["source"]["path"] == source
+    assert head["target"]["path"] == target
+    assert head["scanner_count"] == 1
+    occurrence, = head["occurrences"]
+    assert occurrence["path"] == source
+    span = specifier_span(data, specifier)
+    assert occurrence["span"] == span
+    literal = data[span["start_byte"]:span["end_byte"]]
+    assert occurrence["span_sha256"] == "sha256:" + sha256(literal).hexdigest()
+
+
 def _assert_lexical(report, base_reversed, head_reversed):
     # glyph -> sort is always inherited. Only glyph -> sheet can enter or leave the rule.
     summary = report["architecture"]["summary"]
@@ -162,17 +211,12 @@ def _assert_lexical(report, base_reversed, head_reversed):
     assert summary["resolved"] == int(base_reversed and not head_reversed)
     assert sum(summary.values()) == 1 + int(base_reversed or head_reversed)
     drift = report["owner_drift"]
-    assert drift["status"] == ("owner-drift" if new else "no-new-findings")
-    assert drift["reasons"] == []
-    if not new:
+    if new:
+        _assert_new_import(drift, GLYPH, REVERSE[GLYPH], "../box/sheet", SHEET)
+    else:
+        assert drift["status"] == "no-new-findings"
+        assert drift["reasons"] == []
         assert drift["findings"] == []
-        return
-    finding, = drift["findings"]
-    assert finding["status"] == "new"
-    assert finding["rule_id"] == "set-to-box" and finding["edge_kind"] == "import"
-    assert (finding["source_owner"], finding["target_owner"]) == ("set", "box")
-    assert finding["head"]["source"]["path"] == GLYPH
-    assert finding["head"]["target"]["path"] == SHEET
 
 
 def _assert_diamond(report, base, head):
@@ -183,9 +227,10 @@ def _assert_diamond(report, base, head):
         edges = reach["snapshots"][label]["edges"]
         expected = [(SHEET, LINE), (LINE, SORT), (GLYPH, SORT)]
         expected.append((GLYPH, SHEET) if flipped else (SHEET, GLYPH))
+        assert all(edge["kind"] == "import" for edge in edges)
         assert sorted((e["source"]["path"], e["target"]["path"]) for e in edges) == sorted(expected)
 
-    if any(path in base or path in head for path in CONFIGS):
+    if RESOLVER_PATHS & (base.keys() | head.keys()):
         _assert_unknown(reach, base, head)
         return
 
@@ -197,13 +242,36 @@ def _assert_diamond(report, base, head):
         _assert_certified_side(reach["snapshots"][label], DIAMOND, SHEET, reachable)
 
 
+@pytest.mark.parametrize(
+    ("before", "after"),
+    [pytest.param({}, REVERSE, id="reverse"), pytest.param(REVERSE, {}, id="restore")],
+)
 @pytest.mark.parametrize("sides", ["clean", "base", "head", "both"])
-def test_reverse_sheet_to_glyph_preserves_sort_and_literal_violations(sides):
-    """The alias makes a definite glyph loss unsound. It cannot erase the new forbidden import."""
+def test_reverse_sheet_to_glyph_preserves_sort_and_literal_violations(sides, before, after):
+    """An alias makes both glyph loss and gain unsound. The literal violation still changes."""
     alias = {TS: ALIAS}
-    base = DIAMOND | (alias if sides in ("base", "both") else {})
-    head = DIAMOND | REVERSE | (alias if sides in ("head", "both") else {})
-    _assert_diamond(_scan(base, head), base, head)
+    base = DIAMOND | before | (alias if sides in ("base", "both") else {})
+    head = DIAMOND | after | (alias if sides in ("head", "both") else {})
+    report = _scan(base, head)
+    _assert_lexical_unchanged(report, base, head, SHEET)
+    _assert_diamond(report, base, head)
+
+
+def test_resolver_module_retains_its_own_forbidden_import():
+    """Dropping the config from the scan would hide its new set-to-box dependency."""
+    data = b'import "../box/sort";\n' + EXTENSIONS
+    head = DIAMOND | {SET_CONFIG: data}
+    report = _scan(DIAMOND, head)
+    _assert_lexical_unchanged(report, DIAMOND, head, SHEET)
+    summary = report["architecture"]["summary"]
+    assert summary["inherited"] == summary["new"] == 1
+    assert sum(summary.values()) == 2
+    _assert_new_import(report["owner_drift"], SET_CONFIG, data, "../box/sort", SORT)
+    reach = report["reachability"]
+    edges = reach["snapshots"]["head"]["edges"]
+    config_edge, = [edge for edge in edges if edge["source"]["path"] == SET_CONFIG]
+    assert (config_edge["kind"], config_edge["target"]["path"]) == ("import", SORT)
+    _assert_unknown(reach, DIAMOND, head)
 
 
 @pytest.mark.parametrize("config", [TS, JS])
@@ -216,8 +284,10 @@ def test_staged_alias_and_reversal_match_batch_insertion(config, alias_first):
     previous = _scan(DIAMOND, staged)
     _assert_diamond(previous, DIAMOND, staged)
     saved = deepcopy(previous)
-    staged.update(second)
-    current = _scan(DIAMOND, staged)
+    final = staged | second
+    # The second edit has a different merge base. Reversal first makes the violation inherited.
+    _assert_diamond(_scan(staged, final), staged, final)
+    current = _scan(DIAMOND, final)
     batch = {**alias, **DIAMOND, **REVERSE}
     _assert_diamond(current, DIAMOND, batch)
     assert current == _scan(DIAMOND, batch)
@@ -249,10 +319,14 @@ def _edits(seed):
 def test_each_resolver_edit_matches_a_fresh_batch(seed):
     """A stale gap after removal or a stale witness after insertion fails at its first prefix."""
     for step, (action, base, head) in enumerate(_edits(seed), 1):
-        current = _scan(base, head)
-        _assert_diamond(current, base, head)
-        batch = _scan(dict(sorted(base.items())), dict(sorted(head.items())))
-        assert current == batch, (seed, step, action)
+        try:
+            current = _scan(base, head)
+            _assert_diamond(current, base, head)
+            batch = _scan(dict(sorted(base.items())), dict(sorted(head.items())))
+            assert current == batch
+        except AssertionError as failure:
+            failure.add_note(f"seed={seed} step={step} action={action}")
+            raise
 
 
 def _cli(home, *args):
