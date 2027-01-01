@@ -148,7 +148,7 @@ if [ "$ACTION" = launch ] || [ "$ACTION" = qualify ]; then
   exec 4<&-
   # A selection this run has used up gives way to the operator's next choice, so the work goes
   # on (harness/next_best.py). A named --agent or --model is the operator's own word and stays.
-  if [ -z "$AGENT_ARG$MODEL_NAMED" ] && [ -s "$RUNS_ARG/$RUN/used-up.jsonl" ]; then
+  if [ "$ACTION" = launch ] && [ -z "$AGENT_ARG$MODEL_NAMED" ] && [ -s "$RUNS_ARG/$RUN/used-up.jsonl" ]; then
     exec 4< <("$FACTORY_PYTHON" "$(dirname "${BASH_SOURCE[0]}")/next_best.py" current \
       --root "$RUNS_ARG/$RUN" --role "$ROLE" --agent "$AGENT" --model "$MODEL_ARG" --effort "$EFFORT")
     { IFS= read -r -d '' AGENT <&4 && IFS= read -r -d '' MODEL_ARG <&4 &&
@@ -539,8 +539,11 @@ PY
 
   # What the operator approved for this selection past its plan or its caps, and what may take
   # the role over when it is used up. Both are recorded in the launch, the watcher's only input.
-  OVERAGE=$("$FACTORY_PYTHON" "$D/next_best.py" overage --root "$ROOT" --role "$ROLE" \
-    --agent "$AGENT" --model "$MODEL_ARG") || refuse 64 "the overage setting could not be read"
+  # A qualification probe is always held to its caps, so no approval reaches it.
+  OVERAGE=off
+  [ "$ACTION" = qualify ] || \
+    OVERAGE=$("$FACTORY_PYTHON" "$D/next_best.py" overage --root "$ROOT" --role "$ROLE" \
+      --agent "$AGENT" --model "$MODEL_ARG") || refuse 64 "the overage setting could not be read"
   NEXT_BEST=$("$FACTORY_PYTHON" "$D/next_best.py" listed --root "$ROOT" --role "$ROLE") || \
     refuse 64 "the next-best choices could not be read"
 
@@ -581,9 +584,9 @@ if wall and metered != "true" and action != "qualify":
 if wall:
     caps_s.append(amount(wall, "--wall-cap-minutes") * 60)
 # Where the operator approved overage, a spend cap is what gets reported, never a stop: the
-# work goes on and is billed (lane_watchdog.py tells both seats once it is passed). A named
-# wall cap and a qualification probe's cap still stop the lane.
-if spend_cap is not None and per_hour is not None and (overage != "approved" or action == "qualify"):
+# work goes on (lane_watchdog.py tells both seats once it is passed). A named wall cap still
+# stops the lane, and a qualification probe is never given overage.
+if spend_cap is not None and per_hour is not None and overage != "approved":
     caps_s.append(spend_cap / per_hour * 3600)
 if action == "qualify" and not caps_s:
     caps_s.append(decimal.Decimal(30 * 60))

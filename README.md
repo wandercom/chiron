@@ -133,9 +133,9 @@ mode. Name the rules file in the same configuration, and see [Run rules](docs/RU
 file = "/path/to/runs.yaml"
 ```
 
-When a model uses up its plan, the next best one takes its role over, even if it already holds
-another, so the work goes on. The same configuration names who, and where paid use past a plan is
-approved, and then the model keeps its role. See [When a model is used up](docs/NEXT-BEST.md):
+When a model uses up its plan, a coordinator hands its role to the next best one with one command,
+even if that one already holds another role, so the work goes on. The same configuration names
+who, and where paid use past a plan is approved, and then the model keeps its role. See [When a model is used up](docs/NEXT-BEST.md):
 
 ```toml
 [[next_best]]

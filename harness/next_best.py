@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
 """Which model takes a role over when its own has used up its plan, so the work goes on.
 
-A seat at its provider's usage limit looks alive and does nothing until the limit resets. This
-module keeps, per run, which selections are used up (``used-up.jsonl``) and names the next
-choice. The operator's ``[[next_best]]`` list says what may take over, for any role, and may
-repeat a model that already holds another role. Without a list the run's own other selections
-are used, so nothing the operator did not choose is ever introduced. ``next_best = []`` turns
-it off.
+A seat at its provider's usage limit looks alive and does nothing until the limit resets. None
+of the agents we run reports that as an event, so what Factory has is the seat's own screen or
+log. That is a *possible* limit: it is told to both coordinators and never ends or moves a role
+by itself. A coordinator that has looked hands the role on with one command (``hand-on``,
+seat_takeover.py), without waiting for the reset and without asking a person.
 
-Paid use past the plan is a separate approval, ``[overage] approved``. Where it is given a
-limit or a budget is not the end of the model: the role stays, the work is billed and the
-spend is told. The next choice takes over only when the provider still does not answer.
+Per run this module keeps which selections are used up (``used-up.jsonl``) and names the next
+choice. The operator's ``[[next_best]]`` list says what may take over, for any role, and may
+repeat a model that already holds another role. Without a list the selections this run was
+started with are used, so nothing the operator did not choose is ever introduced.
+``next_best = []`` turns it off.
+
+Paid use past the plan is a separate approval, ``[overage] approved``. Where it is given, a
+limit or a budget is not the end of the model: the role stays and the work carries on. Both the
+list and the approvals are the ones the run was started with (``run-models.json``), and an
+approval counts only while the operator's configuration still gives it.
 
 Only a provider's own usage limit counts. A sign-in failure, an outage or a slow answer is
 never one. Factory never turns paid use on at a provider and never changes an account.
@@ -35,20 +41,25 @@ model_settings = (importlib.import_module("harness.model_settings") if __package
                   else importlib.import_module("model_settings"))
 seat_attention = (importlib.import_module("harness.seat_attention") if __package__
                   else importlib.import_module("seat_attention"))
+run_policy = (importlib.import_module("harness.run_policy") if __package__
+              else importlib.import_module("run_policy"))
+agents = (importlib.import_module("harness.agents") if __package__
+          else importlib.import_module("agents"))
 
 Choice = dict[str, str]
 LEDGER = "used-up.jsonl"
 SCHEMA = "factory-used-up/1"
 SEATS = "seat-choices.json"
-CONFIG = "operator-config"
+RUN = "run-models.json"
+RUN_SCHEMA = "factory-run-models/1"
 COORDINATORS = ("validator", "orchestrator")
 #: The order the run's own roles are offered in when the operator named no list.
 SHARED_ORDER = ("validator", "coder", "tester", "orchestrator")
 #: When a provider does not say when its limit resets: the length of the short window the
 #: plan-billed CLIs use. Being wrong costs one more short try.
 RESET_S = 5 * 3600.0
-#: How long a limit must stand, unchanged, before it counts. With paid use approved the
-#: provider is given longer, because the work may simply carry on.
+#: How long a limit must stand, unchanged, before it is told. With paid use approved the
+#: provider is given longer to carry on before the coordinators are asked to hand the role on.
 CONFIRM_S = 120.0
 OVERAGE_GRACE_S = 10 * 60.0
 _RESETS = re.compile(r"[Rr]esets in (\d+)\s*([hm])")
@@ -62,19 +73,70 @@ _WORKING = re.compile(r"\b(?:esc|ctrl[+-]c) to (?:interrupt|stop)\b", re.IGNOREC
 _LOG_ROW = re.compile(r"\"(?:message|error|result)\":\s*\"(?=You|Usage limit|Individual)")
 
 
-def keep_config(root: Path, env: Mapping[str, str] | None = None) -> None:
-    """Keep where the run's own configuration is. Seats are not given ``FACTORY_CONFIG``, and a
-    lane one of them starts must go by the same list and the same approvals."""
-    named = (os.environ if env is None else env).get("FACTORY_CONFIG")
-    if named:
-        _replace(root / CONFIG, str(Path(named).absolute()))
+def keep(root: Path, choices: Mapping[str, Choice], env: Mapping[str, str] | None = None,
+         *, whole: bool = True) -> None:
+    """Bind the run to what it was started with: where its configuration is, what may take a
+    role over, which models may be used past their plan, and each role's own selection.
+
+    A whole start writes it. Starting one seat again keeps it. Seats are not given
+    ``FACTORY_CONFIG``, and a lane one of them starts must go by the same record."""
+    if not whole and bound(root) is not None:
+        return
+    given = os.environ if env is None else env
+    try:
+        config = model_settings.configuration(given)
+    except (OSError, ValueError):
+        config = {}  # unreadable: no approval, and only the run's own selections
+    named = given.get("FACTORY_CONFIG")
+    before = (bound(root) or {}).get("roles", {})
+    record = {
+        "schema": RUN_SCHEMA,
+        "config": str(Path(named).absolute()) if named else "",
+        "overage": config.get("overage", {}).get("approved", []),
+        "next_best": ([_choice(entry) for entry in config["next_best"]]
+                      if "next_best" in config else None),
+        # A coordinator that was moved keeps the selection the operator gave it.
+        "roles": {**{role: _choice(choice) for role, choice in choices.items()},
+                  **{role: before[role] for role in seats(root) if role in before}},
+    }
+    _replace(root / RUN, json.dumps(record, sort_keys=True))
+
+
+def _choice(entry: Mapping[str, str]) -> Choice:
+    return {field: entry.get(field, "") for field in model_settings.FIELDS}
+
+
+def _is_choice(value: object) -> bool:
+    return (isinstance(value, dict) and value.keys() == set(model_settings.FIELDS)
+            and all(isinstance(field, str) for field in value.values()))
+
+
+def bound(root: Path) -> dict[str, Any] | None:
+    """What the run was started with, or None where that is not on record or not readable. A run
+    without it has no approval and nothing that could take a role over."""
+    try:
+        with open(root / RUN, encoding="utf-8",
+                  opener=lambda p, f: os.open(p, f | getattr(os, "O_NOFOLLOW", 0))) as stream:
+            record = json.load(stream)
+        if (record["schema"] == RUN_SCHEMA and isinstance(record["config"], str)
+                and all(isinstance(entry, str) for entry in record["overage"])
+                and (record["next_best"] is None or all(map(_is_choice, record["next_best"])))
+                and all(map(_is_choice, record["roles"].values()))):
+            return record
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        pass
+    return None
 
 
 def environment(root: Path, env: Mapping[str, str] | None = None) -> dict[str, str]:
-    """``env`` with the run's own configuration named, where the run was started with one."""
+    """``env`` with the configuration the run was started with. That one wins over a name in
+    ``env``, which may be relative to another directory or belong to another run."""
     given = dict(os.environ if env is None else env)
-    if "FACTORY_CONFIG" not in given and (root / CONFIG).is_file():
-        given["FACTORY_CONFIG"] = (root / CONFIG).read_text(encoding="utf-8").strip()
+    record = bound(root)
+    if record is not None:
+        given.pop("FACTORY_CONFIG", None)
+        if record["config"]:
+            given["FACTORY_CONFIG"] = record["config"]
     return given
 
 
@@ -93,12 +155,9 @@ def same(one: Mapping[str, str], other: Mapping[str, str]) -> bool:
     return not one.get("model") or not other.get("model") or one["model"] == other["model"]
 
 
-def overage_approved(choice: Mapping[str, str], env: Mapping[str, str] | None = None) -> bool:
-    """Whether the operator approved paid use past this selection's plan, or past a cap."""
-    config = model_settings.configuration(os.environ if env is None else env)
-    approved = config.get("overage", {}).get("approved", [])
+def _approves(entries: list[str], choice: Mapping[str, str]) -> bool:
     agent = model_settings._native_adapter(choice["agent"])
-    for entry in approved:
+    for entry in entries:
         name, _, model = entry.strip().partition("/")
         if name == "*" and not model or model_settings._native_adapter(name) == agent and (
                 not model or model == choice.get("model")):
@@ -106,15 +165,33 @@ def overage_approved(choice: Mapping[str, str], env: Mapping[str, str] | None = 
     return False
 
 
-def at_limit(screen: str, *, log: bool = False) -> str | None:
-    """The provider's own usage-limit row a screen ends at, or None. With ``log``, the screen is
-    the end of a stream log, whose last few rows may hold the limit as a JSON error's text."""
+def overage_approved(root: Path, choice: Mapping[str, str],
+                     env: Mapping[str, str] | None = None) -> bool:
+    """Whether the operator approved paid use past this selection's plan, or past a cap, for
+    this run: when it was started and still. Anything unreadable is no approval."""
+    record = bound(root)
+    if record is None or not _approves(record["overage"], choice):
+        return False
+    try:
+        config = model_settings.configuration(environment(root, env))
+    except (OSError, ValueError):
+        return False
+    return _approves(config.get("overage", {}).get("approved", []), choice)
+
+
+Notice = tuple[str, int]
+
+
+def at_limit(screen: str, *, log: bool = False) -> Notice | None:
+    """The provider's own usage-limit row a screen ends at and how many rows stand under it, or
+    None. With ``log``, the screen is the end of a stream log, whose last few rows may hold the
+    limit as a JSON error's text."""
     last = 5 if log else seat_attention.TAIL_LINES
     rows = [row for row in screen.splitlines() if row.strip()][-last:]
-    for row in reversed(rows):
+    for below, row in enumerate(reversed(rows)):
         own = _OWN_ROW.match(row) or log and _LOG_ROW.search(row)
         if own and seat_attention.PATTERNS["usage_limit"].search(row):
-            return row.strip()
+            return row.strip(), below
         if (_WORK_ROW if log else _WORKING).search(row):
             return None
     return None
@@ -140,13 +217,16 @@ def used_up(root: Path, now: float | None = None) -> list[dict[str, Any]]:
 
 
 def record(root: Path, role: str, choice: Mapping[str, str], shown: str = "",
-           now: float | None = None) -> None:
+           now: float | None = None, by: str = "") -> None:
     now = time.time() if now is None else now
+    if any(choice["agent"] == row["agent"] and choice.get("model", "") == row["model"]
+           for row in used_up(root, now)):
+        return  # a repeated request or a resumed handoff records it once
     found = _RESETS.search(shown)
     wait = (int(found[1]) * (3600 if found[2] == "h" else 60)) if found else RESET_S
     row = {"schema": SCHEMA, "ts": dt.datetime.fromtimestamp(now, dt.UTC).isoformat(
                timespec="seconds"),
-           "role": role, "agent": choice["agent"], "model": choice.get("model", ""),
+           "role": role, "agent": choice["agent"], "model": choice.get("model", ""), "by": by,
            "until": now + wait}
     fd = os.open(root / LEDGER,
                  os.O_WRONLY | os.O_CREAT | os.O_APPEND | getattr(os, "O_NOFOLLOW", 0), 0o600)
@@ -156,31 +236,39 @@ def record(root: Path, role: str, choice: Mapping[str, str], shown: str = "",
         os.close(fd)
 
 
-def listed(role: str, env: Mapping[str, str] | None = None) -> list[Choice]:
+def _ready(root: Path, role: str, choice: Choice, env: Mapping[str, str]) -> bool:
+    """Whether this machine can start ``choice`` in ``role`` under the run's own rules. Nothing
+    is asked of a provider; a start makes its own full checks again."""
+    try:
+        model_settings.validate_selection(choice, role)
+        if role in COORDINATORS:
+            program = model_settings.resident_program(choice["agent"], choice["model"])
+        else:
+            program = agents.describe_lane(choice["agent"])[0].executable
+        if not model_settings.executable_on_path(program, env.get("PATH", os.defpath)):
+            return False
+        run_policy.decide(
+            lambda: run_policy.facts(run=root.name, repository=run_policy._repository(root),
+                                     role=role, environ=env, **choice),
+            rules=lambda: run_policy.held_to(root, env))
+    except (SystemExit, OSError, ValueError):
+        return False  # a CLI that cannot hold this role, or one the run's rules refuse
+    return True
+
+
+def listed(root: Path, role: str, env: Mapping[str, str] | None = None) -> list[Choice]:
     """Every choice ``role`` can be moved to on this machine, best first, used up or not."""
-    env = os.environ if env is None else env
-    config = model_settings.configuration(env)
-    if "next_best" in config:
-        named = [{field: entry.get(field, "") for field in model_settings.FIELDS}
-                 for entry in config["next_best"]]
-    else:
-        named = []
-        for other in SHARED_ORDER:
-            try:
-                named.append(model_settings.resolve(other, environ=env))
-            except ValueError:
-                continue
+    record = bound(root)
+    if record is None:
+        return []
+    named = record["next_best"]
+    if named is None:
+        named = [record["roles"][other] for other in SHARED_ORDER if other in record["roles"]]
+    env = environment(root, env)
     found: list[Choice] = []
     for choice in named:
-        if choice["agent"] == "kickoff" or choice in found:
-            continue
-        try:
-            model_settings.validate_selection(choice, role)
-            program = (model_settings.resident_program(choice["agent"], choice["model"])
-                       if role in COORDINATORS else "")
-        except ValueError:
-            continue  # a CLI that cannot hold this seat, or an effort only an author takes
-        if not program or model_settings.executable_on_path(program, env.get("PATH", os.defpath)):
+        if choice["agent"] != "kickoff" and choice not in found and _ready(
+                root, role, choice, env):
             found.append(choice)
     return found
 
@@ -197,7 +285,7 @@ def current(root: Path, role: str, chosen: Choice, env: Mapping[str, str] | None
     when nothing else is left, so its own limit is what the seat waits for."""
     if not any(same(chosen, row) for row in used_up(root, now)):
         return chosen
-    return next(iter(remaining(root, listed(role, env), now)), chosen)
+    return next(iter(remaining(root, listed(root, role, env), now)), chosen)
 
 
 def seats(root: Path) -> dict[str, Choice]:
@@ -209,9 +297,7 @@ def seats(root: Path) -> dict[str, Choice]:
     except FileNotFoundError:
         return {}
     if not isinstance(moved, dict) or moved.keys() - set(COORDINATORS) or any(
-            not isinstance(choice, dict) or choice.keys() != set(model_settings.FIELDS)
-            or not all(isinstance(value, str) for value in choice.values())
-            for choice in moved.values()):
+            not _is_choice(choice) for choice in moved.values()):
         raise ValueError(f"{SEATS} is malformed; nothing was started")
     return moved
 
@@ -225,30 +311,54 @@ def spoken(choice: Mapping[str, str]) -> str:
 
 
 class Limit:
-    """One seat's usage limit across checks: unseen, standing, or standing long enough."""
+    """One seat's usage limit across checks. What it says is what its screen looks like, never
+    proof that the provider has stopped the seat."""
 
     def __init__(self, state: dict[str, Any] | None = None) -> None:
         self.state: dict[str, Any] = {} if state is None else state
 
-    def see(self, shown: str | None, screen: str, paid: bool, now: float) -> str:
-        """What this check means: ``""``, ``"standing"``, ``"paid"`` (said once, when a limit
-        is confirmed where paid use is approved) or ``"used-up"``."""
-        if shown is None:
+    def unknown(self) -> None:
+        """Nothing was read, or another session's screen was: the wait starts again."""
+        self.state.pop("since", None)
+        self.state.pop("screen", None)
+
+    def see(self, notice: Notice | None, screen: str, paid: bool, now: float) -> str:
+        """What this check means: ``""``, ``"paid"`` (paid use is approved, and the limit has
+        stood for ``CONFIRM_S``) or ``"possible"``. Each is returned until ``said``."""
+        if notice is None:
             self.state.clear()
             return ""
-        if self.state.get("screen") != screen:
+        row, below = re.sub(r"\d+", "#", notice[0]), notice[1]
+        if self.state.get("row") == row:
+            more = below - int(self.state["below"])
+            if more < 0:
+                self.state.pop("passed", None)  # said again, lower: a new notice
+            elif more > 0:
+                self.state["passed"] = True  # newer output under it: the seat went on past it
+        else:
+            self.state.pop("passed", None)
+        self.state.update(row=row, below=below)
+        if self.state.get("passed"):
+            self.unknown()
+            return ""
+        if self.state.get("screen") != screen or "since" not in self.state:
             # Anything new on the screen is work, or a person: the wait starts again.
             self.state.update(screen=screen, since=now)
-            return "standing"
+            return ""
         stood = now - float(self.state["since"])
-        if not paid:
-            return "used-up" if stood >= CONFIRM_S else "standing"
-        if stood >= OVERAGE_GRACE_S:
-            return "used-up"
-        if stood >= CONFIRM_S and not self.state.get("told"):
-            self.state["told"] = True
+        told = self.state.get("told", [])
+        if paid and stood >= CONFIRM_S and "paid" not in told:
             return "paid"
-        return "standing"
+        if stood >= (OVERAGE_GRACE_S if paid else CONFIRM_S) and "possible" not in told:
+            return "possible"
+        return ""
+
+    def said(self, meaning: str) -> None:
+        self.state["told"] = [*self.state.get("told", []), meaning]
+
+    def stands(self, now: float) -> bool:
+        """Whether the last check saw a limit that had stood unchanged for ``CONFIRM_S``."""
+        return "since" in self.state and now - float(self.state["since"]) >= CONFIRM_S
 
 
 def main() -> int:
@@ -263,9 +373,9 @@ def main() -> int:
     try:
         env = environment(args.root)
         if args.action == "overage":
-            print("approved" if overage_approved(chosen, env) else "off")
+            print("approved" if overage_approved(args.root, chosen, env) else "off")
         elif args.action == "listed":
-            print(json.dumps(listed(args.role, env), sort_keys=True))
+            print(json.dumps(listed(args.root, args.role, env), sort_keys=True))
         else:
             taken = current(args.root, args.role, chosen, env)
             if taken != chosen:

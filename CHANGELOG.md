@@ -7,14 +7,14 @@ public API is still pre-1.0.
 
 ### Added
 
-- When a model uses up its plan, the next best one takes its role over so the work goes on, even
-  if it already holds another role. The Orchestrator and a native Validator are moved by the run
-  itself; for the Coder and the Tester both coordinators are told the exact command and the
-  Validator runs it. `[[next_best]]` in the operator's configuration names who may take over;
+- When a model uses up its plan, the next best one can take its role over so the work goes on,
+  even if it already holds another role. Both coordinators are told that a seat looks used up, and
+  one of them hands it on with `factory hand-on RUN --slot SLOT`; a screen or log never ends a
+  seat by itself. `[[next_best]]` in the operator's configuration names who may take over;
   without it the run's own other models are used, and `next_best = []` keeps the old waiting.
-  `[overage] approved` names the models whose paid use past a plan is approved: they keep their
-  role past a limit or a spend cap, and the spend is told. Sign-in failures and outages move no
-  one. See [When a model is used up](docs/NEXT-BEST.md).
+  `[overage] approved` names the models whose paid use past a plan is approved for a run: they
+  keep their role past a limit or a spend cap, and the estimate is told. Explicit wall caps and
+  the caps of a qualification probe still hold. See [When a model is used up](docs/NEXT-BEST.md).
 - `[run_rules]` in the operator's configuration holds runs to rules they keep elsewhere: which
   models may start, for which project, person, run or machine, and who may use Fast mode.
   Factory asks a rules engine (`signet-eval judge`) before each new start, and records the

@@ -7,8 +7,8 @@ metered lane start reserves its ceiling in ``budget-reservations.jsonl`` before 
 also reserve explicit ceilings; ordinary plan subscriptions do not require one. The ledger
 is a hash chain. A start whose ceiling takes total reservations past the objective budget
 is refused, unless the operator approved overage for the model (``[overage] approved``): then
-the start is recorded as ``over_budget`` and goes on. A run with no objective budget cannot
-start a metered lane.
+the start is recorded as ``over_budget`` and goes on, for as long as the approval stands. A run
+with no objective budget cannot start a metered lane.
 
   reserve   print ``sha256:<row hash>`` of the reservation (an exact replay of an existing
             reservation id returns the existing row); exit non-zero with the reason otherwise.
@@ -119,6 +119,9 @@ def reserve(
                 or prior.get("reserved_max_cost_microusd") != requested
             ):
                 raise BudgetRefused("budget reservation id was replayed with different scope")
+            if prior.get("over_budget") and not overage:
+                raise BudgetRefused("the reservation exceeds the objective budget and its "
+                                    "overage approval is gone")
             return "sha256:" + str(prior["hash"])
         if recovery:
             raise BudgetRefused("orphan recovery has no prior objective budget reservation")
