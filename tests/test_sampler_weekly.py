@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shutil
 import signal
 import subprocess
@@ -13,6 +14,7 @@ from pathlib import Path
 import pytest
 
 from sampler import drill, weekly
+from sampler.screens import Screens, capture
 from tests.sampler_week import FACTORY, JUDGE, Week, write
 
 
@@ -61,6 +63,52 @@ def test_a_run_gets_none_of_this_machines_factory_settings(
     assert found["FACTORY_CONFIG"] == str(tmp_path / "factory.toml")
 
 
+TRUST = """> You are in /home/someone/sample
+
+  Do you trust the contents of this directory?
+
+> 1. Yes, continue
+  2. No, quit
+"""
+
+
+def test_a_run_nobody_answers_is_ended_and_says_what_it_waits_at(tmp_path: Path) -> None:
+    screens = Screens(tmp_path, tmp_path / "screens")
+    for minute in range(0, 31, 5):
+        screens.seen("validator", TRUST, minute * 60)
+        screens.seen("orchestrator", f"Looked {minute} times", minute * 60)
+        assert screens.still(minute * 60) is (minute == 30)
+    assert screens.waiting() == "the validator waited at a question whether to trust its folder"
+    kept = (tmp_path / "screens/validator.txt").read_text()
+    assert kept.count("Do you trust") == 1, "a screen is kept when it changes, not at every look"
+
+
+def test_a_run_that_moves_is_left_alone(tmp_path: Path) -> None:
+    screens = Screens(tmp_path, tmp_path / "screens")
+    for minute in range(0, 120, 10):
+        screens.seen("validator", "Waiting for the coder", minute * 60)
+        screens.seen("coder", f"Working ({minute}m)", minute * 60)
+        assert not screens.still(minute * 60)
+    assert screens.waiting() == ""
+
+
+@pytest.mark.skipif(not shutil.which("tmux"), reason="needs tmux")
+def test_every_window_of_the_runs_own_server_is_read(tmp_path: Path) -> None:
+    socket = f"sampler-test-{os.getpid()}"
+    write(tmp_path / "harness.json", json.dumps({"tmux_socket": socket}))
+    write(tmp_path / "shown", TRUST)
+    tmux = ["tmux", "-L", socket]
+    subprocess.run([*tmux, "new-session", "-d", "-s", "run", "-n", "validator",
+                    f"cat {tmp_path / 'shown'}; sleep 60"], check=True)
+    try:
+        deadline = time.monotonic() + 20
+        while "No, quit" not in (shown := capture(tmp_path)).get("validator", ""):
+            assert time.monotonic() < deadline, shown
+            time.sleep(0.1)
+    finally:
+        subprocess.run([*tmux, "kill-server"], check=False, capture_output=True)
+
+
 launches = pytest.mark.skipif(
     not (drill.find_kindex() and shutil.which("tmux")),
     reason="the drill launches a real author, which needs kindex-lite and tmux")
@@ -88,5 +136,5 @@ def test_the_drill_reports_what_the_real_launcher_did(tmp_path: Path) -> None:
     found = drill.drill(FACTORY, Path(sys.executable), drill.find_kindex() or Path(), tmp_path)
     assert found["stop"]["free"] == "active"
     assert "do not launch the tester" in found["stop"]["proof"][0]
-    assert set(found["hooks"]) == {"coder", "tester"} or found["stop"]["blocked"] != "active"
+    assert found["kindex"]["coder"]["guidance"]["command"]
     assert found["kindex"]["coder"]["store"].startswith(str(tmp_path / "coder"))

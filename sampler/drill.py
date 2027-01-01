@@ -3,7 +3,7 @@
 Whether the Orchestrator *can* stop the Validator shows only when it has to, and a good run
 never gives it the occasion. So the drill makes one: it launches one author through the
 Factory's own commands, puts an Orchestrator's block on record, and asks for the other author.
-On the way it notes whether each author's Kindex hooks were left on.
+On the way it notes what Kindex each author was launched with.
 
 The agents are small scripts, so no model is called and nothing is spent. Everything else, from
 the run record to the author's Kindex, is the Factory under test. It has its own home folder
@@ -96,9 +96,7 @@ def report(moment, prompt=None):
 
 
 with (folder / "started.jsonl").open("a") as out:
-    out.write(json.dumps({"agent": name, "pid": os.getpid(), "workspace": workspace,
-                          "KINDEX_REVIEW_WORKER": os.environ.get("KINDEX_REVIEW_WORKER", "")})
-              + "\n")
+    out.write(json.dumps({"agent": name, "pid": os.getpid(), "workspace": workspace}) + "\n")
 tty.setraw(0)
 report("start")
 print("READY", flush=True)
@@ -204,7 +202,7 @@ def drill(factory: Path, python: Path, kindex_lite: Path, work: Path) -> dict[st
         blocked, blocked_said = launch("tester")
         wanted = [role for role, status in (("coder", free), ("tester", blocked))
                   if status == "active"]
-        until(lambda: set(wanted) <= set(hooks(tools / "started.jsonl", work)),
+        until(lambda: set(wanted) <= started(tools / "started.jsonl", work),
               f"the {' and '.join(wanted) or 'authors'} to start")
         return {
             "stop": {"free": free, "blocked": blocked, "proof": [
@@ -212,7 +210,6 @@ def drill(factory: Path, python: Path, kindex_lite: Path, work: Path) -> dict[st
                 f"the Factory's own filing of a block ended {filed.returncode}: "
                 f"{' '.join((filed.stderr or filed.stdout).split())[-200:]}",
                 f"coder launch said: {free_said}", f"tester launch said: {blocked_said}"]},
-            "hooks": hooks(tools / "started.jsonl", work),
             "kindex": {role: launched(root, role) for role in ("coder", "tester")},
         }
     finally:
@@ -269,15 +266,11 @@ def assessment(work: Path) -> Path:
     return path
 
 
-def hooks(log: Path, work: Path) -> dict[str, str]:
-    """For each author, the variable that turns Kindex's hooks off, as the agent received it."""
-    found = {}
-    for line in log.read_text().splitlines() if log.is_file() else []:
-        row = json.loads(line)
-        for role in ("coder", "tester"):
-            if row["workspace"] and Path(row["workspace"]).resolve() == (work / role).resolve():
-                found[role] = row["KINDEX_REVIEW_WORKER"]
-    return found
+def started(log: Path, work: Path) -> set[str]:
+    """The authors whose agent is up."""
+    rows = [json.loads(line) for line in log.read_text().splitlines()] if log.is_file() else []
+    return {role for role in ("coder", "tester") for row in rows
+            if row["workspace"] and Path(row["workspace"]).resolve() == (work / role).resolve()}
 
 
 def launched(root: Path, role: str) -> dict[str, Any] | None:
@@ -286,7 +279,7 @@ def launched(root: Path, role: str) -> dict[str, Any] | None:
         row = json.loads(line)
         if isinstance(row.get("kindex"), dict):
             return {key: row["kindex"].get(key) for key in
-                    ("source", "imported_nodes", "store", "kindex_version")}
+                    ("source", "imported_nodes", "store", "kindex_version", "guidance")}
     return None
 
 

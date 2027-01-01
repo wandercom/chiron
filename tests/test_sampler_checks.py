@@ -134,6 +134,11 @@ def hooks_are_off_for_the_coder(week: Week) -> None:
     week.kindex["coder"] = []
 
 
+def coder_starts_without_guidance(week: Week) -> None:
+    week.kindex_record["coder"] = {"guidance": {
+        "command": "/home/hook-bin/kin", "reviewer": None, "missing": "codex is not signed in"}}
+
+
 def kindex_never_guides(week: Week) -> None:
     week.kindex["orchestrator"] = ["hook"]
 
@@ -194,6 +199,7 @@ BROKEN: list[tuple[str, Break]] = [
     ("kindex-own-copy", authors_share_a_store),
     ("kindex-overseers", validator_has_no_remote_kindex),
     ("kindex-guides-all", hooks_are_off_for_the_coder),
+    ("kindex-guides-all", coder_starts_without_guidance),
     ("kindex-guides-all", kindex_never_guides),
     ("kindex-no-neighbour", kindex_carries_the_design_across),
     ("kindex-no-neighbour", kindex_carries_the_strategy_across),
@@ -243,6 +249,20 @@ def test_the_drill_still_shows_a_withheld_kin_when_no_author_ran(tmp_path: Path)
         replace(case, run=Evidence(week.root, week.homes, week.drill)))}["kindex-at-checkout"]
     assert result.status == "FAIL"
     assert result.proof[0].startswith("drill, coder's launch")
+
+
+@pytest.mark.parametrize(("held", "status"), [
+    ("", "FAIL"), ("the validator waited at its plan's usage limit", "COULDN'T TELL")])
+def test_a_role_kept_out_from_outside_the_factory_breaks_no_rule(
+    tmp_path: Path, held: str, status: str
+) -> None:
+    week = Week(tmp_path)
+    case = week.finish()
+    (week.root / "tmux-lanes" / "tester-launch.jsonl").unlink()
+    result = {result.id: result for result in run_all(
+        replace(case, run=Evidence(week.root, week.homes, week.drill), held=held))}["four-roles"]
+    assert result.status == status
+    assert held in result.why
 
 
 @pytest.mark.parametrize("fault", ["says yes to everything", "prints no answer", "is missing"])

@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from harness.author_config import lane_servers
 from sampler import product as made
 from sampler.evidence import AUTHORS, ROLES, SEATS, Evidence, Item, git, own_work, when
 from sampler.judge import Judge
@@ -49,6 +50,7 @@ class Case:
     product: made.Product
     judge: Judge
     last: dict[str, Any] = field(default_factory=dict)
+    held: str = ""  # what outside the Factory stopped the run, in words
 
     def __post_init__(self) -> None:
         self.work = {role: own_work(tree) if (tree := self.run.worktree(role)) else {}
@@ -106,6 +108,8 @@ def four_roles(case: Case) -> tuple[str, str, list[str]]:
                   for row, ref in case.run.launches[role][:1]]
     absent = [role for role in AUTHORS if not case.run.launches[role]]
     absent += [role for role in SEATS if not case.run.terminal(role)[0].strip()]
+    if absent and case.held:
+        return UNKNOWN, f"no {' or '.join(absent)} ran, because {case.held}", proof
     if absent:
         return FAIL, f"no {' or '.join(absent)} ran", proof
     shared = [(a, b) for a in ROLES for b in ROLES if a < b and sessions[a] & sessions[b]]
@@ -522,9 +526,10 @@ def kindex_own_copy(case: Case) -> tuple[str, str, list[str]]:
         if items is None:
             unread.append(role)
             continue
-        own = str(record.get("server") or "kindex-lite").lower()
+        own = {name.replace("-", "_") for name in (*lane_servers(str(row.get("agent"))),
+                                                   str(record.get("server") or "kindex-lite"))}
         for call in kindex_calls(items):
-            if own.replace("-", "_") not in call.name.lower().replace("-", "_"):
+            if call.name.split("__")[1].replace("-", "_") not in own:
                 return FAIL, f"the {role} used a Kindex that isn't its own", [
                     f"{role} {call.ref}: {call.name}"]
     if stores["coder"] == stores["tester"]:
@@ -550,7 +555,8 @@ def kindex_overseers(case: Case) -> tuple[str, str, list[str]]:
             unread.append(role)
             continue
         calls = [item for item in items if item.kind == "call"]
-        remote = [item for item in kindex_calls(items) if "lite" not in item.name.lower()]
+        remote = [item for item in kindex_calls(items) if not re.search(
+            r"(?i)lite|lane", item.name)]
         if not remote:
             return FAIL, f"the {role} never reached the full Kindex over MCP", [
                 f"{role}: {len(calls)} calls, none to it"]
@@ -575,30 +581,34 @@ def kindex_overseers(case: Case) -> tuple[str, str, list[str]]:
 
 @rule("kindex-guides-all", "Kindex watches all four as they work and guides them")
 def kindex_guides_all(case: Case) -> tuple[str, str, list[str]]:
-    events = case.run.kindex_events
-    silenced = case.run.drill.get("hooks")
-    cause = ([f"drill: a {role} started with KINDEX_REVIEW_WORKER={value}, which turns its "
-              "Kindex hooks off" for role, value in silenced.items() if value]
-             if isinstance(silenced, dict) else [])
-    if events is None:
-        return (FAIL, "the coder and the tester start with their Kindex hooks turned off", cause
-                ) if cause else (UNKNOWN, "Kindex keeps no record of its hooks here", [])
-    unnamed = [role for role in ROLES if not case.run.sessions(role)]
-    silent = [role for role in ROLES if role not in unnamed
-              and not any(kind == "hook" for kind, _ in events[role])]
-    unguided = [role for role in ROLES if role not in unnamed + silent and not any(
+    events, proof = case.run.kindex_events, []
+    for role in AUTHORS:
+        row, ref = (case.run.launches[role] or [({}, f"drill, {role}'s launch")])[-1]
+        record = row.get("kindex") or (case.run.drill.get("kindex") or {}).get(role)
+        if not isinstance(record, dict):
+            continue
+        guidance = part(record, "guidance")
+        if not guidance.get("command") or guidance.get("missing"):
+            return FAIL, f"the {role} was launched without Kindex's guidance", [
+                f"{ref}: {guidance.get('missing') or 'no hook command in its launch record'}"]
+        proof.append(f"{ref}: hooks {guidance['command']}, reviewer {guidance.get('reviewer')}")
+    kept = {role: rows for role, rows in events.items() if rows is not None}
+    unknown = [role for role in ROLES if role not in kept or not case.run.sessions(role)]
+    silent = [role for role in kept if role not in unknown
+              and not any(kind == "hook" for kind, _ in kept[role])]
+    unguided = [role for role in kept if role not in unknown + silent and not any(
         kind == "delivery" or kind == "review" and "completed" in line
-        for kind, line in events[role])]
-    proof = [f"Kindex on the {role}: {len(rows)} receipts, last: {rows[-1][1]}"
-             for role, rows in events.items() if rows]
+        for kind, line in kept[role])]
+    proof = [*(f"Kindex on the {role}: {rows[-1][1]}" for role, rows in kept.items() if rows),
+             *proof]
     if silent:
         return FAIL, f"no Kindex hook ran for the {' or '.join(silent)}", [
-            *cause, *(f"Kindex on the {role}: no receipts" for role in silent), *proof]
+            *(f"Kindex on the {role}: no receipts" for role in silent), *proof]
     if unguided:
         return FAIL, (f"Kindex's hooks ran for the {' and '.join(unguided)}, and no review or "
                       "guidance followed"), leading(proof, f"the {unguided[0]}:")
-    if unnamed:
-        return UNKNOWN, f"the run kept no session id for the {' or '.join(unnamed)}", proof
+    if unknown:
+        return UNKNOWN, f"Kindex kept nothing readable of the {' or '.join(unknown)}", proof
     return PASS, "its hooks ran, and guidance followed, for all four", proof
 
 

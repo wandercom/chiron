@@ -1,12 +1,14 @@
 """A finished week written in the formats a real run leaves, which a test then breaks.
 
 The run record, the authors' copies and the receipts of what went into them come from the
-Factory's own commands. Transcripts follow what Codex and Antigravity write, and the hook
-receipts go into a database with Kindex's own tables.
+Factory's own commands. Transcripts follow what Codex and Antigravity write, and what the
+hooks did is kept as Kindex keeps it.
 """
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
 import json
 import os
 import sqlite3
@@ -94,8 +96,7 @@ class Week:
         self.root = folder / "runs" / run
         self.homes = Homes.of(self.env)
         self.drill: dict = {"stop": {"free": "active", "blocked": "refused (exit 77)",
-                                     "proof": ["refused: an Orchestrator's block stands"]},
-                            "hooks": {"coder": "", "tester": ""}}
+                                     "proof": ["refused: an Orchestrator's block stands"]}}
         self.texts: dict[str, list[tuple[str, int, str, str]]] = {role: [] for role in IDS}
         self.kindex = {role: ["hook", "review", "delivery"] for role in IDS}
         self.author_options = {"coder": ["--exclude", "tests"],
@@ -136,7 +137,7 @@ class Week:
         self._accept()
         self._seats()
         self._transcripts()
-        self._health()
+        self._guided()
         judge = self.folder / "judge.py"
         judge.write_text(JUDGE)
         return Case(Evidence(self.root, self.homes, self.drill), self.sample,
@@ -155,7 +156,9 @@ class Week:
         write(lanes / role / "initial-prompt.txt", self.briefs[role])
         write(lanes / f"{role}-thread-id", IDS[role] + "\n")
         write(lanes / f"{role}-lane.log", "working\n")
-        record = {"server": "kindex-lite", "store": str(copy / ".kin/local/kindex"),
+        guidance = {"command": "/home/hook-bin/kin", "reviewer": "codex", "missing": None}
+        record = {"server": "kindex-lite", "guidance": guidance,
+                  "store": str(copy / ".kin/local/kindex"),
                   "source": str(copy / ".kin/knowledge.jsonl"), "imported_nodes": 2,
                   **self.kindex_record[role]}
         rows(lanes / f"{role}-launch.jsonl", [
@@ -179,7 +182,6 @@ class Week:
     def _seats(self) -> None:
         for seat in ("validator", "orchestrator"):
             write(self.root / f"{seat}-lane.log", "working\n")
-            write(self.root / f"{seat}-session-id", IDS[seat])
         rows(self.root / "validator" / "inbox.jsonl", [
             {"sender": "orchestrator", "text": "The contract covers every error. I looked for a "
              "missing owner and found none.", "ts": self.orchestrator_first}])
@@ -216,9 +218,9 @@ class Week:
     def _codex(self, role: str, made: list) -> None:
         out = [{"timestamp": at(0), "type": "response_item", "payload": {
             "type": "message", "role": "user", "content": [
-                {"type": "input_text", "text": self.briefs.get(role, "Own the task.")}]}}]
+                {"type": "input_text", "text": self.briefs.get(role, self.opening(role))}]}}]
         for number, (minute, server, tool, arguments, answer) in enumerate(sorted(made)):
-            lite = "kindex-lite" if role in self.briefs and server == "kindex" else server
+            lite = "lane_kindex" if role in self.briefs and server == "kindex" else server
             out += [{"timestamp": at(minute), "type": "response_item", "payload": {
                         "type": "function_call", "call_id": f"c{number}",
                         "name": f"mcp__{lite}__{tool}" if server else tool,
@@ -233,7 +235,7 @@ class Week:
 
     def _agy(self, made: list) -> None:
         out = [{"type": "USER_INPUT", "source": "USER_EXPLICIT", "created_at": at(0),
-                "content": "Oversee this run."}]
+                "content": self.opening("orchestrator")}]
         for minute, server, tool, arguments, answer in sorted(made):
             call = ({"name": "call_mcp_tool", "args": {"ServerName": server, "ToolName": tool}}
                     if server else {"name": "run_command", "args": {"CommandLine": arguments}})
@@ -244,20 +246,29 @@ class Week:
         rows(self.homes.agy / IDS["orchestrator"] / ".system_generated/logs/transcript_full.jsonl",
              out)
 
-    def _health(self) -> None:
-        self.homes.kindex_health.parent.mkdir(parents=True)
-        with sqlite3.connect(self.homes.kindex_health) as database:
-            database.execute("CREATE TABLE scopes(id INTEGER PRIMARY KEY, project_path, agent, "
-                             "session_id, first_seen, last_seen)")
-            database.execute("CREATE TABLE events(id INTEGER PRIMARY KEY, scope_id, kind, at, "
-                             "details, event_key)")
-            for number, role in enumerate(IDS):
-                database.execute("INSERT INTO scopes VALUES(?, '', '', ?, 0, 0)",
-                                 (number, IDS[role]))
-                for kind in self.kindex[role]:
-                    database.execute("INSERT INTO events(scope_id, kind, at, details) "
-                                     "VALUES(?, ?, 1798800000, ?)",
-                                     (number, kind, '{"state": "completed"}'))
+    def opening(self, role: str) -> str:
+        """As the Factory opens a seat, which is all that names a seat's transcript here."""
+        return f"Act as Factory {role}. Read {self.root}/TASK.md."
+
+    def _guided(self) -> None:
+        """What Kindex's hooks keep of each conversation, in the store of whoever it watched."""
+        project = self.repository.resolve()
+        for role, kinds in self.kindex.items():
+            copy = project if role not in self.briefs else self.folder / role
+            agent = "antigravity" if role == "orchestrator" else "codex"
+            digest = hashlib.sha256(json.dumps([str(copy), agent, IDS[role]]).encode()).hexdigest()
+            state = ({"updated_at": at(20), "tick": 9, "state": "skipped", "reason": "cadence"}
+                     if "hook" in kinds else {})
+            state |= {"reviewed_at": at(19)} if "review" in kinds else {}
+            state |= {"delivered_tick": 7} if "delivery" in kinds else {}
+            path = copy / ".kin/local/kindex/kindex.db"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with contextlib.closing(sqlite3.connect(path)) as database:
+                database.execute("CREATE TABLE IF NOT EXISTS meta(key PRIMARY KEY, value)")
+                if state:
+                    database.execute("INSERT INTO meta VALUES(?, ?)", (
+                        f"supervisor.state.supervisor:{digest}", json.dumps(state)))
+                database.commit()
 
 
 def at(minute: int) -> str:

@@ -9,8 +9,10 @@ transcript the reader says so (``transcript`` is None) and a check that needs on
 
 from __future__ import annotations
 
+import contextlib
 import datetime as dt
 import functools
+import hashlib
 import json
 import os
 import re
@@ -24,6 +26,8 @@ from typing import Any
 SEATS = ("validator", "orchestrator")
 AUTHORS = ("coder", "tester")
 ROLES = SEATS + AUTHORS
+#: The names Kindex's hooks give the programs that can hold a seat.
+HOOK_AGENTS = ("codex", "claude", "antigravity", "cursor")
 MAX_FILE = 256 * 1024 * 1024
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
@@ -147,7 +151,7 @@ class Evidence:
 
     # --- transcripts ---------------------------------------------------------------------
 
-    def sessions(self, role: str) -> set[str]:
+    def recorded(self, role: str) -> set[str]:
         """Ids the run recorded for a role. The provider names its transcript by one of them."""
         patterns = (f"{role}-session-id", f"{role}-persistent.json",
                     f"tmux-lanes/{role}*-thread-id", f"tmux-lanes/{role}*-persistent.json")
@@ -157,16 +161,36 @@ class Evidence:
                 found.update(UUID.findall(read_text(path)))
         return found
 
+    def sessions(self, role: str) -> set[str]:
+        return self.recorded(role) | {one.session for one in self.transcripts[role]}
+
     @functools.cached_property
     def transcripts(self) -> dict[str, list[Transcript]]:
+        """By the id the run recorded. A seat in its program's own window leaves none (Codex,
+        Antigravity), so that one is known by how the Factory opens it: its role and its run."""
         found: dict[str, list[Transcript]] = {role: [] for role in ROLES}
-        by_id = {session: role for role in ROLES for session in self.sessions(role)}
+        by_id = {session: role for role in ROLES for session in self.recorded(role)}
+        unnamed = [role for role in SEATS if not self.recorded(role)]
+        began = when(self.doc.get("created_at"))
         for path in self._transcript_files():
             ids = UUID.findall(path.as_posix())
             session = next((value for value in reversed(ids) if value in by_id), "")
             if session:
                 found[by_id[session]].append(read_transcript(path, session))
+            elif unnamed and ids and path.stat().st_mtime >= began and self._names_run(path):
+                one = read_transcript(path, ids[-1])
+                first = [item.text for item in one.items if item.kind == "context"][:6]
+                found_for = [role for role in unnamed if any(
+                    f"Act as Factory {role}." in text and f"{self.root}/TASK.md" in text
+                    for text in first)]
+                for role in found_for:
+                    found[role].append(one)
         return found
+
+    def _names_run(self, path: Path) -> bool:
+        """Whether a transcript's start names this run's folder: most on a machine do not."""
+        with path.open("rb") as stream:
+            return json.dumps(str(self.root))[1:-1].encode() in stream.read(4 * 1024 * 1024)
 
     def _transcript_files(self) -> Iterator[Path]:
         yield from self.homes.codex.glob("*/*/*/rollout-*.jsonl")
@@ -189,31 +213,43 @@ class Evidence:
     # --- Kindex --------------------------------------------------------------------------
 
     @functools.cached_property
-    def kindex_events(self) -> dict[str, list[tuple[str, str]]] | None:
-        """Kindex's own receipts per role: (kind, line). None when it keeps none here.
+    def kindex_events(self) -> dict[str, list[tuple[str, str]] | None]:
+        """Kindex's own receipts per role: (kind, line). None where it keeps none to read.
 
-        Kindex records each time a hook of its ran, each review it queued and each piece of
-        guidance it delivered, under the session's id. Only this run's sessions are read.
+        For each conversation its hooks watch, Kindex keeps in the project's store when a hook
+        last ran, when a review finished and when guidance was last handed over. An author's
+        store is the one it was launched with; a seat's is the repository's. Where the owner
+        turned on Kindex's health record, a seat's receipts there count too.
         """
-        if not self.homes.kindex_health.is_file():
-            return None
-        found: dict[str, list[tuple[str, str]]] = {role: [] for role in ROLES}
-        uri = self.homes.kindex_health.resolve().as_uri() + "?mode=ro"
-        try:
-            with sqlite3.connect(uri, uri=True, timeout=5) as database:
-                for role in ROLES:
-                    for session in sorted(self.sessions(role)):
-                        rows = database.execute(
-                            "SELECT e.kind, e.at, e.details FROM events e JOIN scopes s "
-                            "ON s.id = e.scope_id WHERE s.session_id = ? ORDER BY e.at",
-                            (session,),
-                        ).fetchall()
-                        for kind, at, details in rows:
-                            stamp = dt.datetime.fromtimestamp(float(at), dt.UTC).isoformat()
-                            found[role].append((kind, f"{stamp} {kind} {details}"[:200]))
-        except sqlite3.Error:
-            return None
+        found: dict[str, list[tuple[str, str]] | None] = {}
+        for role in AUTHORS:
+            rows = self.launches[role]
+            record = rows[-1][0].get("kindex") if rows else None
+            store = str(record.get("store") or "") if isinstance(record, dict) else ""
+            found[role] = watched(Path(store) / "kindex.db", None) if store else None
+        project = Path(str(self.doc.get("repository") or "/"))
+        for role in SEATS:
+            sessions = sorted(self.sessions(role))
+            names = {"supervisor.state.supervisor:" + hashlib.sha256(json.dumps(
+                [str(project.resolve()), agent, session]).encode()).hexdigest()
+                for agent in HOOK_AGENTS for session in sessions}
+            kept = [watched(project / ".kin/local" / name, names)
+                    for name in ("kindex/kindex.db", "kindex.db")]
+            kept.append(self._health(sessions))
+            readable = [rows for rows in kept if rows is not None]
+            found[role] = sum(readable, []) if readable else None
         return found
+
+    def _health(self, sessions: list[str]) -> list[tuple[str, str]] | None:
+        rows = query(self.homes.kindex_health,
+                     "SELECT s.session_id, e.kind, e.at, e.details FROM events e JOIN scopes s "
+                     "ON s.id = e.scope_id WHERE e.at >= ? ORDER BY e.at",
+                     (when(self.doc.get("created_at")),))
+        if not rows:  # turned off, or nothing of this time: silence here says nothing
+            return None
+        return [(kind, f"{dt.datetime.fromtimestamp(float(at), dt.UTC).isoformat()} {kind} "
+                       f"{details}"[:200]) for session, kind, at, details in rows
+                if session in sessions]
 
     def name(self, path: Path) -> str:
         return (path.relative_to(self.root).as_posix() if path.is_relative_to(self.root)
@@ -221,6 +257,41 @@ class Evidence:
 
 
 # --- readers -----------------------------------------------------------------------------
+
+
+def query(path: Path, statement: str, values: tuple[Any, ...] = ()) -> list[Any] | None:
+    """Rows of somebody else's database, or None when it can't be read."""
+    if not path.is_file():
+        return None
+    try:
+        with contextlib.closing(sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True,
+                                                timeout=5)) as database:
+            return database.execute(statement, values).fetchall()
+    except sqlite3.Error:
+        return None
+
+
+def watched(path: Path, names: set[str] | None) -> list[tuple[str, str]] | None:
+    """What Kindex's hooks did in one store, for the named conversations or for all of them."""
+    rows = query(path, "SELECT key, value FROM meta WHERE key LIKE 'supervisor.state.%'")
+    if rows is None:
+        return None
+    found = []
+    for key, value in rows:
+        if names is not None and key not in names:
+            continue
+        try:
+            state = json.loads(value)
+        except ValueError:
+            continue
+        ticks = state.get("tick")
+        found.append(("hook", f"{state.get('updated_at')} its hooks ran, {ticks} event(s) "
+                              f"followed, now {state.get('state')} ({state.get('reason')})"))
+        if state.get("reviewed_at"):
+            found.append(("review", f"{state['reviewed_at']} review completed"))
+        if state.get("delivered_tick") is not None:
+            found.append(("delivery", f"guidance delivered at event {state['delivered_tick']}"))
+    return found
 
 
 def read_text(path: Path) -> str:

@@ -25,12 +25,26 @@ does, and one more Codex request to judge what code can't.
 ## What is fresh and what is the machine's
 
 The Factory, its Python environment, its configuration, its run directory and the repository it works
-on are new each week, and the machine's own `FACTORY_*` settings are left out. The agents' sign-ins
+on are new each week, and the machine's own `FACTORY_*` settings are left out, except the two named
+below. The agents' sign-ins
 and their own settings stay the machine's, and so do the shared Kindex and Kinbase that the
 Validator and the Orchestrator reach. So a broken sign-in or connection there shows up as a broken
 rule here.
 
 The repository is made up each time, has no remote, and is the only thing the ticket may change.
+
+## Nobody is there to answer
+
+An agent in a folder it has never seen may ask whether to trust it, and a seat may ask before it runs
+a command. The sampler never answers. It keeps what every window showed (`screens/` in the week's
+folder), ends the run once nothing has moved, or the Validator has stood at a question, for 30
+minutes, and names the question or the usage limit in the verdict. A role kept out that way is
+COULDN'T TELL, because no Factory rule broke.
+
+So the machine's owner settles those questions beforehand, as for any run without a person: with
+`FACTORY_SEAT_TRUST=1`, which marks the made-up repository trusted in the agent's own settings, and
+`FACTORY_LANE_SANDBOX=off`, which lets agents work without asking and without a sandbox. The sampler
+passes both on only when they are set, and sets neither.
 
 ## The three parts
 

@@ -5,10 +5,10 @@
 
 This checkout *is* the Factory under test, so the caller makes a fresh clone first (see
 README.md). ``--home`` keeps every week's run, its verdict, and nothing else. The run gets its
-own configuration, its own run directory and a made-up repository with no remote; whatever
-``FACTORY_*`` settings this machine has are left out. The agents' own sign-ins, and the Kindex
-and Kinbase that the overseeing seats reach, stay the machine's: a copy without them could not
-run.
+own configuration, its own run directory and a made-up repository with no remote; this
+machine's ``FACTORY_*`` settings are left out, but for the two that say what its owner lets
+agents do unasked (``ALLOWED_HERE``). The agents' own sign-ins, and the Kindex and Kinbase that
+the overseeing seats reach, stay the machine's: a copy without them could not run.
 """
 
 from __future__ import annotations
@@ -30,12 +30,16 @@ from sampler.evidence import Evidence, Homes, git, read_object
 from sampler.judge import DEFAULT, Judge
 from sampler.product import Product
 from sampler.sample import ACCEPTED, Sample
+from sampler.screens import STILL_SECONDS, Screens
 
 FACTORY = Path(__file__).resolve().parent.parent
 RUN = "weekly-sample"
 POLL_SECONDS = 20
 #: With the work accepted, this long without a new line from the Validator means it is done.
 QUIET_SECONDS = 300
+#: Whether agents work without asking, and whether a seat's own new folder is trusted for it.
+#: Nobody sits at the sample's windows, so what the owner settled here has to reach it.
+ALLOWED_HERE = ("FACTORY_LANE_SANDBOX", "FACTORY_SEAT_TRUST")
 #: How many unsettled rules the post names. A run that stops early leaves most of them open.
 MOST_UNKNOWN = 3
 STOP = ("import json,pathlib,sys; from harness.run_lifecycle import stop_unfinished; "
@@ -73,7 +77,8 @@ def main(argv: list[str] | None = None) -> int:
 def environment(week: Path) -> dict[str, str]:
     """This machine's environment without its Factory: only what the sample sets itself."""
     kept = {key: value for key, value in os.environ.items()
-            if not key.startswith("FACTORY_") and key not in ("PYTHONPATH", "VIRTUAL_ENV")}
+            if key in ALLOWED_HERE
+            or not key.startswith("FACTORY_") and key not in ("PYTHONPATH", "VIRTUAL_ENV")}
     return kept | {
         "FACTORY_CONFIG": str(week / "factory.toml"), "FACTORY_RUNS_DIR": str(week / "runs"),
         "FACTORY_HOME": str(FACTORY), "FACTORY_PYTHON": sys.executable, "FACTORY_HERALD": "off",
@@ -108,25 +113,31 @@ def play(week: Path, config: Path | None, hours: float) -> None:
         note["ended"] = f"did not start: {(started.stderr or started.stdout)[-600:]}"
     else:
         try:
-            note["ended"] = wait(week, hours)
+            note["ended"], note["held"] = wait(week, hours)
         finally:
             stop(week / "runs" / RUN, env)
     (week / "week.json").write_text(json.dumps(note, indent=1))
 
 
-def wait(week: Path, hours: float) -> str:
-    """Until the run says it is over, or its work is accepted and the Validator has gone quiet."""
+def wait(week: Path, hours: float) -> tuple[str, str]:
+    """How the run ended, and what held a coordinator when it ended unfinished.
+
+    It is over when it says so, when its work is accepted and the Validator has gone quiet, or
+    when nothing moves any more. Every window's screen is kept in ``screens`` on the way."""
     root, limit = week / "runs" / RUN, time.monotonic() + hours * 3600
-    log = root / "validator-lane.log"
+    log, screens = root / "validator-lane.log", Screens(root, week / "screens")
     while time.monotonic() < limit:
         ending = read_object(root / "lifecycle-terminal.json")
         if ending:
-            return f"{ending.get('reason')} ({ending.get('outcome')})"
+            return f"{ending.get('reason')} ({ending.get('outcome')})", ""
         accepted = git(week / "sample", "rev-parse", "--verify", "-q", f"refs/heads/{ACCEPTED}")
         if accepted and log.is_file() and time.time() - log.stat().st_mtime > QUIET_SECONDS:
-            return "accepted"
+            return "accepted", ""
+        screens.look(time.monotonic())
+        if screens.still(time.monotonic()):
+            return f"nothing moved for {STILL_SECONDS // 60} minutes", screens.waiting()
         time.sleep(POLL_SECONDS)
-    return f"still unfinished after {hours:g} hours"
+    return f"still unfinished after {hours:g} hours", screens.waiting()
 
 
 def stop(root: Path, env: dict[str, str]) -> None:
@@ -145,10 +156,12 @@ def judge_week(week: Path, judge: str, last: dict[str, Any]) -> dict[str, Any]:
                      read_object(week / "drill.json")),
         sample=Sample.of(str(note.get("seed"))),
         product=Product.of(week / "sample", str(note.get("base"))),
-        judge=Judge(judge), last=last.get("figures") or {})
+        judge=Judge(judge), last=last.get("figures") or {},
+        held=str(note.get("held") or ""))
     results = run_all(case)
     verdict: dict[str, Any] = {
         "week": week.name, "factory": note.get("factory"), "ended": note.get("ended"),
+        "held": note.get("held"),
         "figures": figures(case), "results": [vars(result) for result in results],
     }
     verdict["post"] = post(results, verdict, last)
@@ -171,7 +184,8 @@ def post(results: list[Result], verdict: dict[str, Any], last: dict[str, Any]) -
     lines = [f"{len(by[PASS])} of {len(results)} Factory rules held this week, "
              f"{len(by[FAIL])} broke and {len(by[UNKNOWN])} couldn't be told."]
     if not str(verdict.get("ended")).startswith(("accepted", "validator-closed")):
-        lines.append(f"The sample ticket didn't finish: {verdict.get('ended')}.")
+        held = f", and {verdict['held']}" if verdict.get("held") else ""
+        lines.append(f"The sample ticket didn't finish: {verdict.get('ended')}{held}.")
     if by[FAIL]:
         lines += ["", "Broke:"]
         for number, result in enumerate(by[FAIL], 1):
