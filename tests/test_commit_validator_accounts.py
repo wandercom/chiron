@@ -11,6 +11,7 @@ FACTORY_TEST_SYNEDRION set to a Synedrion checkout, which this suite cannot brin
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
 import os
@@ -48,20 +49,33 @@ def call(*command, check=True, **options):
 
 
 @pytest.fixture(scope="module")
-def accounts():
-    """Two ordinary accounts, and a copy of Factory that belongs to neither."""
+def copy():
+    """A copy of Factory that belongs to neither account."""
     base = Path(tempfile.mkdtemp(prefix="factory-accounts-", dir="/var/lib"))
     base.chmod(0o755)
-    for name in (VALIDATOR, BUILDER):
-        call("useradd", "--no-create-home", "--shell", "/bin/sh", name)
     shutil.copytree(REPO_ROOT, base / "factory", symlinks=True, ignore=shutil.ignore_patterns(
         ".git", ".venv", ".tools", ".factory", "__pycache__", "*.egg-info", "tessera"))
     call("chmod", "-R", "u=rwX,go=rX", base / "factory")
     yield base
-    for name in (VALIDATOR, BUILDER):
-        call("pkill", "-KILL", "-u", name, check=False)
-        call("userdel", name)
     shutil.rmtree(base)
+
+
+@pytest.fixture
+def accounts(copy):
+    """Two ordinary accounts. The lock is the one of ``test_ci_receipts_accounts``, because this
+    program refuses while a keeper runs on an account that its settings don't name."""
+    with (Path(tempfile.gettempdir()) / "factory-receipts-accounts.lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        try:
+            for name in (VALIDATOR, BUILDER):
+                call("useradd", "--no-create-home", "--shell", "/bin/sh", name)
+            yield copy
+        finally:
+            for name in (VALIDATOR, BUILDER):
+                call("pkill", "-KILL", "-u", name, check=False)
+                while call("pgrep", "-u", name, check=False).stdout:
+                    time.sleep(0.05)
+                call("userdel", name, check=False)
 
 
 class Host:
@@ -194,7 +208,7 @@ class Host:
         token = self.give(BUILDER, "token", TOKENS["builder-1"])
         self.give(BUILDER, "world/synedrion.json", json.dumps({
             "url": self.url, "token_file": str(token), "worker": "builder-1", "engineer": "ada",
-            "model": "m", "repos": {"shop": str(root / "origin")},
+            "ledger_account": "root", "model": "m", "repos": {"shop": str(root / "origin")},
             "handover_order": list(ORDER)}))
         call("git", "init", "--quiet", "--bare", "--initial-branch=main", self.remote)
         self.host_code(root / "origin", "refs/heads/main")

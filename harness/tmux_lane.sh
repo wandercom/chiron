@@ -737,7 +737,8 @@ PY
 
   SAFE_HOME="${HOME:?tmux-lane: HOME is required for agent authentication}"
   SAFE_USER="${USER:-$(id -un)}"
-  SAFE_PATH="${PATH:?tmux-lane: PATH is required}"
+  IFS= read -r -d '' SAFE_PATH < <("$FACTORY_PYTHON" "$D/lane_agent.py" host-path \
+    --path="${PATH:?tmux-lane: PATH is required}") || exit 70
   SAFE_TMPDIR="${TMPDIR:-/tmp}"
   SAFE_TERM="${TERM:-xterm-256color}"
   [ "$SAFE_TERM" != dumb ] || SAFE_TERM=xterm-256color
@@ -778,6 +779,20 @@ PY
     [ -z "$MODEL" ] || MODEL_SOURCE=agy-config
   fi
   [ -n "$MODEL_SOURCE" ] || MODEL_SOURCE=agent
+
+  # The operator's run rules judge what this lane will really run, so they are asked once the
+  # model is settled and before anything starts. Without [run_rules] this answers "none".
+  POLICY_EFFORT="$EFFORT"
+  for OVERRIDE in ${MODEL_CONFIG[@]+"${MODEL_CONFIG[@]}"}; do
+    case "$OVERRIDE" in model_reasoning_effort=*)
+      [ -n "$POLICY_EFFORT" ] || { POLICY_EFFORT="${OVERRIDE#*=}"; POLICY_EFFORT="${POLICY_EFFORT//\"/}"; } ;;
+    esac
+  done
+  POLICY=$("$FACTORY_PYTHON" "$D/run_policy.py" --runs "$FACTORY_RUNS_ROOT" --run "$RUN" --role "$ROLE" \
+    --agent "$AGENT" --model "$MODEL" --effort "$POLICY_EFFORT") || \
+    refuse 77 "${POLICY%%$'\n'*}" "${POLICY#*$'\n'}"
+  POLICY_FAST="${POLICY%%$'\n'*}"
+  POLICY_RECORD="${POLICY#*$'\n'}"
 
   # Record model-family metadata without granting or withholding admission.
   INDEPENDENCE=""
@@ -1148,7 +1163,7 @@ PY
   fi
   DIALOGUE_BASELINE=$("$FACTORY_PYTHON" "$D/lane_admission.py" --root "$ROOT" --run "$RUN" \
     --role "$ROLE" --action baseline) || refuse 70 "cannot retain dialogue baseline"
-  PLANNED=$(LANE_START_REQUIRES="$START_REQUIRES" LANE_MEMORY_ISOLATION="$MEMORY_ISOLATION" LANE_NATIVE_BLOCKER="$NATIVE_BLOCKER" LANE_DIALOGUE_BASELINE="$DIALOGUE_BASELINE" LANE_PERSISTENT="$PERSISTENT" LANE_NATIVE_DIR="$AGENT_HOME" LANE_CLAUDE_LAUNCHER="${FACTORY_CLAUDE_LAUNCHER:-}" LANE_AUTHOR_CUSTODY="$AUTHOR_CUSTODY" LANE_KERNEL_BOUNDARY="$BOUNDARY_RECORD" LANE_INDEPENDENCE="$INDEPENDENCE" "$FACTORY_PYTHON" - "$RUN" "$ROLE" "$AGENT" "$REPOSITORY" \
+  PLANNED=$(LANE_POLICY="$POLICY_RECORD" LANE_START_REQUIRES="$START_REQUIRES" LANE_MEMORY_ISOLATION="$MEMORY_ISOLATION" LANE_NATIVE_BLOCKER="$NATIVE_BLOCKER" LANE_DIALOGUE_BASELINE="$DIALOGUE_BASELINE" LANE_PERSISTENT="$PERSISTENT" LANE_NATIVE_DIR="$AGENT_HOME" LANE_CLAUDE_LAUNCHER="${FACTORY_CLAUDE_LAUNCHER:-}" LANE_AUTHOR_CUSTODY="$AUTHOR_CUSTODY" LANE_KERNEL_BOUNDARY="$BOUNDARY_RECORD" LANE_INDEPENDENCE="$INDEPENDENCE" "$FACTORY_PYTHON" - "$RUN" "$ROLE" "$AGENT" "$REPOSITORY" \
     "$PROMPT" "$PROMPT_DIGEST" "$TASK_DIGEST" "$PROFILE_DIGEST" \
     "$REPOSITORY_RECEIPT" "$AGENT_VERSION" "$MODEL" "$KINDEX" \
     "$LANE" "$SLOT" "$INSTANCE" "$ROUND" "$ACTION" "$METERED" "$PROMPT_VIA" "$AGENT_TTY" \
@@ -1198,6 +1213,8 @@ print(json.dumps({
     "model": model,
     "model_source": model_source,
     "model_config": model_config,
+    # The rules this start was judged by, and what they settled (harness/run_policy.py).
+    "run_policy": json.loads(os.environ["LANE_POLICY"]),
     # The lane's model family and, beside the other lane, the independence tier achieved (I19).
     "independence": json.loads(os.environ.get("LANE_INDEPENDENCE") or "null"),
     "terminal": tty == "terminal",
@@ -1300,7 +1317,9 @@ PY
   [ -z "$SIGNET_ARGS" ] || LOCAL_ARGS="${LOCAL_ARGS:+$LOCAL_ARGS }$SIGNET_ARGS"
   # A Codex lane's --effort travels as a config override, last so it wins; one closed-set word.
   case "$AGENT" in codex|codex-interactive)
-    [ -z "$EFFORT" ] || LOCAL_ARGS="${LOCAL_ARGS:+$LOCAL_ARGS }-c model_reasoning_effort=$EFFORT" ;;
+    [ -z "$EFFORT" ] || LOCAL_ARGS="${LOCAL_ARGS:+$LOCAL_ARGS }-c model_reasoning_effort=$EFFORT"
+    FAST_ARGS=$(factory_policy_codex_args "$POLICY_FAST")
+    [ -z "$FAST_ARGS" ] || LOCAL_ARGS="${LOCAL_ARGS:+$LOCAL_ARGS }$FAST_ARGS" ;;
   esac
   if [ "$AGENT" = codex ] || [ "$AGENT" = codex-interactive ]; then
     : > "$TMUX_ROOT/$SLOT-lane-setup.nul"
@@ -1341,6 +1360,9 @@ PY
   # from env -i). Only Kindex's hook commands read it; its MCP servers and every other hook
   # are unchanged.
   ENV_PREFIX+=" KINDEX_REVIEW_WORKER=1"
+  case "$AGENT:$POLICY_FAST" in claude:off|claude-ollama:off)
+    ENV_PREFIX+=" CLAUDE_CODE_DISABLE_FAST_MODE=1" ;;
+  esac
   # Agents without a shell policy (cursor-agent) read the cache variables from their own
   # environment. Those settings are the provider's and nobody else's: they travel in one
   # variable (FACTORY_LANE_PROVIDER_ENV), and the wrapper sets them, under their own names,

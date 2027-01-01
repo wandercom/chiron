@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Mapping
+from copy import deepcopy
 from functools import cache
 from importlib.resources import files
 from typing import Any
@@ -65,8 +66,13 @@ class DocumentValidationError(ValueError):
     """A runtime artifact does not satisfy its closed JSON Schema."""
 
 
-@cache
 def load_schema(name: str) -> Mapping[str, Any]:
+    """Return an independent copy so local edits cannot change later validation."""
+    return deepcopy(_cached_schema(name))
+
+
+@cache
+def _cached_schema(name: str) -> Mapping[str, Any]:
     if name not in SCHEMA_NAMES:
         raise DocumentValidationError(f"unknown runtime schema: {name}")
     resource = files("factory_runtime.schemas").joinpath(f"{name}.schema.json")
@@ -80,7 +86,7 @@ def load_schema(name: str) -> Mapping[str, Any]:
 def _schema_registry() -> Registry[Any]:
     resources = []
     for name in SCHEMA_NAMES:
-        schema = load_schema(name)
+        schema = _cached_schema(name)
         schema_id = schema.get("$id")
         if not isinstance(schema_id, str) or not schema_id:
             raise DocumentValidationError(f"schema {name} has no canonical $id")
@@ -96,7 +102,7 @@ def validate_document(name: str, document: Mapping[str, Any]) -> None:
         selected_name = "runner-receipt-v2"
     if name == "evidence-bundle" and document.get("schema_version") == "factory-evidence-bundle/2":
         selected_name = "evidence-bundle-v2"
-    schema = load_schema(selected_name)
+    schema = _cached_schema(selected_name)
     validator = jsonschema.Draft202012Validator(schema, registry=_schema_registry())
     errors = sorted(
         validator.iter_errors(document),

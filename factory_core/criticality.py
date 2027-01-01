@@ -359,6 +359,7 @@ def resolve_criticality(
     queue: deque[str] = deque(roots)
     visited: set[str] = set()
     resolved: list[ResolvedSurface] = []
+    profile_digest: str | None = None
 
     while queue:
         surface_id = queue.popleft()
@@ -384,8 +385,10 @@ def resolve_criticality(
             )
             continue
 
+        if profile_digest is None:
+            profile_digest = profile.content_digest
         effective, classification_reports = _effective_class(
-            resolved_control, policy, profile.content_digest, evaluated_at
+            resolved_control, policy, profile_digest, evaluated_at
         )
         reports.extend(classification_reports)
         resolved.append(

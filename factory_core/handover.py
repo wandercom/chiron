@@ -62,6 +62,16 @@ def _labels(value: Any) -> tuple[str, ...]:
     )
 
 
+def _preconditions(value: Any) -> tuple[str, ...]:
+    """Evidence binds the exact text and number of occurrences of each precondition."""
+    if value is None:
+        return ()
+    items = tuple(value) if isinstance(value, (list, tuple, set, frozenset)) else (value,)
+    if not all(isinstance(item, str) for item in items):
+        raise HandoverError("preconditions_for_next must contain only strings")
+    return items
+
+
 @dataclass(frozen=True)
 class HandoverScope:
     """The explicit scope boundary a completion claim is true within.
@@ -164,7 +174,7 @@ class Handover:
             scope=HandoverScope.from_dict(scope_raw),
             ledger_position=position,
             evidence_digests=tuple(str(d) for d in raw.get("evidence_digests", ()) or ()),
-            preconditions_for_next=_labels(raw.get("preconditions_for_next")),
+            preconditions_for_next=_preconditions(raw.get("preconditions_for_next")),
             retracts=bool(raw.get("retracts", False)),
             forcing_event_digest=str(raw.get("forcing_event_digest", "")),
             evidence=EvidenceIntegrity.from_dict(
@@ -224,11 +234,21 @@ def _effective_handovers(
 ) -> list[Handover]:
     """Resolve supersession by handover_id: the highest ledger position wins.
 
+    Replays of the same signed body are harmless. Different bodies tied at the
+    highest position block completion because neither supersedes the other.
     A winning retraction removes the claim entirely; the report names the forcing
     event so the operator can see why a previously complete lane no longer counts.
+
+    T18 complexity rationale: keep the candidate and its conflict flag together
+    so both describe the highest verified position after every input. Only a
+    higher verified record can clear a conflict. Invalid evidence must still
+    block completion even if a later record supersedes its position. Deferring
+    reports until the scan ends prevents an obsolete tie or retraction from
+    affecting the result when records arrive out of order.
     """
 
     by_id: dict[str, Handover] = {}
+    conflicts: set[str] = set()
     for handover in handovers:
         if handover.evidence is None or not handover.evidence.present:
             hard_reasons.append(
@@ -244,9 +264,18 @@ def _effective_handovers(
         current = by_id.get(key)
         if current is None or handover.ledger_position > current.ledger_position:
             by_id[key] = handover
+            conflicts.discard(key)
+        elif (
+            handover.ledger_position == current.ledger_position
+            and handover.authority_body() != current.authority_body()
+        ):
+            conflicts.add(key)
     effective: list[Handover] = []
     for key in sorted(by_id):
         handover = by_id[key]
+        if key in conflicts:
+            hard_reasons.append(f"handover-position-conflict:{key}:{handover.ledger_position}")
+            continue
         if handover.retracts:
             reports.append(
                 f"handover-retracted:{key}:{handover.forcing_event_digest}"
@@ -304,7 +333,7 @@ def compose_done(
     reasons.extend(f"verb-uncovered-by-handover:{verb}" for verb in missing)
 
     for handover in effective:
-        for assumed in handover.scope.assumed_in_scope_by_others:
+        for assumed in sorted(handover.scope.assumed_in_scope_by_others):
             if assumed not in completed_union:
                 reasons.append(
                     "assumed-but-unclaimed:"

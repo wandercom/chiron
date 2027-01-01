@@ -8,16 +8,22 @@ programs are run against each other outside this suite, because they live in two
 from __future__ import annotations
 
 import json
+import os
+import pwd
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 
 import pytest
 
-from harness import keeper_synedrion
+from harness import keeper_cli, keeper_synedrion
+from harness import keeper_settings as defaults
 from harness.keeper import Refused, SourceUnavailable
+from harness.keeper_source import stamp
 from tests.keeper_support import ORDER, SPECIFICATION, World, make_handover, sha256_file
 
 TOKEN = "fixture-token"  # noqa: S105
+ME = pwd.getpwuid(os.geteuid()).pw_name
 
 
 class Service:
@@ -146,6 +152,7 @@ def source(world, service, tmp_path):
             {
                 "url": service.url,
                 "token_file": str(tmp_path / "token"),
+                "ledger_account": ME,
                 "worker": "mac-1",
                 "engineer": "ada",
                 "model": "model-a",
@@ -333,6 +340,117 @@ def test_an_unusable_answer_is_an_outage_and_stops_no_run(world, service, source
     assert TOKEN not in world.event_log_text()
 
 
+def settings_with(tmp_path, **changed):
+    """The settings of ``source``, with one of them changed. None leaves it out."""
+    path = tmp_path / "synedrion.json"
+    row = json.loads(path.read_text()) | changed
+    path.write_text(json.dumps({key: value for key, value in row.items() if value is not None}))
+    return path
+
+
+@pytest.mark.usefixtures("source")
 def test_a_token_never_goes_over_plain_http_to_another_machine(tmp_path):
     with pytest.raises(ValueError, match="https"):
-        keeper_synedrion.service("http://ledger.example", tmp_path / "token")
+        keeper_synedrion.load(settings_with(tmp_path, url="http://ledger.example"))
+
+
+@pytest.mark.usefixtures("source")
+def test_plain_http_needs_the_account_that_runs_the_ledger(service, tmp_path):
+    """Without it nothing says who should answer, and any account can take the port."""
+    with pytest.raises(ValueError, match="ledger_account"):
+        keeper_synedrion.load(settings_with(tmp_path, ledger_account=None))
+    assert service.calls == []
+
+
+def test_who_else_takes_the_port_of_the_ledger_gets_no_token(world, service, source, tmp_path):
+    """The run goes on as in any outage, and the event says that somebody else is there."""
+    offer(world, service, "one")
+    keeper = world.keeper(source=source)
+    world.start_working(keeper, "one")
+    service.calls.clear()
+    other = next(row.pw_name for row in pwd.getpwall() if row.pw_uid != os.geteuid())
+    taken, _ = keeper_synedrion.load(settings_with(tmp_path, ledger_account=other))
+    keeper = world.keeper(source=taken)
+    keeper.tick()
+    keeper.tick()
+    assert service.calls == []
+    assert world.driver.stopped == []
+    [said] = world.events("source-unreachable")
+    assert said["detail"] == {"cause": "another-serves-ledger"}
+
+
+def test_a_taken_port_is_told_also_when_the_ledger_was_down_before(world, service, source,
+                                                                   tmp_path):
+    """Catches a report that an ordinary outage has already used up."""
+    down, _ = keeper_synedrion.load(settings_with(tmp_path, url="http://127.0.0.1:1"))
+    world.keeper(source=down).tick()
+    other = next(row.pw_name for row in pwd.getpwall() if row.pw_uid != os.geteuid())
+    taken, _ = keeper_synedrion.load(
+        settings_with(tmp_path, url=service.url, ledger_account=other))
+    world.keeper(source=taken).tick()
+    assert [row["detail"]["cause"] for row in world.events("source-unreachable")] == [
+        "service-unreachable", "another-serves-ledger"]
+
+
+# -- only the ledger plans ------------------------------------------------------------------
+def test_the_listing_is_a_copy_that_says_whose_and_how_old(world, service, source):
+    """A copy that hides its age reads as the ledger's own word long after the ledger is gone."""
+    offer(world, service, "t1", "alpha")
+    keeper = world.keeper(source=source)
+    keeper.tick()
+    first = keeper.list()
+    assert (first["copy_of"], first["copied_at"]) == (source.identity, stamp(world.clock()))
+    service.override = 503, {"ok": False}
+    world.clock.advance(300)
+    keeper.tick()
+    assert keeper.list()["copied_at"] == first["copied_at"]
+
+
+def test_a_home_planned_by_the_ledger_never_turns_to_a_tasks_file(world, source):
+    """The claims beside a tasks file are a second ledger that the first one can't see."""
+    keeper = world.keeper(source=source)
+    keeper.use(tasks=None, synedrion="settings.json")
+    keeper.tick()
+    before = (world.home / defaults.STATE).read_text()
+    local = world.keeper()
+    with pytest.raises(Refused, match="planned-by-synedrion"):
+        local.use(tasks=str(world.tasks_path), synedrion=None)
+    assert json.loads((world.home / defaults.STATE).read_text()) == json.loads(before)
+    keeper.use(tasks=None, synedrion="settings.json")
+
+
+def test_a_ledger_that_never_answered_does_not_hold_a_home(world, service, source):
+    """A move that fails at the first call must leave the machine a way back."""
+    world.add_task("t1", "alpha")
+    local = world.keeper()
+    local.use(tasks=str(world.tasks_path), synedrion=None)
+    local.tick()
+    local.stop("alpha")
+    said = local.list()["copied_at"]
+    service.override = 503, {"ok": False}
+    keeper = world.keeper(source=source)
+    keeper.use(tasks=None, synedrion="settings.json")
+    keeper.tick()
+    shown = keeper.list()
+    assert (said is not None, shown["copied_at"]) == (True, None)
+    assert {run["planned_by"] for run in shown["runs"]} == {local.source.identity}
+    local.use(tasks=str(world.tasks_path), synedrion=None)
+
+
+def test_a_machine_that_names_its_planner_uses_it_and_refuses_a_tasks_file(
+        world, service, source, tmp_path, monkeypatch):
+    offer(world, service, "t1", "alpha")
+    monkeypatch.setenv(defaults.PLANNER, str(tmp_path / "synedrion.json"))
+    run = ["run", "--once", "--allow-temporary-home", "--slots", "1", "--home", str(world.home)]
+    assert keeper_cli.main([*run, "--tasks", str(world.tasks_path)]) == 77
+    assert not world.home.exists()
+    # A full disk keeps this pass from starting a real build.
+    assert keeper_cli.main([*run, "--min-free-gb", "1e9"]) == 0
+    state = json.loads((world.home / defaults.STATE).read_text())
+    assert (state["planner"], bool(state["copied_at"])) == (source.identity, True)
+
+
+def test_the_planner_can_be_named_from_the_home_folder(monkeypatch):
+    monkeypatch.setenv(defaults.PLANNER, "~/synedrion.json")
+    named = keeper_cli.parser().parse_args(["run"]).synedrion
+    assert named == Path("~/synedrion.json").expanduser()

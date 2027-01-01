@@ -1,6 +1,8 @@
 """Only a verified run record can select the private socket and process tree to retire."""
 
+import codecs
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -8,6 +10,7 @@ import stat
 import subprocess
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import BinaryIO
 
 from factory_runtime.host_git import run_host_git
 from harness import (
@@ -24,12 +27,12 @@ from harness import (
 from harness import keeper_settings as defaults
 from harness.keeper_prepare import remember, remembered, seen_path
 from harness.keeper_source import read
-from harness.native_session import Journal
+from harness.native_session import EVENT_LIMIT
 
 
 class StartBlocked(Exception):
-    def __init__(self, kind: str) -> None:
-        self.kind = kind
+    def __init__(self, kind: str, **detail: str) -> None:
+        self.kind, self.detail = kind, detail
         super().__init__(kind)
 
 
@@ -108,13 +111,81 @@ def final(root: Path) -> bool:
 
 def _turns(root: Path) -> int:
     """Only a completed turn counts, even when hooks append unrelated notifications."""
-    journal = Journal(root / defaults.VALIDATOR_EVENTS)
-    count = 0
-    while True:
-        before = journal.offset
-        count += sum(row.get("event") == "Stop" for row in journal.read())
-        if journal.offset == before:
-            return count
+    try:
+        descriptor = os.open(root / defaults.VALIDATOR_EVENTS,
+                             os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        return 0
+    with os.fdopen(descriptor, "rb") as stream:
+        return sum(_completed_turn(stream, part)
+                   for part in iter(lambda: stream.readline(EVENT_LIMIT), b""))
+
+
+def _completed_turn(stream: BinaryIO, part: bytes) -> bool:
+    if not part.endswith(b"\n"):
+        part = _compact_event(stream, part)
+    if not part:
+        return False
+    try:
+        row = json.loads(part)
+    except ValueError:
+        return False
+    return isinstance(row, dict) and row.get("event") == "Stop"
+
+
+# Native hook rows have a fixed set of fields, but string values and JSON padding
+# can span any number of reads. Only "event" and "Stop" need exact string content.
+_STRING_BODY = re.compile(r'(?:[^"\\\x00-\x1f]++|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*+')
+_OUTSIDE_STRING = re.compile(r'[^"]*')
+
+
+def _compact_event(stream: BinaryIO, part: bytes) -> bytes:
+    """Drain through LF even if the row is malformed. Never accept a partial tail."""
+    decoder = codecs.getincrementaldecoder("utf-8-sig")()
+    row = bytearray()
+    quoted = False
+    carry = ""
+    valid = True
+    while part:
+        complete = part.endswith(b"\n")
+        if valid:
+            try:
+                text = carry + decoder.decode(part, final=complete)
+                fragment, quoted, carry = _compact_fragment(text, quoted)
+                row.extend(fragment.encode())
+                valid = len(row) <= EVENT_LIMIT
+            except ValueError:
+                valid = False
+        if complete:
+            return bytes(row) if valid and not carry else b""
+        part = stream.readline(EVENT_LIMIT)
+    return b""
+
+
+def _compact_fragment(text: str, quoted: bool) -> tuple[str, bool, str]:
+    """Keep JSON structure and enough encoded characters to distinguish event names."""
+    pieces: list[str] = []
+    start = 0
+    while start < len(text):
+        pattern = _STRING_BODY if quoted else _OUTSIDE_STRING
+        match = pattern.match(text, start)
+        assert match is not None
+        end = match.end()
+        if quoted:
+            # Five characters can occupy up to thirty bytes as unicode escapes.
+            pieces.append(text[start:end] if end - start <= 30 else "......")
+        else:
+            pieces.append(re.sub(r"[ \t\r\n]+", " ", text[start:end]))
+        if end == len(text):
+            break
+        if text[end] != '"':
+            if text[end] == "\\" and len(text) - end < 6:
+                return "".join(pieces), quoted, text[end:]
+            raise ValueError("Invalid journal string")
+        pieces.append('"')
+        quoted = not quoted
+        start = end + 1
+    return "".join(pieces), quoted, ""
 
 
 def _progress(root: Path, doc: dict) -> str:
@@ -213,12 +284,15 @@ def _start(runs: Path, name: str) -> None:
 def _require_validator() -> None:
     configured = model_settings.resolve("validator")
     if not agents.coordinator_wake_resume(configured["agent"]):
-        raise StartBlocked("validator-unsupported")
+        raise StartBlocked("validator-unsupported", agent=configured["agent"])
 
 
 class FactoryDriver:
     def __init__(self, home: Path) -> None:
         self.runs = home.resolve() / defaults.RUNS
+
+    def check(self) -> None:
+        _require_validator()
 
     def start(self, name: str, *, task_file: Path, repo: Path) -> None:
         _require_validator()

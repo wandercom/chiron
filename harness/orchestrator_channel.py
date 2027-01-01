@@ -226,6 +226,15 @@ def progress_review_every(harness: Mapping[str, Any]) -> int | None:
     return every
 
 
+def _check_activity_cursor(row: Mapping[str, object], expected_cursor: int) -> None:
+    # JSON true and 1.0 both compare equal to 1 in Python.
+    cursor = row.get("cursor")
+    if not isinstance(cursor, int) or isinstance(cursor, bool):
+        raise OrchestratorChannelError("activity journal cursor must be an integer")
+    if cursor != expected_cursor:
+        raise OrchestratorChannelError("activity journal cursor is not contiguous")
+
+
 def progress_review_due(
     activity_rows: Sequence[Mapping[str, object]],
     report_rows: Sequence[Mapping[str, object]],
@@ -245,22 +254,25 @@ def progress_review_due(
         assessment = row.get("assessment")
         if not isinstance(assessment, dict):
             continue
-        cursor = int(assessment.get("through_cursor") or 0)
-        if cursor >= through:
+        cursor = assessment.get("through_cursor")
+        if not isinstance(cursor, int) or isinstance(cursor, bool):
+            continue
+        if cursor < 1 or cursor > len(activity_rows) or cursor >= through:
             continue
         previous = max(previous, cursor)
         if assessment.get("progress_review") is not None:
             reviewed = max(reviewed, cursor)
     ticks = 0
-    for row in activity_rows:
-        position = row.get("cursor")
-        if not isinstance(position, int) or position > through:
+    crossed_boundary = False
+    for position, row in enumerate(activity_rows, start=1):
+        _check_activity_cursor(row, position)
+        if position > through:
             continue
         if position > previous and row.get("kind") in _PROGRESS_BOUNDARY_KINDS:
-            return True
+            crossed_boundary = True
         if position > reviewed and row.get("kind") == "cadence":
             ticks += 1
-    return ticks >= every
+    return crossed_boundary or ticks >= every
 
 
 def progress_review_due_now(root: pathlib.Path, through: int) -> bool | None:
@@ -493,8 +505,7 @@ def _validate_activity_rows(rows: Sequence[Mapping[str, object]]) -> int:
     for row in rows:
         if set(row) != expected or row.get("schema_version") != _ACTIVITY_SCHEMA:
             raise OrchestratorChannelError("activity journal has a malformed row")
-        if row.get("cursor") != expected_cursor:
-            raise OrchestratorChannelError("activity journal cursor is not contiguous")
+        _check_activity_cursor(row, expected_cursor)
         if row.get("kind") not in _ACTIVITY_KINDS or not _activity_source(row.get("source")):
             raise OrchestratorChannelError("activity journal has an invalid kind or source")
         detail = _bounded_text(row.get("detail"), field="activity detail", maximum=8192)

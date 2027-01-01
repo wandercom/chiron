@@ -127,23 +127,25 @@ def _read(
         raise ValueError("advisory-scan: too many source files, narrow --path")
     total = 0
     wanted = {}
+    baseline_paths = set()
     for path, (oid, size) in sorted(selected.items()):
         if size is None:
             snap.gaps[path] = dict(object=oid, reason="not-regular")
             continue
         if not _portable(path):
-            reason = "nonportable-path"
-        elif size > _LIMITS["file_bytes"]:
-            reason = "too-large"
-        else:
-            total += size  # charge repeated blobs once per path
-            wanted[oid] = size
+            snap.gaps[path] = dict(blob=oid, reason="nonportable-path")
             continue
-        snap.gaps[path] = dict(blob=oid, reason=reason)
+        # Baseline tree evidence is independent of the head blob's size.
+        baseline_paths.add(path)
+        if size > _LIMITS["file_bytes"]:
+            snap.gaps[path] = dict(blob=oid, reason="too-large")
+            continue
+        total += size  # charge repeated blobs once per path
+        wanted[oid] = size
     if total > _LIMITS["total_bytes"]:
         raise ValueError("advisory-scan: too many source bytes, narrow --path")
     if base:
-        unresolved = selected.keys() - snap.gaps.keys() - base.scanned - base.gaps.keys()
+        unresolved = baseline_paths - base.scanned - base.gaps.keys()
         proofs = probe_paths(repo, base.tree, unresolved, max_bytes=_LIMITS["tree_bytes"])
         for path in sorted(unresolved):
             proof = proofs[path]

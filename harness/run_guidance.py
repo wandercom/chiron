@@ -22,6 +22,8 @@ _HARNESS_ROOT = str(pathlib.Path(__file__).resolve().parent)
 if _HARNESS_ROOT not in sys.path:
     sys.path.insert(0, _HARNESS_ROOT)
 
+import agreement_contract  # noqa: E402
+import semantic_union  # noqa: E402
 from agreement_contract import (  # noqa: E402
     AgreementContractError,
     _atomic_replace,
@@ -553,19 +555,16 @@ def render_sections(plan: GuidancePlan) -> dict[str, str]:
         "",
     ]
     product = [
-        MARKERS["product-specification.md"][0],
         "## Selected run guidance — behavior",
         "",
         *common,
     ]
     architecture = [
-        MARKERS["architecture.md"][0],
         "## Selected run guidance — process and construction",
         "",
         *common,
     ]
     testing = [
-        MARKERS["testing-strategy.md"][0],
         "## Selected run guidance — verification routing",
         "",
         *common,
@@ -616,17 +615,23 @@ def render_sections(plan: GuidancePlan) -> dict[str, str]:
         )
     if behavioral_count == 0:
         product.append("No selected guidance obligation currently creates Product behavior.")
-    for name, lines in (
-        ("product-specification.md", product),
-        ("architecture.md", architecture),
-        ("testing-strategy.md", testing),
+    # Only renderer-authored bullets may start a requirement. Indent continuations
+    # at every line boundary recognized by agreement_contract.derive_regions.
+    product = ["  ".join(line.splitlines(keepends=True)) for line in product]
+    sections = {}
+    for name, lines, other_markers in (
+        ("product-specification.md", product, (semantic_union.BEGIN, semantic_union.END)),
+        ("architecture.md", architecture, ()),
+        ("testing-strategy.md", testing, (agreement_contract.BEGIN, agreement_contract.END)),
     ):
-        lines.extend([MARKERS[name][1], ""])
-    return {
-        "product-specification.md": "\n".join(product),
-        "architecture.md": "\n".join(architecture),
-        "testing-strategy.md": "\n".join(testing),
-    }
+        # Phase generation counts these exact substrings even inside prose.
+        # Leave examples of unrelated markers literal.
+        begin, end = MARKERS[name]
+        body = "\n".join(lines)
+        for marker in (begin, end, *other_markers):
+            body = body.replace(marker, "&lt;" + marker[1:])
+        sections[name] = f"{begin}\n{body}\n{end}\n"
+    return sections
 
 
 def _replace_region(raw: bytes, *, name: str, section: str) -> bytes:
@@ -638,10 +643,11 @@ def _replace_region(raw: bytes, *, name: str, section: str) -> bytes:
     counts = text.count(begin), text.count(end)
     if counts == (0, 0):
         return (text.rstrip("\n") + "\n\n" + section).encode("utf-8")
-    if counts != (1, 1):
+    start = text.find(begin)
+    end_start = text.find(end)
+    if counts != (1, 1) or end_start < start:
         raise RunGuidanceError(f"{name} guidance markers are malformed")
-    start = text.index(begin)
-    finish = text.index(end, start) + len(end)
+    finish = end_start + len(end)
     if finish < len(text) and text[finish] == "\n":
         finish += 1
     return (text[:start] + section + text[finish:]).encode("utf-8")
@@ -834,7 +840,8 @@ def _finding_rows(
         finding_id = _identifier(row["finding_id"], "guidance finding id")
         if finding_id in result:
             raise RunGuidanceError(f"duplicate guidance finding: {finding_id}")
-        if row["severity"] not in {"critical", "standard", "cosmetic"}:
+        severity = row["severity"]
+        if not isinstance(severity, str) or severity not in {"critical", "standard", "cosmetic"}:
             raise RunGuidanceError(f"{finding_id} has invalid severity")
         if row["status"] not in {"open", "resolved"}:
             raise RunGuidanceError(f"{finding_id} has invalid status")

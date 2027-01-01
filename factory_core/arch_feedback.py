@@ -286,7 +286,8 @@ def _ledger(
     _check_projection_bound(projections)
     for projection, labels in projections:
         for label in labels:
-            rejected_dependencies[label].append(projection)
+            # Edits to quarantine or other rows must leave this row's receipt valid.
+            rejected_dependencies[label].append(projection.copy())
 
     def rejection_key(row: dict[str, str]) -> tuple[str, str, str]:
         return row["event_id"], row["reason"], row["event_digest"]

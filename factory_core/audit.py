@@ -85,7 +85,7 @@ _VOCABULARY: tuple[tuple[str, str], ...] = (
     ),
     (
         CODE_SCOPE_UNION_GAP,
-        "a verb missing from the done-composition was assumed in scope by another seat",
+        "a current, undisputed handover assumes another seat owns a missing verb",
     ),
     (
         CODE_ORACLE_FRAME_UNTESTED,
@@ -179,7 +179,7 @@ def _verdict_overclaim(verdict: Verdict) -> bool:
 
 
 def _scope_union_gap(composition: DoneComposition, handovers: Sequence[Handover]) -> bool:
-    """A verb nobody delivered that at least one seat believed someone else owned.
+    """A missing verb that a current handover assumes someone else owns.
 
     The code names the *shared silent omission*, not incompleteness in general. A verb
     simply left undone is an ordinary gap and gets no code — conflating the two would fire
@@ -189,12 +189,43 @@ def _scope_union_gap(composition: DoneComposition, handovers: Sequence[Handover]
     missing = _labels(composition.missing_verbs)
     if not missing:
         return False
-    assumed: set[str] = set()
+
+    # compose_done rejects missing evidence for a specific ID. Direct callers
+    # can also supply bare scope snapshots alongside unrelated diagnostics.
+    reasons = set(composition.reasons)
+    snapshots: dict[str, list[Handover]] = {}
+    verified: dict[str, list[Handover]] = {}
     for record in handovers:
-        if record.retracts:
-            continue
-        assumed |= _labels(record.scope.assumed_in_scope_by_others)
-    return bool(missing & assumed)
+        key = normalize_label(record.handover_id)
+        if record.evidence is not None and record.evidence.present:
+            if record.evidence.verifies_binding(record.authority_body()):
+                verified.setdefault(key, []).append(record)
+        elif f"handover-evidence-missing:{key}" not in reasons:
+            snapshots.setdefault(key, []).append(record)
+
+    # A verified history takes precedence even when it ends in a withdrawal
+    # or dispute. Read the surviving scope directly because composition's
+    # unclaimed reasons can omit a spelling that normalizes to a missing verb.
+    histories = snapshots | verified
+    return any(missing & _labels(_current_assumptions(history)) for history in histories.values())
+
+
+def _current_assumptions(history: Sequence[Handover]) -> tuple[str, ...]:
+    """Only the undisputed latest claim for one ID can contribute assumptions."""
+
+    latest = max(history, key=lambda record: record.ledger_position)
+    if latest.retracts:
+        return ()
+
+    # Replays agree on the authority body. A disputed highest position leaves
+    # no current claim, even if there was an undisputed claim at a lower one.
+    if any(
+        record.authority_body() != latest.authority_body()
+        for record in history
+        if record is not latest and record.ledger_position == latest.ledger_position
+    ):
+        return ()
+    return latest.scope.assumed_in_scope_by_others
 
 
 def _oracle_frame_untested(coverage: CoverageMap) -> bool:
@@ -271,10 +302,16 @@ def frequency_table(
     by_digest: dict[str, dict[str, set[str]]] = {}
     runs_by_digest: dict[str, set[str]] = {}
     for row in rows:
-        digest = str(row.get("vocab_digest", ""))
+        digest = row.get("vocab_digest")
         code = str(row.get("code", ""))
-        run = str(row.get("run_id", ""))
-        if not digest or code not in AUDIT_CODES or not run:
+        run = row.get("run_id")
+        if (
+            not isinstance(digest, str)
+            or not digest
+            or code not in AUDIT_CODES
+            or not isinstance(run, str)
+            or not run.strip()
+        ):
             raise AuditError(f"refusing to count a malformed row: {dict(row)!r}")
         by_digest.setdefault(digest, {}).setdefault(code, set()).add(run)
         runs_by_digest.setdefault(digest, set()).add(run)

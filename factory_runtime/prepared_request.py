@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -21,6 +22,10 @@ _SHA256 = re.compile(r"[a-f0-9]{64}")
 _GIT_OBJECT = re.compile(r"(?:[a-f0-9]{40}|[a-f0-9]{64})")
 _PATH_PART = re.compile(r"[A-Za-z0-9_.-]+")
 _STATES = frozenset({"verified", "unknown", "conflict", "unavailable", "tombstone"})
+
+
+class TaskDocumentMissing(ValueError):
+    """The named commit has no ordinary file at the named path."""
 
 
 def _object(value: object, fields: set[str]) -> dict[str, Any]:
@@ -216,9 +221,7 @@ def _document_reference(value: object) -> dict[str, str]:
     }
 
 
-def _check_task_document(
-    repository: Path, reference: dict[str, str], expected: object,
-) -> None:
+def _read_task_document(repository: Path, reference: dict[str, str]) -> bytes:
     """Verify an ordinary tracked blob without checkout, provider reads or external paths."""
     from factory_runtime.host_git import (
         HostGitError,
@@ -237,7 +240,7 @@ def _check_task_document(
             listed,
         )
         if match is None or match[3] != reference["path"].encode("ascii"):
-            raise ValueError("prepared task document is not one ordinary tracked blob")
+            raise TaskDocumentMissing("prepared task document is not one ordinary tracked blob")
         raw = run_host_git_bounded(
             repository, ["cat-file", "blob", match[2].decode("ascii")],
             max_bytes=_MAX_BYTES, timeout=15,
@@ -246,6 +249,13 @@ def _check_task_document(
         raise ValueError("prepared task document could not be verified") from None
     if digest_bytes(raw) != "sha256:" + reference["sha256"]:
         raise ValueError("prepared task document content digest does not match")
+    return raw
+
+
+def _check_task_document(
+    repository: Path, reference: dict[str, str], expected: object,
+) -> None:
+    raw = _read_task_document(repository, reference)
     try:
         observed = _parse_document(raw)
         equivalent = digest_obj(observed) == digest_obj(expected)
@@ -315,6 +325,38 @@ def _documented_queue_handoff(
         task_sha256=task_digest, handoff_sha256=address, run_id=run_id, queue_receipt=receipt,
     )
     return result
+
+
+def receipt_document(repository: Path, receipt: Mapping[str, Any]) -> bytes:
+    """The exact bytes of a queue receipt's own task document, or ValueError.
+
+    The receipt pins the document by commit, path and digest. The receipt regenerated from
+    that document must identify the same request, revision, target, source and descriptive spec.
+    """
+    reference = _document_reference(receipt["task_document_ref"])
+    raw = _read_task_document(repository, reference)
+    try:
+        document = _parse_document(raw)
+        if not isinstance(document, dict):
+            raise ValueError("prepared task document is invalid")
+        request = {
+            **{part: document[part] for part in ("request", "target", "plan", "spec_identity")},
+            "schema": "factory-prepared-request/3", "task_document_ref": reference,
+        }
+        handoff = prepare_queue_handoff(
+            request, repository=repository, repository_id=receipt["repository_id"],
+        )
+        made = handoff["queue_receipt"] or {}
+        # Factory versions can word the rendered task differently, so task_sha256 may vary.
+        same = all(made.get(name) == receipt[name] for name in (
+            "task_id", "revision", "repository_id", "commit", "tree", "handoff_sha256",
+            "source_ref", "source_evidence_sha256", "spec_identity_sha256",
+        ))
+    except (KeyError, TypeError, RecursionError):
+        raise ValueError("prepared task document is invalid") from None
+    if not same:
+        raise ValueError("prepared task document does not match its receipt")
+    return raw
 
 
 def _parse_document(raw: bytes) -> object:

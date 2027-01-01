@@ -760,6 +760,9 @@ def test_active_turn_respects_native_queue_or_acp_busy_boundary(hosted):
         assert len(wire_prompts) == 1, "second ACP write was buffered during unresolved first turn"
         assert result.get("state") != "observed"
     else:
+        # The provider can log its turn before the wrapper has heard of it. Until then the lane
+        # answers busy, takes nothing and never comes back to it, so the sender has to ask again.
+        until(lambda: lane.send(mid).get("state") != "busy", p, lane.root / "wrapper-0.log")
         until(
             lambda: len([r for r in lane.rows() if "prompt" in r]) == 2,
             p,

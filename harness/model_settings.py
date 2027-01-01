@@ -23,7 +23,8 @@ NATIVE_FAMILIES = (
     (("claude", "opus", "sonnet", "haiku", "fable"), ("claude",)),
     (("gpt", "codex", "sol", "o1", "o3", "o4"), ("codex", "codex-interactive")),
     (("gemini", "argon"), ("agy",)),
-    (("grok",), ("grok",)),
+    # Cursor is the supported route for Grok; the Grok CLI has no adapter (owner, 2026-12-29).
+    (("grok",), ("cursor-agent",)),
     (("composer",), ("cursor-agent",)),
     (("muse", "llama"), ("muse",)),
 )
@@ -40,7 +41,7 @@ def configuration(env: Mapping[str, str]) -> dict:
     if path.exists() or "FACTORY_CONFIG" in env:
         with path.open("rb") as stream:
             config = tomllib.load(stream)
-        unknown = config.keys() - {"roles", "system_one"}
+        unknown = config.keys() - {"roles", "system_one", "run_rules"}
         roles = config.get("roles", {})
         if unknown or not isinstance(roles, dict) or roles.keys() - set(ROLES):
             raise ValueError(f"invalid role defaults in {path}")
@@ -53,6 +54,11 @@ def configuration(env: Mapping[str, str]) -> dict:
         if (not isinstance(screen, dict) or screen.keys() - {"profile"}
                 or ("profile" in screen and not isinstance(screen["profile"], bool))):
             raise ValueError(f"invalid System One settings in {path}")
+        rules = config.get("run_rules")
+        if rules is not None and (
+                not isinstance(rules, dict) or not {"file"} <= rules.keys() <= {"file", "engine"}
+                or any(not isinstance(v, str) or not v.strip() for v in rules.values())):
+            raise ValueError(f"[run_rules] needs a file and may name an engine in {path}")
         return config
     return {}
 
@@ -120,6 +126,18 @@ def selection_with_origin(
             origins.update(model=(origin, True), effort=(origin, True))
         chosen.update(layer)
         origins.update({field: (origin, False) for field in layer})
+
+    # A switch to Ollama discards the previous agent's model. A surviving
+    # --model or FACTORY_VALIDATOR_MODEL wins even when deliberately empty.
+    model_origin, reset_by_agent = origins["model"]
+    if (
+        role == "validator"
+        and chosen["agent"] == "ollama"
+        and "FACTORY_VALIDATOR_OLLAMA_MODEL" in env
+        and (reset_by_agent or model_origin in {"local-config", "shipped-default"})
+    ):
+        chosen["model"] = env["FACTORY_VALIDATOR_OLLAMA_MODEL"]
+        origins["model"] = ("environment", False)
     return chosen, origins
 
 
@@ -265,8 +283,7 @@ def require_native_model(agent: str, model: str) -> None:
     if agent == "grok":
         raise RouteSelectionError(
             "native-adapter-unsupported",
-            f"Grok model {model!r} requires native Grok, but Factory has no Grok adapter; "
-            "choose an explicitly supported native route or wait for its adapter"
+            f"the Grok CLI has no Factory adapter; run Grok model {model!r} on cursor-agent"
         )
     if agent in LOCAL_ADAPTERS or agent == "kickoff" or not model:
         return
@@ -275,10 +292,9 @@ def require_native_model(agent: str, model: str) -> None:
         if (any(name == prefix or name.startswith(prefix + "-") for prefix in prefixes)
                 and agent not in native):
             route = " or ".join(native)
-            suffix = "; Factory has no Grok adapter" if native == ("grok",) else ""
             raise RouteSelectionError(
                 "native-route-mismatch",
-                f"model {model!r} cannot run on {agent!r}; use native {route}{suffix}; "
+                f"model {model!r} cannot run on {agent!r}; use native {route}; "
                 "no model or harness was substituted"
             )
 

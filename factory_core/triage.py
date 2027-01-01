@@ -304,10 +304,11 @@ class AlertAssessment:
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> AlertAssessment:
+        conclusion = raw.get("actionable_conclusion")
         return cls(
             alert_id=str(raw.get("alert_id", "")),
             monitor_id=str(raw.get("monitor_id", "")),
-            actionable_conclusion=str(raw.get("actionable_conclusion", "")),
+            actionable_conclusion=conclusion if isinstance(conclusion, str) else "",
             survived_refutation=bool(raw.get("survived_refutation", False)),
             monitor_stands_down=bool(raw.get("monitor_stands_down", False)),
         )

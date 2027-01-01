@@ -242,24 +242,39 @@ def _declaration(tokens: list[_Token], i: int) -> _Token | None:
     i += 1
     if importing and _string(tokens[i].raw):
         return tokens[i]
-    if tokens[i].raw == b"type" and tokens[i + 1].raw != b"from":
+    # In `import type from` and `import type, …`, type is the default binding.
+    if tokens[i].raw == b"type" and tokens[i + 1].raw not in (b"from", b","):
         i += 1
+    combined = False
     if importing and _WORD.fullmatch(tokens[i].raw):
         i += 1
         if tokens[i].raw == b",":
+            combined = True
             i += 1
+    end = _bindings_end(tokens, i, required=combined)
+    if end is not None and tokens[end].raw == b"from" and _string(tokens[end + 1].raw):
+        return tokens[end + 1]
+    return None
+
+
+def _bindings_end(tokens: list[_Token], i: int, *, required: bool) -> int | None:
+    """A default binding's comma requires a complete named or namespace clause."""
     if tokens[i].raw == b"{":
         i += 1
         while tokens[i].raw not in (b"}", b"", b";", b"{"):
             i += 1
+        if required and tokens[i].raw != b"}":
+            return None
+        return i + 1
+    if tokens[i].raw == b"*":
         i += 1
-    elif tokens[i].raw == b"*":
-        i += 1
+        if required and (tokens[i].raw != b"as" or not _WORD.fullmatch(tokens[i + 1].raw)):
+            return None
         if tokens[i].raw == b"as":
-            i += 2
-    if tokens[i].raw == b"from" and _string(tokens[i + 1].raw):
-        return tokens[i + 1]
-    return None
+            return i + 2
+    elif required:
+        return None
+    return i
 
 
 def _balanced_groups(tokens: list[_Token]) -> dict[int, int]:

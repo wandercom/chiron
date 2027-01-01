@@ -41,7 +41,8 @@ Governing standards (cite rule IDs in constraints, reviews and the completion ch
 `$FACTORY_HOME/docs/standards/ARCHITECTURE.md` (A-rules),
 `$FACTORY_HOME/docs/standards/HOW-WE-WRITE-CODE.md` (W-rules),
 `$FACTORY_HOME/docs/standards/TESTING.md` (T-rules),
-`$FACTORY_HOME/docs/standards/REVIEW.md` (design and code passes), and
+`$FACTORY_HOME/docs/standards/CONTRACTS.md` (K-rules),
+`$FACTORY_HOME/docs/standards/REVIEW.md` (design and code passes, challenge lenses), and
 `$FACTORY_HOME/docs/standards/RESPONSE-STANDARD.md` (how you report to the human).
 
 ## Input
@@ -127,11 +128,7 @@ For each major component of the task:
 - If still low confidence after 5: the approach is wrong. Re-evaluate.
 
 ### 1e. Normalize register
-If transmogrifier is available:
-```bash
-transmogrify translate "<task-text>" --register technical
-```
-Save to `$BUILD_DIR/task_normalized.txt`.
+Restate the task in plain technical terms, keeping every requirement and adding none. Save to `$BUILD_DIR/task_normalized.txt`.
 
 Mark task 2 complete.
 
@@ -139,12 +136,15 @@ Mark task 2 complete.
 
 ## Phase 2: Constrain
 
-Using research findings, synthesize structured constraints. Use `constrain` CLI if available, otherwise write manually.
+Using research findings, write structured constraints. Before writing them, challenge the task
+with the questions in CONTRACTS.md K3 and K4: the worst result that still satisfies the words,
+whether this is the real problem, who owns each fact, what is stored, and the exact names each
+side of a boundary uses.
 
 ### prompt.md
 ```markdown
 # Problem Statement
-[Precise description informed by research]
+[Precise description informed by research, from `task_normalized.txt`]
 
 # Context
 [What you learned in Phase 1 — architecture, patterns, dependencies]
@@ -163,6 +163,7 @@ Using research findings, synthesize structured constraints. Use `constrain` CLI 
 ```yaml
 hard_constraints:
   - description: [Must-have]
+    violation: [What breaking it looks like from outside]
     rationale: [Why, with evidence from research]
 
 soft_constraints:
@@ -233,32 +234,24 @@ Mark task 4 complete.
 
 ## Phase 4: Decompose
 
-Break the problem into implementable components. Use Pact if available:
-
-```bash
-pact init "$BUILD_DIR/pact" --budget 10
-cp $BUILD_DIR/constrain/prompt.md $BUILD_DIR/pact/task.md
-pact run $BUILD_DIR/pact --constrain-dir $BUILD_DIR/constrain --once
-```
-
-If Pact is unavailable or the task doesn't warrant it, decompose manually:
+Break the problem into implementable components:
 - List components with clear interfaces
 - Define what each component accepts and returns
 - Identify dependencies between components
 - Order implementation to satisfy dependencies
-- Write contracts as markdown: inputs, outputs, invariants, error cases
+- Write each contract as CONTRACTS.md K5–K11 describe: what is done when, what each component
+  owns, and for every operation what it takes, what it returns and how it fails. For more than one
+  component or a new interface, write it as a contract file and run
+  `"$FACTORY_HOME/.venv/bin/python" "$FACTORY_HOME/harness/work_contract.py" check FILE`, with
+  `python3` instead where that checkout has no `.venv`
+- Challenge the design with the lenses in REVIEW.md that fit its risk, and fix what they find now,
+  while a fix is still a sentence
 
 **Use parallel sub-agents** for independent research/exploration during this phase. Use EnterPlanMode for complex architectural decisions that need user alignment.
 
 ### 4b. Architecture Assessment
 
-If the target codebase exists and has substantial code, run `pact assess` to check for structural friction before building:
-
-```bash
-pact assess <target-repo-src-dir> [--json]
-```
-
-Review findings for:
+If the target codebase exists and has substantial code, check the modules the change touches for structural friction before building. Search for what each one imports and who imports it, and write the commands and their counts to `$BUILD_DIR/structure.md`, so a reviewer can run them again. Look for:
 - **Hub dependencies** (high fan-in) -- changes to these modules have wide blast radius; plan carefully
 - **Tight coupling** (mutual imports, SCCs) -- these modules will be hard to test independently
 - **Shallow modules** (low depth ratio) -- candidates for deepening or consolidation
@@ -307,13 +300,12 @@ Mark task 6 complete.
 
 ## Phase 6: Review
 
-Run Advocate for adversarial review:
-
-```bash
-git add -N . && git diff <base> | advocate review --stdin -o $BUILD_DIR/advocate-report.json
-```
-
-Six personas: Red Team, Adversarial, Sage, User, Subject Matter Expert, Good Friend.
+Review the complete diff (`git add -N . && git diff <base>`) with
+`$FACTORY_HOME/docs/standards/REVIEW.md`: the code passes its table requires for this change,
+then the challenge lenses. Give each pass or lens its own read, in a fresh sub-agent where you
+can, holding only that question, the diff and the contract. Every finding cites its evidence and
+has to survive an attempt to refute it. Write the result, clean passes included, to
+`$BUILD_DIR/review.md`.
 
 **Triage findings:**
 - **Critical:** MUST fix. No exceptions.
@@ -321,9 +313,8 @@ Six personas: Red Team, Adversarial, Sage, User, Subject Matter Expert, Good Fri
 - **Medium:** Fix if clean and contained. Note if deferred.
 - **Low/Info:** Note for follow-up.
 
-Re-run after fixes until no critical/high remain.
-
-If advocate is unavailable, perform manual self-review covering all six perspectives.
+Re-run the affected passes after fixes until no critical/high remain. You are reviewing your own
+work, so this finds defects; it is not an independent review.
 
 Mark task 7 complete.
 
@@ -438,8 +429,8 @@ gh pr create --title "<title>" --body "$(cat <<'EOF'
 ## Completion check (self-reported; roles collapsed, oracle independence unproven)
 <what was verified with evidence, and what was not>
 
-## Advocate Review
-<findings addressed>
+## Review
+<passes and lenses run, findings addressed, findings left open>
 
 ## Test Plan
 <what was validated>
@@ -469,7 +460,7 @@ this lane unless the user said so.
 ### Final report
 - PR URL
 - What was built
-- Advocate findings addressed
+- Review findings addressed
 - Deferred items
 - Completion check: what was verified, what was not
 
@@ -506,10 +497,10 @@ If at any point:
 - **ONE AT A TIME** — finish one step before starting the next (within a phase; use parallel agents across independent streams)
 
 ### From /engineer
-- **Transmogrifier** normalizes register for downstream LLM accuracy
-- **Constrain** prevents scope creep and missed requirements
-- **Pact** decomposes into contracts that define what to build
-- **Advocate** catches what you missed from six perspectives
+- **Normalizing register** makes the task read the same way in every later phase
+- **Constraints** prevent scope creep and missed requirements
+- **Decomposition** gives contracts that define what to build
+- **Challenge lenses** catch what you stopped seeing, from seven points of view
 - **Kindex** ensures future sessions can pick up where you left off
 - **A completion check** reports evidence; it is never a verdict on your own work
 

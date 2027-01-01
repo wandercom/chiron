@@ -9,7 +9,7 @@ it does not pretend hashes can judge semantic sufficiency.
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from types import MappingProxyType
 from typing import Any
@@ -26,6 +26,7 @@ from factory_core.provenance import (
     PhaseArtifact,
     ProvenanceBundle,
     ProvenanceClaim,
+    ResolvedClaim,
     verify_intent_provenance,
 )
 
@@ -151,7 +152,7 @@ class BuildStep:
 
     ``configuration`` supplies the per-run values a qualified pattern needs. It is derived IR,
     not a new statement of intent: every step still points at the exact phase items that
-    authorize it, and the plan is discarded whenever any of those artifacts changes.
+    authorize it. A declared renewal preserves a citation only while its intent is unchanged.
     """
 
     step_id: str
@@ -178,11 +179,7 @@ class BuildStep:
             "intent_backreferences": [item.to_dict() for item in self.intent_backreferences],
             "depends_on": list(self.depends_on),
             **({"delivers_verbs": sorted(self.delivers_verbs)} if self.delivers_verbs else {}),
-            **(
-                {"promises_probes": sorted(self.promises_probes)}
-                if self.promises_probes
-                else {}
-            ),
+            **({"promises_probes": sorted(self.promises_probes)} if self.promises_probes else {}),
         }
 
     @classmethod
@@ -347,51 +344,61 @@ class BuildPlanReport:
         }
 
 
-def _cycle_nodes(steps: Sequence[BuildStep], known: set[str]) -> tuple[str, ...]:
-    dependencies = {
-        step.step_id: tuple(item for item in step.depends_on if item in known)
-        for step in steps
-        if step.step_id in known
-    }
+def _cycle_nodes(dependencies: Mapping[str, tuple[str, ...]]) -> tuple[str, ...]:
+    """Report both ends of each DFS back edge without consuming Python call frames."""
     visiting: set[str] = set()
     visited: set[str] = set()
     cycles: set[str] = set()
 
-    def visit(step_id: str) -> None:
-        if step_id in visited:
-            return
-        if step_id in visiting:
-            cycles.add(step_id)
-            return
-        visiting.add(step_id)
-        for dependency in dependencies.get(step_id, ()):
-            if dependency in visiting:
+    for root in sorted(dependencies):
+        if root in visited:
+            continue
+        visiting.add(root)
+        stack = [(root, iter(dependencies[root]))]
+        while stack:
+            step_id, remaining = stack[-1]
+            dependency = next(remaining, None)
+            if dependency is None:
+                stack.pop()
+                visiting.remove(step_id)
+                visited.add(step_id)
+            elif dependency in visiting:
                 cycles.update((step_id, dependency))
-            else:
-                visit(dependency)
-        visiting.remove(step_id)
-        visited.add(step_id)
-
-    for step_id in sorted(dependencies):
-        visit(step_id)
+            elif dependency not in visited:
+                visiting.add(dependency)
+                stack.append((dependency, iter(dependencies.get(dependency, ()))))
     return tuple(sorted(cycles))
 
 
-def _claims(plan: BuildPlan) -> tuple[ProvenanceClaim, ...]:
+def _step_claims(plan: BuildPlan) -> tuple[ProvenanceClaim, ...]:
+    return tuple(
+        ProvenanceClaim(f"build-step:{step_index}:{index}", CLAIM_TASK, reference)
+        for step_index, step in enumerate(plan.steps)
+        for index, reference in enumerate(step.intent_backreferences)
+    )
+
+
+def _oracle_claim_ids(index: int) -> tuple[str, str]:
+    return f"oracle-expectation:{index}", f"oracle-evidence:{index}"
+
+
+def _oracle_claims(plan: BuildPlan) -> tuple[ProvenanceClaim, ...]:
     claims: list[ProvenanceClaim] = []
-    for step_index, step in enumerate(plan.steps):
-        claims.extend(
-            ProvenanceClaim(f"build-step:{step_index}:{index}", CLAIM_TASK, reference)
-            for index, reference in enumerate(step.intent_backreferences)
-        )
     for index, link in enumerate(plan.oracle_links):
-        claims.extend(
-            (
-                ProvenanceClaim(f"oracle-expectation:{index}", CLAIM_TASK, link.expectation),
-                ProvenanceClaim(f"oracle-evidence:{index}", CLAIM_TEST_ASSERTION, link.oracle),
-            )
-        )
+        expectation_id, oracle_id = _oracle_claim_ids(index)
+        claims.append(ProvenanceClaim(expectation_id, CLAIM_TASK, link.expectation))
+        claims.append(ProvenanceClaim(oracle_id, CLAIM_TEST_ASSERTION, link.oracle))
     return tuple(claims)
+
+
+def _canonicalize(reference: IntentBackreference | ResolvedClaim) -> IntentBackreference:
+    """Only the four signed fields participate in coverage, even for citation subclasses."""
+    return IntentBackreference(
+        artifact_id=reference.artifact_id,
+        artifact_digest=reference.artifact_digest,
+        item_id=reference.item_id,
+        intent_digest=reference.intent_digest,
+    )
 
 
 def verify_build_plan(bundle: BuildPlanBundle) -> BuildPlanReport:
@@ -455,61 +462,70 @@ def verify_build_plan(bundle: BuildPlanBundle) -> BuildPlanReport:
         if artifact.phase in REQUIRED_PHASES and artifact.phase not in artifacts:
             artifacts[artifact.phase] = artifact
             current_phase_digests[artifact.phase] = artifact.content_digest
-    # Phase 3 change 4: the blanket phase-map equality is replaced by per-edge
-    # supersedes resolution (verify_intent_provenance + _canonicalize below) —
-    # a re-signed artifact whose items declare their unchanged predecessors keeps
-    # derived work alive per edge; nothing here compares whole maps any more.
+    # The verifier checks each citation because an amendment may preserve only
+    # some of the items in an earlier artifact.
     if set(plan.phase_artifact_digests) != set(REQUIRED_PHASES):
         issues.append("build-plan-phase-set-incomplete")
+    step_claims = _step_claims(plan)
     provenance_report = verify_intent_provenance(
         bundle.provenance.artifacts,
-        _claims(plan),
+        step_claims + _oracle_claims(plan),
         bundle.provenance.trusted_artifact_digests,
     )
     issues.extend(f"build-plan-provenance:{item}" for item in provenance_report.issues)
 
     if not plan.steps:
         issues.append("build-plan-steps-empty")
-    declared_ids = {step.step_id for step in plan.steps}
-    step_index: dict[str, BuildStep] = {}
-    verified_steps: list[str] = []
+    declared_ids = {step.step_id.strip() for step in plan.steps} - {""}
+    selected_digests = {
+        pattern_id: patterns[pattern_id].content_digest
+        for pattern_id in {step.pattern_id for step in plan.steps}
+        if pattern_id in patterns
+    }
+    dependencies: dict[str, tuple[str, ...]] = {}
+    # A normalized ID is verified only if every declaration binds correctly.
+    invalid_bindings: set[str] = set()
+    binding_issues: set[str] = set()
     for step in plan.steps:
         step_id = step.step_id.strip()
+        expected_digest = selected_digests.get(step.pattern_id)
+        if expected_digest is None:
+            binding_issues.add(f"build-step-pattern-unknown:{step_id}:{step.pattern_id}")
+            invalid_bindings.add(step_id)
+        elif step.pattern_digest != expected_digest:
+            binding_issues.add(f"build-step-pattern-digest-mismatch:{step_id}")
+            invalid_bindings.add(step_id)
         if not step_id:
             issues.append("build-step-id-missing")
             continue
-        if step_id in step_index:
+        if step_id in dependencies:
             issues.append(f"build-step-id-duplicate:{step_id}")
             continue
-        step_index[step_id] = step
-        selected_pattern = patterns.get(step.pattern_id)
-        if selected_pattern is None:
-            issues.append(f"build-step-pattern-unknown:{step_id}:{step.pattern_id}")
-        elif step.pattern_digest != selected_pattern.content_digest:
-            issues.append(f"build-step-pattern-digest-mismatch:{step_id}")
         if not step.intent_backreferences:
             issues.append(f"build-step-intent-empty:{step_id}")
         if not step.configuration:
             issues.append(f"build-step-configuration-empty:{step_id}")
-        if len(step.intent_backreferences) != len(set(step.intent_backreferences)):
+        step_references = {_canonicalize(ref) for ref in step.intent_backreferences}
+        if len(step.intent_backreferences) != len(step_references):
             issues.append(f"build-step-intent-duplicate:{step_id}")
-        if len(step.depends_on) != len(set(step.depends_on)):
+        targets = tuple(item.strip() for item in step.depends_on)
+        dependencies[step_id] = tuple(item for item in targets if item in declared_ids)
+        if len(targets) != len(set(targets)):
             issues.append(f"build-step-dependency-duplicate:{step_id}")
-        for dependency in step.depends_on:
+        for dependency in targets:
             if dependency == step_id:
                 issues.append(f"build-step-dependency-self:{step_id}")
             elif dependency not in declared_ids:
                 issues.append(f"build-step-dependency-unknown:{step_id}:{dependency}")
-        if selected_pattern is not None and step.pattern_digest == selected_pattern.content_digest:
-            verified_steps.append(step_id)
-    for step_id in _cycle_nodes(plan.steps, set(step_index)):
+    issues.extend(sorted(binding_issues))
+    for step_id in _cycle_nodes(dependencies):
         issues.append(f"build-step-dependency-cycle:{step_id}")
 
     upstream: set[IntentBackreference] = set()
     required_expectations: set[IntentBackreference] = set()
     operational: set[IntentBackreference] = set()
     for phase, artifact in artifacts.items():
-        references = {artifact.backreference(item) for item in artifact.items}
+        references = {_canonicalize(artifact.backreference(item)) for item in artifact.items}
         if phase == PHASE_PRODUCT_SPECIFICATION:
             upstream.update(references)
             required_expectations.update(references)
@@ -517,41 +533,13 @@ def verify_build_plan(bundle: BuildPlanBundle) -> BuildPlanReport:
             upstream.update(references)
         elif phase == PHASE_OPERATIONAL_MATURITY:
             operational.update(references)
-    # Per-edge supersedes canonicalization (Phase 3 change 4, new host code):
-    # a stale reference maps to its current item ONLY via the exact declared
-    # prior-authority quadruple in the current item's signed supersedes set.
-    current_items: dict[tuple[str, str], tuple[Any, Any]] = {}
-    for phase_artifact in artifacts.values():
-        for item in phase_artifact.items:
-            current_items[(phase_artifact.artifact_id, item.item_id)] = (
-                phase_artifact,
-                item,
-            )
 
-    def _canonicalize(reference: IntentBackreference) -> IntentBackreference:
-        located = current_items.get((reference.artifact_id, reference.item_id))
-        if located is None:
-            return reference
-        phase_artifact, item = located
-        if reference.artifact_digest == phase_artifact.content_digest:
-            return reference
-        for superseded in item.supersedes:
-            if (
-                superseded.artifact_id == reference.artifact_id
-                and superseded.artifact_digest == reference.artifact_digest
-                and superseded.item_id == reference.item_id
-                and superseded.intent_digest == reference.intent_digest
-            ):
-                return phase_artifact.backreference(item)
-        return reference
-
+    # Resolution belongs to the individual claim. A step cannot vouch for an oracle link.
+    resolved = {claim.claim_id: claim for claim in provenance_report.resolved_claims}
     implemented = {
-        canonical
-        for step in plan.steps
-        for canonical in (
-            _canonicalize(reference) for reference in step.intent_backreferences
-        )
-        if canonical in upstream
+        _canonicalize(resolved[claim.claim_id])
+        for claim in step_claims
+        if claim.claim_id in resolved
     }
     for missing in sorted(upstream - implemented, key=lambda row: (row.artifact_id, row.item_id)):
         issues.append(
@@ -564,18 +552,23 @@ def verify_build_plan(bundle: BuildPlanBundle) -> BuildPlanReport:
     verified_links = 0
     if not plan.oracle_links:
         issues.append("build-plan-oracle-links-empty")
-    for link in plan.oracle_links:
-        pair = (_canonicalize(link.expectation), _canonicalize(link.oracle))
+    for index, link in enumerate(plan.oracle_links):
+        expectation_id, oracle_id = _oracle_claim_ids(index)
+        # Unresolved citations retain their signed identity for duplicate detection only.
+        pair = (
+            _canonicalize(resolved.get(expectation_id, link.expectation)),
+            _canonicalize(resolved.get(oracle_id, link.oracle)),
+        )
         if pair in pairs:
             issues.append("build-plan-oracle-link-duplicate")
             continue
         pairs.add(pair)
         canonical_expectation, canonical_oracle = pair
         valid = True
-        if canonical_expectation not in upstream:
+        if expectation_id not in resolved or canonical_expectation not in upstream:
             issues.append("build-plan-oracle-expectation-not-upstream")
             valid = False
-        if canonical_oracle not in operational:
+        if oracle_id not in resolved or canonical_oracle not in operational:
             issues.append("build-plan-oracle-not-operational")
             valid = False
         if valid:
@@ -599,7 +592,7 @@ def verify_build_plan(bundle: BuildPlanBundle) -> BuildPlanReport:
         catalog_digest=catalog.content_digest,
         plan_digest=plan.content_digest,
         phase_artifact_digests=current_phase_digests,
-        verified_step_ids=tuple(sorted(set(verified_steps))),
+        verified_step_ids=tuple(sorted(declared_ids - invalid_bindings)),
         covered_expectation_count=len(linked_expectations),
         verified_oracle_link_count=verified_links,
         issues=unique,

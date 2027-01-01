@@ -133,8 +133,10 @@ def reserve(
             "prev_hash": previous,
         }
         body["hash"] = hashlib.sha256(_canonical(body)).hexdigest()
+        size = os.fstat(fd).st_size
+        separator = "\n" if size and os.pread(fd, 1, size - 1) != b"\n" else ""
         stream.seek(0, os.SEEK_END)
-        stream.write(_canonical(body).decode() + "\n")
+        stream.write(separator + _canonical(body).decode() + "\n")
         stream.flush()
         os.fsync(stream.fileno())
     directory_fd = os.open(ledger_path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))

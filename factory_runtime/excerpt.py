@@ -24,11 +24,25 @@ def bounded_excerpt(text: str, max_bytes: int) -> str:
         return text
     widest_marker = _marker(len(raw))
     budget = max_bytes - len(widest_marker.encode("utf-8"))
+    last_bytes = len(text[-1:].encode("utf-8"))
+    if budget < last_bytes:
+        # Keeping the final character can shorten the omission count by one digit.
+        marker = _marker(len(raw) - last_bytes)
+        if last_bytes + len(marker.encode("utf-8")) <= max_bytes:
+            return f"{marker}{text[-1]}"
     if budget <= 0:
         raise ValueError(f"max_bytes={max_bytes} cannot hold an omission marker")
-    head = raw[: budget * _HEAD_SHARE_NUMERATOR // _HEAD_SHARE_DENOMINATOR].decode(
-        "utf-8", errors="ignore"
-    )
+    first_bytes = len(text[0].encode("utf-8"))
+    boundary_bytes = first_bytes + last_bytes
+    head_bytes = budget * _HEAD_SHARE_NUMERATOR // _HEAD_SHARE_DENOMINATOR
+    if boundary_bytes <= budget:
+        head_bytes = min(max(head_bytes, first_bytes), budget - last_bytes)
+    else:
+        # Keeping both ends can reduce the number of digits in the marker.
+        marker = _marker(len(raw) - boundary_bytes)
+        if boundary_bytes + len(marker.encode("utf-8")) <= max_bytes:
+            return f"{text[0]}{marker}{text[-1]}"
+    head = raw[:head_bytes].decode("utf-8", errors="ignore")
     tail_bytes = budget - len(head.encode("utf-8"))
     tail = raw[len(raw) - tail_bytes :].decode("utf-8", errors="ignore")
     omitted = len(raw) - len(head.encode("utf-8")) - len(tail.encode("utf-8"))

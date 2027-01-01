@@ -27,6 +27,12 @@ concrete adapter. Type-only imports are lexical dependencies too.
 Selectors are exact relative paths or trailing-slash directory prefixes, and
 must not overlap. Unmapped and unsupported code remains unknown.
 
+For example, if `src/domain/cue.ts` imports `../adapters/bell.js`, the scanner
+keeps the outward path finding and its occurrences. JavaScript is outside
+the scan, so the edge has status `unknown_target_role` and the importer is
+partial. If this replaces an import of `../adapters/bell.ts`, the old
+relationship shows `coverage_lost` and the new one is `candidate_only`.
+
 The scanner compiles this declaration into existing forbidden-dependency
 rules, runs the existing lexical scanner on each exact revision once, and
 retains its original reports. Layer coverage separately describes observed

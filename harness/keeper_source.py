@@ -10,7 +10,7 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from harness import keeper_settings as defaults
 
@@ -31,7 +31,10 @@ class Refused(Exception):
         self.detail = detail or {}
 
 
-CAUSES = {"missing-file", "claims-unreadable", "service-unreachable"}
+CAUSES = {
+    "missing-file", "claims-unreadable", "service-unreachable",
+    "another-serves-ledger", "unknown-account", "cannot-check",
+}
 
 
 class SourceUnavailable(Exception):
@@ -69,6 +72,10 @@ class Task:
     revision: str | None = None
     # The name as given, where the run needs a shorter one. It is no part of the terms.
     full_name: str | None = field(default=None, repr=False)
+    # Which revision of a ticket this is, where the source revises tickets.
+    request: int | None = field(default=None, repr=False)
+    # The receipt of that revision: the commit and the document that were approved.
+    prepared: Mapping[str, Any] | None = field(default=None, repr=False)
 
     def named(self) -> "Task":
         """The same task under a name that every tool behind a run can carry."""
@@ -120,9 +127,11 @@ class WorkSource(Protocol):
         note: str,
         waiting: bool = False,
         keep: str | None = None,
-    ) -> None:
+    ) -> int | None:
         """Renew a claim. Once kept for a run, it goes to nobody else until its worker has
-        verified that this run stopped. An ended lease does not show that."""
+        verified that this run stopped. An ended lease does not show that.
+
+        The answer is the ticket's newer revision, if one waits for this claim to end."""
         ...
 
     def silent(self) -> list[dict[str, str]]:
@@ -185,7 +194,7 @@ def _strings(values: object) -> tuple[str, ...]:
     return tuple(_text(v) for v in values)
 
 
-def _task(row: dict, completion: str | None) -> Task:
+def _task(row: dict, completion: str | None) -> tuple[Task, tuple[str, ...]]:
     spec = row["specification"]
     folder = row["handover"]
     approval = row.get("approval")
@@ -206,7 +215,9 @@ def _task(row: dict, completion: str | None) -> Task:
         _strings(folder["order"]),
         _text(row["completion"]) if "completion" in row else completion,
     )
-    return replace(task, revision=hashlib.sha256(repr(task).encode()).hexdigest())
+    after = _strings(row.get("after", []))
+    revision = hashlib.sha256(repr((task, after)).encode()).hexdigest()
+    return replace(task, revision=revision), after
 
 
 class FileSource:
@@ -231,10 +242,10 @@ class FileSource:
             completion = _text(doc["completion"]) if "completion" in doc else None
             rows = {}
             for row in doc["tasks"]:
-                task = _task(row, completion)
+                task, after = _task(row, completion)
                 if task.id in rows:
                     raise SourceUnavailable(cause="invalid-file")
-                rows[task.id] = task, _strings(row.get("after", []))
+                rows[task.id] = task, after
             return rows
         except FileNotFoundError as exc:
             raise SourceUnavailable(cause="missing-file") from exc
@@ -290,7 +301,7 @@ class FileSource:
         return bool(record.get("keep") and not record.get("evidence") and record["until"] <= time)
 
     def silent(self) -> list[dict[str, str]]:
-        with self._transaction(write=False) as (rows, records, time):
+        with self._transaction(write=False) as (_, records, time):
             return [
                 dict(
                     task=key,
@@ -299,7 +310,7 @@ class FileSource:
                     since=stamp(datetime.fromtimestamp(record["until"], UTC)),
                 )
                 for key, record in records.items()
-                if key in rows and self._silent(record, time)
+                if self._silent(record, time)
             ]
 
     @staticmethod
@@ -402,6 +413,8 @@ class FileSource:
         keep: str | None = None,
     ) -> None:
         with self._owned(task_id, worker) as (record, time):
+            if not self._leased(record, time):
+                raise Refused("not-holder")
             if keep and record.get("keep"):
                 self._verified(record, keep)
             record.update(note=note, waiting=waiting, until=time + record["lease"])
@@ -423,6 +436,12 @@ class FileSource:
         self, task_id: str, worker: str, *, evidence: str, stopped: str | None = None,
         commit: str | None = None,
     ) -> None:
-        with self._owned(task_id, worker) as (record, _):
+        with self._owned(task_id, worker) as (record, time):
             self._verified(record, stopped)
+            self._require_current_lease(record, time)
             record.update(evidence=evidence)
+
+    def _require_current_lease(self, record: dict, time: float) -> None:
+        """The claims file can still name the worker after its lease lapses."""
+        if not self._leased(record, time):
+            raise Refused("not-holder")

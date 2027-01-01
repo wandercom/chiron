@@ -226,9 +226,12 @@ def _parser(
     commands.add_parser("receipts", help="tell a Synedrion ledger which builds passed and merged")
     commands.add_parser("commit-validator",
                         help="validate finished builds from an account that does not build")
+    commands.add_parser("report", help="say what this machine's Factory runs show")
     resume = commands.add_parser("resume", help="restart an incomplete Factory run")
     resume.add_argument("run")
     resume.add_argument("--runs", help="runs directory")
+    resume.add_argument("--seat", choices=["orchestrator"],
+                        help="start only this seat again, in the run's live session")
     attach = commands.add_parser("attach", help="open a run's private tmux session")
     attach.add_argument("run")
     attach.add_argument("--runs", help="runs directory (default: $FACTORY_RUNS_DIR, "
@@ -915,9 +918,9 @@ def main(argv: list[str] | None = None) -> int:
     """Run one command; all refused controls exit non-zero with no traceback laundering."""
 
     raw = sys.argv[1:] if argv is None else argv
-    if raw[:1] in (["keeper"], ["receipts"], ["commit-validator"]):
+    if raw[:1] in (["keeper"], ["receipts"], ["commit-validator"], ["report"]):
         name = {"keeper": "keeper_cli.py", "receipts": "ci_receipts.py",
-                "commit-validator": "commit_validator.py"}[raw[0]]
+                "commit-validator": "commit_validator.py", "report": "run_report.py"}[raw[0]]
         script = Path(__file__).resolve().parents[1] / "harness" / name
         os.execv(sys.executable, [sys.executable, str(script), *raw[1:]])
     if raw[:1] == ["review-scan"]:
@@ -1078,8 +1081,10 @@ def main(argv: list[str] | None = None) -> int:
         if arguments.command in {"attach", "resume"}:
             script = Path(__file__).resolve().parents[1] / "harness/run_record.py"
             runs = arguments.runs or os.environ.get("FACTORY_RUNS_DIR") or ".factory/runs"
+            seat = getattr(arguments, "seat", None)
             os.execv(sys.executable, [sys.executable, str(script), arguments.command,
-                                     "--runs", runs, "--run", arguments.run])
+                                     "--runs", runs, "--run", arguments.run,
+                                     *(["--seat", seat] if seat else [])])
         if arguments.command == "run":
             import importlib.util
             import subprocess

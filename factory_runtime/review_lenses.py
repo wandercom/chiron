@@ -17,7 +17,7 @@ from factory_runtime.advisory_scan import _LIMITS, _SUFFIXES, advisory_report
 from factory_runtime.arch_scan import comparison
 from factory_runtime.refactor_graph import Graph
 from factory_runtime.review_policy import Authority
-from factory_runtime.review_scope import ReviewScope
+from factory_runtime.review_scope import _GAPS, ReviewScope
 
 
 def _receipt(report: dict[str, Any]) -> dict[str, Any]:
@@ -25,14 +25,19 @@ def _receipt(report: dict[str, Any]) -> dict[str, Any]:
 
 
 def _architecture_gaps(graph: Graph) -> dict[str, str]:
-    gaps = dict.fromkeys(graph.uncertified, "parse-uncertain")
+    gaps: dict[str, str] = {}
     for item in graph.scan["scope"]["partial"]:
+        path = item["path"]
         if item["reason"] in ("unresolved-relative", "dynamic-specifier"):
-            gaps[item["path"]] = "unresolved-dependency"
+            state = "unresolved-dependency"
         elif item["reason"] == "too-large":
-            gaps[item["path"]] = "not-run"
+            state = "not-run"
         else:
-            gaps[item["path"]] = "parse-uncertain"
+            state = "parse-uncertain"
+        gaps[path] = min(gaps.get(path, state), state, key=_GAPS.index)
+    # Uncertified syntax is a fallback when the scanner gave no specific reason.
+    for path in graph.uncertified:
+        gaps.setdefault(path, "parse-uncertain")
     return gaps
 
 
@@ -136,6 +141,10 @@ def architecture(requested: str, scope: ReviewScope, authority: Authority) -> di
         if reason:
             status = "unknown"
         group = "findings" if status in ("new", "worsened") else "history"
+        # A selected base path can retain move history or uncertainty, but not a head finding.
+        if group == "findings" and not head_selected:
+            omitted += 1
+            continue
         partial = (
             old.source_path in gaps["base"]
             or new.source_path in gaps["head"]

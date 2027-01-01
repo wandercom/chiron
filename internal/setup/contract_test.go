@@ -48,7 +48,7 @@ func goodFactoryTree() map[string]string {
 
 func goodDevshellTree() map[string]string {
 	return map[string]string{
-		"flake.nix":        "default = pkgs.buildEnv { }; signet-eval kindex constrain pact-agents transmogrifier",
+		"flake.nix":        "devshellEnv = pkgs.buildEnv { }; default = devshellEnv; kindex",
 		"flake.lock":       "{}",
 		"nix-bootstrap.sh": "#!/bin/bash\nnix profile add 'nixpkgs#direnv' 'nixpkgs#nix-direnv'\necho '# tooling-devshell: source nix-direnv when its helpers are not already loaded'\n",
 		".envrc":           "use flake\n",
@@ -106,17 +106,29 @@ func TestFactoryContractWarnsWhenLocationNameGone(t *testing.T) {
 	}
 }
 
+// --tooling-devshell-ref can name a devshell from before its flake named the
+// default environment.
+func TestDevshellContractPassesOnTheOlderFlake(t *testing.T) {
+	env := testEnv(t, allComponents())
+	tree := goodDevshellTree()
+	tree["flake.nix"] = "default = pkgs.buildEnv { }; kindex"
+	writeTree(t, env.Opts.DevshellDir(), tree)
+	if st, detail, _ := (&contractStep{c: devshellContract()}).Check(context.Background(), env); st != StatusDone {
+		t.Fatalf("got %v %q", st, detail)
+	}
+}
+
 func TestDevshellContractBlocksOnFlakeRefactor(t *testing.T) {
 	env := testEnv(t, allComponents())
 	tree := goodDevshellTree()
-	tree["flake.nix"] = "default = pkgs.buildEnv { }; kindex constrain pact-agents transmogrifier" // signet-eval dropped
+	tree["flake.nix"] = "devshellEnv = pkgs.buildEnv { }; default = devshellEnv;" // kindex dropped
 	delete(tree, "nix-bootstrap.sh")
 	writeTree(t, env.Opts.DevshellDir(), tree)
 	st, detail, _ := (&contractStep{c: devshellContract()}).Check(context.Background(), env)
 	if st != StatusBlocked {
 		t.Fatalf("expected blocked, got %v", st)
 	}
-	for _, want := range []string{"missing nix-bootstrap.sh", `flake.nix no longer contains "signet-eval"`, "--tooling-devshell-ref"} {
+	for _, want := range []string{"missing nix-bootstrap.sh", `flake.nix no longer contains "kindex"`, "--tooling-devshell-ref"} {
 		if !strings.Contains(detail, want) {
 			t.Errorf("block message lacks %q:\n%s", want, detail)
 		}
@@ -165,14 +177,14 @@ func TestDevshellBinariesStepNamesMissing(t *testing.T) {
 	env := testEnv(t, allComponents())
 	bin := filepath.Join(env.Opts.DevshellLink(), "bin")
 	must(t, os.MkdirAll(bin, 0o755))
-	for _, name := range []string{"kin-mcp", "constrain-mcp", "pact-mcp", "transmog-mcp", "kin", "constrain", "pact", "advocate", "transmogrify", "sim", "meditate", "gum", "doppler"} {
+	for _, name := range []string{"kin", "advocate", "sim", "meditate", "gum", "doppler"} {
 		must(t, os.WriteFile(filepath.Join(bin, name), []byte("#!/bin/sh\n"), 0o755))
 	}
 	st, detail, _ := devshellBinariesStep{}.Check(context.Background(), env)
-	if st != StatusBlocked || !strings.Contains(detail, "signet-eval") {
-		t.Fatalf("expected block naming signet-eval, got %v %q", st, detail)
+	if st != StatusBlocked || !strings.Contains(detail, "kin-mcp") {
+		t.Fatalf("expected block naming kin-mcp, got %v %q", st, detail)
 	}
-	must(t, os.WriteFile(filepath.Join(bin, "signet-eval"), []byte("#!/bin/sh\n"), 0o755))
+	must(t, os.WriteFile(filepath.Join(bin, "kin-mcp"), []byte("#!/bin/sh\n"), 0o755))
 	st, _, _ = devshellBinariesStep{}.Check(context.Background(), env)
 	if st != StatusDone {
 		t.Fatalf("expected done, got %v", st)

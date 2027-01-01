@@ -41,16 +41,14 @@ func TestCompanySettingsExplicitLoadAndValidation(t *testing.T) {
 		t.Fatal("settings did not round-trip")
 	}
 	for name, change := range map[string]func(*CompanySettings){
-		"version":          func(s *CompanySettings) { s.SchemaVersion = 2 },
-		"URL credentials":  func(s *CompanySettings) { s.Kinbase.URL = "https://user:fixture@kinbase.example.test" },
-		"URL query":        func(s *CompanySettings) { s.Kinbase.URL = "https://kinbase.example.test/?fixture=1" },
-		"cleartext URL":    func(s *CompanySettings) { s.Kinbase.URL = "http://kinbase.example.test" },
-		"public key":       func(s *CompanySettings) { s.Kinbase.RootPublicKey = "short" },
-		"secret name":      func(s *CompanySettings) { s.Kinbase.FactsTokenName = "mixed case fixture" },
-		"same key names":   func(s *CompanySettings) { s.Kinbase.FactsTokenName = s.Kinbase.OIDCSecretName },
-		"Doppler project":  func(s *CompanySettings) { s.Kinbase.DopplerProject = "" },
-		"policy traversal": func(s *CompanySettings) { s.Policy.OpenCodeFilename = "../other.js" },
-		"policy extension": func(s *CompanySettings) { s.Policy.PiFilename = "example.js" },
+		"version":         func(s *CompanySettings) { s.SchemaVersion = 2 },
+		"URL credentials": func(s *CompanySettings) { s.Kinbase.URL = "https://user:fixture@kinbase.example.test" },
+		"URL query":       func(s *CompanySettings) { s.Kinbase.URL = "https://kinbase.example.test/?fixture=1" },
+		"cleartext URL":   func(s *CompanySettings) { s.Kinbase.URL = "http://kinbase.example.test" },
+		"public key":      func(s *CompanySettings) { s.Kinbase.RootPublicKey = "short" },
+		"secret name":     func(s *CompanySettings) { s.Kinbase.FactsTokenName = "mixed case fixture" },
+		"same key names":  func(s *CompanySettings) { s.Kinbase.FactsTokenName = s.Kinbase.OIDCSecretName },
+		"Doppler project": func(s *CompanySettings) { s.Kinbase.DopplerProject = "" },
 	} {
 		t.Run(name, func(t *testing.T) {
 			bad := fixtureCompanySettings()
@@ -101,51 +99,4 @@ func TestSelectedCompanySettingsReachSyntheticDoppler(t *testing.T) {
 			t.Fatal("configured secret reference not selected")
 		}
 	}
-}
-
-func TestCompanyPolicyFilenamesSelectOnlyIntendedDestinations(t *testing.T) {
-	for _, id := range []AgentID{AgentOpenCode, AgentPi, AgentPrime} {
-		o := allComponents()
-		o.Agents = []AgentID{id}
-		o.CompanySettings = fixtureCompanySettings()
-		env := testEnv(t, o)
-		a, _ := agentByID(id)
-		var target string
-		if id == AgentOpenCode {
-			_, _, target = opencodePaths(env.Opts)
-		} else {
-			root := piRoot(env.Opts)
-			file := piMCPFile
-			if id == AgentPrime {
-				root, file = primeRoot(env.Opts), primeMCPFile
-			}
-			_, _, target = piLayout(env.Opts, root, file)
-		}
-		if !slices.Contains(ConfigFiles(env.Opts, id), target) || !strings.HasPrefix(filepath.Base(target), "example-policy.") {
-			t.Fatal("selected path is not in reported config files")
-		}
-		must(t, a.configure(context.Background(), env, a))
-		if !Exists(target) || !a.configured(env, a) {
-			t.Fatal("configured filename not written or recognized")
-		}
-	}
-}
-
-func TestPolicyFilenameChangeDoesNotDuplicateOrOverwriteHook(t *testing.T) {
-	dir := t.TempDir()
-	existing := filepath.Join(dir, "existing-policy.js")
-	must(t, os.WriteFile(existing, []byte(fmtPolicyFixture()), 0o644))
-	if err := guardPolicyDestination(filepath.Join(dir, "new-policy.js")); err == nil {
-		t.Fatal("accepted duplicate managed hook")
-	}
-	must(t, guardPolicyDestination(existing))
-	custom := filepath.Join(dir, "custom.js")
-	must(t, os.WriteFile(custom, []byte("// independently managed fixture\n"), 0o644))
-	if err := guardPolicyDestination(custom); err == nil {
-		t.Fatal("accepted replacement of unmanaged custom file")
-	}
-}
-
-func fmtPolicyFixture() string {
-	return "// Installed by factory-setup. Routes every tool call through signet-eval.\n"
 }

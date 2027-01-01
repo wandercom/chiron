@@ -26,6 +26,7 @@ from factory_core.refactor_policy import (
 from factory_runtime.refactor_objects import external_bytes, pin
 from factory_runtime.review_objects import Catalog
 
+_REVIEW_ARCH_SCHEMA = "factory-arch-policy/1"
 _PACKAGE = re.compile(r"(?:@[\w.-]+/)?[\w.-]+", re.ASCII)
 _CREDENTIAL = re.compile(
     r"gh[oprsu]_|github_pat_|glpat-|sk-|xox[baprs]-|(?:AKIA|ASIA)[A-Z0-9]{16}|"
@@ -39,6 +40,8 @@ def public_id(value: str) -> bool:
 
 
 def _validate(arch: dict[str, Any]) -> None:
+    if arch["schema"] != _REVIEW_ARCH_SCHEMA:
+        raise Refusal("policy-invalid")
     if len(arch["rules"]) > 64 or not public_id(arch["revision"]):
         raise Refusal("policy-invalid")
     for rule in arch["rules"]:
@@ -123,7 +126,7 @@ class Authority:
         declared = document(data)
         policy: dict[str, Any]
         arch: dict[str, Any]
-        if declared.get("schema") == "factory-arch-policy/1":
+        if declared.get("schema") == _REVIEW_ARCH_SCHEMA:
             policy = dict(owners=[], architecture=parse_policy(data))
             arch = {**policy["architecture"], "sha256": expected.removeprefix("sha256:")}
         else:

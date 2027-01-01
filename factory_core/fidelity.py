@@ -52,6 +52,7 @@ outcome. The caller supplies the enumeration and the attributions.
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Final
@@ -283,6 +284,9 @@ def render(
 ) -> Fidelity:
     """What the run may do next, from the enumeration and the self-reports alone.
 
+    Deliverable IDs must be unique. Otherwise one assessment and attribution
+    could count for two requests. A duplicate raises ``FidelityError``.
+
     Order of the checks is the doctrine, strongest objection first:
 
     1. **Nothing asked for is missing, nothing unasked-for was built, and every
@@ -305,6 +309,13 @@ def render(
         raise FidelityError(
             "fidelity needs an enumerated request; an empty enumeration would make any "
             "work vacuously faithful, which is the failure this module exists to catch"
+        )
+    id_counts = Counter(d.deliverable_id for d in enumerated)
+    duplicate_ids = sorted(key for key, count in id_counts.items() if count > 1)
+    if duplicate_ids:
+        raise FidelityError(
+            f"duplicate deliverable IDs in enumeration: {duplicate_ids!r}. "
+            "A retry is safe but will fail until each deliverable has a unique ID."
         )
 
     attributed = list(attributions)

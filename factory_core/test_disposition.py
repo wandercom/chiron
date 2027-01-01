@@ -292,8 +292,8 @@ def dispose_existing_test_failure(
 ) -> ExistingTestDisposition:
     """Classify one formerly passing failure without letting a ruling invent behavior."""
 
-    test_id = failure.test_id.strip()
-    if not test_id:
+    test_id = failure.test_id
+    if not test_id.strip():
         return ExistingTestDisposition("", TEST_ACTION_ROUTE_HUMAN, "test-id-missing")
     if not failure.run_id.strip():
         return ExistingTestDisposition(test_id, TEST_ACTION_ROUTE_HUMAN, "run-id-missing")

@@ -1,6 +1,7 @@
 """Count paths once per lens. Tree membership, readable bytes and syntax are different facts."""
 
 from collections import Counter
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import Any
 
@@ -27,7 +28,8 @@ def _details(rows: list[dict[str, Any]]) -> dict[str, Any]:
         limit=_DETAIL_LIMIT,
         overflow=max(0, len(rows) - _DETAIL_LIMIT),
         digest=digest_obj(rows),
-        items=rows[:_DETAIL_LIMIT],
+        # Returned source evidence must not expose the scope's cached descriptions.
+        items=deepcopy(rows[:_DETAIL_LIMIT]),
     )
 
 

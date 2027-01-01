@@ -24,7 +24,8 @@ modules. A module that only mentions the id (a constant, a comment) has no test 
 untracked change (ignored files such as installed dependencies are allowed), read through
 ``host_git`` so nothing the tree planted runs. ``--pattern`` names the Tester's test modules
 inside its frozen export (``fnmatch``, where ``*`` also crosses ``/``: ``tests/*_test.ts``). A
-pattern that matches nothing is refused, so the check cannot pass vacuously. Exit 0 writes and
+pattern that matches nothing is refused. Every frozen module matching any Strategy
+``test-modules`` glob also needs a runnable test, even outside that pattern. Exit 0 writes and
 prints a ``factory-discovery-check/1`` receipt bound to the candidate commit, the sha256 of the
 Strategy bytes it read and the sha256 of the Tester's latest freeze record; exit 70 names what
 the runner missed: a configuration conflict to route as an integration edit, never a reason to
@@ -36,7 +37,7 @@ verifies existing discovery receipts. It refuses (exit 70) unless every frozen T
 has a receipt for that exact commit, the Strategy's current bytes and that slot's latest
 freeze, with no Critical planned case untested. A Strategy that declares ``test-modules``
 requires a receipt even when no Tester slot froze, so the requirement cannot be dropped by
-skipping the freeze.
+skipping the freeze. Both commands verify recorded snapshots before trusting module coverage.
 """
 
 from __future__ import annotations
@@ -62,6 +63,7 @@ for _path in (str(_HARNESS_ROOT), str(_HARNESS_ROOT.parent)):
 import strategy_plan  # noqa: E402
 
 from factory_runtime.host_git import HostGitError, run_host_git  # noqa: E402
+from factory_runtime.snapshot import SnapshotError, verify_frozen_tree  # noqa: E402
 
 FREEZE_SCHEMA = "factory-tmux-lane-freeze/1"
 INVENTORY_SCHEMA = "factory-test-inventory/1"
@@ -109,13 +111,48 @@ def frozen_freeze(root: pathlib.Path, slot: str) -> dict[str, Any]:
     return freeze
 
 
-def test_modules(files: pathlib.Path, pattern: str) -> list[str]:
-    modules = sorted(path.relative_to(files).as_posix() for path in files.rglob("*")
-                     if path.is_file() and fnmatch.fnmatch(path.relative_to(files).as_posix(),
-                                                          pattern))
-    if not modules:
-        raise DiscoveryError(f"--pattern {pattern!r} matches no file in the Tester's freeze")
-    return modules
+def frozen_files(freeze: dict[str, Any]) -> pathlib.Path:
+    """A readable directory alone cannot prove that the frozen modules are still there."""
+    export = freeze.get("export")
+    if not isinstance(export, dict):
+        raise DiscoveryError("missing Tester export")
+    directory = export.get("files_directory")
+    if not isinstance(directory, str) or not directory or "\x00" in directory:
+        raise DiscoveryError("invalid Tester export files_directory")
+    files = pathlib.Path(directory)
+    if files.is_symlink() or not files.is_dir():
+        raise DiscoveryError("missing or linked Tester export")
+
+    # Unversioned journals can carry just a directory and an optional source count.
+    if set(export) <= {"files_directory", "source_file_count"}:
+        if "source_file_count" not in export:
+            return files
+        actual_count = len(module_names(files, ["*"]))
+    else:
+        snapshot = export.get("snapshot_directory")
+        digest = export.get("tree_digest")
+        if (not isinstance(snapshot, str) or not snapshot or "\x00" in snapshot
+                or not isinstance(digest, str)):
+            raise DiscoveryError("incomplete Tester snapshot record")
+        try:
+            tree = verify_frozen_tree(snapshot, expected_digest=digest)
+        except (OSError, SnapshotError) as error:
+            raise DiscoveryError(f"cannot verify Tester snapshot: {error}") from None
+        if tree.files_directory != files:
+            raise DiscoveryError("Tester export does not point to the frozen snapshot")
+        actual_count = tree.file_count
+    count = export.get("source_file_count")
+    if type(count) is not int or count != actual_count:
+        raise DiscoveryError("Tester export does not match the frozen source file count")
+    return files
+
+
+def module_names(files: pathlib.Path, globs: list[str]) -> list[str]:
+    try:
+        return sorted(path.relative_to(files).as_posix()
+                      for path in strategy_plan.matching_modules(files, globs))
+    except strategy_plan.PlanError as error:
+        raise DiscoveryError(str(error)) from None
 
 
 def _tests(value: object) -> bool:
@@ -144,12 +181,12 @@ def collected(tree: pathlib.Path, command: list[str],
     # the suite).
     try:
         process = subprocess.Popen(command, cwd=tree, stdin=subprocess.DEVNULL,
-                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                   stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                    start_new_session=True)
     except OSError as error:
         raise DiscoveryError(f"the inventory command did not complete: {error}") from None
     try:
-        stdout, stderr = process.communicate(timeout=timeout_s)
+        raw_stdout, raw_stderr = process.communicate(timeout=timeout_s)
     except subprocess.TimeoutExpired as error:
         try:
             os.killpg(process.pid, signal.SIGKILL)
@@ -158,6 +195,11 @@ def collected(tree: pathlib.Path, command: list[str],
         process.kill()
         process.wait()
         raise DiscoveryError(f"the inventory command did not complete: {error}") from None
+    try:
+        stdout = raw_stdout.decode("utf-8")
+        stderr = raw_stderr.decode("utf-8")
+    except UnicodeDecodeError:
+        raise DiscoveryError("the inventory command output is not UTF-8") from None
     if process.returncode != 0:
         raise DiscoveryError(f"the inventory command exited {process.returncode}: "
                              f"{(stderr or stdout).strip()[-400:]}")
@@ -218,12 +260,18 @@ def check(arguments: argparse.Namespace, command: list[str]) -> dict[str, Any]:
 
     raw_strategy = strategy_bytes(arguments.strategy)
     try:
-        cases = strategy_plan.planned_cases(strategy_lines(raw_strategy))
+        lines = strategy_lines(raw_strategy)
+        cases = strategy_plan.planned_cases(lines)
     except strategy_plan.PlanError as error:
         raise DiscoveryError(str(error)) from None
     freeze = frozen_freeze(arguments.root, arguments.slot)
-    files = pathlib.Path(str(freeze.get("export", {}).get("files_directory", "")))
-    modules = test_modules(files, arguments.pattern)
+    files = frozen_files(freeze)
+    globs = strategy_plan.test_module_globs(lines)
+    modules = module_names(files, [arguments.pattern, *globs])
+    if not any(fnmatch.fnmatch(name, arguments.pattern) for name in modules):
+        raise DiscoveryError(
+            f"--pattern {arguments.pattern!r} matches no file in the Tester's freeze"
+        )
     candidate_tree(arguments.tree, arguments.candidate_sha)
     tests, skipped = collected(arguments.tree, command, arguments.timeout_minutes * 60)
     listed = {test["module"] for test in tests}
@@ -267,8 +315,8 @@ def require(root: pathlib.Path, candidate: str, strategy: pathlib.Path) -> list[
         raise DiscoveryError("--candidate-sha must be an exact object id")
     slots = frozen_tester_slots(root)
     raw_strategy = strategy_bytes(strategy) if slots or strategy.exists() else b""
-    declares_modules = bool(strategy_plan.test_module_globs(strategy_lines(raw_strategy)))
-    if not slots and declares_modules:
+    globs = strategy_plan.test_module_globs(strategy_lines(raw_strategy))
+    if not slots and globs:
         raise DiscoveryError("the Strategy declares test-modules but no Tester slot froze in "
                              "this run, so discovery of its tests cannot be proven")
     if not slots:
@@ -281,13 +329,21 @@ def require(root: pathlib.Path, candidate: str, strategy: pathlib.Path) -> list[
         except (OSError, json.JSONDecodeError):
             raise DiscoveryError(f"no discovery receipt for {slot} at candidate {candidate}; "
                                  "run discovery_check.py on the integrated tree first") from None
+        freeze = frozen_freeze(root, slot)
         stale = [field for field, value in {
             **expected, "schema_version": RECEIPT_SCHEMA, "slot": slot,
-            "freeze_sha256": _freeze_digest(frozen_freeze(root, slot)),
+            "freeze_sha256": _freeze_digest(freeze),
         }.items() if not isinstance(receipt, dict) or receipt.get(field) != value]
         untested = receipt.get("untested") if isinstance(receipt, dict) else None
         if not stale and (not isinstance(untested, dict) or untested.get("Critical") != []):
             stale = ["untested"]
+        files = frozen_files(freeze)
+        if not stale and globs:
+            modules = receipt.get("modules")
+            if (not isinstance(modules, list)
+                    or not all(isinstance(module, str) for module in modules)
+                    or not set(module_names(files, globs)).issubset(modules)):
+                stale = ["modules"]
         if stale:
             raise DiscoveryError(f"the discovery receipt for {slot} does not bind this candidate, "
                                  f"the Strategy and the latest freeze ({', '.join(stale)}"

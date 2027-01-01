@@ -43,6 +43,7 @@ import sys
 ORACLE_INPUT = re.compile(
     r"^\s*(?:[-*]\s+)?oracle-input:\s*(?P<path>\S+)\s+sha256:(?P<digest>[0-9a-f]{64})\s*$"
 )
+CASE_CLASSES = ("Critical", "Standard", "Cosmetic")
 PLANNED_CASE = re.compile(
     r"^\s*(?:[-*]\s+)?planned-case:\s*(?P<id>\S+)(?:\s+(?P<class>Critical|Standard|Cosmetic))?\s*$"
 )
@@ -81,6 +82,8 @@ def oracle_inputs(lines: list[str]) -> dict[str, str]:
 
 
 def planned_cases(lines: list[str]) -> dict[str, str]:
+    """Keep each case's strongest obligation regardless of declaration order."""
+
     cases: dict[str, str] = {}
     for number, line in enumerate(lines, 1):
         found = PLANNED_CASE.match(line)
@@ -88,7 +91,10 @@ def planned_cases(lines: list[str]) -> dict[str, str]:
             if PLANNED_CASE_LINE.match(line):
                 raise PlanError(f"strategy line {number} is not 'planned-case: <id> [class]'")
             continue
-        cases[found["id"]] = found["class"] or "Critical"
+        case = found["id"]
+        declared = found["class"] or "Critical"
+        if case not in cases or CASE_CLASSES.index(declared) < CASE_CLASSES.index(cases[case]):
+            cases[case] = declared
     return cases
 
 
@@ -141,7 +147,7 @@ def names_case(case: str, text: str) -> bool:
 
 
 def _gaps(cases: dict[str, str], text: str) -> dict[str, list[str]]:
-    gaps: dict[str, list[str]] = {"Critical": [], "Standard": [], "Cosmetic": []}
+    gaps: dict[str, list[str]] = {level: [] for level in CASE_CLASSES}
     for case, criticality in cases.items():
         if not names_case(case, text):
             gaps[criticality].append(case)
@@ -154,14 +160,33 @@ def untested(cases: dict[str, str], test_names: list[str]) -> dict[str, list[str
     return _gaps(cases, "\n".join(test_names))
 
 
+def matching_modules(files: pathlib.Path, globs: list[str]) -> list[pathlib.Path]:
+    """Scan the entire export. Path.rglob silently skips unreadable directories."""
+    pending = [files]
+    modules = []
+    try:
+        while pending:
+            with os.scandir(pending.pop()) as entries:
+                for entry in entries:
+                    mode = entry.stat(follow_symlinks=False).st_mode
+                    path = pathlib.Path(entry.path)
+                    if stat.S_ISDIR(mode):
+                        pending.append(path)
+                    elif stat.S_ISREG(mode):
+                        name = path.relative_to(files).as_posix()
+                        if any(fnmatch.fnmatch(name, glob) for glob in globs):
+                            modules.append(path)
+    except OSError as error:
+        raise PlanError(f"cannot scan frozen test modules: {error}") from None
+    return sorted(modules)
+
+
 def untraced(cases: dict[str, str], files: pathlib.Path,
              globs: list[str]) -> dict[str, list[str]]:
     if cases and not globs:
         raise PlanError("the strategy names planned cases but no 'test-modules: <glob>' line, "
                         "so no file can be told to be a test")
-    modules = [path for path in sorted(files.rglob("*"))
-               if path.is_file() and not path.is_symlink()
-               and any(fnmatch.fnmatch(path.relative_to(files).as_posix(), g) for g in globs)]
+    modules = matching_modules(files, globs)
     # ponytail: full-line comments are dropped by their leading marker; a trailing comment on a
     # code line still counts. A per-language tokenizer would close that if it masks gaps.
     corpus = "\n".join(line for path in modules

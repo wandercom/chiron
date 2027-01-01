@@ -17,6 +17,7 @@ from uuid import uuid4
 from harness import keeper_settings as defaults
 from harness.keeper_driver import FactoryDriver, Observation, StartBlocked
 from harness.keeper_prepare import (
+    Base,
     checked,
     digests,
     hold_path,
@@ -28,6 +29,7 @@ from harness.keeper_prepare import (
     set_stop_at,
 )
 from harness.keeper_pull import UNREACHABLE, PullRequest, Undecided
+from harness.keeper_request import NO_ANSWER, obtain
 from harness.keeper_source import (
     FileSource,
     Refused,
@@ -63,6 +65,7 @@ FINAL = {"stopped", "lost", "failed", "finished"}
 # Over, with nothing left running, but its pull request still has to be settled by somebody.
 RESTING = {"review", "undecided"}
 WAIT = {"waiting", "parked", "limit", *RESTING}
+UNSUPPORTED = "validator-unsupported"
 # What the source may still lack before it takes a finished build. None of it loses the claim.
 LACKS = {
     "commit-needed", "no-draft", "wrong-commit", "not-validated", "receipts-unsupported",
@@ -71,6 +74,10 @@ LACKS = {
 
 
 class RunDriver(Protocol):
+    def check(self) -> None:
+        """Raise `StartBlocked` if this machine's settings can start no run at all."""
+        ...
+
     def start(self, name: str, *, task_file: Path, repo: Path) -> None: ...
     def resume(self, name: str) -> None: ...
     def observe(self, name: str) -> Observation: ...
@@ -149,9 +156,18 @@ class Keeper:
     def _same_source(self):
         """Another ledger can use the same task names, so runs of one never report to another."""
         name = getattr(self.source, "identity", None)
-        known = self.data.get("source")
+        # Older homes recorded the resolved task file path, which is its source identity.
+        known = self.data.get("source", self.data.get("tasks"))
         if known and name != known and self._open():
             raise Refused("another-source", {"source": known})
+        if known and name != known:
+            # What the last source said is not this one's word, nor are the runs it planned.
+            self.data.pop("copied_at", None)
+            self.data.pop("silent", None)
+            # Task IDs belong to the old source. Keep only episodes with no task in _once's key.
+            self.data["episodes"] = [key for key in self.data["episodes"] if key[1] is None]
+            for run in self.runs.values():
+                run.setdefault("planned_by", known)
         self.data["source"] = name
 
     def _open(self) -> bool:
@@ -160,6 +176,9 @@ class Keeper:
     def use(self, **chosen: str | None) -> None:
         """Record which work source this home reads, for the commands that do not name it."""
         with self._session():
+            if chosen.get("tasks") and self.data.get("planner"):
+                # Two places would then say who has a task. Another home can use a file.
+                raise Refused("planned-by-synedrion", {"source": self.data["planner"]})
             before = {key: self.data.get(key) for key in chosen}
             # A home from before sources had names shows only which file it was started with.
             if "source" not in self.data and any(before.values()):
@@ -213,9 +232,12 @@ class Keeper:
             stream.write(json.dumps(entry) + "\n")
 
     def _once(self, kind, run=None, /, **detail):
-        about_one = kind in {"start-refused", "not-confirmed-stopped"}
+        about_one = (
+            kind in {"start-refused", "not-confirmed-stopped"}
+            and detail.get("reason") != UNSUPPORTED  # Whichever task is next, it is the same news.
+        )
         task = (run or {}).get("task") if about_one else None
-        key = [kind, task, detail.get("reason")]
+        key = [kind, task, detail.get("reason") or detail.get("cause")]
         if key not in self.data["episodes"] and key not in self.conditions:
             self.event(kind, run, **detail)
         self.conditions.append(key)
@@ -284,8 +306,15 @@ class Keeper:
                 slots=self.data["slots"],
                 foreign=foreign,
                 occupied=self._occupied(foreign),
+                # Who has each task is the source's word. This is what it said, and when.
+                copy_of=self.data.get("source"),
+                copied_at=self.data.get("copied_at"),
                 silent=self.data.get("silent", []),
-                runs=[{k: r.get(k) for k in fields} for r in self.runs.values()],
+                runs=[
+                    {k: r.get(k) for k in fields}
+                    | {"planned_by": r.get("planned_by", self.data.get("source"))}
+                    for r in self.runs.values()
+                ],
             )
 
     def _pause(self, value):
@@ -435,6 +464,10 @@ class Keeper:
         if not self.offline:
             ready = self.source.ready()
             self._report_silent()
+            self.data["copied_at"] = stamp(self.clock())
+            if self.data.get("synedrion"):
+                # It answered, so from here on only it plans this home's work.
+                self.data["planner"] = self.data["source"]
             if space >= self.floor and not self.data["paused"] and not self.blocked:
                 self._fill(ready)
             for key in list(self.pending):
@@ -476,8 +509,8 @@ class Keeper:
             self._once("source-unreachable", cause=exc.cause)
         elif isinstance(exc, StartBlocked):
             self.blocked = True
-            if exc.kind == "validator-unsupported":
-                self._once("start-refused", run, reason=exc.kind)
+            if exc.kind == UNSUPPORTED:
+                self._once("start-refused", run, reason=exc.kind, **exc.detail)
             else:
                 self._once("sign-in-needed", run)
         else:
@@ -538,7 +571,9 @@ class Keeper:
     def _renew(self, r, waiting=False):
         time = self.clock().timestamp()
         # Kept, because from here on the run can outlive its keeper, its watcher and its lease.
-        self.source.beat(r["task"], self.worker, note=r["note"], waiting=waiting, keep=r["run"])
+        r["newer"] = self.source.beat(
+            r["task"], self.worker, note=r["note"], waiting=waiting, keep=r["run"]
+        )
         self._held_from(r, time)
 
     def _due(self, r):
@@ -596,9 +631,11 @@ class Keeper:
                 self._restart(r, r["restart"])
             else:
                 self._settle(r, r["ended"])
+            self._make_way(r)
             return
         if obs.final:
             self._finish(r, obs)
+            self._make_way(r)
             return
         if r.get("launching"):
             # That launch never finished, so nothing may be watching what it left running.
@@ -654,6 +691,15 @@ class Keeper:
             self._stop(r)
             self._state(r, "dead")
             self._restart(r, "no-answer")
+
+    @staticmethod
+    def _make_way(r):
+        """Give up a build that waits for somebody once its ticket has a newer revision.
+
+        The source can never finish it now, and lets the newer one start only after this claim.
+        Its pull request stays as it is."""
+        if r["state"] in RESTING and r.get("newer") and r["reason"] != UNREACHABLE:
+            raise Refused("revision-superseded")
 
     def _finish(self, r, obs):
         if obs.completion_issue:
@@ -840,10 +886,12 @@ class Keeper:
         foreign = self.driver.foreign()
         # A claim whose answer was lost comes first: nobody offers its task again.
         asked = [Task.unpacked(p["task"]) for p in self.pending.values() if not p["note"]]
+        # A remote that hangs is not asked again for every task, or live runs lose their claims.
+        silent = set()
         for task in [*asked, *ready]:
             if self.blocked or self.offline or self._someone_waits():
                 break
-            if any(r["task"] == task.id for r in self.runs.values()):
+            if any(self._built_here(r, task) for r in self.runs.values()):
                 continue
             park = None
             if self._occupied(foreign) >= self.slots:
@@ -856,6 +904,7 @@ class Keeper:
             task = task.named()
             row = dict(task=task.id, workstream=task.workstream, full_name=task.full_name)
             try:
+                self.driver.check()  # Before the claim, which every pass would only hand back.
                 contents = checked(task, self.runs)
                 root = self.home / defaults.RUNS / task.workstream
                 clone = self.home / defaults.REPOS / task.workstream
@@ -868,13 +917,29 @@ class Keeper:
                 ):
                     raise Refused("name-in-use")
                 branch = defaults.BRANCH_PREFIX + task.workstream
-                url = self.driver.built(task.repo, branch)
-                if url:
-                    raise Refused("pull-request-exists", {"pull_request": url})
+                branches = [branch]
+                if task.request:
+                    # An older keeper put every revision here, so this can be a build of this one.
+                    branches.append(defaults.BRANCH_PREFIX + run_name(task.id))
+                for built in branches:
+                    if url := self.driver.built(task.repo, built):
+                        raise Refused("pull-request-exists", {"pull_request": url})
+                if task.repo in silent:
+                    raise Refused(NO_ANSWER)
+                base = obtain(self.home, task)
+                if base.document is not None:
+                    if defaults.DOCUMENT in contents:
+                        raise Refused("handover-incomplete", {"reserved": defaults.DOCUMENT})
+                    contents[defaults.DOCUMENT] = base.document
+            except StartBlocked as exc:
+                self._error(row, exc)
+                break
             except Undecided as exc:
                 self._once("start-refused", row, reason=exc.reason)
                 continue
             except Refused as exc:
+                if exc.reason == NO_ANSWER:
+                    silent.add(task.repo)
                 self._once("start-refused", row, reason=exc.reason, **exc.detail)
                 continue
             except Exception as exc:
@@ -884,7 +949,7 @@ class Keeper:
             if not self._claim(task, branch):
                 continue
             try:
-                self._start(task, row, branch, contents)
+                self._start(task, row, branch, contents, base)
                 if park and row["state"] in {"held", "waiting"}:
                     self._state(park, "parked")
                     self.event("parked", park)
@@ -895,6 +960,15 @@ class Keeper:
                 self._error(row, exc)
                 if task.workstream not in self.runs:
                     self._give_back(task.id, "start failed")
+
+    def _built_here(self, r, task):
+        """Open work blocks all revisions. History counts only for its source and revision."""
+        if r["task"] != task.id:
+            return False
+        if r["state"] not in FINAL or self._owes(r):
+            return True
+        source = self.data["source"]
+        return r.get("planned_by", source) == source and r.get("request") == task.request
 
     def _claim(self, task, branch):
         """Claim one task, first noting it down in case the answer never comes."""
@@ -937,7 +1011,7 @@ class Keeper:
         del self.pending[key]
         save(self.path, self.data)
 
-    def _start(self, task, r, branch, contents):
+    def _start(self, task, r, branch, contents, base: Base):
         name = task.workstream
         r.update(
             run=self.pending[task.id]["run"],
@@ -950,11 +1024,12 @@ class Keeper:
             changed=self.seconds,
             note="held",
             progress="",
-            order=task.handover_order,
+            order=list(contents),
             revision=task.revision,
+            request=task.request,
         )
         with self._step(r, "prepare"):
-            file, repo = prepare(self.home, task, contents, branch)
+            file, repo, base = prepare(self.home, task, contents, branch, base)
         r["handover"] = digests(file.parent.parent / defaults.HANDOVER / name, r["order"])
         # During a slow clone the claim can end, and the approval can be withdrawn.
         self._confirm(r)
@@ -981,7 +1056,8 @@ class Keeper:
             raise
         Path(r["run_root"]).mkdir(parents=True, mode=0o700, exist_ok=True)
         named = {"full_name": task.full_name} if task.full_name else {}
-        self.event("start", r, branch=branch, run_root=r["run_root"], **named)
+        self.event("start", r, branch=branch, run_root=r["run_root"], base=base.commit,
+                   newer_on_default_branch=base.newer, **named)
         if r["state"] == "held":
             obs = self._observe(r)
             r["progress"] = obs.progress

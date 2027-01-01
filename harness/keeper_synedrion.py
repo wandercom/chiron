@@ -2,62 +2,31 @@
 
 import json
 import re
-import urllib.error
-import urllib.request
 from collections.abc import Callable, Mapping
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlsplit
 
 from harness import keeper_settings as defaults
+from harness import receipts_account
+from harness.commit_validator_separation import NotSeparate
 from harness.keeper_source import Refused, SourceUnavailable, Task
 
 Call = Callable[[str, dict[str, str] | None], dict[str, Any]]
 
 
-def service(url: str, token_file: Path) -> Call:
-    """One authenticated request per call. The token is read each time and never logged."""
-    parts = urlsplit(url)
-    if parts.scheme != "https" and parts.hostname not in defaults.LOOPBACK:
-        raise ValueError("the Synedrion address needs https unless it is on this machine")
-    opener = urllib.request.build_opener(_NoRedirect)
+def service(account: receipts_account.Account) -> Call:
+    """One authenticated request per call. The token is read each time and never logged.
+
+    Whoever takes the ledger's port on this machine gets no token. That is an outage like any
+    other to a run that is going, and the event names what was found."""
 
     def call(path: str, body: dict[str, str] | None = None) -> dict[str, Any]:
         try:
-            request = urllib.request.Request(
-                f"{url.rstrip('/')}/v1/{path}",
-                data=None if body is None else json.dumps(body).encode(),
-                headers={
-                    "Authorization": "Bearer " + token_file.read_text().strip(),
-                    "Content-Type": "application/json",
-                },
-            )
-            try:
-                with opener.open(request, timeout=defaults.SOCKET_TIMEOUT) as response:
-                    answer = json.load(response)
-            except urllib.error.HTTPError as error:
-                if error.code == 404 and path.startswith("receipt/"):
-                    error.close()
-                    # An unknown task is a 400, so this service has no such command.
-                    raise Refused("receipts-unsupported") from error
-                if error.code != 409:
-                    raise
-                with error:
-                    answer = json.load(error)
-        except (OSError, ValueError) as error:
-            raise SourceUnavailable(cause="service-unreachable") from error
-        if not isinstance(answer, dict):
-            raise SourceUnavailable(cause="service-unreachable")
-        return answer
+            return account.call(path, body)
+        except NotSeparate as found:
+            raise SourceUnavailable(cause=found.reason) from found
 
     return call
-
-
-class _NoRedirect(urllib.request.HTTPRedirectHandler):
-    """A redirect would carry the token to another address."""
-
-    def redirect_request(self, *args: object, **kwargs: object) -> None:
-        return None
 
 
 class SynedrionSource:
@@ -116,9 +85,12 @@ class SynedrionSource:
 
     def _task(self, row: dict[str, Any]) -> Task:
         task, spec, approval = row["task"], row["specification"], row["approval"]
+        prepared = row.get("prepared_receipt")
+        revision = prepared["revision"] if prepared else None
         return Task(
             id=task["id"],
-            workstream=task["id"],
+            # Each revision of a ticket gets a run, a branch and a pull request of its own.
+            workstream=f"{task['id']}-r{revision}" if prepared else task["id"],
             title=task["title"],
             repo=self.repos[task["repo"]],
             goal=row["goal"],
@@ -133,6 +105,8 @@ class SynedrionSource:
             handover_order=self.order,
             completion=self._completion(row),
             revision=row["offer"],
+            request=revision,
+            prepared=prepared,
         )
 
     @staticmethod
@@ -148,6 +122,20 @@ class SynedrionSource:
         ]
         if limits:
             lines.append("Off limits: " + "; ".join(limits))
+        if prepared := row.get("prepared_receipt"):
+            lines.append(
+                f"It builds revision {prepared['revision']} of the prepared request "
+                f"{prepared['task_id']}, which was made for commit {prepared['commit']}."
+            )
+            if document := prepared.get("task_document_ref"):
+                lines.append(
+                    f"That revision's own words are in {document['path']} at commit "
+                    f"{document['commit']} (sha256 {document['sha256']})."
+                )
+            lines.append(
+                "A pull request of an earlier revision may still be open. It is not this run's: "
+                "leave it as it is, and never count it as work on this revision."
+            )
         return "\n".join([*lines, defaults.COMPLETION])
 
     def holder(self, task_id: str) -> str | None:
@@ -193,16 +181,16 @@ class SynedrionSource:
         note: str,
         waiting: bool = False,
         keep: str | None = None,
-    ) -> None:
+    ) -> int | None:
         fields = {"task": task_id, "worker": worker, "note": note, "keep": keep}
         if waiting:
             # A run that cannot go on must name what it waits for, or it counts as idle.
             fields["waits-on"] = "usage limit" if note == "limit" else self.engineer
             fields["why"] = defaults.WAITS.get(note, note)
-        self._send("beat", fields)
+        return self._send("beat", fields).get("newer_revision")
 
-    def _send(self, path: str, fields: Mapping[str, str | None]) -> None:
-        self._ask(path, **{key: value for key, value in fields.items() if value})
+    def _send(self, path: str, fields: Mapping[str, str | None]) -> dict[str, Any]:
+        return self._ask(path, **{key: value for key, value in fields.items() if value})
 
     def silent(self) -> list[dict[str, str]]:
         answer = self._ask("views/stopped")
@@ -248,7 +236,7 @@ def load(path: Path) -> tuple[SynedrionSource, str]:
     settings = json.loads(path.read_text())
     try:
         source = SynedrionSource(
-            service(settings["url"], Path(settings["token_file"]).expanduser()),
+            service(receipts_account.load(settings, path)),
             engineer=settings["engineer"],
             model=settings["model"],
             repos={name: Path(folder) for name, folder in settings["repos"].items()},

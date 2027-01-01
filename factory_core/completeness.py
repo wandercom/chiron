@@ -128,8 +128,10 @@ class InventoryRow:
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> InventoryRow:
+        row_id = raw.get("id", "")
+        # Proxies can pass isinstance but lack the string storage str.__str__ requires.
         return cls(
-            id=str(raw.get("id", "")).strip(),
+            id=str.__str__(row_id) if issubclass(type(row_id), str) else str(row_id).strip(),
             dimension=str(raw.get("dimension", "")).strip(),
             status=str(raw.get("status", STATUS_GAP)),
             source=str(raw.get("source", "")),

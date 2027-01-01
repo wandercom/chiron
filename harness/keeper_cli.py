@@ -48,9 +48,11 @@ def parser() -> Parser:
         if action == "list":
             cmd.add_argument("--json", action="store_true")
         if action == "run":
-            work = cmd.add_mutually_exclusive_group(required=True)
+            named = os.getenv(defaults.PLANNER)
+            planner = Path(named).expanduser() if named else None
+            work = cmd.add_mutually_exclusive_group(required=not planner)
             work.add_argument("--tasks", type=Path)
-            work.add_argument("--synedrion", type=Path)
+            work.add_argument("--synedrion", type=Path, default=planner)
             cmd.add_argument("--slots", type=int, default=defaults.SLOTS)
             cmd.add_argument("--once", action="store_true")
             cmd.add_argument("--every", type=float, default=defaults.EVERY)
@@ -102,6 +104,9 @@ def _command(args):
             or min(args.quiet_minutes, args.answer_minutes, args.max_restarts, args.min_free_gb) < 0
         ):
             raise SystemExit(64)
+        if args.tasks and args.synedrion:
+            # This machine names a planner, so a file here must not hand out work beside it.
+            raise keeper.Refused("planned-by-synedrion")
         tasks, synedrion = args.tasks, args.synedrion
         options: dict[str, Any] = dict(
             slots=args.slots,

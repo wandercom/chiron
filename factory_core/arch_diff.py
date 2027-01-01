@@ -4,7 +4,7 @@ from collections import Counter, defaultdict
 from typing import Any
 
 from factory_core.arch_policy import matches
-from factory_core.arch_scan import Identity
+from factory_core.arch_scan import SUFFIXES, Identity
 
 _STATUSES = (
     "new",
@@ -88,7 +88,7 @@ def _ambiguous(
 def _moves(
     rows: _Rows, base: _Counts, head: _Counts, before: dict[str, str], after: dict[str, str]
 ) -> dict[Identity, str]:
-    """Partition same-edge moves by blob. An edited move connects all new same-edge paths."""
+    """Only blobs with unmatched sources or destinations can participate in edited moves."""
     lost = _by_blob(before, after)
     gained = _by_blob(after, before)
     added = _by_edge(head, before)
@@ -101,16 +101,17 @@ def _moves(
             by_source[before[key.source_path]].add(key)
         for key in new:
             by_target[after[key.source_path]].add(key)
-        if new and any(not gained[oid] for oid in by_source):
-            # Exact moves with no matching head edge are disconnected from this group.
-            joined = {
-                k
-                for k in old
-                if not gained[before[k.source_path]] or before[k.source_path] in by_target
-            }
-            _ambiguous(rows, joined, new, base, head)
-            for key in joined:
-                by_source.pop(before[key.source_path], None)
+        # Each exact destination can account for at most one disappearing source.
+        unmatched = {oid for oid, sources in by_source.items() if len(sources) > len(gained[oid])}
+        surplus = {
+            oid for oid, targets in by_target.items() if len(targets) > len(by_source.get(oid, ()))
+        }
+        if unmatched and surplus:
+            # Keep indistinguishable copies together, leaving balanced exact moves independent.
+            connected = unmatched | surplus
+            joined = {k for oid in connected for k in by_source.pop(oid, set())}
+            targets = {k for oid in connected for k in by_target[oid]}
+            _ambiguous(rows, joined, targets, base, head)
         for oid, sources in by_source.items():
             candidates = gained[oid]
             if len(candidates) == len(lost[oid]) == 1:
@@ -137,13 +138,21 @@ def _code(
     rules: list[dict[str, Any]],
     base_partial: set[str],
     head_partial: set[str],
+    non_regular: set[str],
 ) -> _Rows:
-    changed = sorted(p for p in head_partial if before.get(p) != after[p])
-    removed = sorted(base_partial - after.keys())
-    head_gaps = {r["id"]: next((p for p in changed if matches(p, r["from"])), None) for r in rules}
-    move_gaps = {r["id"]: next((p for p in removed if matches(p, r["from"])), None) for r in rules}
     rows: _Rows = {}
     destinations = _moves(rows, base, head, before, after)
+    changed = sorted(p for p in head_partial if before.get(p) != after[p])
+    # Only scanned file types have regularity evidence. A symlink can share a blob.
+    moved_partial = {
+        dest: key.source_path
+        for key, dest in destinations.items()
+        if key.source_path in base_partial and dest.endswith(SUFFIXES) and dest not in non_regular
+    }
+    removed = sorted(base_partial - after.keys() - set(moved_partial.values()))
+    selectors = {r["id"]: r["from"] for r in rules}
+    head_gaps = {r["id"]: next((p for p in changed if matches(p, r["from"])), None) for r in rules}
+    move_gaps = {r["id"]: next((p for p in removed if matches(p, r["from"])), None) for r in rules}
     for key, n in head.items():
         if key not in rows:
             count = base.get(key, 0)
@@ -153,9 +162,14 @@ def _code(
         if row["status"] not in ("new", "worsened"):
             continue
         source = row["renamed_from"] or key.source_path
+        moved_from = moved_partial.get(key.source_path)
         if source in base_partial:
             row.update(status="coverage_lost", reason=source)
-        elif key.source_path not in before and move_gaps[key.rule_id]:
+        # A different extension can expose previously unseen imports at the exact destination.
+        elif key.source_path not in before and (
+            move_gaps[key.rule_id]
+            or (moved_from and matches(moved_from, selectors[key.rule_id]))
+        ):
             row.update(status="rename_ambiguous", reason="rename_ambiguous")
     for key, n in base.items():
         if key in rows:
@@ -214,8 +228,20 @@ def compare(
                 status = "policy_retired"
             rows[key] = _row(key, base.get(key, 0), head.get(key, 0), status)
     else:
+        non_regular = {
+            item["path"]
+            for item in snapshots["head"]["scope"]["partial"]
+            if item.get("reason") == "not-regular"
+        }
         rows = _code(
-            base, head, inventories["base"], inventories["head"], rules, base_partial, head_partial
+            base,
+            head,
+            inventories["base"],
+            inventories["head"],
+            rules,
+            base_partial,
+            head_partial,
+            non_regular,
         )
     totals = Counter(r["status"] for r in rows.values())
     return dict(

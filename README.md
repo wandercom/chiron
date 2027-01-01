@@ -26,8 +26,8 @@ requires Go. It provisions the pinned Factory checkout from `wandercom/chiron` a
 writes machine-specific agent commands. Run `factory-setup --dry-run` to inspect its
 plan, or build locally with `go build ./cmd/factory-setup`. The Go installer lives in
 `cmd/factory-setup` and `internal/setup`; the Python runtime and its `make install`
-workflow remain available below. Choose organization-specific Kinbase and agent-policy
-filenames using [the explicit company settings file](docs/COMPANY-SETTINGS.md);
+workflow remain available below. Choose organization-specific Kinbase
+settings using [the explicit company settings file](docs/COMPANY-SETTINGS.md);
 without it no company connection is attempted.
 
 For an existing checkout from the old repository, update its origin before
@@ -98,7 +98,7 @@ HTTP request headers.
 
 ### Choosing models
 
-User choices win: lane `--agent/--model/--effort`, then `FACTORY_<ROLE>_AGENT/MODEL/EFFORT`, then role defaults in `~/.config/factory/config.toml` (or `FACTORY_CONFIG`), then shipped defaults. Shipped adapters are Codex for Validator/Coder/Tester and Agy for Orchestrator; no model name is mandated. An empty model uses the selected CLI's configured model, then that CLI's built-in default. A malformed or explicitly missing configuration reports an error instead of silently falling back. Recognized hosted model families must use their own native harness; a model unavailable on that harness is not routed to another provider. Cursor uses the dedicated `cursor-agent` executable, never the ambiguous `agent` alias. The former setup Tester default was Grok through Cursor; native Grok is not yet a qualified Factory adapter, so setup requires an explicit supported `--tester <native-agent>:<exact-model>` choice rather than substituting one.
+User choices win: lane `--agent/--model/--effort`, then `FACTORY_<ROLE>_AGENT/MODEL/EFFORT`, then role defaults in `~/.config/factory/config.toml` (or `FACTORY_CONFIG`), then shipped defaults. Shipped adapters are Codex for Validator/Coder/Tester and Agy for Orchestrator; no model name is mandated. An empty model uses the selected CLI's configured model, then that CLI's built-in default. A malformed or explicitly missing configuration reports an error instead of silently falling back. Recognized hosted model families must use their own native harness; a model unavailable on that harness is not routed to another provider. Cursor uses the dedicated `cursor-agent` executable, never the ambiguous `agent` alias. Grok runs on `cursor-agent`, which is also setup's default Tester; the Grok CLI has no Factory adapter and is refused.
 
 For example, local defaults may contain:
 
@@ -124,6 +124,14 @@ retains this non-secret choice for startup, resume and checkpoints; later ambien
 do not silently grant profile access. The default is false. Only the bounded HTTP child
 sources `~/.profile`; keys never reach coordinator, author or candidate environments.
 
+
+A machine can also hold its runs to rules: which models may start, and who may use Fast
+mode. Name the rules file in the same configuration, and see [Run rules](docs/RUN-RULES.md):
+
+```toml
+[run_rules]
+file = "/path/to/runs.yaml"
+```
 
 If a provider reports a model retired, the Validator checks that provider's current replacement guidance and asks whether to use the suggested replacement. It does not silently migrate models. Unknown names, authentication failures and exhausted quota are not proof of retirement. No static model allowlist or background availability polling is needed.
 
@@ -440,11 +448,14 @@ To keep a validation result but reclaim its disposable workspace, pass
 directory, not the candidate, is where durable evidence belongs. Then preview
 `factory cleanup --runs ROOT --run RUN --compact --completed`. Add `--apply` to
 remove the listed local scratch. Compact refuses live runs and does not follow
-external candidates or adopt earlier runs' untyped checkouts. It leaves protected
-Git, Factory and Kindex state intact. Apparent bytes are not filesystem free space.
+external candidates or adopt earlier runs' untyped checkouts. A `.kin/` or `.factory/`
+file that matches the validated commit is removed with the rest. A copy is retained, and
+the path named, when a check added or changed anything under those folders, file modes,
+extended attributes and ACLs included, when Git can no longer reproduce them, or when it
+holds `.git`, `.kindex` or `preserved-kindex`. Apparent bytes are not filesystem free space.
 
 Without `--apply`, cleanup/restore only report their plan. Archival currently supports
-ordinary `factory-harness/3` directories, not arbitrary folders or historical signed
+ordinary `factory-harness/3` and `/4` directories, not arbitrary folders or historical signed
 runs. `--completed` is an explicit declaration that work is finished and all writers
 are stopped; recorded live worker/wrapper processes and exact tmux sessions still
 refuse archival. Startup and archival are serialized. It never stops agents.

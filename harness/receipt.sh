@@ -11,32 +11,58 @@ H="${HARNESS_DIR:-.factory}"; R="$H/receipts"; mkdir -p "$R"
 export _RID="R-$(date -u +%Y%m%dT%H%M%SZ)-$$-$RANDOM"
 export _RLOG="$R/$_RID.log" _RCHAIN="$R/chain.jsonl"
 export _RCMD="$*" _RSTART="$(date -u +%FT%TZ)"
-export _RHEAD="$(git rev-parse HEAD 2>/dev/null || echo none)"
+export _RHEAD="$(git --no-replace-objects rev-parse --verify 'HEAD^{commit}' 2>/dev/null || echo none)"
 export _RDIRTY="$(git status --porcelain 2>/dev/null | python3 -c \
   'import sys,hashlib;print(hashlib.sha256(sys.stdin.buffer.read()).hexdigest())')"
-"$@" >"$_RLOG" 2>&1; export _REC=$?
-# Gate M (slice 4): machine-derive changed paths from the diff against the run base. The
-# diff is taken AFTER the command ran (the candidate is the post-command working tree), so
-# it captures everything the build changed. Empty when no base is supplied — the receipt is
-# not a candidate-build receipt and the promotion gate runs advisory for the migration
-# window. Generic: no target knowledge; the surface mapping is a caller-supplied data file.
-if [ -n "${HARNESS_BASE_SHA:-}" ]; then
-  # Union tracked changes since the base with untracked new files: a candidate build
-  # creates new files, and `git diff` alone misses untracked ones (they are not yet
-  # tracked, so git does not diff them). --exclude-standard respects .gitignore, so the
-  # harness/receipts dir and transient .factory/runs do not pollute the surface set.
-  export _RCHANGED="$( { git diff --name-only "$HARNESS_BASE_SHA" 2>/dev/null; \
-     git ls-files --others --exclude-standard 2>/dev/null; } | sort -u )"
-else
-  export _RCHANGED=""
-fi
+# Keep wrapped builtins such as export from changing the writer's evidence.
+( "$@" ) >"$_RLOG" 2>&1; export _REC=$?
 python3 - <<'PY'
-import fcntl, hashlib, json, os, re
+import fcntl, hashlib, json, os, re, subprocess, sys
+
+def receipt_paths(base):
+    """Read both complete Git listings before accepting any path evidence."""
+    if not re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", base):
+        raise ValueError("expected a full commit ID")
+
+    def git(*args):
+        return subprocess.check_output(
+            ["git", "--no-replace-objects", *args], stderr=subprocess.DEVNULL)
+
+    # Reject tags and abbreviations that resolve to a different full ID.
+    if git("rev-parse", "--verify", base + "^{commit}") != base.encode() + b"\n":
+        raise ValueError("base did not resolve to itself")
+    root = os.fsdecode(git("rev-parse", "--show-toplevel")[:-1])
+    # With rename detection, --name-only omits the deleted path.
+    tracked = git("-C", root, "diff", "--no-renames", "--name-only", "-z", base, "--")
+    untracked = git("-C", root, "ls-files", "-z", "--others", "--exclude-standard")
+    # Shell variables cannot carry NULs. Decode strictly and preserve all whitespace.
+    paths = set()
+    for listing in (tracked, untracked):
+        if listing:
+            if not listing.endswith(b"\0"):
+                raise ValueError("incomplete Git listing")
+            paths.update(listing[:-1].decode("utf-8").split("\0"))
+    return sorted(paths)
+
+# The wrapped command runs in a subshell, so the original base is still intact.
+base_sha = os.environ.get("HARNESS_BASE_SHA")
+changed_paths = None
+if base_sha is not None:
+    try:
+        changed_paths = receipt_paths(base_sha)
+    except (OSError, subprocess.CalledProcessError, ValueError):
+        base_sha = None
+        print("receipt.sh: warning: base comparison failed, base and changed paths are unknown",
+              file=sys.stderr)
+
 chain = os.environ["_RCHAIN"]
-with open(chain, "a+") as f:
+# Preserve a trailing CR so only an actual LF counts as a JSONL terminator.
+with open(chain, "a+", newline="") as f:
     fcntl.flock(f, fcntl.LOCK_EX)          # concurrent lanes: no interleaved links
     f.seek(0)
-    lines = [l for l in f.read().splitlines() if l.strip()]
+    contents = f.read()
+    separator = "\n" if contents and not contents.endswith("\n") else ""
+    lines = [l for l in contents.splitlines() if l.strip()]
     # 4.2 change 2 (append-time half): a duplicate receipt id never enters the
     # chain — the R5 wedge is refused at the WRITER, inside this same flock,
     # instead of discovered at the next promote.
@@ -195,20 +221,20 @@ with open(chain, "a+") as f:
     # bare plugin print does not — is partial and only helps when TERM/color is on, so it is
     # not relied on here.)
 
-    # Gate M (slice 4): changed paths machine-derived in the bash above (git diff against
+    # Gate M (slice 4): changed paths machine-derived above (git diff against
     # the run base, taken after the command ran), and — when the caller supplies a surface
     # map (target data, read from a file: data-driven, not a code import, so the generic
     # boundary holds) — the mapped disturbed-surface set. Both are machine-derived; neither
     # is agent-supplied. The promotion gate verifies the request binds to these. An unmapped
     # path is reported under unmapped_paths, not silently dropped into the surface set (a
     # path with no surface mapping is a target-config gap for the runtime to resolve).
-    base_sha = os.environ.get("HARNESS_BASE_SHA")
-    if base_sha:
-        changed_paths = [p for p in os.environ.get("_RCHANGED", "").splitlines() if p.strip()]
-        changed_paths_digest = hashlib.sha256(
-            "\n".join(changed_paths).encode()).hexdigest()
+    if changed_paths is not None:
+        # Git permits newlines in names, but never NUL. Keep its -z framing.
+        path_hash = hashlib.sha256()
+        for path in changed_paths:
+            path_hash.update(path.encode("utf-8") + b"\0")
+        changed_paths_digest = path_hash.hexdigest()
     else:
-        changed_paths = None
         changed_paths_digest = None
     disturbed_surface_ids = None
     surface_map_digest = None
@@ -242,7 +268,9 @@ with open(chain, "a+") as f:
 
     body = {"id": os.environ["_RID"], "ts": os.environ["_RSTART"],
             "cmd": os.environ["_RCMD"], "exit": int(os.environ["_REC"]),
-            "git_head": os.environ["_RHEAD"], "dirty_digest": os.environ["_RDIRTY"],
+            "git_head": os.environ["_RHEAD"], "head_sha": os.environ["_RHEAD"],
+            "base_sha": base_sha,
+            "dirty_digest": os.environ["_RDIRTY"],
             "log": os.environ["_RLOG"],
             "log_digest": hashlib.sha256(log_bytes).hexdigest(),
             "test_count": test_count, "pass_count": pass_count,
@@ -254,7 +282,7 @@ with open(chain, "a+") as f:
             "prev_hash": prev}
     body["hash"] = hashlib.sha256(json.dumps(body, sort_keys=True,
                                   separators=(",",":")).encode()).hexdigest()
-    f.write(json.dumps(body, sort_keys=True, separators=(",",":")) + "\n")
+    f.write(separator + json.dumps(body, sort_keys=True, separators=(",",":")) + "\n")
 print(body["id"], "exit=" + str(body["exit"]))
 PY
 exit $_REC

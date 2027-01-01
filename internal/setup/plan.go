@@ -1,6 +1,6 @@
 // Package setup installs and configures Wander's agent development tooling on a
 // developer machine: Determinate Nix, the tooling-devshell flake, the Software
-// Factory, the signet-eval policy hook, and the per-agent configuration that
+// Factory, and the per-agent configuration that
 // makes all of it reachable from Claude Code, Codex, OpenCode, prime-agent, pi,
 // and Antigravity.
 //
@@ -27,7 +27,6 @@ const (
 	ComponentNix      Component = "nix"
 	ComponentDevshell Component = "devshell"
 	ComponentFactory  Component = "factory"
-	ComponentPolicy   Component = "policy"
 	ComponentAgents   Component = "agents"
 	// ComponentKindex is Kindex and Kinbase without Nix, for a machine that
 	// skips the devshell. It is not in AllComponents: the devshell already
@@ -37,7 +36,7 @@ const (
 
 // AllComponents lists components in install order.
 var AllComponents = []Component{
-	ComponentNix, ComponentDevshell, ComponentFactory, ComponentPolicy, ComponentAgents,
+	ComponentNix, ComponentDevshell, ComponentFactory, ComponentAgents,
 }
 
 // Options is everything the user chose, from the TUI or from flags.
@@ -96,13 +95,15 @@ func nowUTC() string { return time.Now().UTC().Format(time.RFC3339) }
 // deliberately, re-run the contract checks, and update the assumptions in
 // contract.go if they changed.
 const (
-	// wandercom/tooling-devshell dev, 2026-11-06 ("Merge pull request #108"): the policy hook at its
-	// main, which keeps the agy adapter fix and drops the GitHub identity guard that blocked everyone
-	// but its author from git and gh. Also kinbase 0.1.2 and kindex 0.50.1 (#106).
-	PinnedDevshellRev = "cef6c1a9fc25e050e3f08e48eaffaace4937bee7"
-	// wandercom/chiron main, 2026-11-16 ("Merge pull request #119"): Factory 0.8.30,
-	// consolidated ordinary and hardened startup.
-	PinnedFactoryRev = "ecddf63b6d1cfd83fb290c488bed1ca43279ae3d"
+	// wandercom/tooling-devshell dev, 2026-12-30 ("Merge pull request #195"): the first devshell
+	// without the constrain, pact and transmogrifier commands. Also kindex 0.56.0. Keep it at or
+	// after #196, whose Kinbase takes its clock from a verified snapshot, which the Kinbase
+	// connection step needs.
+	PinnedDevshellRev = "d30f398d13eac339e4b14d8c03b12a65360e6b4f"
+	// wandercom/chiron, 2026-12-30 (#294): Factory 0.8.31. Its roles write and challenge the
+	// contract themselves, so /build does without constrain, pact and transmogrifier, which the
+	// pinned devshell no longer has.
+	PinnedFactoryRev = "8463cdae1bbe2bf288643caafac6726ebf66a55a"
 )
 
 // Has reports whether a component was selected.
@@ -161,6 +162,9 @@ func (o Options) Validate() error {
 	}
 	if len(o.Components) == 0 {
 		return errors.New("nothing selected")
+	}
+	if o.Has("policy") {
+		return errors.New("the policy component is gone: setup no longer installs signet-eval, and leaves one that is already here as it is. Drop \"policy\" from --components; nessus takes its place, and setup does not install that: register the guard you use yourself")
 	}
 	if o.Has(ComponentFactory) {
 		if err := o.Seats.Validate(); err != nil {
@@ -246,9 +250,6 @@ func BuildPlan(o Options) (*Plan, error) {
 	if o.Has(ComponentKindex) {
 		// kinbase builds with cargo, so Rust goes in first.
 		add(&rustInstallStep{minor: kinbaseRustMinor}, &kinbaseInstallStep{}, &kindexInstallStep{})
-	}
-	if o.Has(ComponentPolicy) {
-		add(&policyRulesStep{})
 	}
 	if o.Has(ComponentAgents) {
 		for _, id := range o.Agents {

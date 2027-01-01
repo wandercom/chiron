@@ -20,10 +20,11 @@ import shlex
 import stat
 import sys
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from io import BufferedReader
 from pathlib import Path
 from subprocess import CompletedProcess
+from types import ModuleType
 from typing import TYPE_CHECKING, Any, NamedTuple, NoReturn, cast
 
 if TYPE_CHECKING:
@@ -39,7 +40,9 @@ if not __package__:
 dash_status = (importlib.import_module("harness.dash_status") if __package__
                else importlib.import_module("dash_status"))
 
-SCHEMA = "factory-harness/3"
+LEGACY_SCHEMA, SCHEMA = SCHEMAS = ("factory-harness/3", "factory-harness/4")
+START_LOG = "coordinator-starts.jsonl"
+START_SCHEMA = "factory-coordinator-start/1"
 
 
 def _dash_requested() -> bool:
@@ -243,11 +246,13 @@ def create(
     # Freeze the namespace before starting a server so cleanup can prove absence
     # even if the caller later changes TMUX_TMPDIR.
     socket_dir = Path(os.environ.get("TMUX_TMPDIR") or "/tmp").resolve()
+    kept_rules, rules_digest = _run_policy().retained(run, _run_policy().configured())
     record = dict(
         dash_instruction=dash_status.SCHEMA,
         dash_reporting_instance=secrets.token_hex(24),
         factory_version=build_identity(),
         system_one_profile=settings.system_one_profile(),
+        run_rules=rules_digest,
         schema_version=SCHEMA,
         run_id=run,
         repository=str(repository),
@@ -275,6 +280,7 @@ def create(
     write_new(root / "TASK.md", task)
     if owner is not None:
         importlib.import_module("harness.dash_admission").initialize(root, record, owner)
+    write_new(root / _run_policy().KEPT, kept_rules)
     write_new(root / "harness.json", (json.dumps(record, indent=2) + "\n").encode())
     return root
 
@@ -287,7 +293,7 @@ def load(runs: Path, run: str, *, bounded: bool = False) -> tuple[Path, dict]:
         doc = read_bounded_json(root / "harness.json")
     else:
         doc = read_json(root / "harness.json")
-    if doc.get("schema_version") != SCHEMA or doc.get("run_id") != run:
+    if doc.get("schema_version") not in SCHEMAS or doc.get("run_id") != run:
         raise ValueError(
             "this command requires a local task record; "
             "historical signed runs are preserved, not adopted"
@@ -319,7 +325,7 @@ def builder_attribution(doc: dict) -> dict:
     """Render only the retained builder identity; never consult the current installation."""
     identity = doc.get("factory_version")
     identity = dict(identity) if isinstance(identity, dict) else {}
-    if doc.get("schema_version") == SCHEMA and identity:
+    if doc.get("schema_version") in SCHEMAS and identity:
         identity.setdefault("name", "Factory")  # Name implicit in older Factory run records.
     name, version = identity.get("name"), identity.get("version")
     known = all(isinstance(value, str)
@@ -404,15 +410,15 @@ def github_command(argv: list[str], *, timeout: int = 60) -> CompletedProcess[st
     import subprocess
     import tempfile
 
-    from factory_runtime.kindex_workspace import mark_no_index
-
     env = {key: os.environ[key] for key in (
         "HOME", "USER", "PATH", "LANG", "LC_ALL", "TMPDIR", "XDG_CONFIG_HOME", "GH_CONFIG_DIR",
         "GH_TOKEN", "GITHUB_TOKEN",
     ) if key in os.environ}
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull, GH_HOST="github.com")
     with tempfile.TemporaryDirectory(prefix="factory-github-") as temporary:
-        mark_no_index(Path(temporary))
+        # Kindex skips a folder with this file. `factory receipts` runs without the packages that
+        # `factory_runtime` imports, so it isn't written with the function there.
+        (Path(temporary) / ".kindex-no-index").touch(mode=0o600)
         return subprocess.run(["gh", *argv], cwd=temporary, env=env, capture_output=True,
                               text=True, timeout=timeout)
 
@@ -856,8 +862,10 @@ def agy_seat_support(executable: str | None, root: Path) -> str:
 
 
 def resident_command(agent: str, model: str, effort: str, prompt: str, root: Path,
-                     settings: str = "") -> list[str]:
-    """CLI adapters describe syntax, never an approved-model list."""
+                     settings: str = "", policy_args: Sequence[str] = ()) -> list[str]:
+    """CLI adapters describe syntax, never an approved-model list.
+
+    ``policy_args`` are Codex settings the run rules decided, last so they outrank the rest."""
     settings_module = importlib.import_module("harness.model_settings")
     settings_module.resident_program(agent, model)
     sandbox = os.environ.get("FACTORY_LANE_SANDBOX", "on")
@@ -882,6 +890,7 @@ def resident_command(agent: str, model: str, effort: str, prompt: str, root: Pat
             "--no-alt-screen",
             *model_args,
             *effort_args,
+            *policy_args,
             prompt,
         ]
     if agent in {"claude", "agy"}:
@@ -1125,7 +1134,7 @@ def _capacity_binding(root: Path) -> Binding:
             names.add(entry.name)
     _, doc = load(root.parent, root.name)
     binding = Binding.retained(root, doc)
-    allowed = {"TASK.md", "harness.json", ".kindex-no-index"}
+    allowed = {"TASK.md", "harness.json", ".kindex-no-index", _run_policy().KEPT}
     if "dash_admission" in doc:
         # Only the provisioned marker and this simulation's fenced journal. Never
         # treat an ordinary resident launch, or arbitrary files, as accounted work.
@@ -1150,14 +1159,26 @@ def _select_dispatch(root: Path, only: str, *, synthetic: bool = False) -> Contr
     return controller
 
 
-def _require_restart_window(tmux: list[str], run: str, only: str, env: dict[str, str]) -> None:
+def operator_command(action: str, run: str, runs: Path, *extra: str) -> str:
+    """The command that reaches this run with the Factory that holds it.
+
+    Only a run started by `factory` can name `factory`: the one on PATH may be another
+    installation, which cannot read a run this checkout made."""
+    if os.environ.get("FACTORY_ATTACH_VIA_CLI") == "1":
+        return shlex.join(["factory", action, run, "--runs", str(runs), *extra])
+    return shlex.join([sys.executable, str(Path(__file__).resolve()), action,
+                       "--runs", str(runs), "--run", run, *extra])
+
+
+def _require_restart_window(tmux: list[str], run: str, only: str, env: dict[str, str],
+                            runs: Path) -> None:
     """Observe the exact retained server and window, without creating either."""
     import subprocess
 
     state = _session_state(tmux, run, env)
     if state == "absent":
         raise ValueError(f"run {run}'s session is gone; restart the whole run with "
-                         f"`factory resume {run}`")
+                         f"`{operator_command('resume', run, runs)}`")
     if state != "live":
         raise ValueError(f"run {run}'s session could not be read; nothing was started")
     try:
@@ -1367,7 +1388,176 @@ class _CoordinatorReadiness(NamedTuple):
     remaining: Callable[[], float]
 
 
-def _coordinator_choices() -> dict[str, dict[str, str]]:
+def _run_policy() -> ModuleType:
+    return (importlib.import_module("harness.run_policy") if __package__
+            else importlib.import_module("run_policy"))
+
+
+def _process_worker(root: Path, role: str) -> dict[str, Any] | None:
+    """The process a coordinator registered, or None without a well-formed receipt."""
+    try:
+        row = read_json(root / f"{role}-process.json")
+    except (OSError, ValueError):
+        return None
+    worker = row.get("worker")
+    if (row.get("schema") != "factory-worker-process/1" or row.get("slot") != role
+            or not isinstance(worker, dict)):
+        return None
+    identity = {key: worker.get(key) for key in ("pid", "started")}
+    return identity if _is_worker(identity) else None
+
+
+def _is_worker(value: object) -> bool:
+    return (isinstance(value, dict) and value.keys() == {"pid", "started"}
+            and type(value["pid"]) is int and value["pid"] > 1
+            and isinstance(value["started"], str) and 0 < len(value["started"]) <= 128)
+
+
+def _is_choices(value: object) -> bool:
+    settings = (importlib.import_module("harness.model_settings") if __package__
+                else importlib.import_module("model_settings"))
+    return (isinstance(value, dict) and value.keys() == set(settings.ROLES)
+            and all(isinstance(chosen, dict) and chosen.keys() == set(settings.FIELDS)
+                    and all(isinstance(field, str) and "\0" not in field
+                            for field in chosen.values()) and chosen["agent"]
+                    for chosen in value.values()))
+
+
+def _coordinator_starts(root: Path) -> list[dict[str, Any]]:
+    """Every retained coordinator start, oldest first. One row that is not exactly what this
+    module writes makes the whole record unusable: what it says is then not known."""
+    try:
+        fd = os.open(root / START_LOG, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return []
+    with os.fdopen(fd, encoding="utf-8") as stream:
+        info = os.fstat(stream.fileno())
+        if not stat.S_ISREG(info.st_mode) or info.st_size > 4 * 1024 * 1024:
+            raise ValueError("coordinator starts are not a bounded regular record")
+        rows = [json.loads(line) for line in stream.read().splitlines()]
+    for row in rows:
+        if (not isinstance(row, dict) or row.get("schema_version") != START_SCHEMA
+                or row.get("role") not in ("validator", "orchestrator")
+                or not _is_choices(row.get("choices"))
+                or not isinstance(row.get("session"), str | None)
+                or not (row.get("state") == "planned" and row.get("worker") is None
+                        or row.get("state") in ("started", "bound")
+                        and _is_worker(row.get("worker")))):
+            raise ValueError("coordinator starts are malformed")
+    return rows
+
+
+def _append_starts(root: Path, rows: list[dict[str, Any]]) -> None:
+    fd = os.open(root / START_LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "wb") as stream:
+        stream.write("".join(json.dumps(row, sort_keys=True) + "\n" for row in rows).encode())
+        stream.flush()
+        os.fsync(stream.fileno())
+
+
+def _confirmed_start(rows: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """One role's last confirmed start, with the conversation bound to it later if its id was
+    not known at the time. A start is bound once, and only on its own worker."""
+    start = None
+    for row in rows:
+        if row["state"] == "started":
+            start = row
+        elif row["state"] == "bound":
+            if (start is None or start["session"] is not None or row["session"] is None
+                    or (row["worker"], row["choices"]) != (start["worker"], start["choices"])):
+                raise ValueError("a conversation is bound to no such start")
+            start = {**start, "session": row["session"]}
+    return start
+
+
+def _record_coordinator_starts(root: Path, state: str, choices: dict[str, dict[str, str]],
+                               judged: dict[str, Any],
+                               prior: dict[str, dict[str, Any] | None]) -> None:
+    """Keep what each coordinator is about to start on, and again once it has: only the second
+    is evidence. A seat whose own process did not register is not confirmed."""
+    rows = []
+    for role, decision in judged.items():
+        if state == "planned":
+            _started_selection(root, role, bind=True)  # Before the next worker takes its place.
+        worker = _process_worker(root, role) if state == "started" else None
+        if state == "started" and worker in (None, prior[role]):
+            continue
+        rows.append({
+            "schema_version": START_SCHEMA, "state": state, "role": role, "choices": choices,
+            "ts": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
+            "session": _coordinator_session(root, role), "worker": worker,
+            "policy": decision.record() if decision.fast else None,
+        })
+    if rows:
+        _append_starts(root, rows)
+
+
+def _legacy_selection(root: Path, role: str) -> dict[str, str] | None:
+    """What a coordinator from before START_LOG ran on, from the launcher its process receipt
+    followed. A launcher newer than the receipt belongs to an attempt that never registered."""
+    if _process_worker(root, role) is None:
+        return None
+    registered = (root / f"{role}-process.json").stat().st_mtime_ns
+    launchers = [(path.stat().st_mtime_ns, path) for path in (root / role).glob("launch-*.sh")
+                 if path.is_file() and not path.is_symlink()]
+    earlier = [entry for entry in launchers if entry[0] <= registered]
+    if not earlier:
+        return None
+    given = dict(word.split("=", 1) for word in shlex.split(max(earlier)[1].read_text(),
+                                                          comments=True) if "=" in word)
+    chosen = {field: given.get(f"FACTORY_{role.upper()}_{field.upper()}")
+              for field in ("agent", "model", "effort")}
+    return cast(dict[str, str], chosen) if None not in chosen.values() else None
+
+
+def _started_selection(root: Path, role: str, bind: bool = False) -> dict[str, str] | None:
+    """The exact selection this coordinator is known to have started on, or None.
+
+    A start whose conversation is known is recognized by that conversation. Until then it is
+    recognized by its worker, which must be the last one this role registered; a conversation
+    that worker has reported since is bound to the start, once, when ``bind`` says a start has
+    passed every check: one that is refused leaves the record as it was. Evidence that is absent,
+    malformed or another start's is never permission: the start is then judged as a new one."""
+    try:
+        rows = [row for row in _coordinator_starts(root) if row["role"] == role]
+        if not rows:
+            # Only a run from before starts were recorded may go by its launcher instead.
+            legacy = _run_policy().generation(root)["schema_version"] == LEGACY_SCHEMA
+            return _legacy_selection(root, role) if legacy else None
+        start = _confirmed_start(rows)
+        session = _coordinator_session(root, role)
+        if start is None:
+            return None
+        if start["session"] is not None:
+            if session != start["session"]:
+                return None
+        elif _process_worker(root, role) != start["worker"]:
+            return None
+        elif bind and session is not None:
+            _append_starts(root, [{
+                **start, "state": "bound", "session": session,
+                "ts": dt.datetime.now(dt.UTC).isoformat(timespec="seconds"),
+            }])
+    except (OSError, ValueError):
+        return None
+    return cast(dict[str, str], start["choices"][role])
+
+
+def _coordinator_policy(root: Path, doc: dict, role: str, chosen: dict[str, str]) -> Any:
+    """Judge one coordinator's start. Restarting exactly what is known to have started is never
+    refused, and only Fast is settled anew; a restart on another selection is a new choice."""
+    policy = _run_policy()
+    return policy.decide(
+        lambda: policy.facts(run=root.name, repository=Path(doc["repository"]), role=role,
+                             **chosen),
+        resume=_started_selection(root, role) == chosen,
+        rules=lambda: policy.held_to(root),
+    )
+
+
+def _coordinator_choices(root: Path) -> dict[str, dict[str, str]]:
+    """What each role runs on. While the operator's configuration cannot be read, a run that
+    started before comes back on what it is known to have started on; a new one does not start."""
     settings = (importlib.import_module("harness.model_settings") if __package__
                 else importlib.import_module("model_settings"))
     billing = os.environ.get("FACTORY_SEAT_BILLING", "plan")
@@ -1378,6 +1568,18 @@ def _coordinator_choices() -> dict[str, dict[str, str]]:
             "resident coordination uses the signed-in plan; "
             "metered authors require explicit lane spend caps"
         )
+    try:
+        settings.configuration(os.environ)
+    except (OSError, ValueError):
+        try:
+            started = [row for row in _coordinator_starts(root) if row["state"] == "started"]
+        except (OSError, ValueError):
+            started = []
+        if not started:
+            raise
+        # Each coordinator's own last start speaks for it, and the newest for the other roles.
+        return {**started[-1]["choices"],
+                **{row["role"]: row["choices"][row["role"]] for row in started}}
     return {role: settings.resolve(role) for role in settings.ROLES}
 
 
@@ -1408,6 +1610,13 @@ def _coordinator_executable(role: str, program: str, agent_bin: str, doc: dict) 
     return executable
 
 
+def _coordinator_host_path(agent_bin: str) -> str:
+    trusted = (importlib.import_module("harness.trusted_start") if __package__
+               else importlib.import_module("trusted_start"))
+    path = trusted.native_host_path(os.environ.get("PATH", ""))
+    return os.pathsep.join((agent_bin, path)) if agent_bin else path
+
+
 def _coordinator_seat_env(root: Path, doc: dict, resources: Path,
                           choices: dict[str, dict[str, str]], agent: str,
                           agent_bin: str, custom_claude: bool, *,
@@ -1418,8 +1627,7 @@ def _coordinator_seat_env(root: Path, doc: dict, resources: Path,
     home = Path(__file__).resolve().parent.parent
     tmux = tmux_command(doc)
     socket_directory = doc.get("tmux_tmpdir")
-    agent_path = (os.pathsep.join((agent_bin, os.environ.get("PATH", os.defpath)))
-                  if agent_bin else None)
+    agent_path = _coordinator_host_path(agent_bin)
     env = {
         key: os.environ[key]
         # TMUX_TMPDIR places the run's tmux socket; a seat without it reaches another server.
@@ -1437,8 +1645,7 @@ def _coordinator_seat_env(root: Path, doc: dict, resources: Path,
     if os.environ.get("FACTORY_PASS_CA_CERTS") == "1":
         env["FACTORY_PASS_CA_CERTS"] = "1"
         env.update({key: os.environ[key] for key in CA_ENV if os.environ.get(key)})
-    if agent_path is not None:
-        env["PATH"] = agent_path
+    env["PATH"] = agent_path
     if seat_settings:
         # Its allow rules also accept `python3 <script>`; that must be this interpreter.
         env["PATH"] = os.pathsep.join((str(Path(sys.executable).parent),
@@ -1517,7 +1724,7 @@ def _coordinator_readiness(
     remaining: Callable[[], float] = lambda: 30.0,
 ) -> _CoordinatorReadiness:
     """Resolve exact local coordinator inputs without starting native clients."""
-    choices = _coordinator_choices()
+    choices = _coordinator_choices(root)
     resources = resource_home()
     lifecycle = importlib.import_module("harness.run_lifecycle")
     lifecycle.check_validator_mode(root, choices["validator"]["agent"], required=required)
@@ -1540,6 +1747,7 @@ def _coordinator_readiness(
         if role == "validator" and agent == "kickoff":
             # A human-held Validator has no local program to probe or launch.
             continue
+        _coordinator_policy(root, doc, role, chosen)  # Refused before anything is spent.
         if agents.coordinator_wake_resume(agent):
             prompt_path = directory / "initial-prompt.txt"
             if os.path.lexists(prompt_path):
@@ -1691,7 +1899,7 @@ def start(runs: Path, run: str, only: str = "", *,
 
         if only:
             # Keep the existing zero-connection refusal for invalid restart windows.
-            _require_restart_window(tmux, run, only, env)
+            _require_restart_window(tmux, run, only, env, root.parent)
 
         def budget() -> float:
             wall = min(controller.operation["identity_expires_at"],
@@ -1712,7 +1920,7 @@ def start(runs: Path, run: str, only: str = "", *,
                 if tmux_command(controller.doc) != tmux:
                     raise ValueError("configured tmux changed; nothing was started")
                 if only:
-                    _require_restart_window(tmux, run, only, env)
+                    _require_restart_window(tmux, run, only, env, root.parent)
                 else:
                     _require_new_session(tmux, run, env)
                 if readiness is None:
@@ -1769,9 +1977,7 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
     agent_bin, custom_claude = (
         (readiness.agent_bin, readiness.custom_claude) if readiness else retained_agent_bin(doc)
     )
-    agent_path = (
-        os.pathsep.join((agent_bin, os.environ.get("PATH", os.defpath))) if agent_bin else None
-    )
+    agent_path = _coordinator_host_path(agent_bin)
     # Panes change cwd to the target repository; keep the executable selected here.
     tmux = tmux_command(doc)
     socket_directory = doc.get("tmux_tmpdir")
@@ -1794,7 +2000,7 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
                         "--runs", str(root.parent), "--run", run,
                         *(["--seat", only] if only else [])])
     if only:
-        _require_restart_window(tmux, run, only, tmux_env)
+        _require_restart_window(tmux, run, only, tmux_env, root.parent)
     elif dispatch is not None:
         _require_new_session(tmux, run, tmux_env)
     elif subprocess.run([*tmux, "has-session", "-t", f"={run}"],
@@ -1831,7 +2037,7 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
             pass
         else:
             telemetry.close_abandoned(root)
-    choices = readiness.choices if readiness else _coordinator_choices()
+    choices = readiness.choices if readiness else _coordinator_choices(root)
     selected = {role: choices[role]["agent"] for role in ("validator", "orchestrator")}
     # The task record stays immutable; startup records the actual selected adapter separately.
     lifecycle = importlib.import_module("harness.run_lifecycle")
@@ -1847,6 +2053,8 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
     # Scripts are emitted only once the final role-specific dispatch guard has
     # completed. Its retained delivery witness travels to the actual consumer.
     launch_files: dict[str, tuple[Path, list[str], list[str], list[str], Path | None]] = {}
+    judged: dict[str, Any] = {}
+    prior_processes: dict[str, dict[str, Any] | None] = {}
     for role, agent in selected.items():
         if only and role != only:
             continue
@@ -1859,6 +2067,11 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
         prompt_file = directory / "initial-prompt.txt"
         if agent == "kickoff" and role == "validator":
             continue
+        decision = _coordinator_policy(root, doc, role, choices[role])
+        if decision.warning:
+            print(f"factory: warning: run rules: {decision.warning}", file=sys.stderr)
+        judged[role] = decision
+        prior_processes[role] = _process_worker(root, role)
         # Claude Code's own files are never read or written here. A folder it has not seen asks
         # its trust question in the seat's window, for the operator to answer; until the session
         # reports that it started, the seat's status is "starting" and nothing is typed into it.
@@ -1901,7 +2114,10 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
             # the configured one, nor a bypass. FACTORY_LANE_SANDBOX=off is the configuration
             # that adds its native permissive flag (above).
         else:
-            argv = resident_command(agent, model, effort, prompt, root, settings=seat_settings)
+            argv = resident_command(
+                agent, model, effort, prompt, root, settings=seat_settings,
+                policy_args=_run_policy().codex_arguments(decision.fast),
+            )
         if readiness:
             program, executable, _ = readiness.executables[role]
             if argv[0] != program:
@@ -1917,12 +2133,14 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
                  "factory-model-availability", str(tools / "model_availability.sh"),
                  f"FACTORY_{role.upper()}_MODEL", model],
                 capture_output=True, text=True,
-                env={**tmux_env, "PATH": agent_path} if agent_path is not None else tmux_env,
+                env={**tmux_env, "PATH": agent_path},
             )
             if available.returncode:
                 raise ValueError(available.stderr.strip() or "Ollama model is unavailable")
         env = _coordinator_seat_env(root, doc, resources, choices, agent, agent_bin,
                                     custom_claude, seat_settings=seat_settings)
+        if agent == "claude":
+            env.update(_run_policy().claude_environment(decision.fast))
         if readiness is None and model and agent in {"agy", "cursor-agent"}:
             lane_agent = importlib.import_module("harness.lane_agent")
             lane_agent.verify_native_catalog(
@@ -2006,6 +2224,7 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
             "GH_CONFIG_DIR", *GITHUB_ENV, *CA_ENV, *OTEL_ENV,
             # A kickoff Validator's human is told through the desktop session.
             "DISPLAY", "WAYLAND_DISPLAY", "DBUS_SESSION_BUS_ADDRESS", "XDG_RUNTIME_DIR",
+            "FACTORY_ATTACH_VIA_CLI",  # which command its notices name (operator_command)
         ) if key in os.environ}
         lifecycle_env.update(FACTORY_TMUX=tmux[0], PYTHONPATH=str(home))
         fd = os.open(root / "lifecycle.log", os.O_CREAT | os.O_APPEND | os.O_WRONLY
@@ -2028,6 +2247,7 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
             if kept := importlib.import_module("harness.inbox_wake").reopen(root):
                 print(f"Factory {run}: inbox polling resumes; the earlier stop is kept as "
                       f"inbox-wake/{kept.name}", file=sys.stderr)
+        _record_coordinator_starts(root, "planned", choices, judged, prior_processes)
         for role, _, _, shell_command in commands:
             # The first pane creates the session and releases the absence guard;
             # both exact executable selections must still hold for every pane.
@@ -2109,6 +2329,12 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
             )
         if dispatch is not None:
             dispatch.registered([role for role, _, _, _ in commands], prior_workers)
+        try:
+            _record_coordinator_starts(root, "started", choices, judged, prior_processes)
+        except (OSError, ValueError) as error:
+            # They run. Losing the record costs a later restart its recognition, not this work.
+            print(f"factory: warning: this start could not be recorded: {error}",
+                  file=sys.stderr)
         if any(agents.coordinator_wake_resume(agent) for agent in selected.values()):
             wake = shlex.join([*(socket_env or ["env"]), f"FACTORY_TMUX={tmux[0]}",
                                sys.executable, str(tools / "inbox_wake.py"),

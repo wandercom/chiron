@@ -3,12 +3,27 @@
 import hashlib
 import os
 import re
-from collections.abc import Collection, Sequence
+from collections.abc import Collection, Iterable, Sequence
+from dataclasses import dataclass, replace
 from pathlib import Path
 
 from factory_runtime.host_git import HostGitError, run_host_git
 from harness import keeper_settings as defaults
 from harness.keeper_source import Refused, Task, read, save
+
+FROM_A_FOLDER = ("-c", "protocol.file.allow=always")
+
+
+@dataclass(frozen=True)
+class Base:
+    """What a run starts from. All of it came from the remote."""
+
+    repository: Path
+    commit: str
+    # How many commits the default branch has that this base lacks.
+    newer: int
+    # The approved document of a prepared request.
+    document: bytes | None = None
 
 
 def hold_path(root: Path) -> Path:
@@ -112,18 +127,22 @@ def digests(folder: Path, order: Sequence[str]) -> dict[str, str | None]:
     return found
 
 
-def reminder(folder: Path, order: Sequence[str]) -> str:
+def reminder(folder: Path, order: Iterable[str]) -> str:
     return f"Read the handover again from {folder} in this order: " + ", ".join(order)
 
 
-def _carry_origin(source: Path, clone: Path) -> None:
+def origin_url(source: Path) -> str | None:
     """Read only local Git configuration. No transport or URL resolution is needed."""
     names = run_host_git(source, ["remote"]).splitlines()
     if b"origin" not in names:
-        return
+        return None
     url = run_host_git(source, ["config", "--local", "--null", "--get", "remote.origin.url"])
-    if value := url.removesuffix(b"\0"):
-        run_host_git(clone, ["config", "--local", "remote.origin.url", os.fsdecode(value)])
+    return os.fsdecode(url.removesuffix(b"\0")) or None
+
+
+def _carry_origin(source: Path, clone: Path) -> None:
+    if url := origin_url(source):
+        run_host_git(clone, ["config", "--local", "remote.origin.url", url])
 
 
 def _clone_record(task: Task, repo: Path) -> dict:
@@ -134,8 +153,10 @@ def _clone_record(task: Task, repo: Path) -> dict:
     )
 
 
-def _reuse(task: Task, repo: Path, record: Path, branch: str) -> None:
-    """Refuse unknown or changed work without refreshing its index or cleaning anything."""
+def _reuse(task: Task, repo: Path, record: Path, branch: str, base: Base, run: Path) -> Base:
+    """Refuse unknown or changed work without refreshing its index or cleaning anything.
+
+    The base it returns is where the clone stands, for a run that is on record keeps its own."""
     try:
         if (
             repo.is_symlink()
@@ -143,6 +164,10 @@ def _reuse(task: Task, repo: Path, record: Path, branch: str) -> None:
             or record.is_symlink()
             or read(record) != _clone_record(task, repo)
         ):
+            raise Refused("leftover-repo")
+        at = run_host_git(repo, ["rev-parse", "HEAD"]).decode().strip()
+        # An older keeper cloned the checkout as it stood, whatever commit was approved.
+        if task.request is not None and at != base.commit:
             raise Refused("leftover-repo")
         head = run_host_git(repo, ["symbolic-ref", "HEAD"]).strip()
         if head != f"refs/heads/{branch}".encode() or run_host_git(
@@ -156,11 +181,45 @@ def _reuse(task: Task, repo: Path, record: Path, branch: str) -> None:
             ],
         ):
             raise Refused("leftover-repo")
+        if at == base.commit:
+            return base
+        # What the remote doesn't have is somebody's work. This fails for a commit that it lacks.
+        run_host_git(base.repository, ["merge-base", "--is-ancestor", at, base.commit])
+        begun = read(run / defaults.RECORD, {}).get("resolved_commit")
+        if begun is None:
+            run_host_git(repo, [*FROM_A_FOLDER, "fetch", "--quiet", str(base.repository),
+                                "+refs/heads/*:refs/remotes/origin/*"])
+            run_host_git(repo, ["merge", "--quiet", "--ff-only", base.commit])
+            return base
+        if begun != at:
+            raise Refused("leftover-repo")
+        return replace(base, commit=at, newer=behind(base.repository, at, base.commit))
     except (HostGitError, OSError, ValueError) as exc:
         raise Refused("leftover-repo") from exc
 
 
-def prepare(home: Path, task: Task, contents: dict[str, bytes], branch: str) -> tuple[Path, Path]:
+def behind(repository: Path, commit: str, tip: str) -> int:
+    return int(run_host_git(repository, ["rev-list", "--count", f"{commit}..{tip}"]))
+
+
+def _approved(base: Base) -> str:
+    """The same words at every try, because a run that is on record keeps the text it has."""
+    return (
+        f"This branch starts at {base.commit}, the commit this request was approved for. "
+        "origin/HEAD can have newer work that is not in it. Never undo or overwrite that work, and "
+        "name this base in the pull request. If your change conflicts with newer work or needs it, "
+        "ask the operator. "
+    ) + (
+        f"{defaults.DOCUMENT} is the approved request itself, checked against its digest. If "
+        "another file here asks for something else, ask the operator. "
+        if base.document is not None else ""
+    )
+
+
+def prepare(
+    home: Path, task: Task, contents: dict[str, bytes], branch: str, base: Base
+) -> tuple[Path, Path, Base]:
+    """The run's task file and clone, and the base that this clone really has."""
     name = task.workstream
     folder = home / defaults.HANDOVER / name
     repo = home / defaults.REPOS / name
@@ -170,22 +229,22 @@ def prepare(home: Path, task: Task, contents: dict[str, bytes], branch: str) -> 
         parent.mkdir(mode=0o700, exist_ok=True)
     record = home / defaults.CLONES / (name + ".json")
     if os.path.lexists(repo):
-        _reuse(task, repo, record, branch)
+        base = _reuse(task, repo, record, branch, base, home / defaults.RUNS / name)
     else:
         run_host_git(
             home,
             [
-                "-c",
-                "protocol.file.allow=always",
+                *FROM_A_FOLDER,
                 "clone",
                 "--local",
                 "--no-hardlinks",
+                "--no-checkout",
                 "--",
-                str(task.repo.resolve(strict=True)),
+                str(base.repository),
                 str(repo),
             ],
         )
-        run_host_git(repo, ["checkout", "-b", branch])
+        run_host_git(repo, ["checkout", "-b", branch, base.commit])
         _carry_origin(task.repo, repo)
         record.parent.mkdir(mode=0o700, exist_ok=True)
         save(record, _clone_record(task, repo))
@@ -198,7 +257,9 @@ def prepare(home: Path, task: Task, contents: dict[str, bytes], branch: str) -> 
     called = f"The full name of this run is {task.full_name}. " if task.full_name else ""
     prompt = (
         f"Task: {task.title}\nGoal: {task.goal}\n\n"
-        + called + reminder(folder, task.handover_order) + ". Repeat after every restart. "
+        + called + reminder(folder, contents) + ". Repeat after every restart. "
+        # Nobody approved another task's commit, and it can have moved by the next try.
+        + (_approved(base) if task.request is not None else "") +
         "Explain the job back as a question to the operator in your Validator inbox. "
         "The launcher blocks Coder and Tester lanes until the operator records acceptance. "
         "Wait for acceptance or a correction in your inbox. If the keeper asks what you "
@@ -207,4 +268,4 @@ def prepare(home: Path, task: Task, contents: dict[str, bytes], branch: str) -> 
     )
     task_file.write_bytes(prompt.encode() + b"\n\n".join(contents.values()))
     save(hold, {"state": "held"})
-    return task_file, repo
+    return task_file, repo, base

@@ -335,7 +335,13 @@ def _ledger(directory, seat, *, write=False):
 
 
 def _append(stream, row):
-    stream.write((json.dumps(row) + "\n").encode())
+    """Keep a readable final record separate even if its newline is missing."""
+    separator = b""
+    if stream.seek(0, os.SEEK_END):
+        stream.seek(-1, os.SEEK_END)
+        if stream.read(1) != b"\n":
+            separator = b"\n"
+    stream.write(separator + (json.dumps(row) + "\n").encode())
     return row
 
 
@@ -476,6 +482,9 @@ def record(root, seat, state, summary="", *, delivered, reason=None, source="age
         assert saved is not None
         return saved
     with _ledger(Path(root) / "dash-status", seat, write=True) as stream:
+        # A receipt must remain readable through show, even after an interrupted write.
+        for line in stream:
+            _parse(line, run, seat)
         return _append(stream, row)
 
 

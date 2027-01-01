@@ -544,7 +544,9 @@ def _orchestrator_watch(root: Path, doc: dict[str, Any], state: dict[str, Any]) 
         return True
 
     run = root.name
-    restart = f"`factory resume {run} --runs {root.parent} --seat orchestrator`"
+    command = run_record.operator_command("resume", run, root.parent, "--seat", "orchestrator")
+    restart = f"`{command}`"
+    attach = f"`{run_record.operator_command('attach', run, root.parent)}`"
     exits = root / "orchestrator-exits.jsonl"
     try:
         size = exits.stat().st_size
@@ -573,7 +575,7 @@ def _orchestrator_watch(root: Path, doc: dict[str, Any], state: dict[str, Any]) 
         if state.get("native_told") != report and publish(
                 f"FACTORY_SEAT_DIALOG (from host): run {run}'s Orchestrator's provider "
                 f"reported an operator question ({report[-1]}). Inspect its window "
-                f"(`factory attach {run} --runs {root.parent}`, window orchestrator) "
+                f"({attach}, window orchestrator) "
                 "for its current state; nothing here answers it.", report):
             state["native_told"] = report
         if state.get("native_told") == report:
@@ -635,7 +637,7 @@ def _orchestrator_watch(root: Path, doc: dict[str, Any], state: dict[str, Any]) 
             f"FACTORY_SEAT_DIALOG_POSSIBLE (from host): run {run}'s Orchestrator screen "
             f"resembles a possible dialog or usage limit ({', '.join(kinds)}); whether the "
             "agent is blocked or asking the human is unverified. If needed, inspect its "
-            f"window (`factory attach {run} --runs {root.parent}`, window orchestrator). "
+            f"window ({attach}, window orchestrator). "
             "Nothing here answers a prompt."):
         state["dialog_told"] = digest
 
@@ -761,7 +763,8 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
                 run_record.message(root, "validator", "host", (
                     f"FACTORY_RUN_STOPPED (from host): run {root.name}'s tmux session is gone "
                     "before the run finished, so no lane or Orchestrator is working on it. "
-                    f"Restart it with `factory resume {root.name}`."),
+                    "Restart it with "
+                    f"`{run_record.operator_command('resume', root.name, root.parent)}`."),
                     log=doc.get("log") or os.devnull)
             table = lane_watchdog.process_snapshot()
             if table is not None:

@@ -353,19 +353,19 @@ func factoryLoaderPath(o Options, id AgentID) string {
 		c, _, _ := claudePaths(o)
 		return filepath.Join(c, "factory.md")
 	case AgentCodex:
-		s, _, _ := codexPaths(o)
+		s, _ := codexPaths(o)
 		return filepath.Join(s, "factory", "SKILL.md")
 	case AgentOpenCode:
-		c, _, _ := opencodePaths(o)
+		c, _ := opencodePaths(o)
 		return filepath.Join(c, "factory.md")
 	case AgentPrime:
-		p, _, _ := piLayout(o, primeRoot(o), primeMCPFile)
+		p, _ := piLayout(o, primeRoot(o), primeMCPFile)
 		return filepath.Join(p, "factory.md")
 	case AgentPi:
-		p, _, _ := piLayout(o, piRoot(o), piMCPFile)
+		p, _ := piLayout(o, piRoot(o), piMCPFile)
 		return filepath.Join(p, "factory.md")
 	case AgentAntigravity:
-		s, _, _ := antigravityPaths(o)
+		s, _ := antigravityPaths(o)
 		return filepath.Join(s, "factory", "SKILL.md")
 	}
 	return ""

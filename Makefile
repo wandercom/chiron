@@ -188,8 +188,8 @@ lint: check-python ## ruff over core/runtime/scripts/tests and executable Python
 	$(PY) -m ruff check factory_core factory_runtime scripts tests \
 		harness/host_capacity.py harness/capacity_*.py \
 		harness/dash_admission.py harness/dash_client.py harness/dash_policy.py \
-		harness/agent_exec.py harness/agreement_contract.py harness/agreement_probe.py \
-		harness/boundary_register.py harness/claude_custody.py harness/author_custody.py \
+		harness/agent_exec.py harness/agreement_contract.py harness/agreement_probe.py harness/run_report.py \
+		harness/boundary_register.py harness/work_contract.py harness/claude_custody.py harness/author_custody.py \
 		harness/attention_gate.py harness/codex_lane_session.py harness/dispatcher.py \
 		harness/host_git.py harness/agy_billing.py harness/agents.py harness/lane_agent.py harness/protocol_host.py harness/lane_budget.py harness/lane_dialogue.py \
 		harness/lane_repository.py harness/workspace_sync.py \
@@ -201,15 +201,16 @@ lint: check-python ## ruff over core/runtime/scripts/tests and executable Python
 		harness/phase_compiler.py harness/repo_rules.py harness/run_guidance.py harness/semantic_union.py \
 		harness/lane_watchdog.py harness/supervise_advisory.py harness/watchdog.py \
 		harness/spawn.py harness/with_secret.py harness/run_record.py harness/run_lifecycle.py harness/validate_candidate.py harness/machine_invocation.py \
-		harness/dash_status.py harness/persistent_lane.py harness/native_session.py harness/trusted_start.py harness/inbox_wake.py harness/lane_admission.py harness/role_inputs.py harness/model_settings.py harness/route_status.py harness/native_trust_handoff.py harness/git_read.py \
+		harness/dash_status.py harness/persistent_lane.py harness/native_session.py harness/trusted_start.py harness/inbox_wake.py harness/lane_admission.py harness/role_inputs.py harness/model_settings.py harness/run_policy.py harness/route_status.py harness/native_trust_handoff.py harness/git_read.py \
+		harness/ci_receipts.py harness/receipts_account.py \
 		harness/commit_validator.py harness/commit_validator_judge.py \
 		harness/commit_validator_sandbox.py harness/commit_validator_separation.py
 
 typecheck: check-python ## mypy over core/runtime/scripts and executable Python harness controls
 	$(PY) -m mypy factory_core factory_runtime scripts \
 		harness/dash_admission.py harness/dash_client.py harness/dash_policy.py \
-		harness/agent_exec.py harness/agreement_contract.py harness/agreement_probe.py \
-		harness/boundary_register.py harness/claude_custody.py harness/author_custody.py \
+		harness/agent_exec.py harness/agreement_contract.py harness/agreement_probe.py harness/run_report.py \
+		harness/boundary_register.py harness/work_contract.py harness/claude_custody.py harness/author_custody.py \
 		harness/attention_gate.py harness/codex_lane_session.py harness/dispatcher.py \
 		harness/host_git.py harness/agy_billing.py harness/agents.py harness/lane_agent.py harness/protocol_host.py harness/lane_budget.py harness/lane_dialogue.py \
 		harness/lane_repository.py harness/workspace_sync.py \
@@ -221,8 +222,8 @@ typecheck: check-python ## mypy over core/runtime/scripts and executable Python 
 		harness/phase_compiler.py harness/repo_rules.py harness/run_guidance.py harness/semantic_union.py \
 		harness/lane_watchdog.py harness/supervise_advisory.py harness/watchdog.py \
 		harness/spawn.py harness/with_secret.py harness/run_record.py harness/run_lifecycle.py harness/validate_candidate.py harness/machine_invocation.py \
-		harness/dash_status.py harness/persistent_lane.py harness/native_session.py harness/trusted_start.py harness/inbox_wake.py harness/lane_admission.py harness/role_inputs.py harness/model_settings.py harness/route_status.py harness/native_trust_handoff.py harness/git_read.py
-	$(PY) -m mypy --explicit-package-bases harness/commit_validator*.py
+		harness/dash_status.py harness/persistent_lane.py harness/native_session.py harness/trusted_start.py harness/inbox_wake.py harness/lane_admission.py harness/role_inputs.py harness/model_settings.py harness/run_policy.py harness/route_status.py harness/native_trust_handoff.py harness/git_read.py
+	$(PY) -m mypy --explicit-package-bases harness/receipts_account.py harness/commit_validator*.py
 
 check-purity: check-python ## the anti-coupling guard (core imports nothing target-specific)
 	$(PY) scripts/check_core_purity.py

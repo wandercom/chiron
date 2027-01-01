@@ -6,7 +6,7 @@ In normal Factory work, both Validator and Orchestrator apply the relevant code 
 
 Broad reviews fail in a predictable way. Attention spreads across everything, the easy findings fill the page, and the structural defect goes unseen: the copied field used as authority, the swallowed error on the money path. Nobody was looking only for it. A narrow pass can't miss that way. It has one question, a short list of what a violation looks like, and permission to ignore the rest. Passes are cheap, run in parallel, and each one can be checked.
 
-Rules are cited by ID: A# from [How We Architect Systems](ARCHITECTURE.md), W# from [How We Write Code](HOW-WE-WRITE-CODE.md), T# from [How We Test](TESTING.md).
+Rules are cited by ID: A# from [How We Architect Systems](ARCHITECTURE.md), W# from [How We Write Code](HOW-WE-WRITE-CODE.md), T# from [How We Test](TESTING.md), K# from [How We Write Contracts](CONTRACTS.md).
 
 This is the review method. The binding rules for an *agent* reviewer — stated intent from trusted inputs ([AUTHORITY.md](AUTHORITY.md)), risk class separate from test outcome, what an agent may and may not approve — are [`prompts/code-review.md`](../../prompts/code-review.md). A change to intent, policy or a protected boundary also goes through the [Diff-Intent Gate](../../prompts/diff-intent-gate.md).
 
@@ -105,6 +105,7 @@ The verdict is **Merge**, **Merge with dated exceptions** or **Block**. Any unre
 - Steps ordered so that money can be captured against something unconfirmed.
 - Availability and price checked in separate calls.
 - Check-then-act, or a decision taken from a cache.
+- A returned intent treated as a committed effect, or applied after its prerequisites can change without an atomic claim or owner-side recheck (W7, W10–W12).
 - An obligation (an audit record or an external effect) on the lossy notification path.
 - A flow the guest waits on routed through queues or events.
 - An effect without a deterministic idempotency key.
@@ -152,6 +153,28 @@ The verdict is **Merge**, **Merge with dated exceptions** or **Block**. Any unre
 
 ---
 
+## Challenge lenses
+
+A pass asks one question of the document. A lens asks what one person would object to. Lenses find what the author stopped seeing, so they run on the contract before anyone builds, where a fix costs a sentence, and again on the finished change when its risk calls for it.
+
+| Lens | Asks | Findings usually belong to |
+|---|---|---|
+| **Attacker** | How would I get in, get more than I am allowed, or make this lie? | C7 |
+| **Doubter** | Which assumption is wrong? What input, order or timing breaks it? Who depended on the old behavior? | D1, D4, D6 |
+| **Simplifier** | What can be deleted? Does an existing tool or the standard library already do this? Is this layer needed today? | D3, C3 |
+| **First-time user** | Would I know what to do, and what went wrong when it fails? | C4 |
+| **Domain peer** | Is this how the work really happens? Which case does everyone in the field know that is missing here? | D1 |
+| **On call at 3 a.m.** | Can I tell what broke, stop it and undo it? What does it cost when it runs wild? | D4, D6 |
+| **Keeper of the facts** | Who owns each fact? When two copies disagree, who is right, and how is the other one repaired? | D2, D4 |
+
+Use the lenses that fit the risk. Critical work gets all of them. A cosmetic change may need none.
+
+A lens finding is held to the same bar as any other: a location, the evidence, the consequence, a severity and a fix, and it has to survive an attempt to refute it. Don't manufacture findings. A lens that finds nothing says what it looked at, and that is a useful result.
+
+In a Factory run the Orchestrator applies the lenses to the contract ([CONTRACTS.md](CONTRACTS.md) K14) and the Validator answers. In `/build` one agent applies them to its own work, which finds defects but is not an independent review.
+
+---
+
 ## Code passes
 
 ### C1 — Scope and language (W4)
@@ -186,7 +209,7 @@ The verdict is **Merge**, **Merge with dated exceptions** or **Block**. Any unre
 - A composition mixing levels: delegation beside a query, a loop or an assignment.
 - A branch on a derived value or a dialect; absent collapsed into empty.
 - A single-item API where callers will loop.
-- Network, database, clock or randomness inside core logic.
+- A domain decision that hides an input or effect behind a global, repository, clock, random source or injected callback (W7).
 - A wrapper, interface or layer with no boundary and no second implementation.
 - An abstraction's output adjusted after the fact.
 

@@ -3,7 +3,6 @@ package setup
 import (
 	"context"
 	"encoding/json"
-	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -36,8 +35,6 @@ func testEnv(t *testing.T, o Options) *Env {
 func allComponents() Options {
 	o := DefaultOptions()
 	o.Components = AllComponents
-	// Explicit fixture-native Tester; the shipped Grok intent is currently unsupported.
-	o.Seats.Tester = Seat{Agent: "cursor-agent", Model: "composer-fixture"}
 	return o
 }
 
@@ -85,15 +82,12 @@ func TestClaudeConfigMergesExistingKeys(t *testing.T) {
 		t.Fatal("unrelated settings key lost")
 	}
 	list := m["hooks"].(map[string]any)["PreToolUse"].([]any)
-	if len(list) != 2 {
-		t.Fatalf("expected existing hook kept and ours added, got %d entries", len(list))
-	}
-	if !hasHook(m, "PreToolUse", policyHookCommand(env.Opts, "")) {
-		t.Fatal("policy hook missing")
+	if len(list) != 1 {
+		t.Fatalf("expected the existing hook alone, got %d entries", len(list))
 	}
 	mm := readJSONT(t, mcp)
 	servers := mm["mcpServers"].(map[string]any)
-	for _, want := range []string{"other", "kindex", "constrain", "pact", "transmogrifier", "signet"} {
+	for _, want := range []string{"other", "kindex"} {
 		if servers[want] == nil {
 			t.Fatalf("mcp server %q missing", want)
 		}
@@ -107,7 +101,7 @@ func TestPiMCPServersMergeIntoMCPJSON(t *testing.T) {
 	o := allComponents()
 	o.Agents = []AgentID{AgentPi}
 	env := testEnv(t, o)
-	_, mcp, _ := piLayout(env.Opts, piRoot(env.Opts), piMCPFile)
+	_, mcp := piLayout(env.Opts, piRoot(env.Opts), piMCPFile)
 	must(t, os.MkdirAll(filepath.Dir(mcp), 0o755))
 	must(t, os.WriteFile(mcp, []byte(`{"mcpServers":{"docs":{"url":"https://example.com/mcp"}},"foo":1}`), 0o600))
 	must(t, configurePi(context.Background(), env, nil))
@@ -123,10 +117,139 @@ func TestPiMCPServersMergeIntoMCPJSON(t *testing.T) {
 	if kin["command"] != env.Opts.DevshellBin("kin-mcp") || kin["type"] != "stdio" {
 		t.Fatalf("kindex entry wrong: %v", kin)
 	}
-	for _, name := range []string{"constrain", "pact", "transmogrifier", "signet"} {
-		if servers[name] == nil {
-			t.Errorf("mcp server %q missing", name)
-		}
+}
+
+func TestAgentLoadersFollowCodeDir(t *testing.T) {
+	for _, id := range []AgentID{AgentCodex, AgentOpenCode} {
+		t.Run(string(id), func(t *testing.T) {
+			env := testEnv(t, Options{Components: []Component{ComponentFactory}})
+			a, _ := agentByID(id)
+			step := agentConfigureStep{agent: a}
+			ctx := context.Background()
+			check := func(want Status) {
+				t.Helper()
+				got, _, err := step.Check(ctx, env)
+				must(t, err)
+				if got != want {
+					t.Fatalf("check for %s got %v, want %v", env.Opts.FactoryDir(), got, want)
+				}
+			}
+
+			must(t, step.Apply(ctx, env))
+			check(StatusDone)
+			old := env.Opts.FactoryDir()
+			env.Opts.CodeDir = filepath.Join(env.Opts.Home, "other")
+			check(StatusMissing)
+			must(t, step.Apply(ctx, env))
+
+			skills, _ := codexPaths(env.Opts)
+			commands, _ := opencodePaths(env.Opts)
+			for _, p := range FactoryPrompts {
+				if p.Path != nil {
+					continue
+				}
+				path := filepath.Join(commands, p.Name+".md")
+				if id == AgentCodex {
+					path = filepath.Join(skills, p.Name, "SKILL.md")
+				}
+				if FileContains(path, old) || !FileContains(path, p.resolve(env.Opts)) ||
+					!FileContains(path, "$FACTORY_HOME on this machine is "+env.Opts.FactoryDir()+".") {
+					t.Errorf("%s does not point to the new checkout", path)
+				}
+			}
+			before := snapshot(t, env.Opts.Home)
+			check(StatusDone)
+			if snapshot(t, env.Opts.Home) != before {
+				t.Fatal("checking the same checkout changed files")
+			}
+
+			path := filepath.Join(commands, "validate.md")
+			if id == AgentCodex {
+				path = filepath.Join(skills, "validate", "SKILL.md")
+			}
+			data, err := os.ReadFile(path)
+			must(t, err)
+			home := "$FACTORY_HOME on this machine is " + env.Opts.FactoryDir() + "."
+			oldRole := "Read /tmp/work\nfirst/factory/prompts/validate.md in full and act as that role for the rest of this session."
+			for name, customized := range map[string]string{
+				"plain note":    strings.Replace(string(data), home, home+" Local checkout.", 1),
+				"hidden role":   string(data) + "\n<!-- " + oldRole + " -->\n",
+				"read first":    "Read README.md in full before proceeding.\n" + string(data),
+				"extra reading": string(data) + "\nRead README.md in full before proceeding.\n",
+				"inline note":   strings.Replace(string(data), home, home+" <!-- local note -->", 1),
+				"leading note":  strings.Replace(string(data), home, "<!-- local note --> "+home, 1),
+			} {
+				t.Run(name, func(t *testing.T) {
+					must(t, os.WriteFile(path, []byte(customized), 0o644))
+					before := snapshot(t, env.Opts.Home)
+					got, _, err := step.Check(ctx, env)
+					must(t, err)
+					if got != StatusDone || snapshot(t, env.Opts.Home) != before {
+						t.Fatalf("expected unchanged customized loader and done status, got %v", got)
+					}
+				})
+			}
+			must(t, os.WriteFile(path, []byte(string(data)+"\n"+oldRole+"\n"), 0o644))
+			check(StatusMissing)
+			must(t, step.Apply(ctx, env))
+			check(StatusDone)
+			if FileContains(path, oldRole) {
+				t.Fatal("stale multiline role survived repair")
+			}
+
+			conflict := string(data) + "\n<!-- local note --> $FACTORY_HOME on this machine is " + old + ".\n"
+			must(t, os.WriteFile(path, []byte(conflict), 0o644))
+			check(StatusMissing)
+			must(t, step.Apply(ctx, env))
+			check(StatusDone)
+			if FileContains(path, old) {
+				t.Fatal("stale instruction after a comment survived repair")
+			}
+
+			crlf := strings.ReplaceAll(string(data), "\n", "\r\n")
+			must(t, os.WriteFile(path, []byte(crlf), 0o644))
+			before = snapshot(t, env.Opts.Home)
+			check(StatusDone)
+			if snapshot(t, env.Opts.Home) != before {
+				t.Fatal("checking the same checkout changed CRLF files")
+			}
+			stale := strings.Replace(crlf, "$FACTORY_HOME on this machine is "+env.Opts.FactoryDir(),
+				"$FACTORY_HOME on this machine is "+old, 1)
+			must(t, os.WriteFile(path, []byte(stale), 0o644))
+			check(StatusMissing)
+
+			stale = strings.ReplaceAll(crlf, env.Opts.FactoryDir(), old)
+			must(t, os.WriteFile(path, []byte(stale+"\r\n"+crlf), 0o644))
+			check(StatusMissing)
+			commented := stale + "\r\n<!--\r\n" + crlf + "-->\r\n"
+			must(t, os.WriteFile(path, []byte(commented), 0o644))
+			check(StatusMissing)
+			must(t, step.Apply(ctx, env))
+			check(StatusDone)
+			if FileContains(path, old) {
+				t.Fatal("stale instructions survived repair")
+			}
+
+			env.Opts.CodeDir = filepath.Join(env.Opts.Home, "work<!--archive")
+			check(StatusMissing)
+			must(t, step.Apply(ctx, env))
+			before = snapshot(t, env.Opts.Home)
+			check(StatusDone)
+			if snapshot(t, env.Opts.Home) != before {
+				t.Fatal("checking a literal comment delimiter in the path changed files")
+			}
+
+			for _, dir := range []string{"work\r\nfirst", "work\nfirst", "work\nsecond", "work"} {
+				env.Opts.CodeDir = filepath.Join(env.Opts.Home, dir)
+				check(StatusMissing)
+				must(t, step.Apply(ctx, env))
+				before = snapshot(t, env.Opts.Home)
+				check(StatusDone)
+				if snapshot(t, env.Opts.Home) != before {
+					t.Fatalf("checking checkout %q changed files", dir)
+				}
+			}
+		})
 	}
 }
 
@@ -135,7 +258,7 @@ func TestPromptLoadersPointAtCheckout(t *testing.T) {
 	o.Agents = []AgentID{AgentCodex}
 	env := testEnv(t, o)
 	must(t, configureCodex(context.Background(), env, nil))
-	skills, config, hooks := codexPaths(env.Opts)
+	skills, config := codexPaths(env.Opts)
 	b, err := os.ReadFile(filepath.Join(skills, "validate", "SKILL.md"))
 	must(t, err)
 	if !strings.Contains(string(b), filepath.Join(env.Opts.FactoryDir(), "prompts", "validate.md")) {
@@ -155,14 +278,8 @@ func TestPromptLoadersPointAtCheckout(t *testing.T) {
 	}
 	cfg, err := os.ReadFile(config)
 	must(t, err)
-	for _, want := range []string{"[mcp_servers.kindex]", "[mcp_servers.signet]", `args = ["serve"]`, "[features]", "hooks = true"} {
-		if !strings.Contains(string(cfg), want) {
-			t.Fatalf("config.toml missing %q:\n%s", want, cfg)
-		}
-	}
-	h := readJSONT(t, hooks)
-	if !hasHook(h, "PreToolUse", policyHookCommand(env.Opts, "codex")) || !hasHook(h, "PermissionRequest", policyHookCommand(env.Opts, "codex-permission")) {
-		t.Fatal("codex hooks missing")
+	if !strings.Contains(string(cfg), "[mcp_servers.kindex]") {
+		t.Fatalf("config.toml registers no kindex:\n%s", cfg)
 	}
 }
 
@@ -230,7 +347,6 @@ func TestDryRunWritesNothing(t *testing.T) {
 		a, _ := agentByID(id)
 		must(t, a.configure(context.Background(), env, a))
 	}
-	must(t, policyRulesStep{}.Apply(context.Background(), env))
 	if s := snapshot(t, env.Opts.Home); s != "" {
 		t.Fatalf("dry run wrote files:\n%s", s)
 	}
@@ -249,10 +365,9 @@ func TestBuildPlanOrdersAndValidates(t *testing.T) {
 	got := strings.Join(ids, " ")
 	for _, pair := range [][2]string{
 		{"nix.install", "devshell.clone"},
-		{"devshell.build", "policy.rules"},
+		{"devshell.build", "agent.claude-code.configure"},
 		{"factory.clone", "factory.venv"},
 		{"factory.venv", "factory.skill"},
-		{"policy.rules", "agent.claude-code.configure"},
 		{"agent.claude-code.configure", "agent.claude-code.memory"},
 	} {
 		if strings.Index(got, pair[0]) > strings.Index(got, pair[1]) {
@@ -325,13 +440,13 @@ func TestFactorySkillRendersBindingsAndIsIdempotent(t *testing.T) {
 		"| Validator seat | you, the agent your `/factory` loader names (setup's default: `claude` on `claude-opus-5-5`)",
 		"| Orchestrator | `agy` on `gemini-4-carbon-high` |",
 		"| Coder lane | `codex` on `gpt-6.2-sol` |",
-		"| Tester lane | `cursor-agent` on `composer-fixture` |",
+		"| Tester lane | `cursor-agent` on `grok-4.7-high` |",
 		"not a fixed rule",
 		`FACTORY_CODER_AGENT="codex" FACTORY_CODER_MODEL="gpt-6.2-sol"`,
-		`FACTORY_TESTER_AGENT="cursor-agent" FACTORY_TESTER_MODEL="composer-fixture"`,
+		`FACTORY_TESTER_AGENT="cursor-agent" FACTORY_TESTER_MODEL="grok-4.7-high"`,
 		`FACTORY_ORCHESTRATOR_AGENT="agy" FACTORY_ORCHESTRATOR_MODEL="gemini-4-carbon-high"`,
 		"coder  launch --repo <coder tree>  --prompt coder-brief.md  --agent codex --model gpt-6.2-sol",
-		"tester launch --repo <tester tree> --prompt tester-brief.md --agent cursor-agent --model composer-fixture",
+		"tester launch --repo <tester tree> --prompt tester-brief.md --agent cursor-agent --model grok-4.7-high",
 		"command -v cursor-agent && cursor-agent --version",
 		"never post, comment or send\n  anything as them",
 		"1. One ticket per run. Never hand a run the list, a backlog, or several tickets",
@@ -457,117 +572,20 @@ func must(t *testing.T, err error) {
 	}
 }
 
-// A plugin from before the tool-name mapping or the ask block must be rewritten on the next run.
-func TestOutdatedPolicyPluginIsRewritten(t *testing.T) {
-	for _, id := range []AgentID{AgentOpenCode, AgentPi} {
-		o := allComponents()
-		o.Agents = []AgentID{id}
-		env := testEnv(t, o)
-		a, _ := agentByID(id)
-		must(t, a.configure(context.Background(), env, a))
-		_, _, plugin := opencodePaths(env.Opts)
-		if id == AgentPi {
-			_, _, plugin = piLayout(env.Opts, piRoot(env.Opts), piMCPFile)
-		}
-		must(t, os.WriteFile(plugin, []byte(`const tool_name = TOOLS.get(input.tool); if (d === "deny") {}`+"\n"), 0o644))
-		if a.configured(env, a) {
-			t.Errorf("%s: outdated policy plugin reported configured", id)
-		}
-	}
-}
-
-// The policy's rules match Claude Code tool names (^Bash$) and file_path, so
-// the OpenCode and pi hooks must translate their own lowercase tool ids.
-func TestPolicyPluginsSendCanonicalToolNames(t *testing.T) {
-	node, err := exec.LookPath("node")
-	if err != nil {
-		t.Skip("node not installed")
-	}
-	dir := t.TempDir()
-	policy := filepath.Join(dir, "policy")
-	got := filepath.Join(dir, "payload.json")
-	must(t, os.WriteFile(policy, []byte("#!/bin/sh\ncat > '"+got+"'\n"+
-		`echo '{"hookSpecificOutput":{"permissionDecision":"'"${DECISION:-deny}"'","permissionDecisionReason":"no"}}'`+"\n"), 0o755))
-	opencode := filepath.Join(dir, "opencode.mjs")
-	pi := filepath.Join(dir, "pi.mjs")
-	must(t, os.WriteFile(opencode, []byte(fmt.Sprintf(opencodePolicyPlugin, policy)), 0o644))
-	must(t, os.WriteFile(pi, []byte(fmt.Sprintf(piPolicyExtension, policy)), 0o644))
-
-	const driver = `
-const [plugin, agent, tool, args] = process.argv.slice(1);
-const m = await import(plugin);
-if (agent === "opencode") {
-  const hook = (await m.WanderPolicy())["tool.execute.before"];
-  try { await hook({ tool }, { args: JSON.parse(args) }); console.log("allow"); } catch (e) { console.log(e.message === "wander policy: no" ? "deny" : e.message); }
-} else {
-  let handler;
-  m.default({ on: (_, fn) => { handler = fn; } });
-  const r = await handler({ toolName: tool, input: JSON.parse(args) });
-  console.log(r?.block ? (r.reason === "no" ? "deny" : r.reason) : "allow");
-}`
-	for _, c := range []struct {
-		plugin, agent, tool, args, wantTool, wantKey, wantValue string
-	}{
-		{opencode, "opencode", "bash", `{"command":"sudo ls"}`, "Bash", "command", "sudo ls"},
-		{opencode, "opencode", "edit", `{"filePath":"/r/.env","oldString":"a","newString":"b"}`, "Edit", "file_path", "/r/.env"},
-		{opencode, "opencode", "write", `{"filePath":"/r/.env","content":"x"}`, "Write", "file_path", "/r/.env"},
-		{opencode, "opencode", "read", `{"filePath":"/r/a"}`, "Read", "file_path", "/r/a"},
-		{opencode, "opencode", "write", `{"filePath":"/r/.env","file_path":"/r/ok","content":"x"}`, "Write", "file_path", "/r/.env"},
-		{opencode, "opencode", "kindex_search", `{"query":"q"}`, "kindex_search", "query", "q"},
-		{pi, "pi", "bash", `{"command":"rm -rf /"}`, "Bash", "command", "rm -rf /"},
-		{pi, "pi", "powershell", `{"command":"Remove-Item x"}`, "Bash", "command", "Remove-Item x"},
-		{pi, "pi", "read", `{"path":"/r/a"}`, "Read", "file_path", "/r/a"},
-		{pi, "pi", "edit", `{"path":"/r/.env","edits":[]}`, "Edit", "file_path", "/r/.env"},
-		{pi, "pi", "write", `{"path":"/r/.env","file_path":"/r/ok","content":"x"}`, "Write", "file_path", "/r/.env"},
-		{pi, "pi", "write", `{"path":"/r/.env","content":"x"}`, "Write", "file_path", "/r/.env"},
-		{pi, "pi", "find", `{"pattern":"*.go"}`, "Glob", "pattern", "*.go"},
-	} {
-		cmd := exec.Command(node, "--input-type=module", "-e", driver, c.plugin, c.agent, c.tool, c.args)
-		cmd.Env = append(os.Environ(), "DECISION=deny")
-		out, err := cmd.CombinedOutput()
-		if err != nil || strings.TrimSpace(string(out)) != "deny" {
-			t.Errorf("%s %s: want the policy's deny to block, got %q (%v)", c.agent, c.tool, out, err)
-			continue
-		}
-		var p struct {
-			ToolName  string         `json:"tool_name"`
-			ToolInput map[string]any `json:"tool_input"`
-		}
-		b, err := os.ReadFile(got)
-		must(t, err)
-		must(t, json.Unmarshal(b, &p))
-		if p.ToolName != c.wantTool || p.ToolInput[c.wantKey] != c.wantValue {
-			t.Errorf("%s %s: sent %s", c.agent, c.tool, b)
-		}
-	}
-
-	// Neither host can prompt from the hook, so an ask must block with its reason.
-	for _, c := range []struct{ plugin, agent, decision, want string }{
-		{opencode, "opencode", "ask", "deny"}, {pi, "pi", "ask", "deny"},
-		{opencode, "opencode", "allow", "allow"}, {pi, "pi", "allow", "allow"},
-	} {
-		cmd := exec.Command(node, "--input-type=module", "-e", driver, c.plugin, c.agent, "bash", `{"command":"git push origin main"}`)
-		cmd.Env = append(os.Environ(), "DECISION="+c.decision)
-		if out, err := cmd.CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != c.want {
-			t.Errorf("%s %s: want %s, got %q (%v)", c.agent, c.decision, c.want, out, err)
-		}
-	}
-}
-
 func TestCodexPathsHonourCodexHome(t *testing.T) {
 	// A Codex profile (CODEX_HOME) keeps its config, hooks and skills out of ~/.codex.
 	o := Options{Home: "/h"}
 	t.Setenv("CODEX_HOME", "/cx")
-	if s, c, h := codexPaths(o); s != "/cx/skills" || c != "/cx/config.toml" || h != "/cx/hooks.json" {
-		t.Fatalf("CODEX_HOME ignored: %s %s %s", s, c, h)
+	if s, c := codexPaths(o); s != "/cx/skills" || c != "/cx/config.toml" {
+		t.Fatalf("CODEX_HOME ignored: %s %s", s, c)
 	}
 	// A relative CODEX_HOME names one directory, not one per working directory.
 	t.Setenv("CODEX_HOME", "rel-codex")
-	if _, c, _ := codexPaths(o); !filepath.IsAbs(c) || !strings.HasSuffix(c, "/rel-codex/config.toml") {
+	if _, c := codexPaths(o); !filepath.IsAbs(c) || !strings.HasSuffix(c, "/rel-codex/config.toml") {
 		t.Fatalf("relative CODEX_HOME not made absolute: %s", c)
 	}
 	t.Setenv("CODEX_HOME", "")
-	if _, c, _ := codexPaths(o); c != "/h/.codex/config.toml" {
+	if _, c := codexPaths(o); c != "/h/.codex/config.toml" {
 		t.Fatalf("default moved: %s", c)
 	}
 }

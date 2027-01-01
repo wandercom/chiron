@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from factory_runtime import cli
 from harness import run_record
 
 _RUN = subprocess.run  # tests below replace subprocess.run; reading a launcher is not a seat
@@ -181,8 +182,8 @@ def test_agy_coordinator_is_manual_native_without_print_or_permission_bypass(lau
 
 
 def test_agy_seat_python3_is_the_factory_interpreter(launch, monkeypatch):
-    # Its allow rules accept `python3 <script>`, so `python3` on its PATH must be this one,
-    # not an older system Python; other seats keep their PATH as it was.
+    # Both seats preserve the operator's command order and append missing system tools.
+    # AGY's rules accept `python3 <script>`, so it also puts Factory's interpreter first.
     _, _, binary, capture, _, execute = launch
     agy = binary / "agy"
     agy.write_text(agy.read_text().replace(
@@ -193,8 +194,10 @@ def test_agy_seat_python3_is_the_factory_interpreter(launch, monkeypatch):
     monkeypatch.setenv("FACTORY_SYSTEM_ONE_PROFILE", "0")
     calls = capture()
     env = execute(calls, "orchestrator")["env"]
-    assert env["PATH"].split(os.pathsep)[0] == str(Path(sys.executable).parent)
-    assert execute(calls, "validator")["env"]["PATH"] == os.environ["PATH"]
+    operator_path = os.environ["PATH"].split(os.pathsep)
+    expected_path = [*operator_path, "/usr/sbin", "/sbin"]
+    assert env["PATH"].split(os.pathsep) == [str(Path(sys.executable).parent), *expected_path]
+    assert execute(calls, "validator")["env"]["PATH"].split(os.pathsep) == expected_path
 
 
 def test_agy_orchestrator_observes_another_review_until_inbox_polling_stops(launch, monkeypatch):
@@ -951,6 +954,38 @@ def test_a_restarted_orchestrator_that_fails_closes_only_its_window(launch, monk
     assert notice.endswith("--seat orchestrator")
 
 
+def test_a_notice_names_the_factory_that_holds_the_run(tmp_path, monkeypatch):
+    """The `factory` on PATH can be another installation, which cannot read this run."""
+    runs = tmp_path / "with space"
+    root = runs / "task"
+    root.mkdir(parents=True)
+    monkeypatch.delenv("FACTORY_ATTACH_VIA_CLI", raising=False)
+    command = run_record.operator_command("resume", "task", runs, "--seat", "orchestrator")
+    # No `factory` anywhere on PATH, and the command still reaches this checkout's launcher.
+    ran = _RUN(["/bin/sh", "-c", command], capture_output=True, text=True, cwd=tmp_path,
+               env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)})
+    assert ran.returncode != 0 and "unrecognized" not in ran.stderr
+    assert str(root) in ran.stderr, ran.stderr
+    monkeypatch.setenv("FACTORY_ATTACH_VIA_CLI", "1")
+    assert shlex.split(run_record.operator_command("resume", "task", runs)) == [
+        "factory", "resume", "task", "--runs", str(runs)]
+
+
+@pytest.mark.parametrize("seat", [[], ["--seat", "orchestrator"]])
+def test_factory_resume_passes_the_seat_to_restart(tmp_path, monkeypatch, seat):
+    """The host's notices tell the Validator to run `factory resume RUN --seat orchestrator`."""
+    class Started(Exception):
+        pass
+
+    def execv(program, argv):
+        raise Started(argv[2:])
+
+    monkeypatch.setattr(cli.os, "execv", execv)
+    with pytest.raises(Started) as started:
+        cli.main(["resume", "task", "--runs", str(tmp_path), *seat])
+    assert started.value.args[0] == ["resume", "--runs", str(tmp_path), "--run", "task", *seat]
+
+
 def test_a_long_operator_path_still_starts_every_seat(launch, monkeypatch):
     # tmux refuses a command over ~16 KB ("command too long"); prop-1369 had an 11 KB PATH.
     root, _, _, capture, invocation, _ = launch
@@ -962,7 +997,16 @@ def test_a_long_operator_path_still_starts_every_seat(launch, monkeypatch):
     for role in ("validator", "orchestrator"):
         call, environment, _ = invocation(calls, role)
         assert len(call[-1].encode()) < 4096
-        assert environment["PATH"].endswith(long_path.split(":", 1)[1])
+        # Preserve every operator directory in order; only missing fixed system
+        # directories may follow it under the native PATH contract.
+        supplied = long_path.split(os.pathsep)
+        launched = environment["PATH"].split(os.pathsep)
+        operator_start = launched.index(supplied[0])
+        assert launched[operator_start:operator_start + len(supplied)] == supplied
+        assert launched[operator_start + len(supplied):] == [
+            system_dir for system_dir in ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
+            if system_dir not in supplied
+        ]
         launcher = next((root / role).glob("launch-*.sh"))
         assert "gh-secret-value" not in launcher.read_text()
         assert ("GH_TOKEN" in environment) == (role == "validator")
