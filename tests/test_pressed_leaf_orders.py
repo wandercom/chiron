@@ -2,6 +2,8 @@
 
 REFACTOR-CANDIDATE defines the certified closure and witnesses. REVIEW-SCAN
 requires reproducible evidence for the same inputs, including native digests.
+Under A5, a receipt must preserve the full report's evidence as issued even
+when a caller later edits another copy of its metadata.
 """
 
 import json
@@ -15,7 +17,9 @@ import pytest
 from factory_core.manifest import digest_obj
 from factory_core.refactor_policy import projection
 from factory_runtime import review_lenses
+from factory_runtime.arch_scan import comparison
 from factory_runtime.git_snapshot import ObjectSnapshot
+from factory_runtime.refactor_graph import Graph
 from factory_runtime.refactor_scan import advisory, architecture, receipt
 from factory_runtime.review_objects import Catalog
 from factory_runtime.review_policy import Authority
@@ -73,6 +77,11 @@ def tray_report():
     return scan({ROOT: EMPTY}, {ROOT: EMPTY})
 
 
+def tray_advisory(repo):
+    base = snapshot({ROOT: EMPTY})
+    return advisory(repo, base.commit, [ROOT], base, snapshot({ROOT: EMPTY}))
+
+
 def review_inputs():
     def catalog():
         item = snapshot({ROOT: EMPTY})
@@ -103,8 +112,10 @@ def trimmed(report):
 
 def check_tray(report):
     subject = snapshot({ROOT: EMPTY})
+    policy = owner_policy(subject)["architecture"]
     native = report["architecture"]
     scanner = native["scanner"]
+    assert native["schema"] == "factory-arch-scan/1"
     assert scanner["config_sha256"] == digest_obj(scanner["config"]).removeprefix("sha256:")
     assert scanner["config"]["max_file_bytes"] == ARCH_FILE_LIMIT
     assert native["summary"] and not any(native["summary"].values())
@@ -120,6 +131,10 @@ def check_tray(report):
         evidence = graph["snapshots"][side]
         assert scanned["commit"] == evidence["commit"] == subject.commit
         assert scanned["tree"] == evidence["tree"] == subject.tree
+        assert scanned["policy"] == {
+            "revision": policy["revision"],
+            "sha256": digest_obj(policy).removeprefix("sha256:"),
+        }
         assert scanned["scope"]["files_scanned"] == 1
         assert scanned["scope"]["partial"] == evidence["reasons"] == []
         root, = evidence["entrypoints"]
@@ -201,18 +216,15 @@ def test_trim_then_review():
 @pytest.mark.parametrize("edit_receipt", [False, True], ids=["advisory", "receipt"])
 def test_advisory_scanner_belongs_to_each_report(tmp_path, edit_receipt):
     """Neither a shortened advisory nor its receipt may rewrite the other's evidence."""
-    def read():
-        base = snapshot({ROOT: EMPTY})
-        return advisory(tmp_path, base.commit, [ROOT], base, snapshot({ROOT: EMPTY}))
-
     def review():
         return review_lenses.advisory(tmp_path, *review_inputs(), include_matched=False)
 
-    prior = read()
+    prior = tray_advisory(tmp_path)
     clean = deepcopy(prior)
     prior_review = review()
     clean_review = deepcopy(prior_review)
-    full = read()
+    full = tray_advisory(tmp_path)
+    retained = receipt(full)
     issued = receipt(full)
     assert full == clean
     assert issued["digest"] == clean_review["native"]["digest"] == digest_obj(full)
@@ -221,19 +233,127 @@ def test_advisory_scanner_belongs_to_each_report(tmp_path, edit_receipt):
     saved = deepcopy(sibling)
     limits = edited["scanner"]["limits"]
     version = edited["scanner"]["python"]
-    assert limits["file_bytes"] == 128 * 1024  # REVIEW-SCAN's separate advisory limit.
+    assert version
+    # REVIEW-SCAN gives advisory its own per-side, per-file and result limits.
+    assert limits["files"] == 200
+    assert limits["total_bytes"] == 4 * 1024 * 1024
+    assert limits["file_bytes"] == 128 * 1024
+    assert limits["results"] == 50
     try:
         limits["file_bytes"] = 1
         version.clear()
         assert edited["scanner"]["limits"]["file_bytes"] == 1
         assert edited["scanner"]["python"] == []
         assert sibling == saved
+        assert retained["scanner"] == clean["scanner"]
         assert prior == clean
-        assert read() == clean
+        assert tray_advisory(tmp_path) == clean
         assert review() == prior_review == clean_review
     finally:
         limits["file_bytes"] = clean["scanner"]["limits"]["file_bytes"]
         version[:] = clean["scanner"]["python"]
+
+
+@pytest.mark.parametrize("detached", [False, True], ids=["returned", "json-copy"])
+def test_trimming_second_receipt_preserves_saved_advisory_scope(tmp_path, detached):
+    """Dropping the second count must leave both saved counts and the full digest valid."""
+    full = tray_advisory(tmp_path)
+    original_digest = digest_obj(full)
+    first = receipt(full)
+    second = receipt(full)
+    assert first == second
+    assert first["digest"] == original_digest
+    assert first["patch_count"] == 0
+    assert first["snapshots"] == full["snapshots"]
+
+    edited = json.loads(json.dumps(second)) if detached else second
+    removed = edited["snapshots"]["head"]["scope"].pop("files_scanned")
+    assert removed == 1
+    assert "files_scanned" not in edited["snapshots"]["head"]["scope"]
+    counts = [item["snapshots"]["head"]["scope"].get("files_scanned") for item in (full, first)]
+    assert counts == [1, 1]
+    assert digest_obj(full) == first["digest"] == original_digest
+    assert receipt(full) == first
+    if detached:
+        assert second == first
+
+
+def test_advisory_receipt_keeps_nested_scope_and_only_counts_suggestions(tmp_path):
+    """Editing an absence record must not rewrite a receipt or expose its omitted patch."""
+    base = snapshot({"seed.py": b"seed = 1\n", "sprout.py": b"def grows(wet): return False\n"})
+    head = snapshot({
+        "sprout.py": (
+            b"def grows(wet):\n"
+            b"    if wet:\n"
+            b"        return True\n"
+            b"    else:\n"
+            b"        return False\n"
+        ),
+    })
+    full = advisory(tmp_path, base.commit, ["seed.py", "sprout.py"], base, head)
+    original = deepcopy(full)
+    patch, = original["patch_candidates"]
+    assert patch["kind"] == "simplify-boolean-return" and patch["path"] == "sprout.py"
+    issued = receipt(full)
+    assert full == original
+    absent, = full["snapshots"]["head"]["scope"]["proven_absent"]
+    assert absent["path"] == "seed.py"
+    del full["snapshots"]["base"]["scope"]["files_scanned"]
+    del absent["path"]
+    assert issued == {
+        "schema": "factory-advisory-scan/1",
+        "digest": digest_obj(original),
+        "scanner": original["scanner"],
+        "snapshots": original["snapshots"],
+        "patch_count": 1,
+    }
+
+
+def test_architecture_receipts_preserve_policy_scope_and_summary():
+    """A second receipt must not change the original finding's policy, coverage or count."""
+    base = snapshot({ROOT: EMPTY, "leaf.ts": EMPTY})
+    head = snapshot({ROOT: b'import "./leaf";\n', "leaf.ts": EMPTY})
+    policy = owner_policy(base)
+    policy["architecture"]["rules"] = [{
+        "id": "no-leaf", "kind": "forbidden-dependency",
+        "from": [ROOT], "to": ["leaf.ts"], "to_packages": [],
+    }]
+    # Keep the unredacted detector output so the digest also has to cover a real finding.
+    arch = projection(policy)
+    sides = {"base": base, "head": head}
+    original = comparison(
+        base.commit, head.commit,
+        {side: Graph.read(item, arch).scan for side, item in sides.items()},
+        {side: item.objects for side, item in sides.items()},
+        arch["rules"],
+    )
+    assert original["snapshots"]["head"]["findings"]
+    assert original["summary"]["new"] == 1
+    expected = {
+        "schema": "factory-arch-scan/1",
+        "digest": digest_obj(original),
+        "scanner": original["scanner"],
+        "snapshots": {
+            side: {key: view[key] for key in ("commit", "tree", "policy", "scope")}
+            for side, view in original["snapshots"].items()
+        },
+        "summary": original["summary"],
+    }
+    # Isolate the input from scanner defaults even if a broken receipt leaks our edit.
+    full = deepcopy(original)
+    retained = receipt(full)
+    edited = receipt(full)
+    assert retained == edited == expected
+    assert architecture(base.commit, base, head, policy)["architecture"] == expected
+    del edited["scanner"]["config"]["max_file_bytes"]
+    del edited["snapshots"]["base"]["policy"]["revision"]
+    del edited["snapshots"]["head"]["policy"]["sha256"]
+    del edited["snapshots"]["base"]["scope"]["files_scanned"]
+    edited["snapshots"]["head"]["scope"]["partial"].append(ROOT)
+    edited["summary"]["new"] = 0
+    assert retained == expected
+    assert full == original
+    assert digest_obj(full) == retained["digest"]
 
 
 def modules(edges):
@@ -254,6 +374,11 @@ def members(edges):
 
 def check_snapshot(evidence, imports):
     reachable = members(imports)
+    # An edge can change the source blob without changing which modules are reachable.
+    subject = snapshot(modules(imports))
+    assert evidence["commit"] == subject.commit
+    assert evidence["tree"] == subject.tree
+    assert evidence["reasons"] == []
     assert sorted(node["path"] for node in evidence["nodes"]) == sorted(MODULES)
     assert evidence["edges_digest"] == digest_obj(evidence["edges"])
     edges = {e["id"]: (e["source"]["path"], e["target"]["path"]) for e in evidence["edges"]}
@@ -262,8 +387,10 @@ def check_snapshot(evidence, imports):
     root, = evidence["entrypoints"]
     assert root["id"]
     assert root["path"] == ROOT
+    assert root["blob"] == subject.objects[ROOT]
     for node in evidence["nodes"]:
         path = node["path"]
+        assert node["blob"] == subject.objects[path]
         if path not in reachable:
             assert node["status"] == "unreachable-within-certified-scope"
             continue
