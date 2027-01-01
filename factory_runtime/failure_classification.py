@@ -122,7 +122,10 @@ def classify_terminal_failure(
         owner="coder",
         code="candidate-failed-acceptance",
         summary=(
-            "The sealed oracle completed and the candidate did not satisfy "
+            "Behavior started without a recorded completion. "
+            "The candidate did not satisfy Validator acceptance."
+            if acceptance_lifecycle_required and acceptance_phase == "behavior-started"
+            else "The sealed oracle completed and the candidate did not satisfy "
             "Validator acceptance."
         ),
     )
