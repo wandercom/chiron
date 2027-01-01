@@ -106,7 +106,13 @@ def validate_document(name: str, document: Mapping[str, Any]) -> None:
     validator = jsonschema.Draft202012Validator(schema, registry=_schema_registry())
     errors = sorted(
         validator.iter_errors(document),
-        key=lambda error: (tuple(str(item) for item in error.absolute_path), error.message),
+        key=lambda error: (
+            tuple(
+                (0, item) if isinstance(item, int) else (1, str(item))
+                for item in error.absolute_path
+            ),
+            error.message,
+        ),
     )
     if not errors:
         return
