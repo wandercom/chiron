@@ -298,7 +298,9 @@ There is no Darwin verifier or production enable switch in this change.
 
 The Validator uses `harness/role_inputs.py prepare` to make separate author repositories.
 Coder receives source minus withheld tests; Tester receives selected public interfaces
-and specifications, or an empty tree with the behavioral brief. Fresh Git histories
+and specifications, or an empty tree with the behavioral brief. Both also get the committed
+`.kin`. `--exclude-record ID` (or its title, for one written without an ID) leaves a
+knowledge record out of one author's copy, with every link to it, and the Tester's `--exclude` leaves out `.kin` or part of it. Fresh Git histories
 prevent omitted files from leaking through prior commits. The Validator must also inspect
 semantic content; a digest cannot establish that a document contains no implementation.
 
@@ -1323,8 +1325,10 @@ may decide what the guard does.
 
 A launch records `memory_isolation` and prints it. `lane-only` means the lane sees its
 own Kindex and none of the operator's MCP servers, connectors or session memory: Claude Code
-and Codex lanes start without them. What Codex could not be asked to leave out is named at the
-launch. `beside-operator` (Cursor, Muse and Antigravity lanes) means the client has no such
+and Codex lanes start without them. Codex has no one switch for that, so the launch lists what
+it would load, turns each off, and lists again. An author whose Codex gives no such list, or
+still shows one on, is not started (exit 70), and the refusal says what to run.
+`beside-operator` (Cursor, Muse and Antigravity lanes) means the client has no such
 option: the operator's servers load beside the lane's Kindex. Cursor's hook refuses every call
 to one; Muse and Antigravity refuse only the calls they ask permission for, so there the rest
 is an instruction in the lane's brief. Codex also has no option against the operator's
@@ -1342,7 +1346,8 @@ starts without it.
 **Guidance** (`harness/lane_guidance.py`) is Kindex's own hooks run for that lane alone. A
 reviewer reads the lane's conversation in the background, against the lane's Kindex, and its
 advice comes back at the next prompt or tool call. The reviewer is a program the operator is
-already signed in to: the lane's own first, then another. `FACTORY_LANE_GUIDANCE` names one
+already signed in to, by that program's own word: the lane's own first, then another. It is
+shown no API key. `FACTORY_LANE_GUIDANCE` names one
 (`claude`, `codex` or `antigravity`) or turns it `off`. Its use counts against that plan. A
 relaunch keeps what the lane started with. Without a reviewer the hooks stay, and the launch
 says what is missing.

@@ -14,9 +14,9 @@ short advice back to the same agent. In a lane they run on the lane's own store 
   the operator's own reviewer command, which may hold what they know, is never used.
 
 ``FACTORY_LANE_GUIDANCE`` chooses the reviewer: ``auto`` (default: the lane's own program,
-else the first of Codex, Claude and Antigravity that starts), one of those by name, or ``off``
-for hooks without a reviewer. Guidance is advice: where it cannot run, the lane starts without
-it and its launch record says why.
+else the first of Codex, Claude and Antigravity, where it says it is signed in), one of those
+by name, or ``off`` for hooks without a reviewer. Guidance is advice: where it cannot run, the
+lane starts without it and its launch record says why.
 """
 
 from __future__ import annotations
@@ -30,6 +30,7 @@ import subprocess
 from collections.abc import Mapping
 from typing import Any
 
+import native_session
 import trusted_start
 
 #: The launcher's word to the wrapper for where the lane's hook command is. It never reaches
@@ -38,6 +39,9 @@ ENV = trusted_start.KINDEX_HOOKS_ENV
 SETTING = "FACTORY_LANE_GUIDANCE"
 #: Kindex's reviewers that use the operator's own sign-in, and the program of each.
 REVIEWERS = {"codex": "codex", "claude": "claude", "antigravity": "agy"}
+#: How each says whether it is signed in, as the lane's own preflight asks (lane_agent.py).
+STATUS = {"codex": ("login", "status"), "claude": ("auth", "status", "--json"),
+          "antigravity": ("login", "--status")}
 #: Which reviewer is the lane's own program.
 OWN = {"codex": "codex", "codex-interactive": "codex", "claude": "claude", "agy": "antigravity"}
 #: Where a program keeps its sign-in when the operator moved it. Folders, never secrets.
@@ -55,15 +59,41 @@ def _script(path: pathlib.Path, argv: list[str]) -> None:
         stream.write(f'#!/bin/sh\nexec {shlex.join(argv)} "$@"\n')
 
 
-def _starts(program: str, environ: Mapping[str, str]) -> bool:
-    """Whether the program runs at all: a wrapper that refuses its agent is not a reviewer."""
+def _own(environ: Mapping[str, str]) -> dict[str, str]:
+    """What a reviewer's program gets of the operator's environment: where their sign-in and
+    their programs are, never a key."""
+
+    return {"HOME": environ.get("HOME") or str(pathlib.Path.home()),
+            "PATH": environ.get("PATH", ""),
+            **{name: environ[name] for name in SIGN_IN_FOLDERS if environ.get(name)}}
+
+
+def _signed_in(name: str, program: str, environ: Mapping[str, str]) -> bool:
+    """Whether the program says that the operator is signed in to it, asked as it will run. A
+    wrapper that refuses its agent, or a program nobody is signed in to, is not a reviewer."""
 
     try:
-        return subprocess.run([program, "--version"], env=dict(environ), timeout=PROBE_S,
-                              stdin=subprocess.DEVNULL, capture_output=True,
-                              check=False).returncode == 0
-    except (OSError, subprocess.SubprocessError):
+        asked = subprocess.run(
+            [program, *STATUS[name]], timeout=PROBE_S, stdin=subprocess.DEVNULL,
+            capture_output=True, text=True, check=False,
+            env={**_own(environ), "USER": environ.get("USER", ""),
+                 "LANG": environ.get("LANG") or "C"})
+        return asked.returncode == 0 and (
+            name != "claude" or json.loads(asked.stdout).get("loggedIn") is True)
+    except (OSError, ValueError, AttributeError, subprocess.SubprocessError):
         return False
+
+
+def _program(name: str, environ: Mapping[str, str]) -> str | None:
+    """The program behind a reviewer: for Claude the launcher the operator chose, which may
+    hold another sign-in than the bare command."""
+
+    if name != "claude":
+        return shutil.which(REVIEWERS[name], path=environ.get("PATH", ""))
+    try:
+        return native_session.resolve_launcher(environ).path
+    except native_session.LauncherSelectionError:
+        return None
 
 
 def _reviewer(agent: str, environ: Mapping[str, str]) -> tuple[str, str, str]:
@@ -80,10 +110,10 @@ def _reviewer(agent: str, environ: Mapping[str, str]) -> tuple[str, str, str]:
     order = [wanted] if wanted != "auto" else list(dict.fromkeys(
         [*([OWN[agent]] if agent in OWN else []), *REVIEWERS]))
     for name in order:
-        program = shutil.which(REVIEWERS[name], path=path)
-        if program and _starts(program, environ):
+        program = _program(name, environ)
+        if program and _signed_in(name, program, environ):
             return name, os.path.abspath(program), ""
-    return "", "", "no reviewer starts here: " + ", ".join(REVIEWERS[name] for name in order)
+    return "", "", "no reviewer is signed in here: " + ", ".join(REVIEWERS[name] for name in order)
 
 
 def prepare(kin: pathlib.Path, repo: pathlib.Path, home: pathlib.Path, agent: str,
@@ -98,21 +128,19 @@ def prepare(kin: pathlib.Path, repo: pathlib.Path, home: pathlib.Path, agent: st
     path = "/usr/bin:/bin"
     settings = "sim:\n  enabled: false\n"
     if reviewer:
-        operator = environ.get("HOME") or str(pathlib.Path.home())
+        own = _own(environ)
         tmux = shutil.which("tmux", path=environ.get("PATH", ""))
         assert tmux is not None
         _script(programs / "tmux", [os.path.abspath(tmux)])
         # Kindex starts the reviewer with the lane's home; its sign-in is the operator's.
         _script(programs / REVIEWERS[reviewer],
-                ["/usr/bin/env", f"HOME={operator}", f"PATH={environ.get('PATH', '')}",
-                 *(f"{name}={environ[name]}" for name in SIGN_IN_FOLDERS if environ.get(name)),
-                 program])
+                ["/usr/bin/env", *(f"{name}={value}" for name, value in own.items()), program])
         if reviewer == "antigravity":
             # Kindex looks for this sign-in itself, under the home it was given.
             link = home / ".gemini" / "antigravity-cli"
             link.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
             if not link.is_symlink():
-                link.symlink_to(pathlib.Path(operator) / ".gemini" / "antigravity-cli")
+                link.symlink_to(pathlib.Path(own["HOME"]) / ".gemini" / "antigravity-cli")
         path = f"{programs}:{path}"
         settings = f"sim:\n  enabled: true\n  backend: {reviewer}\n"
     config = home / ".config" / "kindex" / "kin.yaml"

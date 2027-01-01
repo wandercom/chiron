@@ -14,9 +14,11 @@ hooks and plugins stay; these do not reach an author, whichever model runs the r
   plan.
 
 Claude Code takes all three as launch options (run against 2.1.358, 2027-01-01). Codex takes
-the servers, the connectors and the memory (codex-cli 0.180.0, same day); it has no option for
-the home folder's ``AGENTS.md``, so the lane's protocol says that such lines are not for it. Any
-other client is held by the boundary and that protocol text alone.
+the servers, the connectors and the memory (codex-cli 0.180.0, same day), and an author whose
+Codex cannot be shown to have left them out is not started. **Not enforced:** Codex has no
+option for the home folder's ``AGENTS.md``, so the lane's protocol says that such lines are not
+for it; and any other client loads what the operator gave it, held by the boundary and that
+protocol text alone.
 
 Nothing here writes the operator's configuration.
 """
@@ -25,7 +27,6 @@ from __future__ import annotations
 
 import json
 import pathlib
-import re
 import subprocess
 from collections.abc import Callable, Mapping
 
@@ -34,8 +35,17 @@ LANE_SERVERS = {"claude": ("kindex",)}
 OTHER_LANE_SERVERS = ("lane-kindex", "lane_kindex")
 #: Codex features that bring in servers or other sessions' notes.
 CODEX_FEATURES = ("apps", "memories")
-#: A name that can stand in a dotted ``-c`` path as it is.
-_BARE = re.compile(r"[A-Za-z0-9_-]+")
+
+
+class NotConfined(ValueError):
+    """An author's client could still load the operator's own servers or memory: no start."""
+
+    def __init__(self, what: str) -> None:
+        super().__init__(
+            f"{what}, so a Coder or Tester here could start with the operator's own servers, "
+            "connectors or memory. None was started. Run that command, put right what it "
+            "names, and start the lane again, or give the role to another model")
+
 
 #: For the lane's protocol, in every client.
 NOTE = (
@@ -69,41 +79,50 @@ def claude_settings(project: pathlib.Path, environ: Mapping[str, str]) -> dict[s
 
 def codex_arguments(executable: str, cwd: pathlib.Path, environ: Mapping[str, str], *,
                     within: Callable[[list[str]], list[str]] = list,
-                    timeout: float = 10) -> tuple[list[str], list[str]]:
-    """Codex options that leave out the operator's MCP servers, connectors and memory, and what
-    could not be left out. Codex itself is asked what it has: it stops at a feature or a server
-    it does not know, and its own list is the only one that counts every place a server can
-    come from. ``within`` puts the question where the lane's Codex will run (a boundary)."""
+                    timeout: float = 30) -> list[str]:
+    """Codex options that leave out the operator's MCP servers, connectors and memory.
+
+    Codex itself is asked what it has: it stops at a feature or a server it does not know, and
+    its own list is the only one that counts every place a server can come from. It is then
+    asked again with the options, so what counts is what this launch would load. ``within`` puts
+    the questions where the lane's Codex will run (a boundary). Where Codex does not answer, or
+    still has one of them, the author does not start: by the time it calls a tool it could
+    already have read what these bring."""
 
     def ask(*argv: str) -> str:
-        done = subprocess.run(within([executable, *argv]), cwd=cwd, env=dict(environ),
-                              timeout=timeout,
-                              stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                              check=False)
+        said = f"`codex {' '.join(argv[-3:] if argv[-1] == '--json' else argv[-2:])}`"
+        try:
+            done = subprocess.run(within([executable, *argv]), cwd=cwd, env=dict(environ),
+                                  timeout=timeout,
+                                  stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                  check=False)
+        except (OSError, subprocess.SubprocessError) as error:
+            raise NotConfined(f"{said} did not run ({type(error).__name__})") from error
         if done.returncode != 0:
-            raise ValueError(f"codex {' '.join(argv)} ended with {done.returncode}")
+            raise NotConfined(f"{said} ended with {done.returncode}")
         return done.stdout
 
-    options: list[str] = []
-    left: list[str] = []
-    try:
-        known = {line.split()[0] for line in ask("features", "list").splitlines() if line.split()}
-        for feature in CODEX_FEATURES:
-            if feature in known:
-                options += ["-c", f"features.{feature}=false"]
-    except (OSError, ValueError, subprocess.SubprocessError) as error:
-        left.append(f"connectors and memory ({error})")
-    try:
-        servers = json.loads(ask("mcp", "list", "--json"))
-        names = [entry["name"] for entry in servers if entry.get("enabled") is not False]
-        for name in names:
-            if name in OTHER_LANE_SERVERS:
-                continue
-            if _BARE.fullmatch(name):
-                options += ["-c", f"mcp_servers.{name}.enabled=false"]
-            else:
-                left.append(f"MCP server {name!r}")
-    except (OSError, ValueError, KeyError, TypeError, AttributeError,
-            subprocess.SubprocessError) as error:
-        left.append(f"MCP servers ({error})")
-    return options, left
+    def features(*options: str) -> dict[str, bool]:
+        rows = [line.split() for line in ask(*options, "features", "list").splitlines()]
+        return {row[0]: row[-1] != "false" for row in rows if row and row[0] in CODEX_FEATURES}
+
+    def servers(*options: str) -> list[str]:
+        try:
+            return [str(entry["name"]) for entry in json.loads(
+                        ask(*options, "mcp", "list", "--json"))
+                    if entry.get("enabled") is not False
+                    and entry["name"] not in OTHER_LANE_SERVERS]
+        except (ValueError, KeyError, TypeError, AttributeError) as error:
+            if isinstance(error, NotConfined):
+                raise
+            raise NotConfined("`codex mcp list --json` gave no list of servers") from error
+
+    options = [part for name in features() for part in ("-c", f"features.{name}=false")]
+    # One table, not a dotted path for each: a path has no way to write a name with a dot.
+    if off := ",".join(f"{json.dumps(name)}={{enabled=false}}" for name in servers()):
+        options += ["-c", f"mcp_servers={{{off}}}"]
+    if options:
+        left = [name for name, on in features(*options).items() if on] + servers(*options)
+        if left:
+            raise NotConfined(f"Codex keeps {', '.join(map(repr, left))} on when told not to")
+    return options

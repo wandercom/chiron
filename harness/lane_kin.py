@@ -2,8 +2,9 @@
 
 Each author starts from the ``.kin`` its checkout holds and changes it in its own copy
 (``role_inputs.py``, ``lane_kindex.py``). Neither sees the other's while they work. Once the
-Validator brings their work together, this does the same for what they recorded, against the
-commit both started from.
+Validator brings their work together, this does the same for what they recorded. An author's
+change is measured from what that author was given, which its input receipt names: knowledge
+withheld from one author was not removed by it, and the repository keeps it.
 
 Kindex's knowledge export is a set of records that are only ever added, so nothing in it can
 conflict: every record either author added is kept, and one that an author removed is gone. The
@@ -15,7 +16,7 @@ the Validator's. A live graph (``.kin/local``) and the signed events are never r
 from __future__ import annotations
 
 import argparse
-import hashlib
+import dataclasses
 import importlib
 import json
 import os
@@ -24,6 +25,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+from collections.abc import Sequence
 from pathlib import Path, PurePosixPath
 from typing import Any
 
@@ -35,12 +37,14 @@ from factory_runtime.host_git import run_host_git, run_host_git_bounded  # noqa:
 
 record = (importlib.import_module("harness.run_record") if __package__
           else importlib.import_module("run_record"))
+role_inputs = (importlib.import_module("harness.role_inputs") if __package__
+               else importlib.import_module("role_inputs"))
 
 AUTHORS = ("coder", "tester")
 KIN = PurePosixPath(".kin")
 #: Never taken from a lane: a live graph, and events that only Kinbase signs.
 RUNTIME = (KIN / "local", KIN / "events")
-EXPORTS = (".kin/knowledge.jsonl", ".kin/knowledge.json")
+EXPORTS = role_inputs.KNOWLEDGE
 GENERATED = (".kin/index.json", ".kin/code-map.json")
 MAX_FILE = 64 * 1024 * 1024
 MAX_FILES = 10_000
@@ -92,82 +96,137 @@ def _lane(repository: Path) -> Files:
     return found
 
 
-def _encoded(value: Any) -> str:
-    """A record as Kindex writes it, which is also what its digest is taken of."""
-    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+@dataclasses.dataclass(frozen=True)
+class Author:
+    """One author's ``.kin`` as it stands now, and what it was given of the repository's."""
+
+    files: Files
+    given: frozenset[str] = frozenset()
+    withheld: tuple[str, ...] = ()
+    #: It was not given all of the source, so a map of the code it made has gaps of its own.
+    partial: bool = False
+
+    def start(self, name: str, base: Files) -> bytes | None:
+        """This file as the author first had it. What it was never given it cannot remove."""
+        if name not in base or name not in self.given:
+            return None
+        return role_inputs.without_records(name, base[name], list(self.withheld))
 
 
 def _records(name: str, raw: bytes | None) -> dict[str, dict[str, Any]]:
-    if raw is None:
-        return {}
-    text = raw.decode("utf-8")
-    rows = ([json.loads(line) for line in text.splitlines() if line.strip()]
-            if name.endswith(".jsonl") else list(json.loads(text)["records"].values()))
-    if not all(isinstance(row, dict) and isinstance(row.get("id"), str) for row in rows):
-        raise ValueError("a record has no id")
-    return {hashlib.sha256(_encoded(row).encode()).hexdigest(): row for row in rows}
+    rows = role_inputs.knowledge_records(name, raw) if raw else []
+    return {role_inputs.record_digest(row): row for row in rows}
 
 
-def _knowledge(name: str, base: bytes | None, sides: list[bytes | None]
-               ) -> tuple[bytes, list[int]]:
+def _knowledge(name: str, base: Files, authors: Sequence[Author]) -> tuple[bytes, list[int]]:
     """Every record an author added, without those one removed; and how many each added."""
-    start = _records(name, base)
-    ends = [_records(name, side) for side in sides]
-    kept = {digest: row for digest, row in start.items() if all(digest in end for end in ends)}
-    for end in ends:
-        kept.update({digest: row for digest, row in end.items() if digest not in start})
-    added = [len(end.keys() - start.keys()) for end in ends]
-    if name.endswith(".jsonl"):
-        ordered = sorted(kept.items(), key=lambda item: (item[1]["id"], item[0]))
-        return "".join(_encoded(row) + "\n" for _, row in ordered).encode(), added
-    envelope = json.loads((base or next(filter(None, sides))).decode("utf-8"))
-    return (json.dumps({**envelope, "records": kept}, indent=2, sort_keys=True,
-                       ensure_ascii=False) + "\n").encode(), added
+    kept = _records(name, base.get(name))
+    fresh: dict[str, dict[str, Any]] = {}
+    added = []
+    for author in authors:
+        end = _records(name, author.files.get(name))
+        # Each record it was given, as it was given it, by the digest the repository has it under.
+        given = {role_inputs.record_digest(row): digest
+                 for digest, whole in _records(name, base.get(name)).items()
+                 if name in author.given
+                 and (row := role_inputs.visible(whole, list(author.withheld))) is not None}
+        # Links to a withheld record were not its to drop: a new version of theirs keeps them.
+        unseen = {}
+        for shown, digest in given.items():
+            if shown not in end:
+                gone = kept.pop(digest, None)
+                if gone is not None and shown != digest:
+                    unseen[role_inputs.record_name(gone)] = [
+                        link for link in gone["connections"]
+                        if role_inputs.link_names(link) & set(author.withheld)]
+        new = [row for digest, row in end.items() if digest not in given]
+        added.append(len(new))
+        for row in new:
+            if links := unseen.get(role_inputs.record_name(row)):
+                row = {**row, "connections": [*(row.get("connections") or []), *links]}
+            fresh[role_inputs.record_digest(row)] = row
+    rows = list({**kept, **fresh}.items())
+    if all(row.get("id") for _, row in rows):  # Kindex's order; otherwise new ones come last
+        rows.sort(key=lambda item: (str(item[1]["id"]), item[0]))
+    like = base.get(name) or next(raw for author in authors if (raw := author.files.get(name)))
+    return role_inputs.knowledge_bytes(name, [row for _, row in rows], like), added
 
 
-def _generated(name: str, base: bytes | None, sides: list[bytes | None]) -> bytes | None:
-    """Kindex's own merge of its index or code map; None where it declines or is missing."""
+def _generated(name: str, base: bytes | None, sides: Sequence[bytes]) -> bytes:
+    """Kindex's own merge of its index or code map; ValueError where it declines or is missing."""
     lite = os.environ.get("FACTORY_KINDEX_LITE_BIN") or shutil.which("kindex-lite")
     kin = Path(lite).resolve().parent / "kin" if lite else None
-    if kin is None or not os.access(kin, os.X_OK):
-        return None
-    with tempfile.TemporaryDirectory(prefix="factory-kin-") as temporary:
-        files = [Path(temporary) / part for part in ("base", "ours", "theirs")]
-        for path, content in zip(files, (base, *sides), strict=True):
-            path.write_bytes(content or b"")
-        done = subprocess.run([kin, "merge-kin", *files, name], capture_output=True, timeout=120,
-                              cwd=temporary, env={"HOME": temporary, "PATH": "/usr/bin:/bin"})
-        return files[1].read_bytes() if done.returncode == 0 else None
+    if len(sides) == 2 and kin is not None and os.access(kin, os.X_OK):
+        with tempfile.TemporaryDirectory(prefix="factory-kin-") as temporary:
+            files = [Path(temporary) / part for part in ("base", "ours", "theirs")]
+            for path, content in zip(files, (base or b"", *sides), strict=True):
+                path.write_bytes(content)
+            done = subprocess.run([kin, "merge-kin", *files, name], capture_output=True,
+                                  timeout=120, cwd=temporary,
+                                  env={"HOME": temporary, "PATH": "/usr/bin:/bin"})
+            if done.returncode == 0:
+                return files[1].read_bytes()
+    raise ValueError("both authors changed it")
 
 
-def combine(base: Files, coder: Files, tester: Files) -> tuple[Files, list[str], dict[str, int]]:
+def _side(name: str, before: bytes | None, author: Author) -> bytes | None:
+    """The repository's index or code map as this author's change leaves it. One made from a
+    part of the source adds to it: what such a map does not hold says nothing of the rest."""
+    end = author.files.get(name)
+    if not author.partial or before is None:
+        return end
+    return before if end is None else _generated(name, None, (end, before))
+
+
+def combine(base: Files, coder: Author, tester: Author
+            ) -> tuple[Files, list[str], dict[str, int]]:
     """The ``.kin`` with both authors' changes, the files nobody can settle but the Validator,
-    and how many pieces of knowledge each author added."""
+    and how many pieces of knowledge each author added.
+
+    An author's change is what differs from the ``.kin`` that author was given, never from the
+    repository's: a file or record withheld from it is missing there, not removed by it."""
     merged: Files = {}
     conflicts = []
     added = dict.fromkeys(AUTHORS, 0)
-    for name in sorted({*base, *coder, *tester}):
-        before, sides = base.get(name), [coder.get(name), tester.get(name)]
+    authors = (coder, tester)
+    for name in sorted({*base, *coder.files, *tester.files}):
+        before = base.get(name)
+        changed = [author for author in authors
+                   if author.files.get(name) != author.start(name, base)]
+        ends = [author.files.get(name) for author in changed]
         result: bytes | None
-        if name in EXPORTS and any(side != before for side in sides):
+        if not changed:
+            result = before
+        elif name in EXPORTS:
+            other = next((each for each in EXPORTS if each != name and each in base), None)
+            if before is None and other:
+                conflicts.append(f"{name}: the repository keeps its records in {other}")
+                continue
             try:
-                result, counts = _knowledge(name, before, sides)
+                result, counts = _knowledge(name, base, authors)
             except (ValueError, KeyError, TypeError, AttributeError) as error:
                 conflicts.append(f"{name}: {error}")
                 continue
             added = {role: added[role] + count for role, count in zip(AUTHORS, counts, strict=True)}
-            if not result.strip() and None in sides:
+            if not _records(name, result) and None in ends:
                 result = None
-        elif sides[0] == sides[1] or sides[1] == before:
-            result = sides[0]
-        elif sides[0] == before:
-            result = sides[1]
-        else:
-            result = (_generated(name, before, sides)
-                      if name in GENERATED and None not in sides else None)
-            if result is None:
-                conflicts.append(f"{name}: both authors changed it")
+        elif name in GENERATED:
+            try:
+                sides = [side for side in dict.fromkeys(
+                    _side(name, before, author) for author in changed) if side != before]
+                result = (_generated(name, before, [side for side in sides if side is not None])
+                          if len(sides) == 2 else next(iter(sides), before))
+            except ValueError as error:
+                conflicts.append(f"{name}: {error}")
                 continue
+        elif before is not None and any(author.start(name, base) is None for author in changed):
+            conflicts.append(f"{name}: an author it was withheld from wrote one of its own")
+            continue
+        elif len(set(ends)) > 1:
+            conflicts.append(f"{name}: both authors changed it")
+            continue
+        else:
+            result = ends[0]
         if result is not None:
             merged[name] = result
     return merged, conflicts, added
@@ -183,10 +242,12 @@ def _write(candidate: Path, base: Files, merged: Files) -> list[str]:
                 break
             if folder.is_symlink():
                 raise ValueError(f"{folder} is a link")
+        if merged.get(name) == base.get(name):
+            continue  # neither author changed it, so what the candidate holds stays
         now = target.read_bytes() if target.is_file() else None
         if now == merged.get(name):
             continue
-        if now not in (None, base.get(name)):
+        if now != base.get(name):
             raise ValueError(f"{target} already differs from the commit both authors started from")
         changed.append(name)
     for name in changed:
@@ -202,9 +263,12 @@ def _write(candidate: Path, base: Files, merged: Files) -> list[str]:
 def run(runs: Path, name: str, candidate: Path | None) -> dict[str, Any]:
     root, task = record.load(runs, name)
     base = _base(Path(task["repository"]), task["resolved_commit"])
-    lanes = [_lane(Path(record.read_json(root / "inputs" / f"{role}.json")["repository"]))
-             for role in AUTHORS]
-    merged, conflicts, added = combine(base, *lanes)
+    receipts = [record.read_json(root / "inputs" / f"{role}.json") for role in AUTHORS]
+    merged, conflicts, added = combine(base, *(
+        Author(_lane(Path(receipt["repository"])), frozenset(receipt["files"]),
+               tuple(receipt.get("excluded_records", ())),
+               receipt["role"] == "tester" or bool(receipt["excludes"]))
+        for receipt in receipts))
     result: dict[str, Any] = {
         "added": added, "conflicts": conflicts,
         "changed": sorted(name for name in {*base, *merged} if base.get(name) != merged.get(name)

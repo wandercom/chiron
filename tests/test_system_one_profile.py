@@ -111,5 +111,3 @@ jev_screen._http_request()
         capture_output=True, timeout=8,
     )
     assert missing.returncode == 78 and missing.stdout == b""
-
-

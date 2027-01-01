@@ -78,12 +78,18 @@ _PATH_KEYS = frozenset({
     "absolute_path", "filepath", "filename", "file", "paths", "absolute_paths",
     "target_directory", "cwd", "workdir", "working_directory",
 })
+#: Those of them that say where a command runs.
+_RUN_IN = ("cwd", "workdir", "working_directory")
 _URL = re.compile(r"^(?:https?|ftp|ssh|git|s3|gs)://", re.IGNORECASE)
 _SCP_LIKE = re.compile(r"^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:")
 #: This host's own loopback: a program of the project, under test, is not off the host.
 _LOOPBACK = re.compile(
     r"^(?:https?|ftp)://(?:[^/@]*@)?(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[::1\])"
     r"(?=[:/?#]|$)", re.IGNORECASE)
+_HOST_PATH = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*:")
+_LOCAL_HOST = re.compile(
+    r"^(?:[^/@]*@)?(?:localhost|127(?:\.\d{1,3}){3}|0\.0\.0\.0|\[?::1\]?)(?=[:/?#]|$)",
+    re.IGNORECASE)
 _HOME_WORD = re.compile(r"^(?:~|\$HOME\b|\$\{HOME\})")
 _PATCH_FILE = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$|^\*\*\* Move to: (.+)$")
 #: Shell words that open a redirect; the word after them (or glued to them) is a path.
@@ -202,6 +208,32 @@ _CHANGES_LAST = frozenset({"cp", "install", "rsync", "ln", "scp", "ditto"})
 #: Commands whose first argument is a pattern or a script, not a path.
 _PATTERN_FIRST = frozenset({"grep", "egrep", "fgrep", "rg", "ag", "sed", "gsed", "awk", "gawk",
                             "mawk", "jq"})
+#: Commands that read the content of what they name: a path of theirs inside the project can be
+#: a link that leaves it. Any other command may run the project's own toolchain through one.
+_READS = frozenset({
+    "cat", "head", "tail", "less", "more", "bat", "nl", "tac", "od", "xxd", "hexdump",
+    "strings", "base64", "sort", "uniq", "cut", "paste", "wc", "diff", "cmp", "comm",
+    "cp", "scp", "rsync", "ditto", "tar", "zip", "sha256sum", "shasum", "md5sum",
+}) | _PATTERN_FIRST
+#: Commands that only print the words they are given.
+_PRINTS = frozenset({"echo", "printf"})
+#: Commands that open a connection to what they name, each with its one-letter options that
+#: take a value. curl and wget name any number of addresses; the others name one host first.
+_CONNECTS = {
+    "curl": "AbcCdDeEFHKmoPQrtTuUwxXyYz", "wget": "aABDeiIloOPQRtTUwX",
+    "ssh": "BbcDEeFIiJLlmOoPpQRSWw", "sftp": "BbcDFiJloPRSsX", "telnet": "belnSX",
+    "nc": "IiMmOPpqsTVwXx", "ncat": "cegGiIoxpswm", "netcat": "IiMmOPpqsTVwXx",
+}
+#: Their long options that take no value; any other takes the word after it.
+_NO_VALUE = frozenset({
+    "silent", "show-error", "fail", "fail-with-body", "fail-early", "location", "insecure",
+    "verbose", "include", "head", "compressed", "get", "globoff", "remote-name",
+    "remote-header-name", "remote-time", "no-buffer", "progress-bar", "no-progress-meter",
+    "create-dirs", "ipv4", "ipv6", "http1.0", "http1.1", "http2", "http3", "location-trusted",
+    "parallel", "path-as-is", "quiet", "no-verbose", "continue", "no-check-certificate",
+    "recursive", "mirror", "no-parent", "no-clobber", "timestamping", "page-requisites",
+    "convert-links", "spider", "content-disposition", "server-response",
+})
 _PATTERN_OPTIONS = ("-e", "--regexp", "--expression")
 #: Git subcommands that change the repository or the working tree they run in.
 _GIT_CHANGES = frozenset({
@@ -317,13 +349,36 @@ def _changed(name: str, arguments: Sequence[str]) -> set[int]:
     return set()
 
 
-def _shell_targets(command: object) -> Iterator[Access]:
+def _hosts(name: str, arguments: Sequence[str]) -> Iterator[str]:
+    """The places a connecting command names without an address's scheme (``curl host/path``,
+    ``ssh host``). This host's loopback is none, nor is a name only the shell knows (``$URL``)."""
+
+    valued, after = _CONNECTS[name], False
+    for word in arguments:
+        if after:
+            after = False
+        elif word.startswith("--"):
+            after = "=" not in word and word[2:] not in _NO_VALUE
+        elif word.startswith("-") and len(word) > 1:
+            letter = next((index for index, each in enumerate(word) if each in valued), None)
+            after = letter == len(word) - 1  # otherwise its value is glued to it
+        else:
+            if not (_LOCAL_HOST.match(word) or _URL.match(word) or _SCP_LIKE.match(word)
+                    or word.startswith(("$", "/", "."))):
+                yield word
+            if name not in ("curl", "wget"):
+                return
+
+
+def _shell_targets(command: object, at: str = "") -> Iterator[Access]:
     """The paths and addresses a command line names, each as something it reads or changes.
 
     Read from the words alone: enough to keep an ordinary command to the project and to keep a
-    readable run unchanged, and no more than that. A command can hide what it does."""
+    readable run unchanged, and no more than that. A command can hide what it does. ``at`` is
+    the folder the request asks to run it in."""
 
-    moved = ""  # where a `cd` in the same command line went, for the relative paths after it
+    # Where that, or a `cd` in the same command line, went, for the relative paths after it.
+    moved = at.rstrip("/") + "/" if at else ""
     for words in _shell_commands(command):
         start = _command_start(words)
         name = posixpath.basename(words[start]) if start < len(words) else ""
@@ -345,6 +400,10 @@ def _shell_targets(command: object) -> Iterator[Access]:
             redirected = not redirect.group(1)
             if target and not target.startswith("&"):  # "&" names another open stream
                 yield Access("write" if ">" in word else "use", _from(moved, target))
+        if name in _CONNECTS:
+            yield from (Access("network", host) for host in _hosts(name, arguments))
+        if name in _PRINTS and not any("`" in word for word in arguments):
+            arguments = []  # words to print, not places
         changed = _changed(name, arguments)
         pattern: int | None = None
         if name in _PATTERN_FIRST and not any(
@@ -357,10 +416,12 @@ def _shell_targets(command: object) -> Iterator[Access]:
                 continue
             kind = "write" if index in changed else "use"
             for part in (word, *word.split("=", 1)[1:]):
-                if _URL.match(part) or _SCP_LIKE.match(part):
-                    if not _LOOPBACK.match(part):
+                if _URL.match(part) or _SCP_LIKE.match(part) or (
+                        name in ("scp", "rsync") and _HOST_PATH.match(part)):
+                    if not (_LOOPBACK.match(part) or _LOCAL_HOST.match(part)):
                         yield Access("network", part)
-                elif _reaches_out(part) or kind == "write" and not word.startswith("-"):
+                elif _reaches_out(part) or not word.startswith("-") and (
+                        kind == "write" or index >= 0 and name in _READS):
                     yield Access(kind, _from(moved, part))
         if name in ("cd", "pushd") and arguments:
             moved = _from(moved, arguments[-1]).rstrip("/") + "/"
@@ -389,7 +450,9 @@ def _accesses(tool_name: str, tool_input: Mapping[str, object]) -> list[Access]:
             # A search's own words are the model's text, so the record names only the tool.
             found.append(Access("network", target[:200] or name))
     if lowered in _SHELL_TOOLS:
-        found.extend(_shell_targets(tool_input.get("command") or tool_input.get("cmd")))
+        at = next((value for key, value in tool_input.items() if key.lower() in _RUN_IN
+                   and isinstance(value, str) and value), "")
+        found.extend(_shell_targets(tool_input.get("command") or tool_input.get("cmd"), at))
     if lowered in _PATCH_TOOLS or (lowered in _SHELL_TOOLS and "apply_patch" in str(
             tool_input.get("command") or "")):
         found.extend(_patch_targets(tool_input.get("input") or tool_input.get("patch")
@@ -401,9 +464,7 @@ def _accesses(tool_name: str, tool_input: Mapping[str, object]) -> list[Access]:
         for text in _strings(value):
             if text:
                 # A working-directory option is where a command runs: reading it is enough.
-                found.append(Access("use" if key.lower() in ("cwd", "workdir",
-                                                             "working_directory") else kind,
-                                    text))
+                found.append(Access("use" if key.lower() in _RUN_IN else kind, text))
     if lowered in ("glob", "grep", "find", "file_search"):
         pattern = tool_input.get("pattern")
         if isinstance(pattern, str) and (pattern.startswith("/") or _HOME_WORD.match(pattern)):

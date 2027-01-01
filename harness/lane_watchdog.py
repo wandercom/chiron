@@ -938,7 +938,7 @@ class LaneWatch:
         except OSError:
             state["log_drained"] = False
         self._forward_questions(launch, state, _asked_in(text, _lane_dialogue().questions_in))
-        self._record_needs(launch, _asked_in(text, _lane_needs().needs_in))
+        self._owe_needs(state, _asked_in(text, _lane_needs().needs_in))
         if launch.get("terminal"):
             # Screen text cannot distinguish the assistant from a displayed tool fixture.
             # Its wrapper can prove exit, but cannot certify an agent completion claim.
@@ -1550,7 +1550,7 @@ class LaneWatch:
             told = state.setdefault("needs_told", [])
             fresh = [need for need in _screen_asks(shown.stdout, "NEED")
                      if _question_key(need) not in told]
-            self._record_needs(launch, fresh)
+            self._owe_needs(state, fresh)
             told.extend(dict.fromkeys(_question_key(need) for need in fresh))
             del told[:-_TOLD_CAP]
             self._write_state(state)
@@ -1889,6 +1889,9 @@ class LaneWatch:
             "needs_told": [
                 key for key in prior.get("needs_told", []) if isinstance(key, str)
             ][-_TOLD_CAP:] if isinstance(prior.get("needs_told"), list) else [],
+            "needs_owed": [
+                need for need in prior.get("needs_owed", []) if isinstance(need, str)
+            ][-_OWED_CAP:] if isinstance(prior.get("needs_owed"), list) else [],
             # How far each refusal spool has been read: a slot's spool outlives a life.
             "needs_read": {
                 path: offset for path, offset in prior["needs_read"].items()
@@ -2077,24 +2080,39 @@ class LaneWatch:
                 self._settle_questions(state)
                 self._write_state(state)
         try:
-            self._ingest_needs(self.launch(), _load_json(self.state_path))
+            self._settle_needs(self.launch(), _load_json(self.state_path))
         except (OSError, ValueError, KeyError, TypeError, RuntimeError):
-            pass  # a spool that cannot be read now is read at the next check
+            pass  # what could not be read, recorded or told now is at the next check
         self._deliver_notices()
         return verdict
 
-    def _record_needs(self, launch: Mapping[str, Any], needs: list[str]) -> None:
-        """Each ``FACTORY_NEED:`` the lane asked for goes to the Validator through the needs
-        channel (lane_needs.py); the lane is not paused for it."""
+    def _owe_needs(self, state: dict[str, Any], needs: list[str]) -> None:
+        """Each ``FACTORY_NEED:`` the lane asked for, kept in the watch state with the place it
+        was read up to until it is recorded (``_settle_needs``). The lane is not paused for it."""
+        owed = state.setdefault("needs_owed", [])
+        # The refusal's own example of an ask, shown back on a screen, is none.
+        owed.extend(need for need in needs if not need.startswith("<") and need not in owed)
+        del owed[:-_OWED_CAP]
+
+    def _settle_needs(self, launch: Mapping[str, Any], state: dict[str, Any]) -> None:
+        """Record what the lane was refused, then what it asked for, and tell the coordinators
+        (lane_needs.py). In that order: a lane is refused first and asks for it after."""
         channel = _lane_needs()
-        lane = str(launch.get("lane") or self.slot)
-        for need in needs:
-            if need.startswith("<"):
-                continue  # the refusal's own example of an ask, shown back on a screen
-            try:
-                channel.record_need(self.root, lane=lane, origin="asked", text=need)
-            except (OSError, channel.NeedsError):
-                continue
+        try:
+            self._ingest_needs(launch, state)
+            owed = state.get("needs_owed") or []
+            while owed:
+                try:
+                    channel.record_need(self.root, lane=str(launch.get("lane") or self.slot),
+                                        origin="asked", text=owed[0])
+                except channel.JournalUnusable:
+                    raise
+                except channel.NeedsError:
+                    pass  # it is no need this channel can hold
+                owed.pop(0)
+                self._write_state(state)
+        finally:
+            channel.tell_owed(self.root)
 
     def _ingest_needs(self, launch: Mapping[str, Any], state: dict[str, Any]) -> None:
         """Record the refusals the lane's project-boundary hook spooled where it could write:
@@ -2113,7 +2131,8 @@ class LaneWatch:
             if offset:
                 read[str(spool)] = offset
         if state and read != (state.get("needs_read") or {}):
-            self._write_state({**state, "needs_read": read})
+            state["needs_read"] = read
+            self._write_state(state)
 
     def _check(self) -> str:
         launch = self.launch()

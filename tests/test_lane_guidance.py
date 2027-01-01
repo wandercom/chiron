@@ -27,7 +27,11 @@ def machine(tmp_path):
 
     def install(*names, status=0):
         for name in names:
-            (tools / name).write_text(f"#!/bin/sh\nexit {status}\n")
+            # Asked for its sign-in, each answers as the real one does.
+            (tools / name).write_text(
+                f"#!/bin/sh\n/usr/bin/env > {tmp_path}/{name}.environment\n"
+                f'echo \'{{"loggedIn": {"false" if status else "true"}}}\'\n'
+                f"exit {0 if name == 'claude' else status}\n")
             (tools / name).chmod(0o755)
 
     install("tmux")
@@ -59,6 +63,30 @@ def test_the_lanes_own_program_reviews_first_and_another_stands_in(machine):
     machine.install("codex")
     assert machine.prepare("codex")["reviewer"] == "codex"
     assert "backend: codex" in settings(machine.home)
+
+
+def test_a_program_nobody_is_signed_in_to_is_not_a_reviewer(machine):
+    machine.install("codex", "claude", status=1)
+    machine.install("agy")
+    assert machine.prepare("claude")["reviewer"] == "antigravity"
+    machine.install("agy", status=1)
+    record = machine.prepare("claude")
+    assert record["reviewer"] is None and "signed in" in record["missing"]
+
+
+def test_asking_for_a_sign_in_shows_the_program_no_key(machine):
+    machine.install("codex")
+    machine.prepare("codex", OPENAI_API_KEY="fixture-not-a-key")
+    given = (machine.tmp / "codex.environment").read_text()
+    assert f"CODEX_HOME={machine.tmp / 'codex-home'}" in given
+    assert "fixture-not-a-key" not in given and "KIN_SIM_COMMAND" not in given
+
+
+def test_claude_reviews_through_the_launcher_the_operator_chose(machine):
+    machine.install("claude", "my-claude")
+    record = machine.prepare("claude", FACTORY_CLAUDE_LAUNCHER="my-claude")
+    assert record["program"].endswith("/my-claude")
+    assert not (machine.tmp / "claude.environment").exists()
 
 
 def test_a_wrapper_that_refuses_its_agent_is_not_a_reviewer(machine):

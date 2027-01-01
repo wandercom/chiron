@@ -120,5 +120,3 @@ def test_exact_prompt_bytes_at_consumption(tmp_path, monkeypatch):
     prompt.write_bytes(b"fixture\r\n")
     with pytest.raises(ValueError, match="prompt changed"):
         lane.argv_prompt(prompt, tmp_path, expected_sha256=digest)
-
-

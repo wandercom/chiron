@@ -1101,15 +1101,16 @@ class Host:
                              f" {str(update.get('status') or '')}")
         elif method == "session/request_permission" and "id" in frame:
             call = _dict(params.get("toolCall"))
-            raw = call.get("rawInput")
+            raw = _dict(call.get("rawInput"))
+            if isinstance(raw.get("CommandLine"), str):  # Antigravity's name for it
+                raw = {**raw, "command": raw["CommandLine"]}
             paths = [str(_dict(place).get("path")) for place in (call.get("locations") or [])
                      if _dict(place).get("path")]
             self.ask({"kind": "permission", "id": frame["id"],
                       "choices": params.get("options"),
                       "request": (ACP_TOOLS.get(str(call.get("kind")))
                                   or str(call.get("kind") or call.get("title") or ""),
-                                  {**(raw if isinstance(raw, dict) else {}),
-                                   **({"paths": paths} if paths else {})}),
+                                  {**raw, **({"paths": paths} if paths else {})}),
                       "what": f"{call.get('kind') or 'tool'} "
                               f"{str(call.get('title') or call.get('toolCallId') or '')[:400]}"})
         elif "id" in frame:

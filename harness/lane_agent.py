@@ -1226,15 +1226,18 @@ def run_lane(
                     if author_bound and dialect == "claude" else None)
             if author_bound and dialect == "codex":
                 # An author gets its lane's server alone; the operator's stay configured for
-                # their own sessions. What Codex will not leave out, the boundary refuses.
-                options, left = author_config.codex_arguments(
-                    launcher.path, pathlib.Path.cwd(), child_env)
+                # their own sessions. A Codex that cannot be shown to leave them out is not started.
+                def within(asked: list[str]) -> list[str]:
+                    # As the lane itself will run: behind its boundary where it has one.
+                    bounded = validator_boundary.model_command(
+                        asked, boundary_record, boundary_role, pathlib.Path.cwd())
+                    return trusted_start.isolated(bounded) if bounded is not asked else asked
+
+                options = author_config.codex_arguments(
+                    launcher.path, pathlib.Path.cwd(), child_env, within=within)
                 at = 2 if native_plan.resumed else 1
                 native_plan = dataclasses.replace(native_plan, argv=(
                     *native_plan.argv[:at], *options, *native_plan.argv[at:]))
-                for what in left:
-                    _append(log, f"lane-agent: still loaded, refused when used: {what}\n"
-                            .encode())
             # The seat's own folder, and for Codex the lane's own report hooks, are trusted in
             # the agent's own configuration, so the seat does not wait at a trust question.
             import seat_trust
@@ -1303,12 +1306,14 @@ def run_lane(
                     pass
             # A guard or custody required of a hosted session is a refusal of the start as
             # such (77), not a start that could not be made (127).
+            import author_config
             import protocol_host
 
-            # A boundary that was handed over and cannot be relied on is a start that
-            # must not be made (70).
+            # A boundary that was handed over and cannot be relied on, or an author that
+            # could have the operator's own memory, is a start that must not be made (70).
             refused = (77 if isinstance(error, protocol_host.GuardRequired)
-                       else 70 if isinstance(error, protocol_host.BoundaryUnusable) else 127)
+                       else 70 if isinstance(error, (protocol_host.BoundaryUnusable,
+                                                     author_config.NotConfined)) else 127)
             _append(log, f"lane-agent: could not start {argv[0]}: {error}\n".encode())
             marker = f"__LANE_EXIT__ {slot} rc={refused}\n"
             _append(log, marker.encode())

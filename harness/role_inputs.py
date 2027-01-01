@@ -48,6 +48,72 @@ def within(path: PurePosixPath, selected: list[PurePosixPath]) -> bool:
     return any(path == item or item in path.parents for item in selected)
 
 
+def encoded(value: object) -> str:
+    """A knowledge record as Kindex writes it, which is also what its digest is taken of."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def record_digest(row: dict) -> str:
+    return hashlib.sha256(encoded(row).encode()).hexdigest()
+
+
+def knowledge_records(name: str, raw: bytes) -> list[dict]:
+    """The records of a knowledge export. A JSONL record ends at LF and nowhere else."""
+    text = raw.decode("utf-8")
+    rows = ([json.loads(line) for line in text.split("\n") if line.strip()]
+            if name.endswith(".jsonl") else list(json.loads(text)["records"].values()))
+    if not all(isinstance(row, dict) for row in rows):
+        raise ValueError("a record is not an object")
+    return rows
+
+
+def record_name(row: dict) -> str:
+    """What a record is withheld by: its id, or its title where it was written without one."""
+    return str(row.get("id") or row.get("title") or "")
+
+
+def link_names(link: dict) -> set[str]:
+    """What a link says it leads to. A link that says nothing cannot be judged."""
+    if found := {str(link[key]) for key in ("target", "target_title") if link.get(key)}:
+        return found
+    raise ValueError("a link names no record")
+
+
+def knowledge_bytes(name: str, rows: list[dict], like: bytes) -> bytes:
+    """Those records as an export of the kind ``like`` is. A record ``like`` already holds
+    keeps its line as it is there, so one added note changes one line."""
+    if name.endswith(".jsonl"):
+        lines = {record_digest(json.loads(line)): line
+                 for line in like.decode("utf-8").split("\n") if line.strip()}
+        return "".join(lines.get(record_digest(row), encoded(row)) + "\n"
+                       for row in rows).encode()
+    held = {record_digest(row): row for row in rows}
+    return (json.dumps({**json.loads(like), "records": held}, indent=2, sort_keys=True,
+                       ensure_ascii=False) + "\n").encode()
+
+
+def visible(row: dict, withheld: list[str]) -> dict | None:
+    """A record as an author gets it: not at all if it is withheld, and otherwise without its
+    links to one that is, since a link carries the other's title."""
+    if record_name(row) in withheld:
+        return None
+    links = row.get("connections") or []
+    kept = [link for link in links if link_names(link).isdisjoint(withheld)]
+    return row if len(kept) == len(links) else {**row, "connections": kept}
+
+
+def without_records(name: str, raw: bytes, withheld: list[str]) -> bytes:
+    """A knowledge export as an author gets it when the records of these names are withheld."""
+    if not withheld or name not in KNOWLEDGE:
+        return raw
+    try:
+        rows = [row for each in knowledge_records(name, raw)
+                if (row := visible(each, withheld)) is not None]
+        return knowledge_bytes(name, rows, raw)
+    except (ValueError, KeyError, TypeError, AttributeError) as error:
+        raise ValueError(f"{name} cannot be read, so no record of it can be withheld") from error
+
+
 def tree_digest(repository: Path) -> str:
     """Inspect actual inputs, including Git-ignored files and assume-unchanged paths."""
     tree = _tree(repository)
@@ -124,6 +190,8 @@ def _tree(repository: Path) -> _Tree:
 KIN = PurePosixPath(".kin")
 #: A person's live graph. It is never part of a commit that an author should see.
 KIN_LOCAL = KIN / "local"
+#: The records in it, in either form Kindex writes.
+KNOWLEDGE = (".kin/knowledge.jsonl", ".kin/knowledge.json")
 
 #: How many paths of each kind a refusal names before it counts the rest.
 NAMED_PATHS = 5
@@ -144,7 +212,8 @@ def _source_listing(receipt: dict, source: Path) -> tuple[dict[str, tuple[str, s
     """The prepared files' modes and blob ids at the source commit, and its hash algorithm.
 
     ``prepare`` writes those blobs' raw bytes (``materialize_commit``: no attribute or filter
-    applies), so they are exactly what an untouched clone holds. The source repository is the
+    applies), without the knowledge records it withheld, so they are exactly what an untouched
+    clone holds. The source repository is the
     operator's, not the author clone, and ``ls-tree`` runs no filter or other program. Only the
     receipt's own files are kept: nothing the projection withheld is named.
     ValueError when the source commit cannot be read."""
@@ -164,6 +233,13 @@ def _source_listing(receipt: dict, source: Path) -> tuple[dict[str, tuple[str, s
             entries[name] = (mode, oid)
     if len(entries) != len(files):
         raise ValueError("the source commit does not hold every prepared file")
+    for name in files.intersection(KNOWLEDGE) if receipt.get("excluded_records") else []:
+        mode, oid = entries[name]
+        raw = without_records(name, run_host_git(source, ["cat-file", "blob", oid]),
+                              receipt["excluded_records"])
+        hasher = hashlib.new("sha256" if algorithm == "sha256" else "sha1")
+        hasher.update(b"blob %d\0" % len(raw) + raw)
+        entries[name] = (mode, hasher.hexdigest())
     return entries, algorithm
 
 
@@ -269,14 +345,17 @@ def _blob_id(path: Path, algorithm: str) -> str:
 
 
 def prepare(runs: Path, run: str, role: str, destination: Path,
-            includes: list[str], excludes: list[str]) -> dict:
+            includes: list[str], excludes: list[str],
+            exclude_records: list[str] | None = None) -> dict:
     if role not in {"coder", "tester"}:
         raise ValueError("role must be coder or tester")
     if role == "coder" and includes:
         raise ValueError("Coder receives the source minus --exclude paths")
-    if role == "tester" and excludes:
-        raise ValueError("Tester receives only --include interface/specification paths")
     selected, withheld = paths(includes), paths(excludes)
+    if role == "tester" and not all(within(path, [KIN]) for path in withheld):
+        raise ValueError("Tester receives only --include interface/specification paths; "
+                         "--exclude leaves something out of its .kin")
+    records = exclude_records or []
     # The knowledge committed with the code is an input like the code itself: both authors start
     # from it, and it can hold nothing of this run. A live graph could, so it stays out.
     withheld.append(KIN_LOCAL)
@@ -332,6 +411,14 @@ def prepare(runs: Path, run: str, role: str, destination: Path,
                            and within(PurePosixPath(name), [KIN])
                            and not within(PurePosixPath(name), selected))
         kept -= set(kin_links)
+        absent = set(records)
+        for name in sorted(kept & set(KNOWLEDGE)) if records else []:
+            raw = (source / name).read_bytes()
+            (source / name).write_bytes(without_records(name, raw, records))
+            absent -= {record_name(row) for row in knowledge_records(name, raw)}
+        if absent:
+            raise ValueError("no such record in this author's .kin at the base commit: "
+                             + ", ".join(sorted(absent)))
         for name in kept:
             item = source / name
             # exists() follows the link as the author's OS will; resolve() alone is lexical
@@ -358,6 +445,8 @@ def prepare(runs: Path, run: str, role: str, destination: Path,
                   initial_commit=initial, includes=includes, excludes=excludes,
                   files=sorted(kept), omitted_directory_links=omitted,
                   omitted_kin_links=kin_links)
+    if records:
+        result["excluded_records"] = records
     result["tree_digest"] = tree_digest(destination)
     record.write_new(receipt_path, (json.dumps(result, indent=2) + "\n").encode())
     return result
@@ -439,13 +528,17 @@ def main() -> int:
     parser.add_argument("--role", choices=["coder", "tester"], required=True)
     parser.add_argument("--repo", type=Path, required=True)
     parser.add_argument("--include", action="append", default=[])
-    parser.add_argument("--exclude", action="append", default=[])
+    parser.add_argument("--exclude", action="append", default=[],
+                        help="a path to withhold; for the Tester, only its .kin or part of it")
+    parser.add_argument("--exclude-record", action="append", default=[], metavar="ID_OR_TITLE",
+                        help="a record to leave out of this author's .kin knowledge")
     parser.add_argument("--replacing", action="store_true",
                         help="a replacement round's clone: HEAD descends from the projection")
     args = parser.parse_args()
     try:
         if args.action == "prepare":
-            result = prepare(args.runs, args.run, args.role, args.repo, args.include, args.exclude)
+            result = prepare(args.runs, args.run, args.role, args.repo, args.include, args.exclude,
+                             args.exclude_record)
         else:
             result = verify(args.runs, args.run, args.role, args.repo, replacing=args.replacing)
         print(json.dumps(result))

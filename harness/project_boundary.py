@@ -194,7 +194,8 @@ def entries(dialect: str, command: str) -> dict[str, list[dict[str, Any]]]:
     """The pre-tool hook entries, in the client's own configuration shape."""
 
     if dialect == "cursor":
-        base = {"command": command, "timeout": HOOK_TIMEOUT_S}
+        # Cursor lets a call through when its hook crashes or runs out of time, unless told not to.
+        base = {"command": command, "timeout": HOOK_TIMEOUT_S, "failClosed": True}
         # Shell and MCP calls have their own events; the general one takes the rest, so each
         # call is judged once.
         return {"preToolUse": [{**base, "matcher": r"^(?!(?:Shell$|MCP:|mcp__))"}],
@@ -283,7 +284,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     try:
         boundary = boundary_from(args.project, readable=args.readable, closed=args.closed,
                                  lane_servers=args.server)
-        raw = sys.stdin.buffer.read(8 * 1024 * 1024)
+        raw = sys.stdin.buffer.read()  # a client may put the whole file it is to read in it
         output = hook(args.dialect, args.role, boundary, raw, spool=args.spool,
                       home=os.environ.get("HOME", ""))
     except Exception:  # noqa: BLE001 - any failure to decide is a plain refusal, exit 0

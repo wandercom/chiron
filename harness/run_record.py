@@ -1630,7 +1630,9 @@ def _coordinator_seat_env(root: Path, doc: dict, resources: Path,
         # FACTORY_OPERATOR_PATH reaches the Validator's endgame checks, never the seat's PATH.
         for key in ("HOME", "USER", "PATH", "TMPDIR", "TMUX_TMPDIR", "TERM", "SHELL", "LANG",
                     "CODEX_HOME", "CLAUDE_CONFIG_DIR", "FACTORY_CLAUDE_LAUNCHER",
-                    "FACTORY_OPERATOR_PATH")
+                    "FACTORY_OPERATOR_PATH",
+                    # What the operator chose for the lanes this seat will start.
+                    "FACTORY_LANE_GUIDANCE", "FACTORY_READABLE_ROOTS")
         if key in os.environ
     }
     # Certificate-trust paths (e.g. a TLS-inspecting network's CA bundle), opt-in only.
@@ -2219,6 +2221,7 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
             "FACTORY_CONFIG", "TERM", "SHELL", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
             "FACTORY_CLAUDE_LAUNCHER", "FACTORY_OPERATOR_PATH", "FACTORY_SEAT_TRUST",
             "FACTORY_PASS_CA_CERTS", "FACTORY_LANE_SANDBOX", "FACTORY_SEAT_BILLING",
+            "FACTORY_LANE_GUIDANCE", "FACTORY_READABLE_ROOTS",
             *(f"FACTORY_{role}_{field}" for role in ("VALIDATOR", "ORCHESTRATOR", "CODER", "TESTER")
               for field in ("AGENT", "MODEL", "EFFORT")),
         ) if key in os.environ}

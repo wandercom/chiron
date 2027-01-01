@@ -22,6 +22,9 @@ CODEX = r"""
 import json, os, pathlib, select, subprocess, sys, time, tty
 folder = pathlib.Path(__file__).parent
 args = sys.argv[1:]
+if args[:1] in (['features'], ['mcp']):  # the operator configured nothing
+    if args[0] == 'mcp': print('[]')
+    raise SystemExit
 if args and args[0] == 'queue':
     item = dict(thread=args[args.index('--thread') + 1], message=args[args.index('--message') + 1])
     state = json.loads((folder / 'coder-persistent.json').read_text())

@@ -8,6 +8,7 @@ recording tmux, and the real needs journal. Nothing is patched.
 
 from __future__ import annotations
 
+import fcntl
 import subprocess
 from pathlib import Path
 from typing import Any
@@ -90,6 +91,77 @@ def test_a_refusal_the_hook_spooled_is_told_once_as_this_lanes(
     watched.at(240)
     assert _told(watched.root, "/elsewhere/two") == [1, 1]
     assert watched.stops == []
+
+
+def _spooled(watched: ScreenLane, place: str) -> None:
+    lane_needs.spool(watched.lanes / f"{watched.slot}-needs-spool.jsonl", {
+        "id": f"call-{place}", "lane": watched.slot, "tool": "Bash",
+        "text": f"Bash reaching {place}", "refusal": "Not in this project."})
+
+
+def test_a_refusal_and_the_lanes_ask_for_the_same_place_are_one_need(tmp_path: Path) -> None:
+    watched = _screen_lane(tmp_path)
+    reason = "the sample bookings in secret.txt, for the parser test"
+    _spooled(watched, "/elsewhere/secret.txt")
+    watched.screen = WORK + f"● FACTORY_NEED: {reason}\n"
+    _screen_turn_end(watched, 1, 120)
+    watched.at(180)
+    [need] = lane_needs.pending(watched.root)
+    assert need["text"] == "Bash reaching /elsewhere/secret.txt" and need["stage"] == "diagnosis"
+    assert _told(watched.root, reason) == [1, 1]
+    # A diagnosis made before the lane said why is made again.
+    lane_needs.diagnose(watched.root, need_id=need["need_id"], finding="imagined", text="None.")
+    watched.screen = WORK + "● FACTORY_NEED: a colleague's review of the parser\n"
+    _screen_turn_end(watched, 2, 240)
+    assert len(lane_needs.pending(watched.root)) == 2  # another ask is another need
+
+
+def test_a_reason_given_after_the_diagnosis_asks_for_a_new_one(tmp_path: Path) -> None:
+    root = tmp_path / "run"
+    root.mkdir()
+    need, _ = lane_needs.record_need(root, lane="coder", origin="refused",
+                                     text="Bash reaching https://example.invalid/data")
+    lane_needs.diagnose(root, need_id=need["need_id"], finding="imagined", text="None.")
+    for _ in range(2):  # shown again on a later screen, it is the same ask
+        again, new = lane_needs.record_need(root, lane="coder", origin="asked",
+                                            text="the schema at example.invalid, to validate")
+        assert again["need_id"] == need["need_id"] and not new
+    [row] = lane_needs.pending(root)
+    assert row["stage"] == "diagnosis"
+
+
+def test_what_a_locked_inbox_held_up_is_told_at_the_next_check(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(lane_needs, "WAIT_S", 0.1)
+    watched = _screen_lane(tmp_path)
+    watched.at(60)
+    inbox = watched.root / "validator" / "inbox.jsonl"
+    inbox.parent.mkdir(exist_ok=True)
+    with open(inbox, "ab") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        _spooled(watched, "/elsewhere/secret.txt")
+        watched.at(120)
+        assert _told(watched.root, "/elsewhere/secret.txt") == [1, 0]
+    watched.at(180)
+    watched.at(240)
+    assert _told(watched.root, "/elsewhere/secret.txt") == [1, 1]
+
+
+def test_nothing_a_lane_was_refused_or_asked_is_lost_while_the_journal_is_held(
+        tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(lane_needs, "WAIT_S", 0.1)
+    watched = _screen_lane(tmp_path)
+    watched.at(60)
+    (watched.root / "needs").mkdir()
+    with open(watched.root / "needs" / ".lock", "ab") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        _spooled(watched, "/elsewhere/secret.txt")
+        watched.screen = WORK + f"● FACTORY_NEED: {NEED}\n"
+        _screen_turn_end(watched, 1, 120)
+        assert watched.stops == []  # the watch goes on
+    watched.at(180)
+    assert _needs(watched.root) == ["Bash reaching /elsewhere/secret.txt", NEED]
+    assert _told(watched.root, NEED) == [1, 1]
 
 
 def _answered(root: Path, answer: str) -> str:

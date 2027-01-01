@@ -269,3 +269,22 @@ def test_replace_session_cannot_skip_the_first_launch_check(tmp_path, inputs):
                             capture_output=True, text=True)
     assert result.returncode != 0
     assert "prepared role projection" in result.stderr
+
+
+def test_a_tester_can_be_given_less_of_the_kin_but_no_other_exclusion(tmp_path, inputs):
+    _, runs, _ = inputs
+    for refused in ("src", ".kindex"):
+        with pytest.raises(ValueError, match="leaves something out of its .kin"):
+            role_inputs.prepare(runs, "task", "tester", tmp_path / "no", ["api"], [refused])
+    result = role_inputs.prepare(runs, "task", "tester", tmp_path / "tester", ["api"], [".kin"])
+    assert result["files"] == ["api/spec.txt"] and result["excludes"] == [".kin"]
+    role_inputs.verify(runs, "task", "tester", tmp_path / "tester")
+
+
+def test_a_record_that_is_not_there_to_withhold_is_an_error(tmp_path, inputs):
+    source, runs, _ = inputs
+    with pytest.raises(ValueError, match="cannot be read"):
+        role_inputs.prepare(runs, "task", "tester", tmp_path / "a", [], [], ["some-id"])
+    with pytest.raises(ValueError, match="no such record.*some-id"):
+        role_inputs.prepare(runs, "task", "tester", tmp_path / "b", [], [".kin"], ["some-id"])
+    assert not (tmp_path / "a").exists() and not (tmp_path / "b").exists()

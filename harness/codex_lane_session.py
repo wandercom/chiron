@@ -188,12 +188,10 @@ def run_turn(
 
     if role is not None and pathlib.Path(command[0]).name == "codex":
         # As in an interactive author lane (harness/lane_agent.py): its lane's server alone.
-        options, left = author_config.codex_arguments(
+        options = author_config.codex_arguments(
             command[0], pathlib.Path.cwd(), trusted_start.without_otel(os.environ),
             within=within)
         command = [command[0], *options, *command[1:]]
-        for what in left:
-            print(f"codex-lane: still loaded: {what}", file=sys.stderr)
     command = within(command)
     event_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     event_descriptor = os.open(
@@ -272,7 +270,8 @@ def main() -> int:
             role=arguments.role,
             boundary_record=arguments.boundary_record,
         )
-    except (OSError, SessionError, validator_boundary.BoundaryError) as exc:
+    except (OSError, SessionError, author_config.NotConfined,
+            validator_boundary.BoundaryError) as exc:
         print(f"codex-lane-session refused: {exc}", file=sys.stderr)
         return 70
 

@@ -7,25 +7,42 @@ operator's server, home instructions or another session's memory through would t
 from __future__ import annotations
 
 import json
+import subprocess
 import sys
 from pathlib import Path
 
 import pytest
 
 from factory_core.project_boundary import Boundary, decide
-from harness import author_config, native_session, signet_hooks
+from harness import author_config, codex_lane_session, native_session, signet_hooks
 
 
 def codex(folder: Path, *, features: str | None = "apps stable true\nmemories beta true\n",
-          servers: object = ()) -> str:
-    """A `codex` that lists what it is given, or stops where it is given None."""
+          servers: object = (), obeys: bool = True) -> str:
+    """A `codex` that lists what it is given, or stops where it is given None. Like the real
+    one, it lists what a launch with the same options would load."""
 
-    answers = {"features list": features,
-               "mcp list --json": None if servers is None else json.dumps(servers)}
     program = folder / "codex"
-    program.write_text(
-        f"#!{sys.executable}\nimport sys\nanswer = {answers!r}[' '.join(sys.argv[1:])]\n"
-        "sys.exit(3) if answer is None else print(answer)\n")
+    program.write_text(f"""#!{sys.executable}
+import json, sys, tomllib
+given = {{"features": {features!r}, "mcp": {json.dumps(servers)!r}}}
+args, said = sys.argv[1:], {{"features": {{}}, "mcp_servers": {{}}}}
+while args[:1] == ["-c"]:
+    for table, values in tomllib.loads(args[1]).items():
+        said[table].update(values)
+    args = args[2:]
+if given[args[0]] in (None, "null"): sys.exit(3)
+if not {obeys!r}: said = {{"features": {{}}, "mcp_servers": {{}}}}
+if args == ["features", "list"]:
+    for line in given["features"].splitlines():
+        name, stage, on = line.split()
+        print(name, stage, str(said["features"].get(name, on == "true")).lower())
+elif args == ["mcp", "list", "--json"]:
+    rows = json.loads(given["mcp"])
+    print(json.dumps([{{**row, **said["mcp_servers"].get(row["name"], {{}})}} for row in rows]
+                     if isinstance(rows, list) else rows))
+else: sys.exit(64)
+""")
     program.chmod(0o755)
     return str(program)
 
@@ -33,30 +50,30 @@ def codex(folder: Path, *, features: str | None = "apps stable true\nmemories be
 def test_codex_authors_start_without_the_operators_servers_connectors_and_memory(tmp_path):
     program = codex(tmp_path, servers=[
         {"name": "kindex", "enabled": True}, {"name": "already-off", "enabled": False},
+        {"name": "two words.and a dot", "enabled": True},
         {"name": "lane-kindex", "enabled": True}])
-    options, left = author_config.codex_arguments(program, tmp_path, {})
-    assert options == ["-c", "features.apps=false", "-c", "features.memories=false",
-                       "-c", "mcp_servers.kindex.enabled=false"]
-    assert left == []
+    assert author_config.codex_arguments(program, tmp_path, {}) == [
+        "-c", "features.apps=false", "-c", "features.memories=false", "-c",
+        'mcp_servers={"kindex"={enabled=false},"two words.and a dot"={enabled=false}}']
 
 
 def test_codex_is_never_given_a_feature_it_does_not_know(tmp_path):
     """Codex stops at an unknown one, so an older or newer release would not start at all."""
-    options, left = author_config.codex_arguments(
+    options = author_config.codex_arguments(
         codex(tmp_path, features="memories beta true\n"), tmp_path, {})
-    assert options == ["-c", "features.memories=false"] and left == []
+    assert options == ["-c", "features.memories=false"]
 
 
 @pytest.mark.parametrize("answers, named", [
-    ({"features": None, "servers": [{"name": "kindex"}]}, "connectors and memory"),
-    ({"servers": None}, "MCP servers"),
-    ({"servers": {"not": "a list"}}, "MCP servers"),
-    ({"servers": [{"name": "two words", "enabled": True}]}, "two words"),
+    ({"features": None, "servers": [{"name": "kindex"}]}, "`codex features list` ended with 3"),
+    ({"servers": None}, "`codex mcp list --json` ended with 3"),
+    ({"servers": {"not": "a list"}}, "gave no list of servers"),
+    ({"servers": [{"name": "kindex"}], "obeys": False}, "keeps 'apps', 'memories', 'kindex' on"),
 ])
-def test_what_codex_keeps_is_said_and_the_rest_is_still_left_out(tmp_path, answers, named):
-    options, left = author_config.codex_arguments(codex(tmp_path, **answers), tmp_path, {})
-    assert len(left) == 1 and named in left[0]
-    assert options
+def test_an_author_does_not_start_where_codex_cannot_show_what_it_loads(tmp_path, answers, named):
+    with pytest.raises(author_config.NotConfined, match="None was started") as refused:
+        author_config.codex_arguments(codex(tmp_path, **answers), tmp_path, {})
+    assert named in str(refused.value)
 
 
 def test_codex_is_asked_where_the_lane_will_run(tmp_path):
@@ -64,7 +81,22 @@ def test_codex_is_asked_where_the_lane_will_run(tmp_path):
     asked = []
     author_config.codex_arguments(program, tmp_path, {},
                                   within=lambda argv: asked.append(argv) or argv)
-    assert asked == [[program, "features", "list"], [program, "mcp", "list", "--json"]]
+    assert asked[:2] == [[program, "features", "list"], [program, "mcp", "list", "--json"]]
+    assert len(asked) == 4
+
+
+def test_a_recorded_codex_lane_that_cannot_be_confined_starts_no_codex(tmp_path, monkeypatch):
+    """The unattended Codex lane (harness/codex_lane_session.py); the interactive one is in
+    test_codex_ended_native_recovery.py."""
+    program = codex(tmp_path, servers=None)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "prompt").write_text("Implement the change.")
+    events = tmp_path / "events.jsonl"
+    with pytest.raises(ValueError, match="None was started"):
+        codex_lane_session.run_turn(
+            tmp_path / "prompt", tmp_path / "thread", events, [program, "exec", "-"],
+            root=tmp_path, role="coder")
+    assert not events.exists()
 
 
 def test_a_claude_author_reads_no_instructions_or_memory_from_outside_its_project(tmp_path):
@@ -115,3 +147,35 @@ def test_the_lanes_kindex_keeps_its_rules_under_its_own_codex_name():
         "tool_input": {"title": "x"}, "session_id": "s", "cwd": "/"},
         {"session": "s", "project": "/"})
     assert "mcp__kindex__add" in json.dumps(shown) and "lane-kindex" not in json.dumps(shown)
+
+
+def test_codex_is_asked_behind_the_lanes_own_boundary(tmp_path, monkeypatch):
+    """Outside it, Codex could show other settings than the confined lane will load."""
+    from harness import lane_agent, run_record
+
+    source, clone = tmp_path / "source", tmp_path / "coder"
+    source.mkdir()
+    for command in (["init", "-q"], ["-c", "user.name=F", "-c", "user.email=f@example.invalid",
+                                     "commit", "-q", "--allow-empty", "-m", "source"]):
+        subprocess.run(["git", "-C", str(source), *command], check=True)
+    subprocess.run(["git", "clone", "-q", str(source), str(clone)], check=True)
+    root = run_record.create(tmp_path / "runs", "task", source, b"Implement the change.")
+    calls = tmp_path / "calls"
+    program = tmp_path / "codex"
+    program.write_text(f'#!/bin/sh\necho "$BOUND $1" >> {calls}\nexit 3\n')
+    program.chmod(0o755)
+    confined = tmp_path / "confined.py"
+    confined.write_text("import os, sys\nos.environ['BOUND'] = 'bound'\n"
+                        "os.execv(sys.argv[1], sys.argv[1:])\n")
+    monkeypatch.setattr(lane_agent.validator_boundary, "model_command",
+                        lambda argv, record, role, cwd: [sys.executable, str(confined), *argv])
+    monkeypatch.chdir(clone)
+    (root / "prompt").write_text("Implement the change.")
+    lanes = root / "tmux-lanes"
+    lanes.mkdir(exist_ok=True)
+    assert lane_agent.run_lane(
+        [str(program)], slot="coder", log=lanes / "coder-lane.log",
+        exits=lanes / "coder-exits.jsonl", prompt=root / "prompt",
+        session_agent="codex-interactive", session_file=lanes / "coder-thread-id",
+        persistent=True, run_root=root) == 70
+    assert calls.read_text().splitlines() == ["bound features"]

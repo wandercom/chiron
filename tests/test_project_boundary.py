@@ -328,11 +328,62 @@ def test_a_hosted_sessions_outside_request_is_declined_without_a_question(
     "curl -s http://localhost:8080/health",
     "cd src && ls ..",
     "ls src  # not /etc/hosts",
+    "curl -s -o out.html localhost:3000/page",
+    "curl -H 'Accept: a/b' --max-time 5 127.0.0.1:8080",
+    "curl -s $BASE_URL/health",
+    "nc -z localhost 5432",
+    "echo see /etc/hosts and https://example.invalid",
+    "printf '%s\\n' /usr/local/thing > notes.md",
+    ".venv/bin/python -m pytest",
+    "make PY=.venv/bin/python test",
 ])
 def test_ordinary_shell_work_is_not_taken_for_an_outside_request(
         world: dict[str, Path], command: str) -> None:
     decision = decide(_boundary(world), "Bash", {"command": command})
     assert decision.allowed, decision
+
+
+@pytest.mark.parametrize("command", [
+    "curl example.invalid/data",
+    "curl -s -o out.html example.invalid",
+    "curl -sSL --retry 3 user@example.invalid:8443/x",
+    "wget -q example.invalid",
+    "ssh -p 22 build-host uptime",
+    "ssh me@build-host",
+    "nc example.invalid 80",
+    "scp build-host:notes.txt src/",
+    "echo x > /etc/thing",
+    "echo `cat /etc/hosts`",
+    "echo $(cat /etc/hosts)",
+])
+def test_a_place_outside_is_refused_however_a_command_names_it(
+        world: dict[str, Path], command: str) -> None:
+    assert not decide(_boundary(world), "Bash", {"command": command}).allowed
+
+
+@pytest.mark.parametrize("command", ["cat data/secret.txt", "grep x data/secret.txt",
+                                     "head -n1 secret", "cp data/secret.txt src/"])
+def test_a_relative_path_is_judged_by_where_its_link_leads(
+        world: dict[str, Path], command: str) -> None:
+    (world["project"] / "data").symlink_to(world["outside"])
+    (world["project"] / "secret").symlink_to(world["outside"] / "secret.txt")
+    assert not decide(_boundary(world), "Bash", {"command": command}).allowed
+
+
+def test_the_projects_own_toolchain_may_be_a_link_out_of_it(world: dict[str, Path]) -> None:
+    (world["project"] / "python").symlink_to("/usr/bin/env")
+    assert decide(_boundary(world), "Bash", {"command": "./python src/app.py"}).allowed
+
+
+@pytest.mark.parametrize("key", ["cwd", "workdir", "working_directory"])
+def test_a_command_is_judged_from_the_folder_it_is_to_run_in(
+        world: dict[str, Path], key: str) -> None:
+    elsewhere = str(world["other"] / "work")
+    assert not decide(_boundary(world), "Bash",
+                      {"command": "rm notes.txt", key: elsewhere}).allowed
+    assert decide(_boundary(world), "Bash", {"command": "cat notes.txt", key: elsewhere}).allowed
+    assert decide(_boundary(world), "Bash",
+                  {"command": "rm app.py", key: str(world["project"] / "src")}).allowed
 
 
 @pytest.mark.parametrize("command", [
@@ -481,6 +532,8 @@ def test_an_outside_request_is_never_left_allowable_when_no_once_only_no_is_offe
 
 @pytest.mark.parametrize("call", [
     {"kind": "execute", "rawInput": {"command": "rm {other}/notes.txt"}},
+    {"kind": "execute", "rawInput": {"CommandLine": "rm {other}/notes.txt", "Cwd": "/"}},
+    {"kind": "execute", "rawInput": {"CommandLine": "rm notes.txt", "Cwd": "{other}"}},
     {"kind": "delete", "locations": [{"path": "{other}/notes.txt"}]},
     {"kind": "move", "locations": [{"path": "{other}/notes.txt"}]},
     {"kind": "fetch", "rawInput": {"url": "https://example.invalid"}},
@@ -504,3 +557,18 @@ def test_an_antigravity_read_of_another_run_is_still_the_operators_question(
         "locations": [{"path": str(world["other"] / "work" / "notes.txt")}]}}
     host.take_acp({"id": 7, "params": params}, "session/request_permission", params)
     assert sent == [] and host.asking is not None
+
+
+def test_cursor_blocks_a_call_its_boundary_hook_could_not_judge(world: dict[str, Path]) -> None:
+    groups = project_boundary.entries("cursor", "boundary-command")
+    assert groups and all(hook["failClosed"] is True for hooks in groups.values() for hook in hooks)
+
+
+def test_a_file_of_any_size_in_the_project_can_be_read(world: dict[str, Path]) -> None:
+    """Cursor puts the whole file in the request its hook reads."""
+
+    payload = {"hook_event_name": "beforeReadFile", "workspace_roots": [str(world["project"])],
+               "file_path": str(world["project"] / "src" / "big.json"),
+               "content": "x" * (9 * 1024 * 1024)}
+    done = _hook(world, "cursor", "coder", payload)
+    assert done.returncode == 0 and "deny" not in done.stdout, done.stdout + done.stderr

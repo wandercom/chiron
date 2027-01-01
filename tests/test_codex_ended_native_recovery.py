@@ -24,7 +24,11 @@ if '--help' in args:
     print('--ignore-user-config --ignore-rules --strict-config --json --thread '
           '--no-alt-screen --no-daemon --add-dir --model --message'); raise SystemExit
 if 'app-server' in args: raise SystemExit(2)  # no app-server: the lane starts untrusted
-if args[:1] in (['features'], ['mcp']): raise SystemExit(2)  # lists nothing it could load
+if args[-2:] == ['features', 'list'] or args[-3:] == ['mcp', 'list', '--json']:
+    if (folder/'lists-nothing').exists(): raise SystemExit(2)
+    off = any('"hosted"={enabled=false}' in option for option in args)
+    if args[-1] == '--json': print(json.dumps([dict(name='hosted', enabled=not off)]))
+    raise SystemExit
 if args and args[0] == 'queue':
     record(queue=args)
     print('Queued message for session', args[args.index('--thread')+1]); raise SystemExit
@@ -82,12 +86,7 @@ def owned_codex(native_case):
                 pass
 
 
-@pytest.mark.parametrize("agent", ["codex", "codex-interactive"])
-@pytest.mark.parametrize("uncertain", [False, True])
-def test_ended_native_codex_resumes_marked_followup_without_replaying_initial(
-    owned_codex, tmp_path, uncertain, agent
-):
-    case = owned_codex
+def _launch_author(case, tmp_path, agent):
     allowed = {
         "HOME",
         "PATH",
@@ -151,6 +150,16 @@ def test_ended_native_codex_resumes_marked_followup_without_replaying_initial(
         ],
         env,
     )
+    return result, env
+
+
+@pytest.mark.parametrize("agent", ["codex", "codex-interactive"])
+@pytest.mark.parametrize("uncertain", [False, True])
+def test_ended_native_codex_resumes_marked_followup_without_replaying_initial(
+    owned_codex, tmp_path, uncertain, agent
+):
+    case = owned_codex
+    result, env = _launch_author(case, tmp_path, agent)
     assert result.returncode == 0, result.stdout + result.stderr
     state_file = case["runs"] / "native-acceptance/tmux-lanes/coder-persistent.json"
 
@@ -162,6 +171,7 @@ def test_ended_native_codex_resumes_marked_followup_without_replaying_initial(
     session = before["session_id"]
     log = case["bin_dir"] / "codex-events.jsonl"
     initial = next(e for e in read_events(log) if "argv" in e)
+    assert 'mcp_servers={"hosted"={enabled=false}}' in initial["argv"]
     initial_prompt = next(e["prompt"] for e in read_events(log) if "prompt" in e)
     if uncertain:
         (case["bin_dir"] / "uncertain-resume").touch()
@@ -288,3 +298,15 @@ def test_old_exec_codex_lane_is_not_silently_converted_or_resumed(tmp_path):
     assert "codex exec" not in commands
     assert thread.read_text().strip() == SESSION
     assert launch_file.read_bytes() == before
+
+
+def test_an_author_is_not_started_when_codex_cannot_say_what_it_would_load(owned_codex, tmp_path):
+    case = owned_codex
+    (case["bin_dir"] / "lists-nothing").touch()
+    result, _ = _launch_author(case, tmp_path, "codex")
+    lanes = case["runs"] / "native-acceptance/tmux-lanes"
+    log = wait_for(lambda: text if "__LANE_EXIT__" in (
+        text := "".join(path.read_text() for path in lanes.glob("coder*.log"))) else None)
+    assert "None was started" in log and "rc=70" in log
+    assert not [event for event in read_events(case["bin_dir"] / "codex-events.jsonl")
+                if "argv" in event]
