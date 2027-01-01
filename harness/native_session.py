@@ -1125,6 +1125,8 @@ def record_hook(journal: pathlib.Path, payload: Mapping[str, object],
         # A hosted session's turn ends with the provider's own terminal word (Muse's
         # completed, failed or cancelled; Antigravity's stop reason), kept as given.
         row["status"] = payload["status"]
+        if isinstance(payload.get("unreported"), str):
+            row["unreported"] = payload["unreported"]  # the mark of a message with no receipt
     if dialect == "agy" and event == "UserPromptSubmit":
         # One user message is reported once per model call. The number is kept so a reader
         # can tell the calls apart; the driver counts a repeated message once.

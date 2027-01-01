@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 )
@@ -60,6 +61,9 @@ var (
 	agentsNeedingModel = []string{"ollama", "claude-ollama", "codex-ollama", "pi"}
 )
 
+// piModel is the form harness/agents.py pi_model takes: Pi matches a bare name loosely.
+var piModel = regexp.MustCompile(`^[A-Za-z0-9._-]+/[A-Za-z0-9._:/-]+$`)
+
 // Validate rejects a seat the Factory harness cannot launch.
 func (s Seats) Validate() error {
 	for _, c := range []struct {
@@ -80,6 +84,9 @@ func (s Seats) Validate() error {
 		}
 		if c.seat.Model == "" && slices.Contains(agentsNeedingModel, c.seat.Agent) {
 			return fmt.Errorf("%s on %s needs a model (%s:<model>)", c.role, c.seat.Agent, c.seat.Agent)
+		}
+		if c.seat.Agent == "pi" && !piModel.MatchString(c.seat.Model) {
+			return fmt.Errorf("%s on pi needs its model as pi:<provider>/<model>, both as Pi's models.json names them, got %q", c.role, c.seat.Model)
 		}
 	}
 	return nil

@@ -31,9 +31,12 @@ import hashlib
 import json
 import os
 import pathlib
+import posixpath
+import re
 import shlex
 import subprocess
 import sys
+import unicodedata
 import urllib.parse
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
@@ -68,6 +71,7 @@ def _load_core() -> Any:
 
 if TYPE_CHECKING:
     from factory_core.project_boundary import (
+        PATH_KEYS,
         SCRATCH_DIR,
         Access,
         Boundary,
@@ -78,6 +82,7 @@ if TYPE_CHECKING:
     )
 else:
     _core = _load_core()
+    PATH_KEYS = _core.PATH_KEYS
     SCRATCH_DIR = _core.SCRATCH_DIR
     Access = _core.Access
     Boundary = _core.Boundary
@@ -131,13 +136,35 @@ def request_from(dialect: str, payload: Mapping[str, Any]) -> tuple[str, dict[st
     if dialect == "pi":
         if name in PI_RESOURCES:
             return f"mcp__{parameters.get('server') or 'every server'}__{name}", {}, cwd
-        if name == "powershell":
-            name = "Bash"
-        # Pi opens a file URL as the path it holds.
-        return name, {key: urllib.parse.unquote(urllib.parse.urlsplit(value).path)
-                      if isinstance(value, str) and value.startswith("file://") else value
-                      for key, value in parameters.items()}, cwd
+        if name in ("bash", "powershell"):
+            return "Bash", parameters, cwd
+        if not name.startswith("mcp__"):
+            opened = [place for key, value in parameters.items()
+                      if key.lower() in PATH_KEYS and isinstance(value, str) and value
+                      for place in pi_places(value, cwd)]
+            parameters = {key: value for key, value in parameters.items()
+                          if key.lower() not in PATH_KEYS or not isinstance(value, str)}
+            if opened:
+                parameters["paths"] = opened
     return name, parameters, cwd
+
+
+def pi_places(given: str, cwd: str) -> list[str]:
+    """Every place Pi's file tools may open for ``given``: Pi reads a file URL as its path,
+    goes up from ``..`` in the text before it follows a link, and tries other spellings of a
+    name that is not there (its ``core/tools/path-utils.js``, 1.12.0)."""
+
+    if given.startswith("file://"):
+        given = urllib.parse.unquote(urllib.parse.urlsplit(given).path)
+    elif given == "~" or given.startswith("~/"):
+        given = os.path.expanduser("~") + given[1:]
+    found: dict[str, None] = {}
+    for text in (given, re.sub("[\u00a0\u2000-\u200a\u202f\u205f\u3000]", " ", given)):
+        apart = unicodedata.normalize("NFD", text)
+        for spelling in (text, re.sub(r" (AM|PM)\.", "\u202f\\1.", text, flags=re.IGNORECASE),
+                         apart, text.replace("'", "\u2019"), apart.replace("'", "\u2019")):
+            found[posixpath.normpath(posixpath.join(cwd or "/", spelling))] = None
+    return list(found)
 
 
 def denial(dialect: str, text: str) -> dict[str, Any]:

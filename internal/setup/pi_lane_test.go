@@ -17,6 +17,10 @@ func TestPiIsALaneAgentOnANamedLocalModel(t *testing.T) {
 	if err := seats.Validate(); err == nil || !strings.Contains(err.Error(), "needs a model") {
 		t.Fatalf("a pi lane with no model: %v", err)
 	}
+	seats.Tester = ParseSeat("pi:some-model")
+	if err := seats.Validate(); err == nil || !strings.Contains(err.Error(), "pi:<provider>/<model>") {
+		t.Fatalf("a pi model without its provider: %v", err)
+	}
 	seats.Tester = ParseSeat("pi:local/some-model")
 	seats.Validator = ParseSeat("pi:local/some-model")
 	if err := seats.Validate(); err == nil {

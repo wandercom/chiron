@@ -679,14 +679,18 @@ candidate guard were exercised on temporary repositories, not through a live lan
 `tmux_lane.sh <run> <coder|tester> launch ... --agent pi --model <provider>/<model>` runs Pi
 as its own RPC server (`pi --mode rpc`) under `harness/protocol_host.py`, the same host the
 Muse and Antigravity lanes use (next section). The provider and the model are named as the
-operator's `~/.pi/agent/models.json` names them.
+operator's `models.json` names them, in `~/.pi/agent` or where `PI_CODING_AGENT_DIR` says.
 
-- **Local only.** The provider's `baseUrl` must be on a loopback address. The preflight reads
-  it from `models.json`, and the host reads back the model Pi has in force before the first
-  prompt, because Pi matches a model name loosely. A lane is never billed and has no sign-in;
-  `--metered` is refused.
-- **The model server is the operator's to start.** The preflight asks it for its models and
-  refuses the launch (exit 77) when it does not answer or does not serve the one named.
+- **Local only.** The model's `baseUrl`, or else its provider's, must be on a loopback
+  address. The preflight reads it from `models.json`, and the host reads back the session and
+  the model Pi has in force before every prompt: Pi matches a model name loosely, and an
+  extension can change either. A request to any other model within a turn is emptied and the
+  turn is ended. A lane is never billed; `--metered` is refused.
+- **The model server is the operator's to start.** The preflight asks it for its models, with
+  the key and headers `models.json` gives, and refuses the launch (exit 77) when it does not
+  answer or does not serve the one named. A restart asks again before it gives its message. A
+  lane is not given the operator's other variables, so a key named as `$NAME` is refused; a key
+  that a command prints works, and only Pi runs that command.
 - **Kindex.** The lane's own server, `lane-kindex`, is registered for the session by an
   extension written in the lane's home and passed with `--extension`. The operator's server
   named `kindex` is withheld with `--exclude-tools`. An operator's server of another name, and
@@ -695,7 +699,9 @@ operator's `~/.pi/agent/models.json` names them.
   one of the operator's signed-in programs: `FACTORY_LANE_GUIDANCE=off` keeps a lane's text on
   this machine. `FACTORY_LANE_KINDEX=lane-kindex` is set for the lane, so
   an operator's extension that primes sessions from their own graph can skip a lane. Pi writes
-  the server's tools as `mcp__lane_kindex__<tool>`, which a tool policy has to allow for.
+  the server's tools as `mcp__lane_kindex__<tool>`, which a tool policy has to allow for. It
+  prefers a server in an `mcp.json` to one an extension registers, so a lane is refused where
+  the operator's or the project's names one `lane-kindex`.
 - **Project boundary.** Pi asks about no action itself, so the host gives each start an
   extension that puts every tool call to `harness/project_boundary.py` before it runs. Only a
   clear yes lets the call through; a refusal goes to the model as the tool's result and to the
@@ -705,10 +711,11 @@ operator's `~/.pi/agent/models.json` names them.
 - **Permissions.** Within the project, what a lane may do is decided by the
   operator's extensions. A yes-or-no question from one is shown in the window and waits for a
   person (`a` for yes, `d` for no); a question that wants a choice or text can only be
-  cancelled there.
+  cancelled there. One asked before the session has begun stops the start, and is named.
 - **Messages.** One prompt is in flight at a time and a later message waits until Pi reports
-  `agent_settled`. Receipt is Pi's own echo of the message carrying its mark. Before each later
-  message the host checks that Pi still holds the lane's session.
+  `agent_settled`. Receipt is Pi's own echo of the message carrying its mark. A turn that
+  settles without that echo leaves the message `unknown`; it is never given again and holds
+  nothing back.
 - **Restart.** A message restarts an ended session with `--session <id>`; Pi must answer for
   that id. It is `restartable`, not `resumable`, like the other two.
 - **Refused** wherever a Signet guard, author custody or a kernel boundary is required.

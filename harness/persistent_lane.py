@@ -1455,6 +1455,14 @@ def run_terminal(
                     deliveries[identifier] = dict(record, response_stop={
                         "at": time.time(), "status": row.get("status"),
                         "meaning": "the session reported its response to this prompt ended"})
+                if row.get("unreported") and record.get("token") == row["unreported"] \
+                        and record.get("state") == "submitted":
+                    # The host gave it, the session settled, and no report of it ever came.
+                    deliveries[identifier] = dict(
+                        record, state="unknown", last_state="submitted", released_at=time.time(),
+                        detail="given to the session, which finished a turn without reporting "
+                               "this message; whether it was taken is not known. It is never "
+                               "given again and no longer holds later messages")
             if state["phase"] == "prompt-observed":
                 # Elapsed time between two reports. Not a completed turn's duration: the
                 # session may continue past this stop.

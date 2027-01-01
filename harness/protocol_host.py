@@ -584,7 +584,8 @@ def plan(arguments: Sequence[str], *, dialect: str, executable: str,
         # Within a kernel boundary the lane can write that command, and this program is trusted.
         command += ["--guidance", guidance]
     if author_boundary and protocol == PROTOCOL["pi"]:
-        extension, loaded = pi_boundary(directory, slot, author_boundary, python)
+        extension, loaded = pi_boundary(directory, slot, author_boundary, python,
+                                        settings["model"])
         settings["server"] += ["--extension", str(extension)]
         command += ["--pi-boundary", loaded]
     command += ["--message", given, "--", executable, *settings["server"]]
@@ -596,7 +597,9 @@ def plan(arguments: Sequence[str], *, dialect: str, executable: str,
 
 #: Pi asks nobody before a tool call, so an author's calls are judged by an extension of this
 #: start's own. Only the hook's own word lets a call through: no answer, an unreadable one, a
-#: failure or a timeout blocks it.
+#: failure or a timeout blocks it. Another extension can change the model within a turn, so each
+#: request to a model is looked at as well: one for any other model, or for a server that is not
+#: this machine's, is emptied and the turn is ended.
 PI_BOUNDARY = """\
 // Written by the Factory for this start (harness/protocol_host.py): this lane's project boundary.
 import {{ spawnSync }} from "node:child_process";
@@ -604,6 +607,16 @@ const [program, ...args] = {command};
 export default function (pi) {{
   pi.registerCommand({name}, {{ description: "This lane's project boundary is loaded",
     handler: async () => {{}} }});
+  pi.on("before_provider_request", (event, ctx) => {{
+    const at = `${{ctx.model?.provider}}/${{ctx.model?.id}}`;
+    let host = "";
+    try {{ host = new URL(ctx.model.baseUrl).hostname; }} catch {{}}
+    if (at === {model} && (event.payload?.model ?? ctx.model.id) === ctx.model.id
+        && /^(localhost|\\[::1\\]|127(\\.\\d+){{3}})$/.test(host)) return undefined;
+    ctx.abort();
+    ctx.ui.notify(`The model ${{at}} is not this lane's, so nothing was sent to it.`, "error");
+    return {{}};
+  }});
   pi.on("tool_call", async (event, ctx) => {{
     let answer;
     try {{
@@ -621,7 +634,7 @@ export default function (pi) {{
 
 
 def pi_boundary(directory: pathlib.Path, slot: str, bound: Mapping[str, Any],
-                python: str) -> tuple[pathlib.Path, str]:
+                python: str, model: str) -> tuple[pathlib.Path, str]:
     """Write the extension that holds a Pi author to its project; return it and the name of
     the command by which Pi shows that it loaded this one."""
 
@@ -638,6 +651,7 @@ def pi_boundary(directory: pathlib.Path, slot: str, bound: Mapping[str, Any],
     with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w",
                    encoding="utf-8") as stream:
         stream.write(PI_BOUNDARY.format(command=json.dumps(command), name=json.dumps(name),
+                                        model=json.dumps(model),
                                         timeout=project_boundary.HOOK_TIMEOUT_S * 1000))
     return path, name
 
@@ -1238,6 +1252,9 @@ class Host:
 
         if self.flight is None and self.backlog:
             text = self.backlog.popleft()
+            if self.protocol == PROTOCOL["pi"]:
+                # The operator's extensions can change either between two prompts.
+                self.check_pi(self.call("get_state", {}, 30))
             self.say(f"\n[prompt] {text.splitlines()[0][:120]}")
             marks = native_session.TOKEN.findall(text)
             content = self.content(text)
@@ -1294,7 +1311,15 @@ class Host:
         elif kind == "agent_settled":
             # Pi's word that nothing more follows on its own: no retry, no compaction.
             self.asking = None
-            if flight is not None and flight["observed"]:
+            if flight is not None and not flight["observed"]:
+                # A turn ran and Pi never echoed this message: no receipt, and never given again.
+                self.flight = None
+                self.report("Stop", turn_id=flight["turn"], status="unreported",
+                            unreported=flight["mark"], last_assistant_message="")
+                self.say("\n[Pi settled without reporting this message; whether it was taken is "
+                         "unknown]")
+                self.next_acp()
+            elif flight is not None:
                 status = "aborted" if frame.get("aborted") is True else flight["status"]
                 self.flight = None
                 self.report("Stop", turn_id=flight["turn"], status=status,
@@ -1305,16 +1330,18 @@ class Host:
         elif kind == "extension_ui_request":
             method = str(frame.get("method"))
             if method in ("confirm", "select", "input", "editor"):
+                if not self.session:
+                    raise Refused(f"one of Pi's extensions asks `{str(frame.get('title'))[:200]}` "
+                                  "before the session has begun, where nobody can answer it; "
+                                  "nothing was prompted")
                 self.ask({"kind": "pi-" + method, "id": frame.get("id"),
                           "what": f"{frame.get('title')} {str(frame.get('message') or '')[:400]}"
                                   + (f" {frame.get('options')}" if method == "select" else "")})
             elif method == "notify":
                 self.say(f"\n[notice] {str(frame.get('message'))[:400]}")
 
-    def check_pi(self, state: dict) -> None:
-        """The model and thinking level in force are the ones asked for, and the model is
-        served by this machine. Pi matches a model name loosely, so what it took is read back.
-        An author's project boundary is an extension, and Pi carries on without one that did
+    def loaded_pi(self) -> None:
+        """An author's project boundary is an extension, and Pi carries on without one that did
         not load: Pi has to list the command that this start's extension registers."""
 
         loaded = getattr(self.args, "pi_boundary", "")
@@ -1326,6 +1353,14 @@ class Host:
                 raise Refused("Pi did not load what holds a Coder or Tester to its project; "
                               "nothing was prompted")
 
+    def check_pi(self, state: dict) -> None:
+        """Pi holds this lane's session, with the model and thinking level asked for, and the
+        model is served by this machine. Pi matches a model name loosely, so what it took is
+        read back."""
+
+        if state.get("sessionId") != self.session:
+            raise Refused(f"Pi now holds the session {state.get('sessionId')}, not this lane's; "
+                          "nothing was given to it")
         model = _dict(state.get("model"))
         if not agents.loopback(model.get("baseUrl")):
             raise Refused(f"Pi's model is served from `{model.get('baseUrl')}`, which is not "
@@ -1514,6 +1549,7 @@ class Host:
                           "nothing was prompted")
         self.session = named
         if self.protocol == PROTOCOL["pi"]:
+            self.loaded_pi()
             self.check_pi(result)
         elif self.protocol == "acp":
             self.choose(result)
@@ -1611,10 +1647,7 @@ class Host:
             return (f"accepted ({result.get('disposition')}) as turn {result.get('turnId')} "
                     f"for session {self.session}")
         if self.protocol == PROTOCOL["pi"]:
-            held = self.call("get_state", {}, 30).get("sessionId")
-            if held != self.session:
-                raise Refused(f"Pi now holds the session {held}, not this lane's; nothing was "
-                              "given to it")
+            self.check_pi(self.call("get_state", {}, 30))
         self.backlog.append(text)
         self.next_acp()
         return f"taken for session {self.session}"

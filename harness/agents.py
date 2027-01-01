@@ -43,6 +43,7 @@ the environment admits exactly those, through an owner-only file.
 from __future__ import annotations
 
 import argparse
+import ipaddress
 import json
 import os
 import re
@@ -540,29 +541,92 @@ def pi_model(model: str) -> tuple[str, str]:
 def loopback(url: object) -> bool:
     """Whether ``url`` is served by this machine and nowhere else."""
 
-    parts = urllib.parse.urlsplit(url) if isinstance(url, str) else None
-    return parts is not None and parts.scheme in ("http", "https") \
-        and parts.hostname in ("127.0.0.1", "localhost", "::1")
+    try:
+        parts = urllib.parse.urlsplit(url) if isinstance(url, str) else None
+        host = parts.hostname or "" if parts is not None and parts.scheme in (
+            "http", "https") else ""
+        return host == "localhost" or ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
 
 
-def pi_endpoint(operator_home: Path, model: str) -> str:
-    """The base URL Pi's own configuration gives this model's provider. A Pi lane runs on a
-    model server of this machine only, so that no lane is billed and no source leaves it."""
+def pi_directory(environ: Mapping[str, str]) -> Path:
+    """Where Pi keeps its settings: the operator's own choice of it, as Pi reads that."""
+
+    home = Path(environ.get("HOME") or Path.home())
+    given = environ.get("PI_CODING_AGENT_DIR", "")
+    if given == "~" or given.startswith("~/"):
+        return home / given[2:]
+    return Path(given) if given else home / ".pi" / "agent"
+
+
+@dataclass(frozen=True)
+class PiEndpoint:
+    """Where a Pi model is served, and what Pi sends with a request to it."""
+
+    url: str
+    headers: Mapping[str, str] = field(default_factory=dict, repr=False)
+    #: A key or a header comes from a command of the operator's, which only Pi runs.
+    by_command: bool = False
+
+
+def pi_endpoint(environ: Mapping[str, str], model: str) -> PiEndpoint:
+    """The server Pi's own configuration gives this model: the model's, else its provider's. A
+    Pi lane runs on a model server of this machine only, so that no lane is billed and no
+    source leaves it."""
 
     provider, name = pi_model(model)
-    path = operator_home / ".pi" / "agent" / "models.json"
+    path = pi_directory(environ) / "models.json"
     try:
         entry = json.loads(path.read_text(encoding="utf-8"))["providers"][provider]
-        url, offered = entry["baseUrl"], [item["id"] for item in entry["models"]]
-    except (OSError, ValueError, KeyError, TypeError):
+        offered = {item["id"]: item for item in entry["models"]}
+        url = offered.get(name, {}).get("baseUrl") or entry["baseUrl"]
+        headers = {**(entry.get("headers") or {}),
+                   **(offered.get(name, {}).get("headers") or {})}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
         raise ValueError(f"{path} names no provider `{provider}` with a baseUrl and "
                          "models") from None
     if name not in offered:
         raise ValueError(f"{path} gives provider `{provider}` no model `{name}`")
     if not loopback(url):
-        raise ValueError(f"provider `{provider}` is not served by this machine; a pi lane runs "
-                         "on a local model server only")
-    return str(url).rstrip("/")
+        raise ValueError(f"`{model}` is not served by this machine; a pi lane runs on a local "
+                         "model server only")
+    if entry.get("apiKey") and not any(each.lower() == "authorization" for each in headers):
+        key = str(entry["apiKey"])
+        headers["Authorization"] = key if key.startswith("!") else f"Bearer {key}"
+
+    def valued(match: re.Match[str]) -> str:
+        variable = match.group(1) or match.group(2)
+        if variable and not environ.get(variable):
+            raise ValueError(f"{path} takes a value for `{provider}` from ${variable}, which a "
+                             "lane is not given; write it there, or have a command print it")
+        return environ[variable] if variable else "$"
+
+    literal = {each: str(value) for each, value in headers.items()
+               if not str(value).startswith("!")}
+    return PiEndpoint(
+        str(url).rstrip("/"),
+        {each: re.sub(r"\$(?:\$|\{(\w+)\}|([A-Za-z_]\w*))", valued, value)
+         for each, value in literal.items()}, len(literal) < len(headers))
+
+
+def pi_server_taken(environ: Mapping[str, str], project: Path) -> str:
+    """The file that already names an MCP server as the lane's own is named, or nothing. Pi
+    prefers a configured server to one an extension registers, so the lane's would not load."""
+
+    def spelled(name: str) -> str:
+        return re.sub(r"[^a-z0-9]+", "_", name.lower()).strip("_")
+
+    for path in (pi_directory(environ) / "mcp.json", project / ".pi" / "mcp.json"):
+        try:
+            named = json.loads(path.read_text(encoding="utf-8")).get("mcpServers") or {}
+        except FileNotFoundError:
+            continue
+        except (OSError, ValueError, AttributeError):
+            return str(path)  # Pi may read what this cannot
+        if any(spelled(str(name)) == spelled(LANE_SERVER) for name in named):
+            return str(path)
+    return ""
 
 
 class Pi(Harness):
@@ -595,7 +659,7 @@ class Pi(Harness):
 
     def lane_setup(self, home: Path, *, model: str, server: Mapping[str, object] | None,
                    operator_home: Path, environ: Mapping[str, str]) -> LaneSetup:
-        pi_endpoint(operator_home, model)
+        pi_endpoint(environ, model)
         env = {"PI_OFFLINE": "1", "FACTORY_LANE_KINDEX": LANE_SERVER}
         argv: tuple[str, ...] = ("--exclude-tools", "mcp__kindex__*")
         if server is not None:
@@ -1001,7 +1065,7 @@ HARNESSES: Mapping[str, Harness] = {
     # Hosted like the two above. It has no sign-in and no bill: its model is served by this
     # machine, which the preflight and the host each check.
     "pi": Pi(
-        "pi", "pi", (), False, metered=False,
+        "pi", "pi", ("PI_CODING_AGENT_DIR",), False, metered=False,
         memory="beside-operator", dialect="pi", native_blocker=_BLOCKERS["pi"],
         restart_by_message=True,
         protocol_note=(

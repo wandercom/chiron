@@ -54,6 +54,7 @@ import tempfile
 import threading
 import time
 import tomllib
+import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -789,31 +790,14 @@ def preflight(
     if chosen.auth == "pi-local":
         # No account and no bill: what must hold is that the model is served by this machine
         # and that its server is up with that model, which Pi would only find out mid-turn.
-        remediation = ("start the local server that Pi's ~/.pi/agent/models.json names for "
-                       "this model, then launch again")
         if billing == "metered":
             raise PreflightRefused("a pi lane runs on a local model server and is never billed",
                                    "launch the lane without --metered")
-        try:
-            url = agents.pi_endpoint(pathlib.Path(environ.get("HOME", "~")), model)
-        except ValueError as error:
-            raise PreflightRefused(str(error), "add the local server to Pi's "
-                                   "~/.pi/agent/models.json, or name another model") from None
         result = _status([chosen.executable, "--version"], timeout=timeout, runner=runner,
                          remediation="install Pi and put `pi` on PATH", label="Pi", env=environ)
         if result.returncode != 0:
             raise PreflightRefused("Pi is not runnable", "install Pi and put `pi` on PATH")
-        try:
-            with urllib.request.urlopen(f"{url}/models", timeout=timeout) as response:
-                served = [item["id"] for item in json.load(response)["data"]]
-        except (OSError, ValueError, KeyError, TypeError) as error:
-            raise PreflightRefused(f"the model server at {url} does not answer ({error})",
-                                   remediation) from None
-        if agents.pi_model(model)[1] not in served:
-            raise PreflightRefused(f"the model server at {url} serves "
-                                   f"{', '.join(map(str, served)) or 'nothing'}, not {model}",
-                                   remediation)
-        return "pi-local-server-answers"
+        return pi_server(environ, model, timeout=timeout)
     if chosen.auth == "registry":
         _status([chosen.executable, "--version"], timeout=timeout, runner=runner,
                 remediation=f"install {chosen.executable} and sign it in as this user",
@@ -823,6 +807,37 @@ def preflight(
     # has already run `ollama show`); Codex's --oss mode uses no ChatGPT sign-in. ollama.com
     # sign-in for a :cloud model has no non-interactive status command to check.
     return "ollama-model-available"
+
+
+def pi_server(environ: Mapping[str, str], model: str, *, timeout: float = 20) -> str:
+    """Ask the local server that Pi would use whether it serves this model, as Pi would ask."""
+
+    remediation = (f"start the local server that Pi's {agents.pi_directory(environ)}/models.json "
+                   "names for this model, then try again")
+    try:
+        found = agents.pi_endpoint(environ, model)
+    except ValueError as error:
+        raise PreflightRefused(str(error), "name a model of a local server in Pi's "
+                               "models.json") from None
+    asked = urllib.request.Request(f"{found.url}/models", headers=dict(found.headers))
+    try:
+        # No proxy: the address is this machine's own.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(asked, timeout=timeout) as response:
+            served = [item["id"] for item in json.load(response)["data"]]
+    except urllib.error.HTTPError as error:
+        if error.code in (401, 403) and found.by_command:
+            return "pi-local-server-wants-a-key-only-pi-has"  # it is up; Pi runs the command
+        raise PreflightRefused(f"the model server at {found.url} answers {error.code} when asked "
+                               "for its models", remediation) from None
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise PreflightRefused(f"the model server at {found.url} does not answer ({error})",
+                               remediation) from None
+    if agents.pi_model(model)[1] not in served:
+        raise PreflightRefused(f"the model server at {found.url} serves "
+                               f"{', '.join(map(str, served)) or 'nothing'}, not {model}",
+                               remediation)
+    return "pi-local-server-answers"
 
 
 # -- codex model ---------------------------------------------------------------------------------
@@ -1260,6 +1275,19 @@ def run_lane(
                 # session (``--launch-message-id``), is the host's launch argument.
                 import protocol_host
 
+                if chosen.dialect == "pi":
+                    # A restart gives its message once, and a server that went away since the
+                    # launch would spend it: asked before the hand-over is recorded.
+                    taken = agents.pi_server_taken(child_env, pathlib.Path.cwd())
+                    if taken:
+                        raise protocol_host.GuardRequired(
+                            f"{taken} has, or may have, an MCP server named like the lane's own "
+                            f"({agents.LANE_SERVER}), which Pi would load in its place; rename it")
+                    try:
+                        pi_server(child_env, argv[argv.index("--model") + 1])
+                    except PreflightRefused as error:
+                        raise protocol_host.GuardRequired(
+                            f"{error}. {error.remediation}") from None
                 assert prompt is not None
                 native_plan = protocol_host.plan(
                     argv[1:], dialect=chosen.dialect, executable=launcher.path,

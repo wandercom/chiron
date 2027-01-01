@@ -73,7 +73,7 @@ _NETWORK_TOOLS = frozenset({
     "web_search_preview",
 })
 #: Input keys that name a file or directory in any provider's tool input.
-_PATH_KEYS = frozenset({
+PATH_KEYS = frozenset({
     "file_path", "path", "notebook_path", "dir_path", "directory", "target_file",
     "absolute_path", "filepath", "filename", "file", "paths", "absolute_paths",
     "target_directory", "cwd", "workdir", "working_directory",
@@ -459,7 +459,7 @@ def _accesses(tool_name: str, tool_input: Mapping[str, object]) -> list[Access]:
                                     or tool_input.get("command")))
     kind = "write" if lowered in _WRITE_TOOLS else "read"
     for key, value in tool_input.items():
-        if key.lower() not in _PATH_KEYS:
+        if key.lower() not in PATH_KEYS:
             continue
         for text in _strings(value):
             if text:

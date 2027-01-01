@@ -26,13 +26,37 @@ SID = "01a2d11c-df65-719d-af11-f74043eac306"
 OTHER = "99999999-9999-4999-8999-999999999999"
 MODEL = "local/some-model"
 FAKE = r'''
-import json, os, pathlib, sys, time
+import json, os, pathlib, sys, threading, time
 folder = pathlib.Path(__file__).parent
 args = sys.argv[1:]
 mode = (folder / "mode").read_text() if (folder / "mode").exists() else ""
 def log(**row):
     with (folder / "rpc.jsonl").open("a") as out: out.write(json.dumps(row) + "\n")
-def emit(**row): print(json.dumps(row), flush=True)
+lock = threading.Lock()
+def emit(**row):
+    with lock: print(json.dumps(row), flush=True)
+running = []
+def turn(text):
+    emit(type="message_end", message={"role": "user", "content": [{"type": "text", "text": text}]})
+    if mode == "asks":
+        emit(type="extension_ui_request", id="ask-1", method="confirm", title="Go on?")
+        return
+    while (folder / "hold").exists(): time.sleep(.02)
+    if (folder / "model-after-turn").exists(): model["id"] = "swapped"
+    if mode == "model-error":
+        emit(type="message_end", message={"role": "assistant", "content": [],
+             "stopReason": "error", "errorMessage": "connection refused"})
+    else:
+        emit(type="message_update", assistantMessageEvent={"type": "text_delta",
+             "contentIndex": 0, "delta": "__LANE_DONE__"})
+        emit(type="message_end", message={"role": "assistant", "stopReason": "stop",
+             "content": [{"type": "text", "text": "__LANE_DONE__ coder commits=1"}]})
+    emit(type="agent_end", messages=[], willRetry=False)
+    running.clear()
+    emit(type="agent_settled", aborted=mode == "aborted")
+    if (folder / "exit-after-turn").exists():
+        time.sleep(.3)
+        os._exit(0)
 log(argv=args, lane=os.environ.get("FACTORY_LANE_KINDEX"))
 assert args[:2] == ["--mode", "rpc"]
 resumed = args[args.index("--session") + 1] if "--session" in args else ""
@@ -42,12 +66,15 @@ model = {"provider": provider, "id": "near-match" if mode == "other-model" else 
          "baseUrl": "https://models.example.com/v1" if mode == "remote" else "http://127.0.0.1:9/v1"}
 level = args[args.index("--thinking") + 1] if "--thinking" in args else "medium"
 if mode == "other-level": level = "off"
+if mode == "asks-at-start":
+    emit(type="extension_ui_request", id="ask-0", method="confirm", title="Trust this?")
 for line in sys.stdin:
     frame = json.loads(line)
     log(frame=frame)
     kind, identifier = frame["type"], frame.get("id")
     if kind == "get_state":
         if (folder / "switched").exists(): session = "OTHER"
+        if (folder / "model").exists(): model.update(json.loads((folder / "model").read_text()))
         emit(id=identifier, type="response", command=kind, success=True,
              data={"sessionId": session, "model": model, "thinkingLevel": level})
     elif kind == "get_commands":
@@ -70,27 +97,13 @@ for line in sys.stdin:
             continue
         emit(id=identifier, type="response", command=kind, success=True,
              data={"disposition": "started"})
-        if mode == "no-echo":
+        if mode == "no-echo" and not (folder / "echo-again").exists():
             emit(type="message_end", message={"role": "user", "content": "something else"})
             emit(type="agent_settled", aborted=False)
             continue
-        emit(type="message_end", message={"role": "user",
-             "content": [{"type": "text", "text": frame["message"]}]})
-        if mode == "asks":
-            emit(type="extension_ui_request", id="ask-1", method="confirm", title="Go on?")
-            continue
-        while (folder / "hold").exists(): time.sleep(.02)
-        if mode == "model-error":
-            emit(type="message_end", message={"role": "assistant", "content": [],
-                 "stopReason": "error", "errorMessage": "connection refused"})
-        else:
-            emit(type="message_update", assistantMessageEvent={"type": "text_delta",
-                 "contentIndex": 0, "delta": "__LANE_DONE__"})
-            emit(type="message_end", message={"role": "assistant", "stopReason": "stop",
-                 "content": [{"type": "text", "text": "__LANE_DONE__ coder commits=1"}]})
-        emit(type="agent_end", messages=[], willRetry=False)
-        emit(type="agent_settled", aborted=mode == "aborted")
-        if (folder / "exit-after-turn").exists(): raise SystemExit
+        if running: log(overlap=frame["message"])
+        running.append(1)
+        threading.Thread(target=turn, args=(frame["message"],)).start()
 '''.replace('"OTHER"', json.dumps(OTHER)).replace('"SID"', json.dumps(SID))
 
 
@@ -105,8 +118,43 @@ def until(predicate, child=None, log=None):
     pytest.fail("expected outcome missing: " + (log.read_text() if log and log.exists() else ""))
 
 
+class Served:
+    """A local model server that lists its models, and remembers what it was asked with."""
+
+    def __init__(self, *models, key=""):
+        self.models, self.key, self.asked = list(models), key, []
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                outer.asked.append(dict(self.headers))
+                allowed = not outer.key or self.headers.get("Authorization") == outer.key
+                self.send_response(200 if allowed else 401)
+                self.end_headers()
+                self.wfile.write(json.dumps({"data": [{"id": x} for x in outer.models]}).encode())
+
+            def log_message(self, *args):
+                pass
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.url = f"http://127.0.0.1:{self.server.server_port}/v1"
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def stop(self):
+        self.server.shutdown()
+        self.server.server_close()
+
+
 @pytest.fixture
-def pi(tmp_path, monkeypatch):
+def served():
+    server = Served("some-model")
+    yield server
+    if server.server.socket.fileno() != -1:
+        server.stop()
+
+
+@pytest.fixture
+def pi(tmp_path, monkeypatch, served):
     driver = importlib.import_module("persistent_lane")
     dialogue = importlib.import_module("lane_dialogue")
     root = tmp_path / "run"
@@ -119,6 +167,7 @@ def pi(tmp_path, monkeypatch):
     executable.chmod(0o755)
     env = {k: v for k, v in os.environ.items() if k in {"PATH", "SHELL", "TMPDIR", "TERM", "LANG"}}
     env.update(HOME=str(tmp_path), FACTORY_PYTHON=sys.executable)
+    configured(tmp_path, served.url)
     children = []
 
     class Lane:
@@ -166,7 +215,7 @@ def pi(tmp_path, monkeypatch):
             return driver.request(root, "coder", identifier, self.state()["session_id"])
 
     lane = Lane()
-    lane.folder, lane.project = folder, project
+    lane.folder, lane.project, lane.home, lane.served = folder, project, tmp_path, served
     yield lane
     for child in children:
         if child.poll() is None:
@@ -206,6 +255,74 @@ def test_a_message_during_a_turn_waits_for_it_to_settle(pi):
     (pi.folder / "hold").unlink()
     until(lambda: pi.delivery(message).get("response_stop"), child, pi.log)
     assert len(pi.prompts()) == 2
+    assert not any("overlap" in row for row in pi.rows())
+
+
+@pytest.mark.parametrize("change", ["session", "model", "server"])
+def test_a_waiting_message_is_not_given_after_a_switch_during_the_turn(pi, change):
+    (pi.folder / "hold").touch()
+    child = pi.start()
+    until(lambda: pi.delivery().get("state") == "observed", child, pi.log)
+    message = pi.plan("while busy")
+    pi.send(message)
+    until(lambda: pi.delivery(message).get("state") == "submitted", child, pi.log)
+    until(lambda: sum(r.get("frame", {}).get("type") == "get_state" for r in pi.rows()) > 3)
+    time.sleep(0.3)
+    if change == "session":
+        (pi.folder / "switched").touch()
+    else:
+        (pi.folder / "model").write_text(json.dumps(
+            {"id": "another"} if change == "model" else {"baseUrl": "https://example.com/v1"}))
+    (pi.folder / "hold").unlink()
+    assert child.wait(timeout=10) == 70, pi.log.read_text()
+    assert len(pi.prompts()) == 1
+
+
+def test_a_later_message_is_refused_once_the_model_has_changed(pi):
+    child = pi.start()
+    until(lambda: pi.delivery().get("response_stop"), child, pi.log)
+    (pi.folder / "model").write_text(json.dumps({"baseUrl": "https://example.com/v1"}))
+    message = pi.plan("for this machine only")
+    pi.send(message)
+    until(lambda: pi.delivery(message).get("state") == "unknown", child, pi.log)
+    assert len(pi.prompts()) == 1
+
+
+def test_a_turn_that_never_echoed_its_message_does_not_hold_the_next_one(pi):
+    (pi.folder / "mode").write_text("no-echo")
+    child = pi.start()
+    until(lambda: "whether it was taken is unknown" in pi.log.read_text(), child, pi.log)
+    until(lambda: pi.delivery().get("state") == "unknown", child, pi.log)
+    (pi.folder / "echo-again").touch()
+    message = pi.plan("are you there")
+    pi.send(message)
+    until(lambda: pi.delivery(message).get("response_stop"), child, pi.log)
+    assert len(pi.prompts()) == 2
+
+
+def test_an_extension_that_asks_before_the_session_is_refused_with_its_question(pi):
+    (pi.folder / "mode").write_text("asks-at-start")
+    assert pi.start().wait(timeout=10) == 70
+    assert "Trust this?" in pi.log.read_text() and not pi.prompts()
+
+
+def test_a_restart_with_the_model_server_down_spends_no_message(pi):
+    (pi.folder / "exit-after-turn").touch()
+    first = pi.start()
+    until(lambda: pi.delivery().get("response_stop"), first, pi.log)
+    first.wait(timeout=10)
+    pi.served.stop()
+    message, starts = pi.plan("carry on"), len(pi.rows())
+    assert pi.start(message=(message, "carry on")).wait(timeout=10) == 77, pi.log.read_text()
+    assert "does not answer" in (pi.folder / "coder-log").read_text()
+    assert len(pi.rows()) == starts and not pi.delivery(message)
+
+
+@pytest.mark.parametrize("name", ["lane-kindex", "Lane_Kindex"])
+def test_a_configured_server_with_the_lanes_name_refuses_the_start(pi, name):
+    (pi.home / ".pi" / "agent" / "mcp.json").write_text(json.dumps({"mcpServers": {name: {}}}))
+    assert pi.start().wait(timeout=10) == 77, pi.log.read_text()
+    assert not pi.rows()
 
 
 @pytest.mark.parametrize("mode", ["other-model", "remote", "other-level"])
@@ -313,7 +430,7 @@ def boundary(tmp_path):
              "servers": ["lane-kindex", "lane_kindex"]}
 
     def judge(tool, parameters, python=sys.executable):
-        path, name = protocol_host.pi_boundary(tmp_path, "coder", bound, python)
+        path, name = protocol_host.pi_boundary(tmp_path, "coder", bound, python, MODEL)
         node = shutil.which("node")
         if node is None:
             pytest.skip("Node is not installed")
@@ -334,6 +451,26 @@ console.log(JSON.stringify({ commands,
         assert answer["commands"] == [name]
         return answer["said"]
 
+    def request(model, payload):
+        path, _ = protocol_host.pi_boundary(tmp_path, "coder", bound, sys.executable, MODEL)
+        node = shutil.which("node")
+        if node is None:
+            pytest.skip("Node is not installed")
+        (tmp_path / "boundary.mjs").write_text(path.read_text())
+        (tmp_path / "ask.mjs").write_text("""import load from "./boundary.mjs";
+const found = {}, done = [];
+load({ on: (event, run) => { found[event] = run; }, registerCommand: () => {} });
+const [model, payload] = JSON.parse(process.argv[2]);
+const said = found.before_provider_request({ payload }, { model,
+  abort: () => done.push("aborted"), ui: { notify: () => {} } });
+console.log(JSON.stringify({ said: said ?? null, done }));
+""")
+        done = subprocess.run([node, str(tmp_path / "ask.mjs"), json.dumps([model, payload])],
+                              capture_output=True, text=True, timeout=30, check=False)
+        assert done.returncode == 0, done.stderr
+        return json.loads(done.stdout)
+
+    judge.request = request
     judge.project, judge.spool, judge.around = project, spool, tmp_path
     return judge
 
@@ -367,6 +504,38 @@ def test_a_call_outside_the_project_is_refused_and_recorded_as_a_need(boundary, 
     assert json.loads(boundary.spool.read_text())["lane"] == "coder"
 
 
+def test_a_link_deep_in_the_project_is_judged_where_pi_opens_it(boundary):
+    """Pi goes up from ``..`` in the text; following the link first would land inside."""
+
+    (boundary.project / "a" / "b" / "c").mkdir(parents=True)
+    (boundary.project / "deep").symlink_to(boundary.project / "a" / "b" / "c")
+    assert boundary("write", {"path": "deep/../../x", "content": ""})["block"] is True
+    assert boundary("write", {"path": "deep/x", "content": ""}) is None
+
+
+@pytest.mark.parametrize(("typed", "held"), [
+    ("it's here/x", "it\u2019s here"), ("caf\u00e9/x", "cafe\u0301"),
+    ("a\u00a0b/x", "a b"), ("Shot 9 AM.d/x", "Shot 9\u202fAM.d")])
+def test_another_spelling_that_pi_would_open_is_judged_too(boundary, typed, held):
+    (boundary.project / held).symlink_to(boundary.around / "outside")
+    assert boundary("read", {"path": typed})["block"] is True
+
+
+OWN = {"provider": "local", "id": "some-model", "baseUrl": "http://127.0.0.1:9/v1"}
+
+
+@pytest.mark.parametrize(("model", "payload", "sent"), [
+    (OWN, {"model": "some-model"}, True), ({**OWN, "baseUrl": "http://[::1]:9/v1"}, {}, True),
+    ({**OWN, "baseUrl": "https://example.com/v1"}, {"model": "some-model"}, False),
+    ({**OWN, "baseUrl": "http://127.0.0.1.example.com/v1"}, {"model": "some-model"}, False),
+    ({**OWN, "id": "another"}, {"model": "another"}, False),
+    ({**OWN, "provider": "cloud"}, {"model": "some-model"}, False),
+    (OWN, {"model": "another"}, False), ({}, {"model": "some-model"}, False)])
+def test_a_request_to_any_other_model_is_emptied_and_ends_the_turn(boundary, model, payload, sent):
+    assert boundary.request(model, payload) == (
+        {"said": None, "done": []} if sent else {"said": {}, "done": ["aborted"]})
+
+
 @pytest.mark.parametrize("script", ["exit 1", "exit 0", "echo '{{}}'", "echo no", "echo null",
                                     "echo '{{\"allow\": true}}'; exit 3"])
 def test_a_boundary_check_that_gives_no_clear_yes_refuses(boundary, script):
@@ -380,11 +549,12 @@ def test_a_boundary_check_that_gives_no_clear_yes_refuses(boundary, script):
 # -- registry, model names and preflight ---------------------------------------------------------
 
 
-def configured(home: Path, url: str) -> Path:
-    path = home / ".pi" / "agent" / "models.json"
-    path.parent.mkdir(parents=True)
+def configured(home: Path, url: str, model=None, directory=".pi/agent", **provider) -> Path:
+    path = home / directory / "models.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps({"providers": {"local": {
-        "baseUrl": url, "apiKey": "not-a-real-key", "models": [{"id": "some-model"}]}}}))
+        "baseUrl": url, "apiKey": "not-a-real-key",
+        "models": [{"id": "some-model", **(model or {})}], **provider}}}))
     return path
 
 
@@ -411,11 +581,37 @@ def test_lane_setup_adds_its_own_kindex_and_withholds_the_operators(tmp_path):
 
 
 @pytest.mark.parametrize("url", ["https://api.example.com/v1", "http://127.0.0.1.example.com/v1",
-                                 "http://10.0.0.2:8000/v1", "file:///tmp/x"])
+                                 "http://10.0.0.2:8000/v1", "file:///tmp/x",
+                                 "http://0.0.0.0:8000/v1"])
 def test_a_provider_off_this_machine_is_refused(tmp_path, url):
     configured(tmp_path, url)
     with pytest.raises(ValueError, match="not served by this machine"):
-        agents.pi_endpoint(tmp_path, MODEL)
+        agents.pi_endpoint({"HOME": str(tmp_path)}, MODEL)
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "127.0.0.2", "localhost", "[::1]"])
+def test_every_loopback_address_is_this_machine(tmp_path, host):
+    configured(tmp_path, f"http://{host}:8000/v1/")
+    assert agents.pi_endpoint({"HOME": str(tmp_path)}, MODEL).url == f"http://{host}:8000/v1"
+
+
+def test_a_models_own_address_is_the_one_that_counts(tmp_path):
+    home = {"HOME": str(tmp_path)}
+    configured(tmp_path, "http://127.0.0.1:9/v1", model={"baseUrl": "https://example.com/v1"})
+    with pytest.raises(ValueError, match="not served by this machine"):
+        agents.pi_endpoint(home, MODEL)
+    configured(tmp_path, "https://example.com/v1", model={"baseUrl": "http://127.0.0.1:9/v1"})
+    assert agents.pi_endpoint(home, MODEL).url == "http://127.0.0.1:9/v1"
+
+
+def test_pi_s_own_choice_of_its_folder_is_used_and_kept_for_the_lane(tmp_path):
+    configured(tmp_path, "http://127.0.0.1:9/v1", directory="elsewhere")
+    environ = {"HOME": str(tmp_path), "PI_CODING_AGENT_DIR": "~/elsewhere"}
+    assert agents.pi_endpoint(environ, MODEL).url == "http://127.0.0.1:9/v1"
+    env_file = tmp_path / "lane.env"
+    agents.prepare_lane("pi", billing="plan", home=tmp_path / "lane", model=MODEL,
+                        kindex_record=None, env_file=env_file, environ=environ)
+    assert "PI_CODING_AGENT_DIR=~/elsewhere" in env_file.read_text().split()
 
 
 @pytest.mark.parametrize("model", ["", "some-model", "/some-model", "local/", "local/a b"])
@@ -431,37 +627,40 @@ def test_an_open_model_with_a_vendor_name_may_run_locally():
     assert model_settings.author_local_model("pi", "local/gpt-oss-20b") == "local/gpt-oss-20b"
 
 
-def test_preflight_needs_the_local_server_up_with_this_model(tmp_path):
-    served = ["some-model"]
+def preflight(environ, **changes):
+    return lane_agent.preflight(
+        "pi", environ=environ, model=MODEL, timeout=3,
+        runner=lambda argv, **_: subprocess.CompletedProcess(argv, 0, "1.12.0\n", ""), **changes)
 
-    class Handler(http.server.BaseHTTPRequestHandler):
-        def do_GET(self):
-            self.send_response(200)
-            self.end_headers()
-            self.wfile.write(json.dumps({"data": [{"id": x} for x in served]}).encode())
 
-        def log_message(self, *args):
-            pass
-
-    server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    configured(tmp_path, f"http://127.0.0.1:{server.server_port}/v1")
-
-    def check(**changes):
-        return lane_agent.preflight(
-            "pi", environ={"HOME": str(tmp_path)}, model=MODEL, timeout=3,
-            runner=lambda argv, **_: subprocess.CompletedProcess(argv, 0, "1.12.0\n", ""),
-            **changes)
-
-    try:
-        assert check() == "pi-local-server-answers"
-        with pytest.raises(lane_agent.PreflightRefused, match="never billed"):
-            check(billing="metered")
-        served[:] = ["another"]
-        with pytest.raises(lane_agent.PreflightRefused, match="serves another, not"):
-            check()
-    finally:
-        server.shutdown()
-        server.server_close()
+def test_preflight_needs_the_local_server_up_with_this_model(tmp_path, served):
+    configured(tmp_path, served.url)
+    home = {"HOME": str(tmp_path)}
+    assert preflight(home) == "pi-local-server-answers"
+    with pytest.raises(lane_agent.PreflightRefused, match="never billed"):
+        preflight(home, billing="metered")
+    served.models = ["another"]
+    with pytest.raises(lane_agent.PreflightRefused, match="serves another, not"):
+        preflight(home)
+    served.stop()
     with pytest.raises(lane_agent.PreflightRefused, match="does not answer"):
-        check()
+        preflight(home)
+
+
+def test_preflight_asks_with_the_key_and_headers_pi_would_send(tmp_path, served):
+    home = {"HOME": str(tmp_path), "LOCAL_KEY": "synthetic"}
+    served.key = "Bearer synthetic"
+    for key in ("synthetic", "$LOCAL_KEY", "${LOCAL_KEY}"):
+        configured(tmp_path, served.url, apiKey=key, headers={"X-Lane": "a$$b"})
+        assert preflight(home) == "pi-local-server-answers"
+    assert served.asked[-1]["X-Lane"] == "a$b"
+    configured(tmp_path, served.url, apiKey="wrong")
+    with pytest.raises(lane_agent.PreflightRefused, match="answers 401"):
+        preflight(home)
+    configured(tmp_path, served.url, apiKey="$MISSING")
+    with pytest.raises(lane_agent.PreflightRefused, match="a lane is not given"):
+        preflight(home)
+    ran = tmp_path / "ran"
+    configured(tmp_path, served.url, apiKey=f"!touch {ran}")
+    assert preflight(home) == "pi-local-server-wants-a-key-only-pi-has"
+    assert not ran.exists(), "only Pi runs the operator's command"
