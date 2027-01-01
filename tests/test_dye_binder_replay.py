@@ -65,29 +65,42 @@ def _inventory(ledger: CapabilityLedger) -> dict:
     }
 
 
-def _read(kernel, ledger, history):
-    """Reading twice, including after a wire round trip, must leave both inventories intact."""
+def _read(kernel, ledger, history, *, preview=None):
+    """A replay or preview must leave the kernel and both inventories intact."""
+    original_kernel = kernel.to_dict()
     expected = {
         "shipped": [entry for entry in history if entry["stage"] == "shipped"],
         "in_flight": [entry for entry in history if entry["stage"] != "shipped"],
     }
-    order = [entry["id"] for entry in history]
+    entries = history if preview is None else [*history, preview]
+    candidate_args = () if preview is None else (load_delta(preview),)
 
     def read_once(kernel, ledger):
-        model = ledger.replay(kernel).to_dict()
-        result = analyze(kernel, ledger).to_dict()
+        model = ledger.replay(kernel, *candidate_args).to_dict()
+        result = analyze(kernel, ledger, *candidate_args).to_dict()
+        assert kernel.to_dict() == original_kernel
         assert _inventory(ledger) == expected
-        assert [entry.to_dict() for entry in ledger.deltas()] == history
-        assert model["delta_order"] == order
+        assert [entry.to_dict() for entry in ledger.deltas(*candidate_args)] == entries
+        assert model["delta_order"] == [entry["id"] for entry in entries]
         return model, result
 
     first = read_once(kernel, ledger)
     assert read_once(kernel, ledger) == first
-    restored_kernel = InvariantKernel.from_dict(json.loads(json.dumps(kernel.to_dict())))
+    restored_kernel = InvariantKernel.from_dict(json.loads(json.dumps(original_kernel)))
     restored_ledger = CapabilityLedger.from_dict(json.loads(json.dumps(_inventory(ledger))))
     assert read_once(restored_kernel, restored_ledger) == first
     assert read_once(restored_kernel, restored_ledger) == first
     return first
+
+
+def _step(entry, flow):
+    """Data class and rationale belong to the history, outside the public trace."""
+    return {
+        "source": flow["source"],
+        "target": flow["target"],
+        "relation": flow["relation"],
+        "delta_id": entry["id"],
+    }
 
 
 def _assert_graph(model, active, context=""):
@@ -97,15 +110,15 @@ def _assert_graph(model, active, context=""):
     for entry in active:
         nodes.update((node["id"], node) for node in entry["nodes"])
         for flow in entry["flows"]:
-            flows.append({**flow, "delta_id": entry["id"], "delta_summary": entry["summary"]})
+            flows.append({**_step(entry, flow), "delta_summary": entry["summary"]})
 
     assert model["flows"] == flows, context
     actual_nodes = sorted(model["nodes"], key=lambda node: node["id"])
     assert actual_nodes == [nodes[k] for k in sorted(nodes)], context
 
 
-def _assert_active(view, active, status):
-    """Only tray can start a path. Every possible violation here is a direct transfer."""
+def _assert_active(view, active, status, *, via=()):
+    """A violation must follow the expected route and cite only surviving transfers."""
     model, result = view
     context = f"After {len(model['delta_order'])} entries, verdict was {result['status']}"
     _assert_graph(model, active, context)
@@ -119,13 +132,15 @@ def _assert_active(view, active, status):
     (violation,) = result["violations"]
     assert violation["invariant_id"] == "keep-apart"
     assert violation["degree"] == "D0"
-    assert violation["path_nodes"] == ["tray", "page"]
-    (step,) = violation["trace"]
+    path = ["tray", *via, "page"]
+    assert violation["path_nodes"] == path
     # Several surviving transfers can tie for shortest. Any one is valid evidence.
-    assert step in [
-        {**flow, "delta_id": entry["id"]} for entry in active for flow in entry["flows"]
-    ]
-    assert violation["features"] == [step["delta_id"]]
+    available = [_step(entry, flow) for entry in active for flow in entry["flows"]]
+    trace = violation["trace"]
+    for step, source, target in zip(trace, path[:-1], path[1:], strict=True):
+        assert (step["source"], step["target"]) == (source, target)
+        assert step in available
+    assert violation["features"] == [step["delta_id"] for step in trace]
 
 
 def test_cancel_madder_removes_the_path_but_keeps_both_entries(kernel):
@@ -173,7 +188,9 @@ def test_cancellation_spares_other_ids_and_shipped_work(kernel, feature, stage):
 
 
 def test_withdraw_all_matching_edits_then_reactivate_only_new_work(kernel):
-    base = _delta("madder", "shipped", flows=[_transfer("stamp")])
+    base = _delta(
+        "madder", "shipped", nodes=[_page("blank", "Unbound stock")], flows=[_transfer("stamp")]
+    )
     first = _delta("madder", flows=[_transfer("wash")])
     other = _delta("fold", nodes=[_page("bound", "Folded leaf")], flows=[_transfer("wash")])
     second = _delta("madder", nodes=[_page("blank", "Mask")])
@@ -191,14 +208,21 @@ def test_withdraw_all_matching_edits_then_reactivate_only_new_work(kernel):
     ledger = ledger.append(load_delta(fresh))
     _assert_active(_read(kernel, ledger, [*history, fresh]), [base, other, fresh], "satisfied")
 
+    # Removing a hidden override first must not disturb the top layer. Once both
+    # are gone, the shipped leaf still takes precedence over the kernel default.
+    unfold = _delta("fold", "cancelled")
+    ledger = ledger.append(load_delta(unfold))
+    history.extend([fresh, unfold])
+    _assert_active(_read(kernel, ledger, history), [base, fresh], "satisfied")
+    ledger = ledger.append(load_delta(stop))
+    _assert_active(_read(kernel, ledger, [*history, stop]), [base], "satisfied")
+
 
 def test_candidate_cancellation_does_not_change_the_underlying_ledger(kernel):
     transfer = _delta("madder", flows=[_transfer()])
     ledger = CapabilityLedger().append(load_delta(transfer))
-    stop = load_delta(_delta("madder", "cancelled"))
-    preview = ledger.replay(kernel, stop).to_dict()
-    assert preview["delta_order"] == ["madder", "madder"]
-    _assert_active((preview, analyze(kernel, ledger, stop).to_dict()), [], "satisfied")
+    stop = _delta("madder", "cancelled")
+    _assert_active(_read(kernel, ledger, [transfer], preview=stop), [], "satisfied")
     _assert_active(_read(kernel, ledger, [transfer]), [transfer], "violated")
 
 
@@ -209,21 +233,40 @@ def test_candidate_can_reuse_a_cancelled_id_to_complete_a_shipped_path(kernel):
     stop = _delta("madder", "cancelled")
     ledger = CapabilityLedger(shipped=(load_delta(base),)).append(load_delta(stop))
     fresh = _delta("madder", "candidate", flows=[press])
-    candidate = load_delta(fresh)
-
-    model = ledger.replay(kernel, candidate).to_dict()
-    assert model["delta_order"] == ["ink", "madder", "madder"]
-    _assert_graph(model, [base, fresh])
-    result = analyze(kernel, ledger, candidate).to_dict()
-    assert result["status"] == "violated"
-    assert result["unsupported"] == []
-    (violation,) = result["violations"]
-    assert violation["invariant_id"] == "keep-apart"
-    assert violation["degree"] == "D0"
-    assert violation["features"] == ["ink", "madder"]
-    assert violation["path_nodes"] == ["tray", "pad", "page"]
-    assert violation["trace"] == [{**dip, "delta_id": "ink"}, {**press, "delta_id": "madder"}]
+    preview = _read(kernel, ledger, [base, stop], preview=fresh)
+    _assert_active(preview, [base, fresh], "violated", via=("pad",))
     _assert_active(_read(kernel, ledger, [base, stop]), [base], "satisfied")
+
+
+def test_withdrawing_the_middle_transfer_preserves_both_ends_of_the_path(kernel):
+    dip = _delta(
+        "ink",
+        "shipped",
+        nodes=[{"id": "pad", "roles": ["dry"]}],
+        flows=[{"source": "tray", "target": "pad", "relation": "dip"}],
+    )
+    roll = _delta(
+        "madder",
+        nodes=[{"id": "sample", "roles": ["spare"]}],
+        flows=[
+            {"source": "pad", "target": "plate", "relation": "roll"},
+            {"source": "pad", "target": "sample", "relation": "dab"},
+        ],
+    )
+    press = _delta(
+        "print",
+        nodes=[{"id": "plate", "roles": ["inked"]}],
+        flows=[{"source": "plate", "target": "page", "relation": "press"}],
+    )
+    ledger = CapabilityLedger(shipped=(load_delta(dip),))
+    ledger = ledger.append(load_delta(roll)).append(load_delta(press))
+    history = [dip, roll, press]
+    _assert_active(_read(kernel, ledger, history), history, "violated", via=("pad", "plate"))
+
+    # Even a nonempty tombstone cannot replace the withdrawn route with its own.
+    stop = _delta("madder", "cancelled", nodes=[_page("blank", "Unused")], flows=[_transfer()])
+    ledger = ledger.append(load_delta(stop))
+    _assert_active(_read(kernel, ledger, [*history, stop]), [dip, press], "satisfied")
 
 
 def test_withdrawing_a_node_keeps_the_unrelated_flow_and_fails_closed(kernel):
@@ -234,7 +277,7 @@ def test_withdrawing_a_node_keeps_the_unrelated_flow_and_fails_closed(kernel):
     _assert_active(_read(kernel, ledger, [node, hang]), [node, hang], "satisfied")
     ledger = ledger.append(load_delta(stop))
     model, result = _read(kernel, ledger, [node, hang, stop])
-    _assert_graph(model, [hang])
+    _assert_graph(model, [hang], f"After withdrawing rack, verdict was {result['status']}")
     assert ledger.replay(kernel).unknown_endpoints() == ("peg",)
     assert result["status"] == "unsupported"
     assert result["violations"] == []
@@ -243,19 +286,37 @@ def test_withdrawing_a_node_keeps_the_unrelated_flow_and_fails_closed(kernel):
     assert reason["reason"] == "undeclared_graph_endpoint"
     assert "peg" in reason["detail"]
 
+    unhang = _delta("hang", "cancelled")
+    cleared = ledger.append(load_delta(unhang))
+    _assert_active(_read(kernel, cleared, [node, hang, stop, unhang]), [], "satisfied")
+    assert cleared.replay(kernel).unknown_endpoints() == ()
+
 
 def test_cancelled_payload_still_requires_a_valid_flow():
-    with pytest.raises(jsonschema.ValidationError):
+    with pytest.raises(jsonschema.ValidationError) as error:
         load_delta(_delta("madder", "cancelled", flows=[{"source": "tray"}]))
+    assert list(error.value.absolute_path) == ["flows", 0]
+    assert error.value.validator == "required"
 
 
-def test_replay_leaves_the_working_directory_empty(kernel, tmp_path: Path):
-    transfer = _delta("madder", flows=[_transfer()])
+def test_reactivation_after_reload_uses_only_the_fresh_transfer(kernel, tmp_path: Path):
+    old_flow = {**_transfer("wash"), "data_class": "pigment", "rationale": "Tint the proof"}
+    transfer = _delta("madder", nodes=[_page("blank", "Proof")], flows=[old_flow])
     stop = _delta("madder", "cancelled")
-    ledger = CapabilityLedger().append(load_delta(transfer)).append(load_delta(stop))
+    pending = CapabilityLedger().append(load_delta(transfer))
+    _assert_active(_read(kernel, pending, [transfer]), [transfer], "satisfied")
+    saved = json.dumps(_inventory(pending.append(load_delta(stop))))
+    fresh = _delta("madder", flows=[_transfer("finish")], summary="Final pass")
+
+    # The JSON history alone must suffice to resume in a clean working directory.
     with chdir(tmp_path):
-        _read(kernel, ledger, [transfer, stop])
+        restored = CapabilityLedger.from_dict(json.loads(saved))
+        resumed = restored.append(load_delta(fresh))
+        view = _read(kernel, resumed, [transfer, stop, fresh])
+        previous = _read(kernel, restored, [transfer, stop])
         assert list(tmp_path.iterdir()) == []
+    _assert_active(view, [fresh], "violated")
+    _assert_active(previous, [], "satisfied")
 
 
 def _edits(seed: int):
