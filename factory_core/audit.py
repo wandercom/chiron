@@ -150,6 +150,12 @@ def _labels(values: Iterable[str]) -> set[str]:
     return {normalize_label(value) for value in values if normalize_label(value)}
 
 
+def _run_key(value: object) -> str | None:
+    """Ledger IDs are case-sensitive, and surrounding whitespace is never part of an ID."""
+
+    return value.strip() if isinstance(value, str) else None
+
+
 def _uncovered_mass_shipped(coverage: CoverageMap, verdict: Verdict) -> bool:
     """A named gap carried into a pass.
 
@@ -252,13 +258,15 @@ def audit_run(
 ) -> AuditReport:
     """Audit one completed run and return its codes.
 
+    The report and its rows preserve the case of the run ID and trim surrounding whitespace.
+
     Read-only over every argument. Fails closed on an unrecognised disposition rather than
     skipping the run: a run that cannot be audited must be visible as an error, because a
     silent skip is indistinguishable from a clean result in the store.
     """
 
-    # Ledger IDs are case-sensitive. Normalizing them like labels would merge distinct runs.
-    if not isinstance(run_id, str) or not run_id.strip():
+    run_key = _run_key(run_id)
+    if not run_key:
         raise AuditError("audit requires a run_id")
 
     # verdict_rank refuses unknown dispositions; call it on both before any predicate so a
@@ -268,7 +276,7 @@ def audit_run(
     del disposition_rank
 
     if verdict.disposition not in _PASS_FAMILY:
-        return AuditReport(run_id=run_id, codes=(), vocab_digest=vocabulary_digest())
+        return AuditReport(run_id=run_key, codes=(), vocab_digest=vocabulary_digest())
 
     fired: list[str] = []
     if _uncovered_mass_shipped(coverage, verdict):
@@ -283,13 +291,17 @@ def audit_run(
         fired.append(CODE_UNCODED_PASS)
 
     ordered = tuple(code for code in AUDIT_CODES if code in fired)
-    return AuditReport(run_id=run_id, codes=ordered, vocab_digest=vocabulary_digest())
+    return AuditReport(run_id=run_key, codes=ordered, vocab_digest=vocabulary_digest())
 
 
 def frequency_table(
     rows: Iterable[Mapping[str, Any]],
 ) -> tuple[dict[str, Any], ...]:
     """Counts with their denominators attached, grouped by vocabulary digest.
+
+    Older exports lost the original case of run IDs. Regenerate those exports from the
+    original ledger IDs and replace the old rows. Appending the new rows can count a run
+    twice because the table cannot distinguish a replay from two IDs that differ by case.
 
     There is no minimum-N gate and there must not be one. Withholding a count until it is
     "significant" starves the runs that would produce significance, and hides the signal
@@ -304,14 +316,8 @@ def frequency_table(
     for row in rows:
         digest = row.get("vocab_digest")
         code = str(row.get("code", ""))
-        run = row.get("run_id")
-        if (
-            not isinstance(digest, str)
-            or not digest
-            or code not in AUDIT_CODES
-            or not isinstance(run, str)
-            or not run.strip()
-        ):
+        run = _run_key(row.get("run_id"))
+        if not isinstance(digest, str) or not digest or code not in AUDIT_CODES or not run:
             raise AuditError(f"refusing to count a malformed row: {dict(row)!r}")
         by_digest.setdefault(digest, {}).setdefault(code, set()).add(run)
         runs_by_digest.setdefault(digest, set()).add(run)
