@@ -966,9 +966,9 @@ def test_a_style_sequence_cut_between_two_chunks_adds_no_rows(
 ], ids=["whole", "split", "text-after-it"])
 def test_the_lanes_line_stays_off_the_agents_after_the_agent_moved_the_cursor_up(
         window, pieces: tuple[str, ...]) -> None:
-    """T8, L3. Red when the blank row written before the cursor moved up still counts after it, so
-    that fewer than two line ends come before the lane's line, which then lands on the agent's
-    FACTORY_ line; or when the agent's bytes are held back or changed."""
+    """T8, L3. Red when a line end the agent wrote, before or after it moved the cursor up, still
+    counts, so that the lane writes fewer than two of its own before its line, which can then land
+    on the agent's FACTORY_ line; or when the agent's bytes are held back or changed."""
 
     said = "FACTORY_NEED: db access\n\n"
     start, sent = len(window.pane), ""
@@ -987,9 +987,10 @@ def test_the_lanes_line_stays_off_the_agents_after_the_agent_moved_the_cursor_up
     window.press(b"a")
     window.wait(lambda: window.answers("first-question"))
     assert window.answers("first-question") == [("first-question", "yes")]
-    _, moved, after = bytes(window.pane[start:]).partition(b"\x1b[2A")
+    pane = bytes(window.pane[start:]).replace(b"\r\n", b"\n")
+    _, whole, after = pane.partition(sent.encode())
     between, asked, _ = after.partition(b"[asking the operator]")
-    assert moved and asked
+    assert whole and asked
     assert between.count(b"\n") >= 2, between
 
 
