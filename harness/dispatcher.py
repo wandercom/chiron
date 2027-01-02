@@ -78,10 +78,16 @@ SEAT_ATTENTION_PATTERNS: dict[str, re.Pattern[str]] = {
     # A folder-trust dialog: Claude Code's and Codex's first-launch prompt for a workdir.
     "folder_trust": re.compile(
         r"Do you trust the (?:files|contents) (?:in|of) this (?:folder|directory)|"
-        r"Yes, I trust this folder|allow Codex to work in this folder"
+        r"Yes, I trust this folder|allow Codex to work in this folder|"
+        r"(?m:^[\s\u203a>]*(?:\d+[.)]\s*)?Trust and continue\s*$)"
     ),
-    # A fresh Claude Code may show this after the user selected bypass permissions.
-    "bypass_permissions": re.compile(r"running in Bypass Permissions mode"),
+    # A fresh Claude Code may show this after the user selected bypass permissions. At 80 columns
+    # its heading is 16 rows up, out of reach of the rows read, so its option row names it too (a
+    # Validator stood there for 74 min, unseen, on 2027-01-01).
+    "bypass_permissions": re.compile(
+        r"running in Bypass Permissions mode|"
+        r"^[\s\u276f>]*(?:\d+[.)]\s*)?Yes, I accept\s*$"
+    ),
     # A provider usage or quota limit: the seat looks alive and does nothing until it resets.
     # Anchored on each provider's own dialog line, never on words ordinary output also uses
     # ("rate limit reached", "resets in 5 m"): Claude Code and Codex print "You've hit your usage

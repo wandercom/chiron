@@ -898,6 +898,12 @@ PY_NATIVE
       "update that executable (its own update command, brew or npm), or put a current one first on PATH"
   CLI_CONTRACT=${CONTRACT_REPORT%%$'\n'*}
   AGENT_VERSION=${CONTRACT_REPORT#*$'\n'}
+  if [ "$CLI_CONTRACT" = grok-build-native-terminal-v1 ] && [ "$LANE_LIVE" = 0 ]; then
+    # Cursor's own paths were looked at above; these are the further ones Grok Build reads.
+    OCCUPIED=$("$FACTORY_PYTHON" "$D/native_session.py" check-project --agent grok-build --workspace "$REPOSITORY" 2>&1) || \
+      refuse 70 "the lane's repository has Grok Build project configuration of its own, which is not edited or replaced: $OCCUPIED" \
+        "a Grok Build lane reads its hooks and its Kindex only from those paths and cannot run in this repository; choose another agent for this lane"
+  fi
 
   # Keep the testing standard. A concise strategy may be in the brief rather than a fixed file.
   STANDARD_RECEIPT='null'
@@ -1503,13 +1509,14 @@ PY
         # Retain the explicit choice with the turn, so later resumes do not fall back to
         # the user's unrelated Cursor configuration.
         printf '%s\0' '--sandbox' 'disabled' >> "$SETUP_OUT"
-      elif [ "$AGENT" = cursor-agent ] && CURSOR_HELP=$(factory_without_otel "$AGENT_EXECUTABLE" --help 2>/dev/null) \
+      elif [ "$CLI_CONTRACT" = cursor-agent-native-terminal-v1 ] && CURSOR_HELP=$(factory_without_otel "$AGENT_EXECUTABLE" --help 2>/dev/null) \
           && [[ "$CURSOR_HELP" == *--sandbox* ]]; then
         # Cursor's allowlist never approves a redirect it cannot resolve (`> "$d/x"`), so
         # Shell(*) alone still stops the lane on a prompt (cursor-agent 2026.11.22 and
         # 2026.12.02). With its sandbox on, such a command runs sandboxed instead (writes to
         # the workspace and temp dirs, as a Codex lane's); allowlisted commands still run
         # outside it, and deny rules and hooks still apply. Retained with the turn.
+        # Grok Build under this name has no such prompt, and keeps the sandbox its user set.
         printf '%s\0' '--sandbox' 'enabled' >> "$SETUP_OUT"
       fi
       if [ "$AGENT" = agy ] && [ "${FACTORY_LANE_SANDBOX:-on}" = off ]; then

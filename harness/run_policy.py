@@ -59,6 +59,7 @@ REFUSED = 77
 TIMEOUT = 10
 KEPT, KEPT_SCHEMA = "run-rules.json", "factory-run-rules/1"
 LEGACY_RUN, RUN = "factory-harness/3", "factory-harness/4"
+EXCEPTIONAL = "exceptional_job"  # harness.json: why the job is exceptional, or null
 ENGINE, RULES_ENV = "signet-eval", "FACTORY_RUN_RULES"
 # What a start is known by. Launchers pass a function that finds it, called only when rules
 # are configured: a machine without them runs nothing extra.
@@ -302,6 +303,25 @@ def decide(find: Callable[[], Facts], *, resume: bool = False,
     )
 
 
+def require_reason(root: Path, agent: str, model: str, *, restart: bool = False) -> None:
+    """Refuse a model kept for exceptional jobs, unless the run has its reason.
+
+    The reason is part of the run's task record, so it is given once, before the work, and stays
+    with the run. A record that has none, for whatever cause, gives no permission, and that
+    includes a run from before reasons were kept. ``restart`` says that exactly this selection is
+    known to have started: it comes back, but only under a name that still means the same model."""
+
+    if restart and model_settings.settled(agent, model):
+        return
+    why = model_settings.needs_reason(agent, model)
+    reason = generation(root).get(EXCEPTIONAL) if why else None
+    if why and not (isinstance(reason, str) and reason.strip()):
+        raise PolicyRefusal(
+            f"{why}, and this run was created without a reason",
+            f"name {model_settings.CLAUDE_MODEL} instead, or create the run for that job with "
+            '--exceptional "why it needs this model"')
+
+
 def codex_arguments(fast: str) -> list[str]:
     """Codex's own settings for ``fast``, given last so no configuration file outranks them.
 
@@ -348,6 +368,7 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         decision = decide(find, resume=args.resume, rules=lambda: held_to(root))
+        require_reason(root, args.agent, args.model, restart=args.resume)
     except PolicyRefusal as refusal:
         print("\n".join(" ".join(part.split()) for part in (refusal.args[0], refusal.remediation)))
         return REFUSED

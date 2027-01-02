@@ -666,7 +666,7 @@ def test_an_agent_this_run_cannot_start_is_not_reported_as_signed_out(tmp_path: 
     lanes = Lanes(tmp_path)
     _stub(lanes.stub, "codex",
           "cat >&2 <<'SAID'\ncodex was not set up for this run.\nAdd it to new ones.\n"
-          "api_key=hunter2hunter2\nSAID\nexit 69\n")
+          "api_key=hunter2hunter2\nSAID\nprintf '\\377' >&2  # not UTF-8\nexit 69\n")
     refused = lanes.lane("tester", "--agent", "codex")
     assert refused.returncode == 69, refused.stdout + refused.stderr
     assert "codex was not set up for this run. Add it to new ones." in refused.stderr

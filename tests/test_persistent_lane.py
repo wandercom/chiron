@@ -98,6 +98,7 @@ hook('SessionEnd')
 # it, and reports it without the mark (typed in the same write as the paste, the mark is lost).
 CURSOR_TERMINAL = r"""
 import json, os, pathlib, re, select, subprocess, sys, tty
+if sys.argv[1:] == ['--version']: print('2026.12.04-synthetic'); raise SystemExit
 folder = pathlib.Path(__file__).parent
 settings = json.loads((pathlib.Path.cwd() / '.cursor/hooks.json').read_text())
 session = '12345678-1234-4234-8234-123456789abc'

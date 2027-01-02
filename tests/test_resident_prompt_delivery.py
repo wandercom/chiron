@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import re
 import shlex
 import subprocess
@@ -52,6 +53,9 @@ def test_agy_seat_settings_allow_only_the_seat_harness_and_kindex(tmp_path):
     assert f"command(/py {tools / 'dash_status.py'} show --root {tmp_path / 'run'})" in allow
     assert f"command(/py {tools / 'dash_status.py'})" not in allow
     assert "command(kin search)" in allow
+    # So did one that raised an alarm. What a person answers or is told stays theirs to change.
+    assert [rule for rule in allow if "escalate.py" in rule] == [
+        f"command({name} {tools / 'escalate.py'} post)" for name in ("/py", "python3", "python")]
     assert settings["enableTerminalSandbox"] is False
     # Git is read only through git_read.py: no rule names git itself, so `git -C X push`,
     # `commit` or `config` cannot match (Antigravity rules are literal prefixes, no wildcard).
@@ -210,6 +214,98 @@ def test_nothing_added_to_an_allowed_status_command_makes_it_write_or_read_anoth
     assert files() == before
     assert call(*report).returncode == 0  # the same arguments, as their own command, do write
     assert files() != before
+
+
+def _agy_lists(home, **lists):
+    """The operator's Antigravity connection lists: shared, cli, and a repository plugin's."""
+    where = {"shared": ".gemini/config", "cli": ".gemini/antigravity-cli",
+             "plugin": "repo/.agents/plugins/theirs"}
+    for name, content in lists.items():
+        path = home / where[name] / "mcp_config.json"
+        path.parent.mkdir(parents=True)
+        path.write_text(content if isinstance(content, str)
+                        else json.dumps({"mcpServers": content}))
+
+
+def test_an_agy_seat_uses_kindex_under_the_name_the_operator_authorized(tmp_path):
+    # A field run: the connection was called kindex-home, only kindex was allowed, and the
+    # Orchestrator stood at "Allow calling this tool?" until the run was given up.
+    from harness.run_record import agy_kindex_servers, agy_seat_settings
+
+    mine = {"serverUrl": "https://kindex.example/mcp"}
+    _agy_lists(tmp_path, shared={"kindex-home": mine, "kindex-other": {"command": "x"}},
+               cli={"kindex-home": mine})
+    servers, asks = agy_kindex_servers(tmp_path, tmp_path / "repo", ["kindex-home"])
+    assert (servers, asks) == (["kindex-home"], [])
+    allow = json.loads(agy_seat_settings("/repo", tmp_path, tmp_path, "/py", "orchestrator",
+                                         servers))["permissions"]["allow"]
+    assert "mcp(kindex-home/search)" in allow
+    assert "mcp(kindex-home/edit)" not in allow
+    assert not any(rule.startswith(("mcp(kindex-other/", "mcp(kindex/")) for rule in allow)
+
+
+@pytest.mark.parametrize("lists", [
+    {"shared": {"kindex": {"command": "kin-mcp"}}, "cli": {"kindex": {"command": "other"}}},
+    {"shared": {"kindex": {"command": "kin-mcp"}}, "plugin": {"kindex": {"command": "other"}}},
+    {"shared": {"kindex": {"command": "kin-mcp"}}, "cli": "not json"},
+    {"shared": {"kindex": {"command": "kin-mcp"}}, "cli": "[]"},
+    {"shared": '{"mcpServers": []}'},
+    {"shared": "[" * 200_000},
+    {"shared": {"kindex-home": {"command": "kin-mcp"}}},
+    {"plugin": {"kindex": {"command": "kin-mcp"}}},
+    {"shared": {"kindex": None}},
+    {},
+])
+def test_a_kindex_name_that_is_not_plainly_one_connection_asks(tmp_path, lists):
+    from harness.run_record import agy_kindex_servers
+
+    _agy_lists(tmp_path, **lists)
+    servers, asks = agy_kindex_servers(tmp_path, tmp_path / "repo", ["kindex"])
+    assert servers == []
+    assert len(asks) == 1
+
+
+def test_plugins_that_cannot_be_listed_leave_every_kindex_call_asking(tmp_path, monkeypatch):
+    from harness.run_record import agy_kindex_servers
+
+    mine = {"kindex": {"command": "kin-mcp"}}
+    _agy_lists(tmp_path, shared=mine, plugin=mine)
+    (tmp_path / "repo/.agents/plugins/README.md").write_text("notes")
+    assert agy_kindex_servers(tmp_path, tmp_path / "repo", ["kindex"]) == (["kindex"], [])
+    read = os.listdir
+
+    def refuse(path):
+        if str(path).endswith(".agents/plugins"):
+            raise PermissionError(13, "Permission denied", str(path))
+        return read(path)
+
+    monkeypatch.setattr(os, "listdir", refuse)
+    servers, asks = agy_kindex_servers(tmp_path, tmp_path / "repo", ["kindex"])
+    assert servers == []
+    assert len(asks) == 1
+
+
+def test_the_operator_names_their_kindex_connections_and_no_wider_rule(tmp_path):
+    from harness import model_settings
+
+    config = tmp_path / "config.toml"
+    env = {"FACTORY_CONFIG": str(config)}
+    config.write_text("")
+    assert model_settings.kindex(env) == ["kindex"]
+    config.write_text('[antigravity]\nkindex = ["kindex-home"]\n')
+    assert model_settings.kindex(env) == ["kindex-home"]
+    for bad in ('["*"]', '["kindex/edit)"]', '"kindex"', "[1]"):
+        config.write_text(f"[antigravity]\nkindex = {bad}\n")
+        with pytest.raises(ValueError, match="antigravity"):
+            model_settings.kindex(env)
+
+
+def test_an_agy_seat_without_prompts_is_given_no_mode_that_asks(tmp_path, monkeypatch):
+    monkeypatch.setenv("FACTORY_LANE_SANDBOX", "off")
+    agy = resident_command("agy", "m", "", "the task", tmp_path, settings='{"a": 1}')
+    assert "--dangerously-skip-permissions" in agy
+    assert "--mode" not in agy
+    assert agy[agy.index("--settings") + 1] == '{"a": 1}'
 
 
 def test_only_an_agy_seat_takes_seat_settings(tmp_path, monkeypatch):

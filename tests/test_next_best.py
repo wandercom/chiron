@@ -461,6 +461,21 @@ def test_a_choice_this_machine_cannot_start_is_passed_over(tmp_path):
     assert [row["agent"] for row in next_best.listed(tmp_path, "coder", env)] == ["claude"]
 
 
+@pytest.mark.parametrize("reason, models", [
+    (None, [model_settings.CLAUDE_MODEL]),
+    ("a proof", ["claude-fable-5-2", model_settings.CLAUDE_MODEL])])
+def test_a_model_for_exceptional_jobs_takes_over_only_where_the_run_has_a_reason(
+        tmp_path, reason, models):
+    env = {**configure(tmp_path, "[[next_best]]\nagent = 'claude'\nmodel = 'claude-fable-5-2'\n"
+                                 "[[next_best]]\nagent = 'claude'\n"),
+           "PATH": programs(tmp_path, "claude")}
+    (tmp_path / "harness.json").write_text(json.dumps(
+        {"schema_version": run_policy.LEGACY_RUN, "run_id": tmp_path.name,
+         run_policy.EXCEPTIONAL: reason}))
+    next_best.keep(tmp_path, RUN_CHOICES, env)
+    assert [row["model"] for row in next_best.listed(tmp_path, "coder", env)] == models
+
+
 # -- the real launcher ----------------------------------------------------------------------
 
 

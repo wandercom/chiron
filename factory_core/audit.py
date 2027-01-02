@@ -43,10 +43,18 @@ from typing import Any
 
 from factory_core.criticality import normalize_label
 from factory_core.handover import DoneComposition, Handover
+from factory_core.promotion import (
+    DISPOSITION_BLOCK,
+    DISPOSITION_GATE,
+    DISPOSITION_PROMOTE,
+    DISPOSITION_REPORT_AND_PROMOTE,
+    DISPOSITION_RISK_ACCEPTED,
+)
 from factory_core.verdict import (
     TERRITORY_COVERED,
     TERRITORY_KIND_SCENARIO,
     TERRITORY_UNCOVERED,
+    VERDICT_BLOCK,
     VERDICT_PASS,
     VERDICT_PASS_ON_COVERED,
     CoverageMap,
@@ -150,6 +158,12 @@ def _labels(values: Iterable[str]) -> set[str]:
     return {normalize_label(value) for value in values if normalize_label(value)}
 
 
+def _run_key(value: object) -> str | None:
+    """Ledger IDs are case-sensitive, and surrounding whitespace is never part of an ID."""
+
+    return value.strip() if isinstance(value, str) else None
+
+
 def _uncovered_mass_shipped(coverage: CoverageMap, verdict: Verdict) -> bool:
     """A named gap carried into a pass.
 
@@ -167,15 +181,22 @@ def _uncovered_mass_shipped(coverage: CoverageMap, verdict: Verdict) -> bool:
     )
 
 
-def _verdict_overclaim(verdict: Verdict) -> bool:
-    """The recorded claim asserts more than the computation supports.
+def _promotion_rank(disposition: str) -> int:
+    """Rank the recorded promotion by the permission it grants.
 
-    Mechanically decidable because both dispositions are on one total order. This is the
-    generative form of run 1's failure: it fires for any future disagreement between what
-    was computed and what was carried forward, not only for the pair seen in August.
+    Some records already use verdict labels. Let verdict_rank handle those
+    and reject anything outside both vocabularies.
     """
 
-    return verdict_rank(verdict.promotion_disposition) > verdict_rank(verdict.disposition)
+    if disposition in (
+        DISPOSITION_PROMOTE,
+        DISPOSITION_REPORT_AND_PROMOTE,
+        DISPOSITION_RISK_ACCEPTED,
+    ):
+        return verdict_rank(VERDICT_PASS)
+    if disposition in (DISPOSITION_GATE, DISPOSITION_BLOCK):
+        return verdict_rank(VERDICT_BLOCK)
+    return verdict_rank(disposition)
 
 
 def _scope_union_gap(composition: DoneComposition, handovers: Sequence[Handover]) -> bool:
@@ -252,20 +273,20 @@ def audit_run(
 ) -> AuditReport:
     """Audit one completed run and return its codes.
 
+    The report and its rows preserve the case of the run ID and trim surrounding whitespace.
+
     Read-only over every argument. Fails closed on an unrecognised disposition rather than
     skipping the run: a run that cannot be audited must be visible as an error, because a
     silent skip is indistinguishable from a clean result in the store.
     """
 
-    run_key = normalize_label(run_id)
+    run_key = _run_key(run_id)
     if not run_key:
         raise AuditError("audit requires a run_id")
 
-    # verdict_rank refuses unknown dispositions; call it on both before any predicate so a
-    # malformed artifact cannot produce a partial audit.
+    # Validate both labels even when a non-pass would otherwise return an empty report.
     disposition_rank = verdict_rank(verdict.disposition)
-    verdict_rank(verdict.promotion_disposition)
-    del disposition_rank
+    promotion_rank = _promotion_rank(verdict.promotion_disposition)
 
     if verdict.disposition not in _PASS_FAMILY:
         return AuditReport(run_id=run_key, codes=(), vocab_digest=vocabulary_digest())
@@ -273,7 +294,7 @@ def audit_run(
     fired: list[str] = []
     if _uncovered_mass_shipped(coverage, verdict):
         fired.append(CODE_UNCOVERED_MASS_SHIPPED)
-    if _verdict_overclaim(verdict):
+    if promotion_rank > disposition_rank:
         fired.append(CODE_VERDICT_OVERCLAIM)
     if _scope_union_gap(composition, handovers):
         fired.append(CODE_SCOPE_UNION_GAP)
@@ -291,6 +312,10 @@ def frequency_table(
 ) -> tuple[dict[str, Any], ...]:
     """Counts with their denominators attached, grouped by vocabulary digest.
 
+    Older exports lost the original case of run IDs. Regenerate those exports from the
+    original ledger IDs and replace the old rows. Appending the new rows can count a run
+    twice because the table cannot distinguish a replay from two IDs that differ by case.
+
     There is no minimum-N gate and there must not be one. Withholding a count until it is
     "significant" starves the runs that would produce significance, and hides the signal
     during exactly the window when acting on it is cheapest. The honest control is the
@@ -304,14 +329,8 @@ def frequency_table(
     for row in rows:
         digest = row.get("vocab_digest")
         code = str(row.get("code", ""))
-        run = row.get("run_id")
-        if (
-            not isinstance(digest, str)
-            or not digest
-            or code not in AUDIT_CODES
-            or not isinstance(run, str)
-            or not run.strip()
-        ):
+        run = _run_key(row.get("run_id"))
+        if not isinstance(digest, str) or not digest or code not in AUDIT_CODES or not run:
             raise AuditError(f"refusing to count a malformed row: {dict(row)!r}")
         by_digest.setdefault(digest, {}).setdefault(code, set()).add(run)
         runs_by_digest.setdefault(digest, set()).add(run)

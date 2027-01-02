@@ -158,13 +158,13 @@ PYTEST_ARGS ?=
 test: check-python ## run the pytest suite
 	env -u TYPESAFE_API_KEY -u JMC_JEV_API_KEY $(PY) -m pytest $(PYTEST_ARGS) tests/
 
-test-isolation: check-python ## prove enforced Coder/Tester separation and refactor scratch isolation on macOS
+test-isolation: check-python ## prove enforced Coder/Tester separation, refactor scratch and sampler isolation on macOS
 	@$(PY) -c 'import platform, sys; sys.exit(0 if platform.system() == "Darwin" else 1)' || \
 		(echo "enforced isolation proof requires macOS Seatbelt" >&2; exit 1)
 	@test -x /usr/bin/sandbox-exec || (echo "macOS Seatbelt executable is unavailable" >&2; exit 1)
 	$(PY) -m pytest -m isolation_integration \
 		tests/test_isolated_build_loop.py tests/test_refactor_scratch_verification.py \
-		tests/test_commit_validator_separation.py
+		tests/test_commit_validator_separation.py tests/test_sampler_boundary.py
 
 tessera: ## fetch and build the pinned Tessera into .tools/ (needs git and cargo)
 	@[ -d "$(TESSERA_DIR)/.git" ] || git clone --quiet "https://github.com/$(TESSERA_REPOSITORY).git" "$(TESSERA_DIR)"
@@ -185,7 +185,7 @@ test-tessera: check-python ## run every real-Tessera integration and denial proo
 			tests/test_promotion_delegation.py
 
 lint: check-python ## ruff over core/runtime/scripts/tests and executable Python harness controls
-	$(PY) -m ruff check factory_core factory_runtime scripts tests \
+	$(PY) -m ruff check factory_core factory_runtime sampler scripts tests \
 		harness/host_capacity.py harness/capacity_*.py \
 		harness/dash_admission.py harness/dash_client.py harness/dash_policy.py \
 		harness/agent_exec.py harness/agreement_contract.py harness/agreement_probe.py harness/run_report.py \
@@ -201,13 +201,13 @@ lint: check-python ## ruff over core/runtime/scripts/tests and executable Python
 		harness/phase_compiler.py harness/repo_rules.py harness/run_guidance.py harness/semantic_union.py \
 		harness/lane_watchdog.py harness/supervise_advisory.py harness/watchdog.py \
 		harness/spawn.py harness/with_secret.py harness/run_record.py harness/run_lifecycle.py harness/validate_candidate.py harness/machine_invocation.py \
-		harness/dash_status.py harness/persistent_lane.py harness/native_session.py harness/trusted_start.py harness/inbox_wake.py harness/lane_admission.py harness/role_inputs.py harness/model_settings.py harness/next_best.py harness/seat_takeover.py harness/run_policy.py harness/route_status.py harness/native_trust_handoff.py harness/git_read.py \
+		harness/dash_status.py harness/persistent_lane.py harness/native_session.py harness/grok_build.py harness/trusted_start.py harness/inbox_wake.py harness/lane_admission.py harness/role_inputs.py harness/model_settings.py harness/next_best.py harness/seat_takeover.py harness/run_policy.py harness/route_status.py harness/native_trust_handoff.py harness/git_read.py \
 		harness/ci_receipts.py harness/receipts_account.py harness/commit_validator_separation.py \
 		harness/project_boundary.py harness/lane_needs.py harness/author_config.py \
 		harness/lane_guidance.py harness/lane_kin.py
 
 typecheck: check-python ## mypy over core/runtime/scripts and executable Python harness controls
-	$(PY) -m mypy factory_core factory_runtime scripts \
+	$(PY) -m mypy factory_core factory_runtime sampler scripts \
 		harness/dash_admission.py harness/dash_client.py harness/dash_policy.py \
 		harness/agent_exec.py harness/agreement_contract.py harness/agreement_probe.py harness/run_report.py \
 		harness/boundary_register.py harness/work_contract.py harness/claude_custody.py harness/author_custody.py \
@@ -222,7 +222,7 @@ typecheck: check-python ## mypy over core/runtime/scripts and executable Python 
 		harness/phase_compiler.py harness/repo_rules.py harness/run_guidance.py harness/semantic_union.py \
 		harness/lane_watchdog.py harness/supervise_advisory.py harness/watchdog.py \
 		harness/spawn.py harness/with_secret.py harness/run_record.py harness/run_lifecycle.py harness/validate_candidate.py harness/machine_invocation.py \
-		harness/dash_status.py harness/persistent_lane.py harness/native_session.py harness/trusted_start.py harness/inbox_wake.py harness/lane_admission.py harness/role_inputs.py harness/model_settings.py harness/next_best.py harness/seat_takeover.py harness/run_policy.py harness/route_status.py harness/native_trust_handoff.py harness/git_read.py \
+		harness/dash_status.py harness/persistent_lane.py harness/native_session.py harness/grok_build.py harness/trusted_start.py harness/inbox_wake.py harness/lane_admission.py harness/role_inputs.py harness/model_settings.py harness/next_best.py harness/seat_takeover.py harness/run_policy.py harness/route_status.py harness/native_trust_handoff.py harness/git_read.py \
 		harness/project_boundary.py harness/lane_needs.py harness/author_config.py \
 		harness/lane_guidance.py harness/lane_kin.py
 	$(PY) -m mypy --explicit-package-bases harness/receipts_account.py harness/commit_validator_separation.py

@@ -7,6 +7,17 @@ public API is still pre-1.0.
 
 ### Added
 
+- A weekly sampler (`sampler/`) takes one made-up ticket through a fresh copy of the Factory and
+  says from the run's own logs which of its rules held, with the lines that show it. See
+  [The sampler](sampler/README.md).
+- A `cursor-agent` lane starts when Grok Build answers under that name. Its first prompt no longer
+  waits for ever, and it does not read the operator's shell profile. A Coder or Tester starts on
+  it only after it has shown, in a trial before the lane, that it obeys the project boundary on
+  that machine, and never on a `cursor-agent` that says it is neither Cursor's CLI nor Grok Build.
+  See [`cursor-agent` may be Grok Build](docs/HARNESS.md#cursor-agent-may-be-grok-build). An
+  `agent` entry in `FACTORY_AGENT_BIN` is left alone instead of stopping the run, and a Codex
+  wrapper that refuses is reported with its own words, without anything secret in them, instead of
+  as a missing sign-in.
 - The Coder and the Tester each start from the `.kin` at their checkout and change it in their
   own copy, with Kindex's background guidance on. Neither sees the other's records or advice
   while they work. The Validator can withhold a record or a file of it from either
@@ -16,6 +27,11 @@ public API is still pre-1.0.
   [A lane's own Kindex](docs/HARNESS.md#a-lanes-own-kindex).
 - An Antigravity coordinator saves to the operator's Kindex, reads company knowledge through it
   and types `kin search` without asking a person each time.
+- An Antigravity coordinator uses the operator's Kindex without asking under another name too,
+  like `kindex-home`, once the operator names it in `[antigravity] kindex`; before, it waited at a
+  permission question with nobody there to answer. A name that Antigravity doesn't list, or whose
+  entries disagree, asks, and the start says why. A seat started with `FACTORY_LANE_SANDBOX=off`
+  no longer gets a mode that asks.
 - When a model uses up its plan, the next best one can take its role over so the work goes on,
   even if it already holds another role. Both coordinators are told that a seat looks used up, and
   one of them hands it on with `factory hand-on RUN --slot SLOT`; a screen or log never ends a
@@ -98,6 +114,11 @@ public API is still pre-1.0.
 
 ### Changed
 
+- Claude seats run on Opus 5.6: it is setup's Validator, and what Claude Code runs on in a run
+  wherever no model is named, in place of the model its user chose for their own work. Claude
+  Fable starts only in a run created with `--exceptional "why"`, and the reason stays in the
+  run's record. Short Claude names such as `opus` need that reason too: use the full name.
+  See [Choosing models](README.md#choosing-models).
 - Claude Code and Codex author lanes start without the operator's MCP servers, connectors and
   session memory, and Claude Code without the instruction files of the home folder and the
   folders above the project. Cursor's hook refuses calls to any server but the lane's. See
@@ -146,6 +167,22 @@ public API is still pre-1.0.
 - A lane's sign-in check tells an unavailable agent, such as one the run was not set up with, from
   a signed-out one. The launch is refused with exit 69 and shows the program's own message,
   which the run's records leave out. It was reported as not signed in, with instructions to log in.
+- A Codex Coder or Tester starts on a machine where a Codex plugin brings MCP servers. Turning such
+  a server off without naming its kind made Codex 0.180 refuse its whole configuration, so the
+  author's first launch ended. A refusal now says what Codex wrote.
+- An Antigravity Orchestrator raises an alarm (`escalate.py post`) without asking a person first.
+  The Validator's prompt tells it to press no key in the Orchestrator's window, where Escape ends a
+  turn for good.
+- The sampler reads the files an author's prompt points to, and the calls Codex makes from a script
+  of its own. It blamed the Validator for facts the task file held and for Kindex calls it did make.
+  It also says who cut the Orchestrator off, and a run told to end says how to read what it left.
+- The Factory recognises the folder-trust question Codex 0.180 asks ("Trust this folder?"), so a
+  seat that stands at it is reported again.
+- A refused request for a web address without a scheme (`user:password@host/path?token=...`) no
+  longer leaves its sign-in, query or fragment in the refusal and the recorded need. An address is
+  cleaned whole before it is cut to length, and one whose parts cannot be told apart is not shown.
+- A keeper whose machine setup refuses every start says `setup-refused` once and claims nothing,
+  instead of asking for a sign-in.
 - `factory keeper` no longer leaves a run in `working` when its Validator opened the draft and went
   idle without closing the run. It reminds that Validator of the stop command, so the run reaches
   `review` with nobody typing anything. The first reminder waits until the Validator's turn and its

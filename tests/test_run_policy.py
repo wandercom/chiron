@@ -254,6 +254,33 @@ def test_a_run_from_before_rules_were_kept_answers_to_what_is_configured_now(
     assert run_policy.main(ask) == run_policy.REFUSED
 
 
+def test_a_model_for_exceptional_jobs_starts_only_where_the_run_has_a_reason(
+        tmp_path, monkeypatch, capsys):
+    root = tmp_path / "runs" / "r1"
+    root.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("FACTORY_CONFIG", raising=False)
+    ask = ["--runs", str(root.parent), "--run", "r1", "--role", "coder", "--agent", "claude",
+           "--model"]
+    fable = "claude-fable-5-2"
+    keep(root, None)
+    record = json.loads((root / "harness.json").read_text())
+    kept = run_policy.EXCEPTIONAL
+    # No reason, one that is no reason, a run from before reasons were kept and one that lost it.
+    for given in ({kept: None}, {kept: "  "}, {kept: True}, {kept: ["a proof"]}, {}):
+        (root / "harness.json").write_text(json.dumps({**record, **given}))
+        capsys.readouterr()
+        assert run_policy.main([*ask, fable]) == run_policy.REFUSED
+        said = capsys.readouterr().out
+        assert "kept for exceptional jobs" in said and "--exceptional" in said
+        assert run_policy.main([*ask, model_settings.CLAUDE_MODEL]) == 0
+        assert run_policy.main([*ask, fable, "--resume"]) == 0  # What started comes back,
+        for moved in ("opus", "best", ""):  # but not under a name that can mean another by now.
+            assert run_policy.main([*ask, moved, "--resume"]) == run_policy.REFUSED
+    (root / "harness.json").write_text(json.dumps({**record, kept: "a proof"}))
+    assert run_policy.main([*ask, fable]) == run_policy.main([*ask, "opus", "--resume"]) == 0
+
+
 @pytest.mark.parametrize("ruled", [True, False])
 @pytest.mark.parametrize("lose", [
     lose_both, lambda root: (root / "harness.json").unlink(),
@@ -432,6 +459,43 @@ def test_a_restarted_lane_is_asked_about_on_what_it_restarts_on(
     assert (told or [""])[-1] == effort  # Codex takes the last one it is given
     asked = [call["tool_input"] for call in rules.asked()[-1]]
     assert [(facts["model"], facts["effort"]) for facts in asked] == [("big", effort)] * 2
+
+
+@pytest.mark.parametrize("began, goes_on", [
+    ("claude-opus-5-5", "claude-opus-5-5"), ("claude-fable-5-2", "claude-fable-5-2"),
+    ("", model_settings.CLAUDE_MODEL), ("opus", None)])
+def test_a_claude_lane_restarts_only_on_a_model_its_record_settles(tmp_path, began, goes_on):
+    operator, root, env, tmux_log = ordinary_message_fixture(tmp_path)
+    made = json.loads((root / "harness.json").read_text())
+    keep(root, None)
+    (root / "harness.json").write_text(json.dumps(
+        {**made, **json.loads((root / "harness.json").read_text())}))
+    lane = tmp_path / "standalone-coder"
+    subprocess.run(["git", "init", "-q", "-b", "main", str(lane)], check=True)
+    launches = root / "tmux-lanes"
+    launches.mkdir()
+    (launches / "coder-thread-id").write_text(SESSION % 1 + "\n")
+    (launches / "coder-turn.json").write_text(json.dumps({
+        "schema_version": "factory-lane-turn/1", "agent": "claude", "model": began,
+        "effort": "", "billing": "plan", "env_file": "", "extra": [], "persistent": True}))
+    (launches / "coder-launch.jsonl").write_text(json.dumps({
+        "schema_version": "factory-tmux-lane-launch/1", "status": "active", "run_id": "r1",
+        "role": "coder", "agent": "claude", "mode": "launch", "model": began,
+        "persistent": True, "repository": str(lane),
+        **hosted_codex_restart_fields(launches)}) + "\n")
+
+    ran = subprocess.run(
+        ["bash", str(HARNESS / "tmux_lane_message.sh"), "r1", "validator", "coder", "status",
+         "--runs", str(root.parent)], cwd=operator, env=env, capture_output=True, text=True)
+
+    started = tmux_log.read_text() if tmux_log.exists() else ""
+    if goes_on is None:
+        assert ran.returncode and "does not say which Claude model" in ran.stderr
+        assert model_settings.CLAUDE_MODEL in ran.stderr and SESSION % 1 not in started
+    else:
+        # The stand-in terminal runs nothing, so what it was given to run is the evidence.
+        [restart] = [line for line in started.splitlines() if SESSION % 1 in line]
+        assert re.findall(r"--model\W+([\w-]+)", restart) == [goes_on]
 
 
 SAME = {"agent": "codex", "model": "", "effort": ""}
@@ -668,3 +732,66 @@ def test_a_refused_coordinator_opens_no_window(tmp_path, rules):
         _ignite_and_launcher(tmp_path, "Refused.", {"FACTORY_CONFIG": env["FACTORY_CONFIG"]})
     log = tmp_path / "tmux.log"
     assert not log.exists() or "-n validator" not in log.read_text()
+
+
+@pytest.mark.parametrize("reason", [None, "it proves the scheduler free of deadlock"])
+def test_a_coordinator_for_exceptional_jobs_needs_the_run_s_reason(
+        tmp_path, rules, monkeypatch, reason):
+    """The Validator is started by another path than a lane, and the same reason covers both."""
+    seat = Seat(tmp_path / "r1", monkeypatch, rules())
+    record = json.loads((seat.root / "harness.json").read_text())
+    (seat.root / "harness.json").write_text(json.dumps({**record, run_policy.EXCEPTIONAL: reason}))
+    fable = {"agent": "claude", "model": "claude-fable-5-2", "effort": ""}
+    if reason:
+        assert seat.judge(fable)
+    else:
+        with pytest.raises(run_policy.PolicyRefusal, match="exceptional"):
+            seat.judge(fable)
+    assert seat.judge({**fable, "model": model_settings.CLAUDE_MODEL})
+
+
+def test_an_old_run_goes_on_with_what_it_started_and_starts_no_exceptional_model(seat, rules):
+    rules()
+    (seat.root / "harness.json").write_text(json.dumps(OLDER))
+    fable = {"agent": "claude", "model": "claude-fable-5-2", "effort": ""}
+    opus = {**fable, "model": model_settings.CLAUDE_MODEL}
+    seat.register()
+    seat.record("started", opus)
+    assert not seat.is_new(opus) and seat.is_new(fable)
+    seat.record("started", fable)
+    assert not seat.is_new(fable)
+    # Known to have started, and the settings that say what it is can have changed since.
+    short = {**fable, "model": "opus"}
+    seat.record("started", short)
+    with pytest.raises(run_policy.PolicyRefusal, match="does not say which"):
+        seat.judge(short)
+
+
+def test_the_lane_launcher_starts_no_exceptional_model_without_a_reason(tmp_path):
+    root, _, tmux_log, launch = _ignite_and_launcher(tmp_path, "An ordinary job.", {})
+    record = json.loads((root / "harness.json").read_text())
+    del record[run_policy.EXCEPTIONAL]
+    for given in ({run_policy.EXCEPTIONAL: None}, {run_policy.EXCEPTIONAL: " "}, {}):
+        (root / "harness.json").chmod(0o600)
+        (root / "harness.json").write_text(json.dumps({**record, **given}))
+        for model in ("claude-fable-5-2", "opus", "best"):
+            refused = launch("coder", "--agent", "claude", "--model", model)
+            assert refused.returncode == run_policy.REFUSED, refused.stderr
+            assert "created without a reason" in refused.stderr
+    assert "-n coder" not in tmux_log.read_text()
+
+
+def test_a_run_keeps_the_reason_it_was_given_for_an_exceptional_model(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    source = tmp_path / "source"
+    source.mkdir()
+    for args in (["init", "-q"], ["-c", "user.name=t", "-c", "user.email=t@example.com",
+                                  "commit", "-q", "--allow-empty", "-m", "start"]):
+        subprocess.run(["git", "-C", str(source), *args], check=True)
+    runs = tmp_path / "runs"
+    with pytest.raises(ValueError, match="reason"):
+        run_record.create(runs, "blank", source, b"A job.", exceptional="  ")
+    plain = run_record.create(runs, "plain", source, b"A job.")
+    special = run_record.create(runs, "special", source, b"A proof.", exceptional="It is a proof.")
+    assert [json.loads((root / "harness.json").read_text())[run_policy.EXCEPTIONAL]
+            for root in (plain, special)] == [None, "It is a proof."]

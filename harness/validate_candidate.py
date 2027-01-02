@@ -172,6 +172,8 @@ def lane_project_files(root: Path, task: dict[str, Any], candidate: Path,
                 continue
             if isinstance(row, dict) and row.get("agent") in _native.PROJECT_FILES:
                 ran.add(row["agent"])
+                if row["agent"] == "cursor-agent":
+                    ran.add("grok-build")  # it may have been the program behind that name
     found: list[str] = []
     owners = [(relative, agent) for agent, relatives in _native.PROJECT_FILES.items()
               for relative in relatives]

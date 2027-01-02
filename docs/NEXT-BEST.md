@@ -21,8 +21,10 @@ model = "your-selected-model"
 effort = "high"
 ```
 
-One list serves all four roles. A choice is passed over when it is itself used up, when its CLI
-is not installed or cannot hold that role, or when the run's [rules](RUN-RULES.md) refuse it.
+One list serves all four roles. A `claude` entry without a model is `claude-opus-5-6`. A choice is
+passed over when it is itself used up, when its CLI is not installed or cannot hold that role,
+when the run's [rules](RUN-RULES.md) refuse it, or when its model is kept for exceptional jobs
+and the run was created without a reason.
 
 Without a list, the run's own other models are used, so a model the operator did not choose is
 never brought in. `next_best = []` turns this off: a used-up role waits for its limit to reset.

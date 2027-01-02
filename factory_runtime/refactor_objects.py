@@ -192,8 +192,11 @@ def load_tree(repo: Path, commit: str, tree: str) -> ObjectSnapshot:
 
 
 def edited(snapshot: ObjectSnapshot, path: str, data: bytes) -> ObjectSnapshot:
-    """Predict a tree without writing any Git object or creating a synthetic commit."""
-    oid = address(snapshot.tree, data)
-    objects = {**snapshot.objects, path: oid}
+    """Predict a tree in memory, retaining only the blobs its paths reference."""
+    new_oid = address(snapshot.tree, data)
+    objects = {**snapshot.objects, path: new_oid}
     tree = tree_address(snapshot.tree, snapshot.modes, objects)
-    return ObjectSnapshot(None, tree, snapshot.modes, objects, {**snapshot.contents, oid: data})
+    contents = {
+        oid: data if oid == new_oid else snapshot.contents[oid] for oid in objects.values()
+    }
+    return ObjectSnapshot(None, tree, snapshot.modes, objects, contents)

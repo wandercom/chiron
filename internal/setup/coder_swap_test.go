@@ -76,7 +76,7 @@ func TestTheCoderMovesToTheConfiguredValidatorsFamily(t *testing.T) {
 		seats      Seats
 		host, swap string
 	}{
-		{"defaults", defaults, "codex", `export FACTORY_CODER_AGENT="claude" FACTORY_CODER_MODEL="claude-opus-5-5"`},
+		{"defaults", defaults, "codex", `export FACTORY_CODER_AGENT="claude" FACTORY_CODER_MODEL="claude-opus-5-6"`},
 		{"agy validator", Seats{Validator: Seat{Agent: "agy"}, Orchestrator: defaults.Orchestrator,
 			Coder: defaults.Coder, Tester: defaults.Tester}, "codex", `export FACTORY_CODER_AGENT="agy"`},
 		{"interactive codex coder", Seats{Validator: defaults.Validator, Orchestrator: defaults.Orchestrator,
@@ -100,8 +100,8 @@ func TestTheCoderStaysWhenThereIsNothingToSwap(t *testing.T) {
 		{"local Ollama coder", Seats{Validator: d.Validator, Orchestrator: d.Orchestrator, Coder: Seat{Agent: "codex-ollama", Model: "qwen"}, Tester: d.Tester}, false},
 		{"cursor-agent coder", Seats{Validator: d.Validator, Orchestrator: d.Orchestrator, Coder: Seat{Agent: "cursor-agent"}, Tester: d.Tester}, false},
 		{"validator in the coder's family", Seats{Validator: Seat{Agent: "codex"}, Orchestrator: d.Orchestrator, Coder: d.Coder, Tester: d.Tester}, false},
-		{"tester already in the target family", Seats{Validator: d.Validator, Orchestrator: d.Orchestrator, Coder: d.Coder, Tester: Seat{Agent: "claude", Model: "claude-opus-5-5"}}, false},
-		{"tester runs the target family's model through agy", Seats{Validator: d.Validator, Orchestrator: d.Orchestrator, Coder: d.Coder, Tester: Seat{Agent: "agy", Model: "claude-opus-5-5"}}, false},
+		{"tester already in the target family", Seats{Validator: d.Validator, Orchestrator: d.Orchestrator, Coder: d.Coder, Tester: Seat{Agent: "claude", Model: "claude-opus-5-6"}}, false},
+		{"tester runs the target family's model through agy", Seats{Validator: d.Validator, Orchestrator: d.Orchestrator, Coder: d.Coder, Tester: Seat{Agent: "agy", Model: "claude-opus-5-6"}}, false},
 	} {
 		if skill := renderSeats(t, c.seats, c.chosen); strings.Contains(skill, swapClause) {
 			t.Fatalf("%s: swapped anyway:\n%s", c.name, skill)

@@ -38,18 +38,25 @@ PATTERNS: dict[str, re.Pattern[str]] = {
     # A folder-trust dialog: Claude Code's and Codex's first-launch prompt for a workdir,
     # Claude Code's question for an added directory it has not worked in (known by its option
     # row, since the question itself wraps), and Antigravity's "Do you trust the contents of
-    # this project?" (both seen 2026-11-17 at a run's start).
+    # this project?" (both seen 2026-11-17 at a run's start). Codex 0.180 asks "Trust this
+    # folder?" and is known by its option row (seen 2027-01-01).
     "folder_trust": re.compile(
         r"Do you trust the (?:files|contents) (?:in|of) this (?:folder|directory|project)|"
         r"Yes, I trust this folder|allow Codex to work in this folder|"
-        r"^[\s\u276f\u203a>]*Yes, add it\s*$"
+        r"^[\s\u276f\u203a>]*Yes, add it\s*$|"
+        r"^[\s\u276f\u203a>]*(?:\d+[.)]\s*)?Trust and continue\s*$"
     ),
     # Codex's review of new or changed hooks (seen 2026-12 on a sandboxed Coder lane, prop-788:
     # "Hooks need review – 3 hooks are new or changed"): until answered the lane reports nothing.
     "hook_trust": re.compile(
         r"Hooks need review|hooks? (?:is|are) new or changed|Trust all and continue"),
-    # A fresh Claude Code may show this after the user selected bypass permissions.
-    "bypass_permissions": re.compile(r"running in Bypass Permissions mode"),
+    # A fresh Claude Code may show this after the user selected bypass permissions. At 80 columns
+    # its heading is 16 rows up, out of reach of the rows read, so its option row names it too (a
+    # Validator stood there for 74 min, unseen, on 2027-01-01).
+    "bypass_permissions": re.compile(
+        r"running in Bypass Permissions mode|"
+        r"^[\s\u276f>]*(?:\d+[.)]\s*)?Yes, I accept\s*$"
+    ),
     # A host panel that takes the seat's input until it is closed: Claude Code's "Teach auto mode
     # about your environment?" held a Validator for 1 h 43 min on 2026-11-17, with its own
     # background updates queued behind it ("Background update waiting while this panel is open").

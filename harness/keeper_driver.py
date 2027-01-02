@@ -31,6 +31,9 @@ from harness.native_session import EVENT_LIMIT
 
 
 class StartBlocked(Exception):
+    """No run can start on this machine now: `sign-in`, `validator-unsupported`, or
+    `setup-refused` from a driver whose own setup has to be put right first."""
+
     def __init__(self, kind: str, **detail: str) -> None:
         self.kind, self.detail = kind, detail
         super().__init__(kind)

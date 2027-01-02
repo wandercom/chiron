@@ -4304,6 +4304,27 @@ def test_the_dispatcher_joins_wrapped_pane_rows_before_matching(
     assert argv[:2] == ["tmux", "capture-pane"] and "J" in argv[2]
 
 
+# As Claude Code 2.1.352 drew it on a seat's 80 columns (seen 2027-01-01).
+CLAUDE_BYPASS_AT_80_COLUMNS = """\
+  WARNING: Claude Code running in Bypass Permissions mode
+
+  In Bypass Permissions mode, Claude Code will not ask for your approval
+  before running potentially dangerous commands.
+  This mode should only be used in a sandboxed container/VM that has
+  restricted internet access and can easily be restored if damaged.
+
+  By proceeding, you accept all responsibility for actions taken while running
+  in Bypass Permissions mode.
+
+  https://code.claude.com/docs/en/security
+
+  ❯ No, exit
+    Yes, I accept
+
+  enter to confirm · esc to cancel
+"""
+
+
 @pytest.mark.parametrize(
     ("window", "dialog", "kind"),
     [
@@ -4318,12 +4339,17 @@ def test_the_dispatcher_joins_wrapped_pane_rows_before_matching(
         ("coder", "Do you trust the contents of this directory?\n"
                   "› 1. Yes, allow Codex to work in this folder\n",
          "folder_trust"),
+        ("validator", "Folder access\n/work/clone\nTrust this folder? Codex can read, edit, and "
+                      "run files here.\n› 1. Trust and continue\n"
+                      "  2. Back to Agent Command Center\n",
+         "folder_trust"),
         ("validator", "Quick safety check: Is this a project you trust?\n"
                       " ❯ No, exit\n Yes, I trust this folder\n",
          "folder_trust"),
         ("validator", "WARNING: Claude Code running in Bypass Permissions mode\n"
                       " ❯ 1. No, exit\n 2. Yes, I accept\n",
          "bypass_permissions"),
+        ("validator", CLAUDE_BYPASS_AT_80_COLUMNS, "bypass_permissions"),
     ],
 )
 def test_the_harness_observes_permission_and_trust_without_answering(
