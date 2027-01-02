@@ -961,6 +961,38 @@ def test_a_style_sequence_cut_between_two_chunks_adds_no_rows(
     assert _blank_rows(window.pane[start:], last) == 1
 
 
+@pytest.mark.parametrize("pieces", [
+    ("\x1b[2A",), ("\x1b[2", "A"), ("\x1b[2A", "more\n\n"),
+], ids=["whole", "split", "text-after-it"])
+def test_the_lanes_line_stays_off_the_agents_after_the_agent_moved_the_cursor_up(
+        window, pieces: tuple[str, ...]) -> None:
+    """T8, L3. Red when the blank row written before the cursor moved up still counts after it, so
+    that fewer than two line ends come before the lane's line, which then lands on the agent's
+    FACTORY_ line; or when the agent's bytes are held back or changed."""
+
+    said = "FACTORY_NEED: db access\n\n"
+    start, sent = len(window.pane), ""
+    for piece in (said + pieces[0], *pieces[1:]):
+        if window.agent == "agy":
+            window.feed(window.text(piece))
+        else:
+            begun, delta, _ = window.streamed(piece, "moved")
+            window.feed(*([delta] if sent else [begun, delta]))
+        sent += piece
+        # Each part must be in the window before the next is sent.
+        window.wait(lambda sent=sent: bytes(window.pane[start:]).replace(b"\r\n", b"\n")
+                    .endswith(sent.encode()))
+    window.feed(window.ask("first-question"))
+    window.wait_shown("first-question")
+    window.press(b"a")
+    window.wait(lambda: window.answers("first-question"))
+    assert window.answers("first-question") == [("first-question", "yes")]
+    _, moved, after = bytes(window.pane[start:]).partition(b"\x1b[2A")
+    between, asked, _ = after.partition(b"[asking the operator]")
+    assert moved and asked
+    assert between.count(b"\n") >= 2, between
+
+
 # --- Directly: exact arrival order, and what a person is shown ---------------------------------
 
 
