@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Route one item the run could have stopped for, and retain what happened.
 
-This is the executable half of `factory_core/engagement.py`: the core decides,
-this records. The registers are the human's view of what the run decided for
-them, so nothing routes without landing in one.
+`factory_core/engagement.py` decides how to route an item. This command records
+assumptions, escalations and announcements in the run's registers.
 
     engagement_route.py item --root <run> --subject <text> --basis weak \\
         --reversibility irreversible --critical --undeterminable --owned-here
@@ -11,13 +10,16 @@ them, so nothing routes without landing in one.
     engagement_route.py announce --root <run> --action "push tag v1.2.3" \\
         --reversibility irreversible
 
-`item` is a question the run would otherwise have asked. `announce` is a
-consequential action about to be taken. Both print the routing as JSON and
-exit 0 on success. A busy or unterminated announcement register produces a
-refusal on stderr and exit 70 without appending or printing success.
-Only a genuine impasse (`--impasse`: no role in the run knows what
-needs doing) ever answers "block", and only that item waits; an announced
-action is recorded with its inverse and proceeds at every engagement.
+`item` routes a question the run would otherwise have asked. Only a genuine
+impasse (`--impasse`, when no role knows what to do) can block that item.
+`announce` records an action and its optional inverse at any engagement.
+Both commands print JSON and exit 0 on success.
+
+`announce` needs read and write permission on `registers/side-effects.jsonl`
+under `--root`. Before appending, it takes an exclusive lock and checks that
+the file is empty or ends in a newline. If the file is write-only, the lock
+is busy or the last row lacks a newline, `announce` appends nothing, reports
+the error on stderr and exits 70 with empty stdout.
 """
 
 from __future__ import annotations
@@ -315,7 +317,9 @@ def _announce(arguments: argparse.Namespace) -> int:
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
     sub = parser.add_subparsers(dest="command", required=True)
 
     item = sub.add_parser("item", help="route a question the run would otherwise ask")
@@ -343,7 +347,14 @@ def main() -> int:
     )
 
     announce = sub.add_parser("announce", help="record a consequential action")
-    announce.add_argument("--root", required=True)
+    announce.add_argument(
+        "--root",
+        required=True,
+        help=(
+            f"Run directory. The caller needs read and write access to {ANNOUNCEMENT_REGISTER} "
+            "to check the final newline before appending."
+        ),
+    )
     announce.add_argument("--action", required=True)
     announce.add_argument("--reversibility", default="reversible")
     announce.add_argument("--inverse", default="")
