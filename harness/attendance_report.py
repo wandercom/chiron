@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sys
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 ROLES = ("validator", "orchestrator", "coder", "tester")
@@ -26,7 +26,43 @@ TERMINAL = {
 }
 
 
-def _time(value: Any) -> datetime | None:
+def _fraction(value: str) -> str:
+    match = re.search(r"[.,]([0-9]+)$", value)
+    return match[1] if match else ""
+
+
+def _instant(parsed: datetime, value: str) -> tuple[datetime, str]:
+    """Keep digits beyond datetime's microsecond limit in UTC order."""
+    clock, sign, zone = re.split(r"([Z+-])", value)[-3:]
+    # A dot or comma can also separate the date from a compact HHMMSS.
+    # Only digits beyond those six are unambiguously extra precision.
+    tail = _fraction(clock)[6:].rstrip("0")
+    offset_fraction = _fraction(zone)
+    if not offset_fraction:
+        return parsed.astimezone(UTC), tail
+
+    # Apply both fractions at the same scale before normalizing to UTC.
+    # datetime can discard even the first six digits of a subsecond offset.
+    whole_zone = zone[: -len(offset_fraction) - 1]
+    whole = datetime.fromisoformat(value[: -len(zone)] + whole_zone).replace(microsecond=0)
+    fraction = f"{parsed.microsecond:06d}{tail}"
+    width = max(len(fraction), len(offset_fraction))
+    local = int(fraction.ljust(width, "0"))
+    offset = int(offset_fraction.ljust(width, "0"))
+    seconds, remainder = divmod(local + (offset if sign == "-" else -offset), 10**width)
+    digits = str(remainder).zfill(width).ljust(6, "0")
+    utc = whole.astimezone(UTC) + timedelta(seconds=seconds, microseconds=int(digits[:6]))
+    return utc, digits[6:].rstrip("0")
+
+
+def _utc_isoformat(instant: tuple[datetime, str]) -> str:
+    utc, tail = instant
+    if not tail:
+        return utc.isoformat()
+    return utc.replace(tzinfo=None).isoformat(timespec="microseconds") + tail + "+00:00"
+
+
+def _time(value: Any) -> tuple[datetime, str] | None:
     if not isinstance(value, str) or len(value) > 40:
         return None
     try:
@@ -36,7 +72,7 @@ def _time(value: Any) -> datetime | None:
     except ValueError:
         return None
     try:
-        return parsed.astimezone(UTC)
+        return _instant(parsed, value)
     except (OverflowError, ValueError) as error:
         raise ValueError("invalid metadata instant") from error
 
@@ -123,7 +159,7 @@ def report(raw: Any) -> dict[str, Any]:
         identities = {(row[2], row[3]) for row in tied}
         if len(identities) > 1:
             latest = {
-                "finished_at": latest_time.astimezone(UTC).isoformat(),
+                "finished_at": _utc_isoformat(latest_time),
                 "status": "conflict",
                 "commit": None,
             }
