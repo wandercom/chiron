@@ -31,14 +31,15 @@ class Edge(NamedTuple):
 
 
 def _resolve(path: str, spec: str, regular: set[str]) -> str | None:
-    current_directory = spec in (".", "./")
-    if not current_directory and not spec.startswith(("./", "../")):
+    if spec not in (".", "..") and not spec.startswith(("./", "../")):
         return "package:" + spec
+    # Normalization erases a trailing slash or dot segment that requires a directory.
+    directory_only = posixpath.basename(spec) in ("", ".", "..")
     p = posixpath.normpath(posixpath.join(posixpath.dirname(path), spec))
     if p == ".." or p.startswith("../"):
         return None
     candidates: list[str] = []
-    if not current_directory:
+    if not directory_only:
         stem, ext = posixpath.splitext(p)
         swaps = {
             ".js": (".ts", ".tsx"), ".jsx": (".ts", ".tsx"), ".mjs": (".mts",), ".cjs": (".cts",)
