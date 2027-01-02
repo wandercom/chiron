@@ -414,6 +414,43 @@ class FactoryDriver:
         lost = keeper_pull.lost(run_record.run_root(self.runs, name))
         return self._adopt(name) if lost else None
 
+    def left(self, name: str, url: str | None) -> keeper_pull.PullRequest | None:
+        """Check receipts and unanswered requests without adopting or pinning a head."""
+        root = run_record.run_root(self.runs, name)
+        tracked = read(root / run_lifecycle.TRACK, {}).get("url")
+        closed = None
+        failure = None
+        for link in dict.fromkeys((tracked, url)):
+            if not link:
+                continue
+            try:
+                shown = keeper_pull.github("view", link, "--json", "headRefOid,isDraft,state",
+                                           url=link)
+                pull = keeper_pull.PullRequest(link, shown["headRefOid"], shown["state"],
+                                               shown["isDraft"])
+                if pull.state in {"OPEN", "MERGED"}:
+                    return pull
+                if pull.state != "CLOSED":
+                    raise keeper_pull.Undecided(keeper_pull.UNREACHABLE, link)
+                closed = pull
+            except (keeper_pull.Undecided, KeyError, TypeError):
+                failure = keeper_pull.Undecided(keeper_pull.UNREACHABLE, link)
+        if keeper_pull.lost(root):
+            # The request can name a different branch, even in a different repository.
+            asked = run_record.read_json(root / run_lifecycle.ASKED)
+            try:
+                found = keeper_pull.on_branch(asked["github_repo"], asked["head"])
+                if found:
+                    row = found[0]
+                    return keeper_pull.PullRequest(
+                        row["url"], row["headRefOid"], row["state"], row["isDraft"]
+                    )
+            except (keeper_pull.Undecided, KeyError, TypeError) as exc:
+                raise keeper_pull.Undecided(keeper_pull.UNREACHABLE) from exc
+        if failure:
+            raise failure
+        return closed
+
     def built(self, repo: Path, branch: str) -> str | None:
         """A pull request from this branch that an earlier build of the task left on GitHub."""
         name = keeper_pull.github_repo(repo)

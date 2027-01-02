@@ -78,6 +78,8 @@ elif action == "list":
                       if pr["head"].rpartition(":")[2] == options["head"]]))
 else:
     pr = next(pr for pr in state["prs"] if pr["url"] == argv[2])
+    if argv[2] in state["unanswered"]:
+        sys.exit("error connecting to api.github.com")
     if action == "view":
         print(json.dumps(shown(pr)))
     elif action == "checks":
@@ -91,7 +93,8 @@ class GitHub:
     def __init__(self, folder: Path) -> None:
         self.path = folder / "github.json"
         folder.mkdir()
-        self._save(dict(prs=[], branches={}, calls=[], down=False, crash_after_create=False))
+        self._save(dict(prs=[], branches={}, calls=[], down=False, crash_after_create=False,
+                        unanswered=[]))
         for name, text in (
             ("gh", GH % dict(python=sys.executable, state=str(self.path), repo=GITHUB_REPO)),
             ("tmux", "#!/bin/sh\necho 'no server running' >&2\nexit 1\n"),
