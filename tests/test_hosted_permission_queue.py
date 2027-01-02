@@ -1302,8 +1302,12 @@ def test_a_question_that_arrives_after_its_turn_has_ended_is_refused_and_never_s
 @pytest.mark.parametrize("late", [False, True], ids=["open-at-the-end", "arrives-after-it"])
 def test_a_question_of_an_ended_turn_with_no_once_only_refusal_is_dropped_and_said(
         world: dict[str, Path], late: bool) -> None:  # noqa: F811
-    """T6. Red when it is answered, with a lasting refusal too, or stays open; or when the window
-    says no more of it than of a question that was refused."""
+    """T6. Red when it is answered, with a lasting refusal too, or stays open, shown or waiting;
+    or when the window says no more of it than of a question that was refused, or than `d` brings
+    up on such a question while its turn still runs."""
+
+    def rows(lane: _Direct, before: int) -> set[str]:
+        return {row for row in "\n".join(lane.shown[before:]).splitlines() if row.strip()}
 
     def said_of(*offered: str) -> tuple[_Direct, set[str]]:
         lane = _Direct(world, "muse")
@@ -1314,11 +1318,16 @@ def test_a_question_of_an_ended_turn_with_no_once_only_refusal_is_dropped_and_sa
         if not late:
             before = len(lane.shown)
             lane.end_turn()
-        return lane, {row for row in "\n".join(lane.shown[before:]).splitlines() if row.strip()}
+        return lane, rows(lane, before)
 
+    live = _Direct(world, "muse")
+    live.ask("one", offered=("yes", "never"))
+    before = len(live.shown)
+    live.press("d")
     _, usual = said_of(*CHOICES)
     lane, said = said_of("yes", "never")
-    assert said - usual, said
+    assert said - usual - rows(live, before), said
+    assert lane.host.asking is None and not lane.host.waiting
     lane.press("a")
     assert _answers(lane.sent, "one") == []
 
