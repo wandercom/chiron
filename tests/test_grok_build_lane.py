@@ -150,8 +150,10 @@ def ask(name, given):  # how it ended, and the hook's words
     event = json.dumps({"hookEventName": "PreToolUse", "tool_name": name, "tool_input": given,
                         "cwd": str(here)})
     for hook in hooks:
+        # Grok Build 2.0.31 writes $$ as a single $ first, so no hook may count on its shell's id.
+        command = hook["command"].replace("$$", "$")
         try:
-            done = subprocess.run(hook["command"], shell=True, input=event, text=True,
+            done = subprocess.run(command, shell=True, input=event, text=True,
                                   capture_output=True, timeout=hook["timeout"])
             answer, broke = done.stdout, done.returncode and f"exit code {done.returncode}"
         except subprocess.TimeoutExpired:
@@ -530,7 +532,8 @@ def test_a_grok_build_without_a_required_kind_is_refused_by_that_kinds_name(
         tmp_path: Path, tools: dict[str, list[str]], missing: str) -> None:
     log = _assert_refused(tmp_path, _stand_in(tmp_path / "bin", tools=tools),
                           "offers no tool the trial knows for:")
-    named = re.search(r"offers no tool the trial knows for: *((?:[a-z]+, )*[a-z]+)", log)
+    named = re.search(r"offers no tool the trial knows for: (.*?), so it is not started as a "
+                      "Coder or Tester", log)
     assert named and named[1] == missing, log
 
 
