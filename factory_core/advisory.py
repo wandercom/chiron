@@ -42,19 +42,42 @@ class Body(NamedTuple):
         return self.evidence["path"], self.name, self.fingerprint
 
 
+def _occurrence(body: Body) -> tuple[tuple[str, str, str], tuple[int, int, int, int], str]:
+    span = body.evidence["span"]
+    bounds = (span["start_byte"], span["end_byte"], span["line"], span["end_line"])
+    return body.identity(), bounds, body.evidence["span_sha256"]
+
+
+def _matched_indices(base: list[Body], head: list[Body]) -> set[int]:
+    """Reserve unchanged occurrences before an earlier copy can take their match."""
+    exact = Counter(_occurrence(body) for body in base)
+    matched = set()
+    for index, body in enumerate(head):
+        occurrence = _occurrence(body)
+        if exact[occurrence]:
+            exact[occurrence] -= 1
+            matched.add(index)
+
+    remaining = Counter(identity for identity, _, _ in exact.elements())
+    for index, body in enumerate(head):
+        key = body.identity()
+        if index not in matched and remaining[key]:
+            remaining[key] -= 1
+            matched.add(index)
+    return matched
+
+
 def compare(
     base: list[Body], head: list[Body], gaps: set[str], limit: int, *, include_matched: bool = False
 ) -> dict[str, list[dict[str, Any]]]:
     """Match a multiset so repeated names survive, and a line shift alone is inert."""
-    previous = Counter(b.identity() for b in base)
+    matched = _matched_indices(base, head)
     groups: dict[tuple[bool, str, str], list[dict[str, Any]]] = defaultdict(list)
     evidence = []
-    for body in head:
-        key = body.identity()
-        status = "unknown" if key[0] in gaps else "not-observed"
-        if previous[key]:
+    for index, body in enumerate(head):
+        status = "unknown" if body.evidence["path"] in gaps else "not-observed"
+        if index in matched:
             status = "matched"
-            previous[key] -= 1
         member = dict(**body.evidence, name=body.name, baseline=status)
         groups[body.test, body.syntax, body.fingerprint].append(member)
         if body.signal and (include_matched or status != "matched"):
