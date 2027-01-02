@@ -181,6 +181,10 @@ public API is still pre-1.0.
 
 ### Fixed
 
+- The weekly sampler now checks the Validator's visible text to tell when accepted work
+  is finished. Idle cursor updates in the log could previously make a finished week end
+  as “nothing moved for 30 minutes”.
+
 - The Orchestrator can file status reports on new runs. The channel now checks the run's
   lifecycle record, and the weekly drill files its block at the cursor printed by `append`.
 

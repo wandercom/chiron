@@ -50,10 +50,19 @@ class Screens:
     root: Path
     folder: Path
     windows: dict[str, Window] = field(default_factory=dict)
+    validator_view: tuple[str, str, str] | None = None
+    view_since: float = 0.0
 
     def look(self, now: float) -> None:
-        for name, text in capture(self.root).items():
+        view = None
+        for name, (pane, pid, text) in _capture(self.root).items():
             self.seen(name, text, now)
+            if name == "validator" and self.windows[name].text:
+                view = (pane, pid, self.windows[name].text)
+        # Retained windows inform still(), but a gap breaks the evidence for acceptance.
+        if view != self.validator_view:
+            self.validator_view = view
+            self.view_since = now
 
     def seen(self, name: str, text: str, now: float) -> None:
         text = "\n".join(line.rstrip() for line in text.splitlines()).strip("\n")
@@ -74,6 +83,11 @@ class Screens:
             text, before.since if before and same else now, rows, kinds,
             before.asked if before and standing else now, own,
             before.own_since if before and own and before.own == own else now)
+
+    def validator_quiet(self, now: float, seconds: float) -> bool:
+        """A retained screen alone cannot show that the Validator has finished."""
+        return (self.validator_view is not None and not self.windows["validator"].kinds
+                and now - self.view_since >= seconds)
 
     def waiting(self) -> str:
         """Which coordinator stands at a question or a limit, in words, or nothing."""
@@ -98,6 +112,11 @@ class Screens:
 
 def capture(root: Path) -> dict[str, str]:
     """Each window of this run's own tmux server by name, and the text it shows."""
+    return {name: text for name, (_, _, text) in _capture(root).items()}
+
+
+def _capture(root: Path) -> dict[str, tuple[str, str, str]]:
+    """Keep pane and process identity together so a restart breaks the quiet interval."""
     doc = read_object(root / "harness.json")
     socket = str(doc.get("tmux_socket") or "")
     if not socket:
@@ -106,12 +125,19 @@ def capture(root: Path) -> dict[str, str]:
                                     if doc.get("tmux_tmpdir") else {})}
 
     def tmux(*args: str) -> str:
-        done = subprocess.run(["tmux", "-L", socket, *args], env=environment, text=True,
-                              capture_output=True, stdin=subprocess.DEVNULL, check=False)
+        try:
+            done = subprocess.run(["tmux", "-L", socket, *args], env=environment, text=True,
+                                  capture_output=True, stdin=subprocess.DEVNULL, check=False)
+        except (OSError, UnicodeDecodeError):
+            return ""
         return done.stdout if done.returncode == 0 else ""
 
     found = {}
-    for line in tmux("list-panes", "-a", "-F", "#{pane_id} #{window_name}").splitlines():
-        pane, _, name = line.partition(" ")
-        found[name] = tmux("capture-pane", "-pJ", "-t", pane, "-S", f"-{ROWS}")
+    columns = "#{pane_id} #{pane_pid} #{window_name}"
+    for line in tmux("list-panes", "-a", "-F", columns).splitlines():
+        pane, _, rest = line.partition(" ")
+        pid, _, name = rest.partition(" ")
+        if pane and pid and name:
+            text = tmux("capture-pane", "-pJ", "-t", pane, "-S", f"-{ROWS}")
+            found[name] = (pane, pid, text)
     return found

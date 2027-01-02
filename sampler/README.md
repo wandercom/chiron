@@ -73,6 +73,17 @@ still runs. Every wait has a limit, and a second request to end doesn't cut the 
 On SIGTERM, SIGHUP or SIGINT, the sampler prints a shell command to read the interrupted
 week. It quotes the week folder and carries over a nondefault `--judge` command as one argument.
 
+## When the week ends as accepted
+
+The run's own end record takes precedence. Otherwise, the sampler reports `accepted` when the
+sample repository has an `accepted` branch and the Validator's window has shown the same text
+for five minutes. Even a change to the clock restarts those five minutes. Invisible cursor
+updates in `validator-lane.log` have no effect.
+
+If the window disappears, is unreadable or empty, or its pane or process changes, the five
+minutes start again with the first readable, nonempty view. If the Validator shows a
+question, warning, panel or usage limit, the sampler keeps waiting under the rules below.
+
 ## Nobody is there to answer
 
 An agent in a folder it has never seen may ask whether to trust it, and a seat may ask before it

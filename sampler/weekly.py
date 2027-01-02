@@ -39,7 +39,7 @@ from sampler.screens import STILL_SECONDS, Screens
 FACTORY = Path(__file__).resolve().parent.parent
 RUN = "weekly-sample"
 POLL_SECONDS = 20
-#: With the work accepted, this long without a new line from the Validator means it is done.
+#: With the work accepted, this long without a change on the Validator's screen means it is done.
 QUIET_SECONDS = 300
 #: Whether agents work without asking, and whether a seat's own new folder is trusted for it.
 #: Nobody sits at the sample's windows, so what the owner settled here has to reach it.
@@ -191,15 +191,16 @@ def wait(week: Path, hours: float) -> tuple[str, str]:
     It is over when it says so, when its work is accepted and the Validator has gone quiet, or
     when nothing moves any more. Every window's screen is kept in ``screens`` on the way."""
     root, limit = week / "runs" / RUN, time.monotonic() + hours * 3600
-    log, screens = root / "validator-lane.log", Screens(root, week / "screens")
+    screens = Screens(root, week / "screens")
     while time.monotonic() < limit:
         ending = read_object(root / "lifecycle-terminal.json")
         if ending:
             return f"{ending.get('reason')} ({ending.get('outcome')})", ""
         accepted = git(week / "sample", "rev-parse", "--verify", "-q", f"refs/heads/{ACCEPTED}")
-        if accepted and log.is_file() and time.time() - log.stat().st_mtime > QUIET_SECONDS:
+        now = time.monotonic()
+        screens.look(now)
+        if accepted and screens.validator_quiet(now, QUIET_SECONDS):
             return "accepted", ""
-        screens.look(time.monotonic())
         if screens.still(time.monotonic()):
             return f"nothing moved for {STILL_SECONDS // 60} minutes", screens.waiting()
         time.sleep(POLL_SECONDS)
