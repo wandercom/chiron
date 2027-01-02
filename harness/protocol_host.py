@@ -25,7 +25,8 @@ Invariants this program upholds:
 - No decision is made for the operator. A permission or approval request is shown in the
   pane and held; a person answers it there, once, for that request only. No choice that
   lasts for a session or is saved to the operator's policy is ever sent, and nothing is
-  approved because nobody answered.
+  approved because nobody answered. A question whose own turn has ended is refused, or
+  cancelled for Antigravity: nothing waits for its answer any more.
 
 What this is not: the central policy guard. Neither provider asks about every action
 (existing grants and permissive modes are not asked about) and both skip a hook that fails,
@@ -97,6 +98,8 @@ ESCAPE_S = 0.3
 ESCAPE = re.compile(r"\x1b+(?:\[\[?[0-?]*[ -/]*[@-Z\\-~]|O[0-9;]*[@-~]"
                     r"|[]PX^_][^\x07\x1b]*(?:\x07|\x1b\\|(?=\x1b[^\\]))|[^][OPX^_\x1b])")
 ESCAPE_BEGUN = re.compile(r"\x1b+(?:\[\[?[0-?]*[ -/]*|O[0-9;]*|[]PX^_][^\x07\x1b]*\x1b?)?\Z")
+#: A style sequence begun but not finished at the end of a piece of an agent's text.
+STYLE_BEGUN = re.compile(r"\x1b+(?:\[[0-?]*[ -/]*)?\Z")
 #: The only input that can answer a question: one of the letters, once or repeated, and Enter.
 ANSWER = re.compile(r"(?:a+|d+)[\r\n]?")
 HANDSHAKE_S = float(os.environ.get("FACTORY_HOSTED_HANDSHAKE_S", "60"))
@@ -680,6 +683,7 @@ class Host:
     can_answer = False  # whether all that was last read, as it came, was an ``ANSWER``
     typed = False  # whether the last read held any typed character, escape sequences aside
     newlines = 2  # how many the pane ends with, other whitespace and styles aside; 2: a blank row
+    cut = ""  # the start of a style sequence whose rest the agent has not sent yet
     apart = False  # whether the agent's next words go one blank row below what the pane holds
 
     def __init__(self, args: argparse.Namespace, provider: list[str]) -> None:
@@ -860,12 +864,18 @@ class Host:
         a write that waited for the terminal would wait for itself. What does not fit is
         dropped from the front; the lane's record is elsewhere."""
 
-        plain = ESCAPE.sub("", text)
+        whole = self.cut + text
+        rest = ESCAPE.match(whole) if self.cut else None
+        at = rest.end() - len(self.cut) if rest else 0  # never inside the agent's sequence
+        plain = ESCAPE.sub("", whole)
+        begun = STYLE_BEGUN.search(plain)
+        self.cut = begun.group() if begun else ""
+        plain = plain[:len(plain) - len(self.cut)]
         words = plain.rstrip()
         if self.apart and words:
             self.apart = False
             lead = plain[:len(plain) - len(plain.lstrip())].count("\n")
-            text = "\n" * (2 - self.newlines - lead) + text
+            text = text[:at] + "\n" * (2 - self.newlines - lead) + text[at:]
         self.newlines = plain[len(words):].count("\n") + (0 if words else self.newlines)
         self.pane.extend(text.encode("utf-8", "replace"))
         if len(self.pane) > PANE_LIMIT:
@@ -887,7 +897,7 @@ class Host:
         """Show a line of this program's own, one blank row below whatever came before it: the
         watchdog reads an agent's FACTORY_ line from the screen down to the next blank row."""
 
-        self.apart = False
+        self.apart, self.cut = False, ""
         text = "\n" * (2 - self.newlines) + text.lstrip("\n")
         self.show(text if text.endswith("\n") else text + "\n")
 
@@ -1052,9 +1062,17 @@ class Host:
             if item.get("kind") == "agentMessage":
                 self.apart = True  # its FACTORY_ line is not read on into the next message
         elif method == "turn/completed":
-            turn = self.turns.get(str(params.get("turnId")))
-            if turn is not None and not turn.get("ended"):
-                turn["ended"] = True
+            # A turn this host did not give has no report to make, but can leave questions too.
+            named = str(params.get("turnId"))
+            given = named in self.turns and not self.turns[named].get("ended")
+            turn = self.turns.setdefault(named, {})
+            turn["ended"] = True
+            for question in [q for q in (self.asking, *self.waiting) if q]:
+                if self.turn_over(question) and not question.get("answered"):
+                    self.settle(question["id"])
+                    self.refuse(question)
+            self.ask_next()
+            if given:
                 terminal = str(params.get("terminal") or "unknown")
                 self.report("Stop", turn_id=turn.get("turn") or str(params.get("turnId")),
                             last_assistant_message=turn.get("reply", ""), status=terminal,
@@ -1072,6 +1090,9 @@ class Host:
                 except json.JSONDecodeError:
                     pass
             self.ask({"kind": "approval", "id": str(params.get("approvalId")),
+                      # A subagent's question may outlive the turn it is shown in.
+                      "turn": None if isinstance(params.get("subagentOrigin"), dict)
+                      else str(params.get("turnId")),
                       "requirement": params.get("currentRequirementId"),
                       "choices": params.get("availableChoices"),
                       "request": (str(params.get("toolName") or ""),
@@ -1235,7 +1256,9 @@ class Host:
         # Muse's next step of an approval takes the place of the step before it.
         place = next((at for at, q in enumerate(self.waiting) if q in same), None)
         shown = self.settle(question["id"]) if same else False
-        if not self.outside_project(question):
+        if self.turn_over(question):
+            self.refuse(question)
+        elif not self.outside_project(question):
             if place is None and same and not shown:
                 self.put_next(question)  # its last step was answered: others came after it
             else:
@@ -1331,11 +1354,32 @@ class Host:
         shown = self.settle(question["id"])
         if _dict(frame["error"]).get("code") in MUSE_SETTLED:
             self.say("\n[that decision came too late: Muse settles the approval itself]")
+        elif self.turn_over(question):
+            self.refuse(question)
         else:
             self.say(f"\n[the decision was not accepted, still open] {question['what']}")
             self.put_next(question)
             shown, self.gone_at = False, before  # the same question comes back: none has gone
         self.ask_next(replacing=shown)
+
+    def turn_over(self, question: dict) -> bool:
+        """Muse: whether the turn this question belongs to has ended."""
+
+        turn = question.get("turn")
+        return bool(turn and self.turns.get(turn, {}).get("ended"))
+
+    def refuse(self, question: dict) -> None:
+        """Muse: a question whose turn has ended is refused, once, and never approved."""
+
+        sent = False
+        if not question.get("dropped"):  # else Muse did not accept this very refusal
+            question["dropped"] = True
+            try:
+                sent = self.answer(question, "d")
+            except OSError:
+                pass  # the server is gone, and the turn's own report must still be made
+        self.say(f"\n[question {'refused' if sent else 'dropped without a refusal'}: "
+                 f"its turn ended] {question['what']}")
 
     def cancel(self, identifier: object, why: str) -> None:
         """Antigravity: a question that no turn waits for is cancelled, never answered."""

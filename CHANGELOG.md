@@ -177,6 +177,7 @@ public API is still pre-1.0.
   `d` alone. A blank row above every line the Factory writes there, and between two messages of
   Muse's, keeps what follows an agent's `FACTORY_` line out of it.
 - A hosted lane counts as asking exactly while a question is open, and takes messages again after.
+- When a Muse turn ends, the questions it left open are refused, so the lane takes messages again.
 - An Antigravity coordinator seat reads the run's report status (`dash_status.py show` on its
   own run, and `--help`) without waiting for a person, and as Validator prepares a report's
   arguments (`update`, which writes nothing). Recording a report (`record`) asks.
