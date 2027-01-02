@@ -88,6 +88,8 @@ DIALECTS = ("claude", "codex", "muse", "cursor", "grok")
 #: Grok Build's own tools that run a command, and the one that calls an MCP server's tool.
 GROK_SHELLS = ("run_terminal_command", "monitor")
 GROK_MCP = "use_tool"
+#: The input key that the folder Grok Build gives beside a command's input is judged under.
+RUN_KEY = "working_directory"
 #: Python's isolated, no-site start, as the lifecycle hooks use: the client runs the command
 #: in a workspace the model can write, so nothing there decides what the hook loads.
 HOOK_START = ("-I", "-S")
@@ -117,7 +119,7 @@ def request_from(dialect: str, payload: Mapping[str, Any]) -> tuple[str, dict[st
         raise ValueError("the hook payload names no tool request")
     if dialect == "grok":
         if name in GROK_SHELLS:
-            return "Bash", parameters, cwd
+            return "Bash", _run_in(parameters, cwd), cwd
         if name == GROK_MCP:
             name = str(parameters.get("tool_name") or "")
             if "__" not in name:
@@ -125,6 +127,17 @@ def request_from(dialect: str, payload: Mapping[str, Any]) -> tuple[str, dict[st
         if "__" in name:
             return name if name.startswith("mcp__") else f"mcp__{name}", {}, cwd
     return name, parameters, cwd
+
+
+def _run_in(parameters: dict[str, Any], cwd: str) -> dict[str, Any]:
+    """A command's input with the folder it runs in, so that the folder is judged even when the
+    command names no path. Grok Build gives that folder only as the payload's ``cwd``. A folder
+    the input already names, under any key in any case, stays beside it and is judged too."""
+
+    if not cwd:
+        return parameters
+    named = parameters.get(RUN_KEY)
+    return {**parameters, RUN_KEY: cwd if named is None else [named, cwd]}
 
 
 def denial(dialect: str, text: str) -> dict[str, Any]:

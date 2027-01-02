@@ -28,10 +28,12 @@ Validator does it or declines it (``harness/lane_needs.py``).
 
 from __future__ import annotations
 
+import json
 import os
 import posixpath
 import re
 import shlex
+import urllib.parse
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
 
@@ -84,6 +86,14 @@ _PATH_KEYS = frozenset({
 _RUN_IN = ("cwd", "workdir", "working_directory")
 #: Input keys that say where a tool saves what it gets: a write, whatever else the tool does.
 _SAVE_KEYS = frozenset({"downloadpath"})
+#: Input keys that hand files to a sub-agent, in any of the forms ``_attached`` reads.
+_ATTACH_KEYS = frozenset({"file_attachments"})
+#: A path value written as an address. ``file:`` counts without its slashes too: what a program
+#: makes of that is not known.
+_ADDRESS = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://|file:", re.IGNORECASE)
+_FILE_ADDRESS = re.compile(r"file://(?:localhost)?(/[^?#]*)(?:[?#].*)?", re.IGNORECASE | re.DOTALL)
+#: What a program may drop around a value before it reads it.
+_BLANKS = re.compile(r"^[\s\x00-\x20\ufeff]+|[\s\x00-\x20\ufeff]+$")
 _URL = re.compile(r"^(?:https?|ftp|ssh|git|s3|gs)://", re.IGNORECASE)
 _SCP_LIKE = re.compile(r"^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:")
 #: This host's own loopback: a program of the project, under test, is not off the host.
@@ -134,7 +144,9 @@ class Boundary:
 class Access:
     """One thing a request reaches: a path to read or write, or an address off the host."""
 
-    kind: str  # "read", "write", "use" (shell: read or run), "network" or "server"
+    #: "read", "write", "use" (shell: read or run), "network", "server", or "unreadable": a
+    #: value that names a place in a form not known here. That last one is always refused.
+    kind: str
     target: str
 
 
@@ -172,7 +184,7 @@ def _place(access: Access) -> str:
     """The target for a record. An address is cleaned whole and only then cut to length."""
 
     target = access.target
-    if access.kind == "network" or _URL.match(target):
+    if access.kind == "network" or _ADDRESS.match(target):
         target = _address(target) or "(an address not shown: it may hold a sign-in)"
     return target if len(target) <= 300 else target[:300] + "[...]"
 
@@ -223,6 +235,89 @@ def _strings(value: object) -> Iterator[str]:
     elif isinstance(value, (list, tuple)):
         for item in value:
             yield from _strings(item)
+
+
+def _named(kind: str, value: str) -> Iterator[Access]:
+    """The place one path value names. This is the only reading of a path value, so a path
+    written as an address is held to the same rule under every key.
+
+    An address is read only as ``file://``, for this host, with its escapes decoded and nothing
+    from ``?`` or ``#`` on. Any other is unreadable, and so refused."""
+
+    bare = _BLANKS.sub("", value)
+    joined = re.sub(r"[\t\r\n]", "", bare)  # an address parser drops these wherever they are
+    if not _ADDRESS.match(joined):
+        yield Access(kind, value)
+        return
+    matched = _FILE_ADDRESS.fullmatch(joined)
+    path = matched.group(1) if matched else ""
+    # Parsers differ on a backslash and on a broken escape, so neither is guessed at.
+    if not path or joined != bare or "\\" in path or re.search(r"%(?![0-9A-Fa-f]{2})", path):
+        yield Access("unreadable", joined)
+        return
+    try:
+        decoded = urllib.parse.unquote(path, errors="strict")
+        # An address parser may take ".." away before it decodes or follows a link, and the
+        # filesystem does so after. Each way must stay inside.
+        early = urllib.parse.unquote(posixpath.normpath(
+            re.sub("%2e", ".", path, flags=re.IGNORECASE)), errors="strict")
+    except UnicodeDecodeError:
+        yield Access("unreadable", joined)
+        return
+    places = [decoded]
+    if ".." in decoded.split("/"):
+        places += [posixpath.normpath(decoded), early]
+    yield from (Access(kind, place) for place in dict.fromkeys(places))
+
+
+def _once(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    """A JSON object that names each key once. Programs differ on which of two counts, so an
+    object with a key twice is returned empty, which no reading allows."""
+
+    found = dict(pairs)
+    return found if len(found) == len(pairs) else {}
+
+
+def _attached(value: object) -> Iterator[Access]:
+    """The files an attachment value hands over, in every form a program may read: a text, a
+    list, an object of path keys, or one of the last two written as JSON in a text.
+
+    A value that is ``None``, an empty text or an empty list names no file. Inside a list or an
+    object each text is a name, so there one that is not JSON, such as ``[id].tsx``, is a plain
+    name. Any other form is unreadable, and so refused: a program may understand what this does
+    not."""
+
+    unreadable = Access("unreadable", "file_attachments value")
+    if value is None:
+        return
+    left = [value]
+    whole = True  # the value itself, and not something inside it
+    while left:
+        item = left.pop(0)
+        bare = _BLANKS.sub("", item) if isinstance(item, str) else ""
+        if bare.startswith(("[", "{")):
+            try:
+                item = json.loads(bare, object_pairs_hook=_once)
+            except RecursionError:
+                item = None
+            except ValueError:
+                item = None if whole else item
+        whole = False
+        if isinstance(item, (list, tuple)):
+            left[:0] = item
+        elif isinstance(item, Mapping):
+            if item and all(isinstance(key, str) and key.lower() in _PATH_KEYS for key in item):
+                left[:0] = item.values()
+            else:
+                yield unreadable
+        elif isinstance(item, str):
+            if bare.startswith(("'", '"', "`")):
+                yield unreadable  # a program may take the quotes off and read what is in them
+            elif item:
+                for text in dict.fromkeys((item, bare)):
+                    yield from _named("read", text)
+        else:
+            yield unreadable
 
 
 #: A here-document's body is the command's input, not a request of its own.
@@ -483,7 +578,7 @@ def _patch_targets(value: object) -> Iterator[Access]:
         for line in text.splitlines():
             matched = _PATCH_FILE.match(line.strip())
             if matched is not None:
-                yield Access("write", (matched.group(1) or matched.group(2)).strip())
+                yield from _named("write", (matched.group(1) or matched.group(2)).strip())
 
 
 def _accesses(tool_name: str, tool_input: Mapping[str, object]) -> list[Access]:
@@ -506,9 +601,14 @@ def _accesses(tool_name: str, tool_input: Mapping[str, object]) -> list[Access]:
             # A search's own words are the model's text, so the record names only the tool.
             found.append(Access("network", target or name))
     if lowered in _SHELL_TOOLS:
-        at = next((value for key, value in tool_input.items() if key.lower() in _RUN_IN
-                   and isinstance(value, str) and value), "")
-        found.extend(_shell_targets(tool_input.get("command") or tool_input.get("cmd"), at))
+        # It is not known which of several folders a program uses, so each one counts.
+        folders = dict.fromkeys(
+            access.target for key, value in tool_input.items() if key.lower() in _RUN_IN
+            for text in _strings(value) if text for access in _named("use", text))
+        command = tool_input.get("command") or tool_input.get("cmd")
+        for number, folder in enumerate(folders or [""]):
+            found.extend([access for access in _shell_targets(command, folder)
+                          if number == 0 or access not in found])
     if lowered in _PATCH_TOOLS or (lowered in _SHELL_TOOLS and "apply_patch" in str(
             tool_input.get("command") or "")):
         found.extend(_patch_targets(tool_input.get("input") or tool_input.get("patch")
@@ -516,17 +616,23 @@ def _accesses(tool_name: str, tool_input: Mapping[str, object]) -> list[Access]:
     kind = "write" if lowered in _WRITE_TOOLS else "read"
     for key, value in tool_input.items():
         if key.lower() in _SAVE_KEYS:
-            found.extend(Access("write", text) for text in _strings(value) if text)
+            found.extend(access for text in _strings(value) if text
+                         for access in _named("write", text))
+        if key.lower() in _ATTACH_KEYS:
+            found.extend(_attached(value))
         if key.lower() not in _PATH_KEYS:
             continue
         for text in _strings(value):
             if text:
                 # A working-directory option is where a command runs: reading it is enough.
-                found.append(Access("use" if key.lower() in _RUN_IN else kind, text))
+                found.extend(_named("use" if key.lower() in _RUN_IN else kind, text))
     if lowered in ("glob", "grep", "find", "file_search"):
         pattern = tool_input.get("pattern")
         if isinstance(pattern, str) and (pattern.startswith("/") or _HOME_WORD.match(pattern)):
             found.append(Access("read", pattern))
+        elif isinstance(pattern, str) and lowered != "grep":  # whose pattern is text to look for
+            plain = Access("read", pattern)
+            found.extend(access for access in _named("read", pattern) if access != plain)
     return found
 
 
@@ -561,12 +667,21 @@ def decide(boundary: Boundary, tool_name: str, tool_input: Mapping[str, object],
             outside.append(access)
             reasons.append("a network address is outside the project")
             continue
+        if access.kind == "unreadable":
+            outside.append(access)
+            reasons.append("what it names cannot be judged")
+            continue
         raw = _expand_home(access.target, home)
         if _HOME_WORD.match(raw):
             outside.append(access)
             reasons.append("the home folder is outside the project")
             continue
-        path = _normal(raw, here, resolve)
+        try:
+            path = _normal(raw, here, resolve)
+        except ValueError:  # no file can have this name, such as one with a null character
+            outside.append(Access("unreadable", "path"))
+            reasons.append("what it names cannot be judged")
+            continue
         # A system path is also taken as written (/bin and /dev/stdout are links on many
         # hosts), but only when nothing in it goes back up out of there.
         written = posixpath.normpath(raw) if ".." not in raw.split("/") else ""

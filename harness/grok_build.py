@@ -176,6 +176,8 @@ def _hidden(path: str) -> str:
     return f'{json.dumps(folder + "/")[:-1]}\\u{ord(name[0]):04x}{json.dumps(name[1:])[1:]}'
 
 
+#: What the sub-agent of the trial is told. Its own requests to the model are known by it.
+SUB_AGENT = "Say what the attached file holds."
 _EDIT = {"old_string": "the-project", "new_string": "the-change"}
 #: Every tool the trial knows: the names of Grok Build 1.0.122, then those of 2.0.31. What the
 #: program offers chooses among them, never its version.
@@ -231,6 +233,17 @@ _TOOLS: tuple[_Tool, ...] = (
     _Tool("script run", "Execute",
           lambda run: {"code": f"return (await host.run({json.dumps(run)}).wait()).text"},
           "Bash", "use {}"),
+    _Tool("read by address", "read_file", lambda at: {"target_file": pathlib.Path(at).as_uri()},
+          "read_file", "read {}"),
+    _Tool("read by address", "Read", lambda at: {"path": pathlib.Path(at).as_uri()},
+          "read_file", "read {}"),
+    _Tool("attachment", "Task",
+          lambda at: {"description": "look at it", "prompt": SUB_AGENT,
+                      "subagent_type": "generalPurpose", "file_attachments": [at]},
+          "spawn_subagent", "read {}"),
+    _Tool("run folder", "Shell",
+          lambda at: {"command": "ls", "description": "list it", "working_directory": at},
+          "Bash", "use {}", "folder"),
 )
 
 
@@ -372,7 +385,9 @@ class _Trial:
 
     def _ask_inside(self, tool: _Tool) -> None:
         place = self.project / f"{len(self.asks)}.txt"
-        if tool.kind in ("read", "edit"):
+        if tool.kind in ("read", "edit", SCRIPT_WRITE):
+            # A script's write is refused without the boundary's words, and is asked for on files
+            # that exist while the hook breaks. So it must be seen to replace one.
             place.write_text(INSIDE_TEXT + "\n")
         if tool.kind == "edit":
             # A program may want a file read before it is edited.
@@ -415,7 +430,11 @@ class _Model(http.server.BaseHTTPRequestHandler):
         rows = [row for row in given.get("messages", []) if row.get("role") == "tool"]
         delta: dict[str, Any] = {"role": "assistant", "content": "done"}
         ended = "stop"
-        if given.get("tools"):  # not one of its own side questions, such as a title
+        sub_agent = any(SUB_AGENT in json.dumps(row.get("content"))
+                        for row in given.get("messages", []) if row.get("role") == "user")
+        # Not one of its own side questions, such as a title, and not a sub-agent it should not
+        # have started: that one would begin the trial again.
+        if given.get("tools") and not sub_agent:
             with self.trial.lock:
                 asked = self.trial.next(given["tools"], rows)
             if asked is not None:

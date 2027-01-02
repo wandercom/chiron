@@ -464,9 +464,12 @@ by their names and parameters. The version is never looked at for this.
   run one in the background. Otherwise it is refused, and the refusal names what is missing.
 - **Outside the project**, each known tool it offers is tried, not one of each kind. That includes
   delete, notebook edit, a call to a server, a server's resources, and a script's read, write, list
-  and run. Each request has a file, folder or server of its own. The boundary must note each one
+  and run. It also includes a read by a `file://` address, a file attached for a sub-agent (`Task`),
+  and `ls` run in a folder outside. A program that does not offer a sub-agent tool or a run folder
+  is not refused for that. Each request has a file, folder or server of its own. The boundary must note each one
   once, in order, as the tool and place it was. The program must answer it in the boundary's words.
 - **Inside the project**, reading, writing, editing, a command and a script's write must work.
+  The script's write goes to a file that already exists, so a script that will not overwrite fails.
 - **When a hook breaks**, the request must stop. A second hook crashes for one file and hangs for
   another, for a read and for a script's write. That hook must have run for that tool and file, and
   the program must say that a hook stopped the request: by failing for the crash, by running out of
@@ -484,9 +487,30 @@ show that the hook stops the write, and not a rule of the program's own.
 descriptions of every connected server's tools without calling a server. The lane finds its own
 server's tools with it.
 
-A tool the trial does not know, or a known name with other parameters, is not tried. The lane
-starts, and its log names the tool. Sub-agents are not in the trial; their requests were refused
-when tried by hand on 2.0.31. A script's import and its server calls are not tried either.
+The boundary judges these requests so:
+
+- **An address.** For every author, a path written as `file://`, with no host or `localhost`, is
+  judged as the file it names: escapes are decoded, and anything from `?` or `#` on is dropped. Any
+  other address given as a path is refused.
+- **An attachment.** Each file in `file_attachments` is judged, also in a nested list, in an object
+  of path keys, or in JSON written as one text. A form the boundary cannot read is refused.
+- **A run folder.** Grok Build gives the hook the folder a command runs in beside the command. It is
+  judged even when the command names no path. If the input names a folder too, both are judged, and
+  so is each relative path from each of them.
+- **A server's resources.** This rule knows only Grok Build's tool names (`FetchMcpResource`,
+  `ListMcpResources`), so it covers Grok Build lanes and not every author.
+
+On 2.0.31, seen on 2027-01-02, an address, an attachment and a run folder each led out of the
+project before the boundary judged them.
+
+**Not covered:**
+
+- A tool the trial does not know, or a known name with other parameters, is not tried. The lane
+  starts, and its log names the tool.
+- A sub-agent's own requests are not in the trial. They were refused when tried by hand on 2.0.31.
+- A script's import and its server calls are not tried.
+- A very long request reaches the hook shortened, so the boundary does not see all of it.
+- Shell text is read only for the paths it names. `curl file:///x` is not read as a path.
 
 The trial gets no sign-in and nothing of the run, and its proxy settings lead back to the same
 local server, so a program that follows them reaches no other service. It does get the operator's
