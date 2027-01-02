@@ -37,8 +37,8 @@ if TYPE_CHECKING:
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-seat_attention = importlib.import_module(
-    "harness.seat_attention" if __package__ else "seat_attention")
+seat_attention = (importlib.import_module("harness.seat_attention") if __package__
+                  else importlib.import_module("seat_attention"))
 dash_status = (importlib.import_module("harness.dash_status") if __package__
                else importlib.import_module("dash_status"))
 

@@ -38,8 +38,8 @@ from collections.abc import Callable
 
 agents = (importlib.import_module("harness.agents") if __package__
           else importlib.import_module("agents"))
-seat_attention = importlib.import_module(
-    "harness.seat_attention" if __package__ else "seat_attention")
+seat_attention = (importlib.import_module("harness.seat_attention") if __package__
+                  else importlib.import_module("seat_attention"))
 dash_status = (importlib.import_module("harness.dash_status") if __package__
                else importlib.import_module("dash_status"))
 

@@ -139,8 +139,8 @@ import time
 from collections.abc import Callable, Mapping
 from typing import Any
 
-seat_attention = importlib.import_module(
-    "harness.seat_attention" if __package__ else "seat_attention")
+seat_attention = (importlib.import_module("harness.seat_attention") if __package__
+                  else importlib.import_module("seat_attention"))
 
 
 class LaneWatchError(RuntimeError):
