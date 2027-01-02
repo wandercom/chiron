@@ -161,6 +161,7 @@ public API is still pre-1.0.
 
 ### Fixed
 
+- A question in a hosted lane takes only a lowercase `a` or `d`, and every hint says so.
 - An Antigravity coordinator seat reads the run's report status (`dash_status.py show` on its
   own run, and `--help`) without waiting for a person, and as Validator prepares a report's
   arguments (`update`, which writes nothing). Recording a report (`record`) asks.

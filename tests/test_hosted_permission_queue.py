@@ -1,9 +1,10 @@
 """Every permission request a hosted agent makes gets its own answer.
 
-Expected values come from rules R1-R11 of the agy-questions contract, revision 7, never from a run
-of the host. The wire tests run the real wrapper and host in a pseudo-terminal, with the synthetic
-provider of test_hosted_transport_contract.py; no model is called. The direct tests hand provider
-frames to the host object as test_project_boundary.py does, so that arrival order is exact.
+Expected values come from rules R1-R11 of the agy-questions contract, revision 7, and K1-K3 of the
+hosted-keys contract, revision 4, never from a run of the host. The wire tests run the real wrapper
+and host in a pseudo-terminal, with the synthetic provider of test_hosted_transport_contract.py; no
+model is called. The direct tests hand provider frames to the host object as
+test_project_boundary.py does, so that arrival order is exact.
 """
 
 from __future__ import annotations
@@ -350,39 +351,49 @@ def test_a_key_meant_for_a_question_muse_settled_does_not_answer_the_next_reques
 
 
 @pytest.mark.parametrize("hosted", ["agy"], indirect=True)
-@pytest.mark.parametrize("letter, key, choice", [(b"A", b"d", "no"), (b"D", b"a", "yes")])
-def test_an_arrow_key_answers_nothing(window, letter: bytes, key: bytes, choice: str) -> None:
-    """R9. Red when the last letter of an arrow key, whole or split across two reads, is taken
-    for a typed a or d. The key typed at the end is the other one, so the answer tells them
-    apart."""
+@pytest.mark.parametrize("pieces, gap, key, choice", [
+    ((b"A",), 0, b"d", "no"),
+    ((b"D",), 0, b"a", "yes"),
+    ((b"\x1b[A",), 0, b"d", "no"),
+    ((b"\x1b[", b"D"), 0.2, b"a", "yes"),
+    ((b"bad",), 0, b"d", "no"),
+    ((b"\x1b[200~a\x1b[201~",), 0, b"d", "no"),
+    ((b"\x1b]11;rgb:", b"00/", b"dada/adad\x07"), 0.2, b"d", "no"),
+    # The lane looks about every 0.2 seconds: it reads ESC [, next finds nothing, then finds the a.
+    ((b"\x1b[", b"a"), 0.45, b"d", "no"),
+    ((b"\x1b",), 0, b"d", "no"),
+], ids=["capital-a", "capital-d", "arrow-whole", "arrow-in-two", "pasted-word", "bracketed-paste",
+        "terminal-reply", "late-letter", "lone-escape"])
+def test_input_that_is_not_one_answer_letter_is_ignored_and_a_later_key_answers(
+        window, pieces: tuple[bytes, ...], gap: float, key: bytes, choice: str) -> None:
+    """K1, K3. Red when a letter inside such input answers, or when what was ignored holds back a
+    key typed clearly later."""
 
     window.feed(window.ask("first-question"))
     window.wait_shown("first-question")
-    for parts in ((b"\x1b[" + letter,), (b"\x1bO" + letter,),
-                  (b"\x1b", b"[" + letter), (b"\x1b[", letter), (b"\x1bO", letter)):
-        for part in parts:
-            window.press(part)
-            # Far below "clearly later". If the host reads both parts at once the case is only
-            # weaker, never wrongly red.
-            time.sleep(0.02)
-    _settle()
+    for n, piece in enumerate(pieces, start=1):
+        typed = time.monotonic()
+        window.press(piece)
+        if n < len(pieces):
+            time.sleep(gap)
+            assert time.monotonic() - typed < gap + 0.1, "machine too slow to type in time"
+    time.sleep(1)  # "clearly later": a person's pause, and more only makes it clearer
+    assert window.answers("first-question") == []
     window.press(key)
     window.wait(lambda: window.answers("first-question"))
     assert window.answers("first-question") == [("first-question", choice)]
 
 
 @pytest.mark.parametrize("hosted", ["agy"], indirect=True)
-@pytest.mark.parametrize("begun", [b"\x1b", b"\x1b]"], ids=["lone-escape", "alt-bracket"])
-def test_an_unfinished_escape_does_not_swallow_a_later_key(window, begun: bytes) -> None:
-    """R9. Red when the lane goes on waiting for the rest of a sequence that never comes."""
+@pytest.mark.parametrize("keys, choice", [(b"a\r", "yes"), (b"d\n", "no")], ids=["cr", "lf"])
+def test_a_letter_followed_by_enter_answers(window, keys: bytes, choice: str) -> None:
+    """K1. Red when Enter typed with the letter makes the lane ignore both."""
 
     window.feed(window.ask("first-question"))
     window.wait_shown("first-question")
-    window.press(begun)
-    time.sleep(1)  # "clearly later": a person's pause, and more only makes it clearer
-    window.press(b"d")
+    window.press(keys)
     window.wait(lambda: window.answers("first-question"))
-    assert window.answers("first-question") == [("first-question", "no")]
+    assert window.answers("first-question") == [("first-question", choice)]
 
 
 @pytest.mark.parametrize("hosted", ["muse"], indirect=True)
@@ -420,11 +431,51 @@ def test_questions_left_from_an_ended_turn_are_cancelled_and_dropped(window) -> 
     window.wait(next_turn_open)
     window.feed(window.ask("later-question"))
     window.wait_shown("later-question")
+    _settle()  # the questions before it were dropped
     window.press(b"a")
     window.wait(lambda: ("later-question", "yes") in window.answers(*names))
     *cancelled, last = window.answers(*names)
     assert sorted(cancelled) == [(name, "cancelled") for name in left]
     assert last == ("later-question", "yes")
+
+
+@pytest.mark.parametrize("hosted", ["agy"], indirect=True)
+def test_a_key_meant_for_a_question_dropped_with_its_turn_does_not_answer_the_next_turns(
+        window) -> None:
+    """R3b with R7. Red when a key typed within half a second of the drop answers the question
+    a new turn has just asked, or when that question takes no key afterwards either."""
+
+    names = ("first-question", "second-question")
+    # The session's echo of the first message is its receipt. Only then, and with no question on
+    # screen, does the lane accept the next message, which it holds until the turn ends.
+    first = window.prompts()[0]["params"]
+    window.feed(*({"jsonrpc": "2.0", "method": "session/update", "params": {
+        "sessionId": first["sessionId"],
+        "update": {"sessionUpdate": "user_message_chunk", "content": part}}}
+        for part in first["prompt"]))
+    window.wait(lambda: window.lane.state().get("deliveries", {}).get("initial", {}).get("state")
+                == "observed")
+    message = window.lane.plan("the next turn")
+    window.wait(lambda: window.lane.send(message).get("state") != "busy")
+    # Accepted may still mean only queued; submitted means it was handed to the session.
+    window.wait(lambda: window.lane.state().get("deliveries", {}).get(message, {}).get("state")
+                == "submitted")
+    window.feed(window.ask("first-question"))
+    window.wait_shown("first-question")
+    assert len(window.prompts()) == 1
+    typed = time.monotonic()
+    window.end_turn()
+    window.wait(lambda: len(window.prompts()) == 2)
+    window.feed(window.ask("second-question"))
+    window.wait_shown("second-question")
+    window.press(b"a")
+    # The question was dropped after `typed`, so this bounds the key's distance from above.
+    assert time.monotonic() - typed < LOCKED, "machine too slow to type within half a second"
+    _settle()
+    assert window.answers(*names) == [("first-question", "cancelled")]
+    window.press(b"d")
+    window.wait(lambda: len(window.answers(*names)) == 2)
+    assert window.answers(*names) == [("first-question", "cancelled"), ("second-question", "no")]
 
 
 @pytest.mark.parametrize("hosted", ["agy"], indirect=True)
@@ -587,9 +638,9 @@ AGENTS = pytest.mark.parametrize("agent", ["agy", "muse"])
 @AGENTS
 def test_waiting_questions_are_shown_one_at_a_time_as_a_first_one_is(
         world: dict[str, Path], agent: str) -> None:  # noqa: F811
-    """R1, R2. The oracle for "the same way" is the same request asked with nothing before it.
-    Red when order is lost, a question is shown early, silently or not at all, or a key that
-    finds no question still answers one."""
+    """R1, R2, K2. The oracle for "the same way" is the same request asked with nothing before it.
+    Red when order is lost, a question is shown early, silently or not at all, or without saying
+    that its keys must be lowercase, or a key that finds no question still answers one."""
 
     names = ("one", "two", "three")
     lane = _Direct(world, agent)
@@ -599,6 +650,7 @@ def test_waiting_questions_are_shown_one_at_a_time_as_a_first_one_is(
         alone = _Direct(world, agent)
         alone.ask(name)
         assert alone.shown and "permission_prompt" in json.dumps(alone.notices)
+        assert "lowercase" in "\n".join(alone.shown).lower()
         assert lane.shown[-len(alone.shown):] == alone.shown
         assert len(lane.notices) == count and lane.notices[-1:] == alone.notices
         lane.press("a")

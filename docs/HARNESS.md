@@ -757,8 +757,8 @@ for either, and none is claimed.
   log, so a lane's done line is seen. A failed or cancelled turn is not called done.
 - **Questions to the operator.** A permission or approval request the session does raise
   is shown in the lane's window and held, and the lane reports `asking-operator`. A person
-  presses `a` to allow that one action or `d` to deny it. Only once-only choices are ever
-  sent; nothing is decided because nobody answered. `FACTORY_LANE_SANDBOX=off` remains the
+  presses `a` to allow that one action or `d` to deny it, both in lowercase (Caps Lock
+  off). Only once-only choices are ever sent; nothing is decided because nobody answered. `FACTORY_LANE_SANDBOX=off` remains the
   one explicit selection of the provider's own permissive mode (Muse `allowAll`,
   Antigravity `--dangerously-skip-permissions`), as before.
 - **Model and effort.** Muse: `--model` is its server's own option; effort is given on
