@@ -441,6 +441,7 @@ def test_text_given_to_another_program_is_not_judged(place, program):
     "sed -i '' '$d' notes.txt",
     "sed -n -i '' '/foo/p' notes.txt",
     "sed -i '' -n '/foo/p' notes.txt",
+    "sed -i '' 's|=/etc/x|=/opt/y|' notes.txt",
 ])
 def test_macos_sed_in_place_on_a_project_file_is_allowed(place, command):
     assert judge(place, command).allowed
@@ -476,6 +477,10 @@ def test_sed_in_place_on_a_file_outside_is_refused(place, command):
     "sed -i '' -f edit.sed ../outside/notes.txt",
     "sed -i '' -f ../outside/edit.sed notes.txt",
     "sed -i '' 's/a/b/' notes.txt ../outside/notes.txt",
+    "sed -i '' /etc/d",
+    "sed -i '' /etc/passwd notes.txt",
+    "sed -i '' -f /etc/d notes.txt",
+    "sed -i '' 's|=/etc/x|=/opt/y|w out.txt' notes.txt",
 ])
 def test_sed_file_outside_is_judged_when_gnu_sed_would_open_it(place, command):
     decision = judge(place, command)
