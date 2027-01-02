@@ -15,11 +15,14 @@ import os
 import re
 import stat
 import tempfile
+from _thread import start_new_thread
 from collections.abc import Mapping, Sequence
+from concurrent.futures import Future
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Literal
 
+from factory_core.build_plan import BuildPlan, PatternCatalog
 from factory_core.manifest import digest_bytes, digest_obj
 from factory_core.provenance import PhaseArtifact
 from factory_runtime.candidate_diff import (
@@ -908,23 +911,72 @@ def _all_evidence(report: Mapping[str, Any]) -> Sequence[Mapping[str, Any]]:
     return references
 
 
+def _review_generation_model(
+    document: dict[str, Any], generation_schema: Literal["pattern-catalog", "build-plan"] | None
+) -> type[PatternCatalog | BuildPlan] | None:
+    """Use generation's canonical ordering only for complete generation documents."""
+
+    if generation_schema is None:
+        return None
+    try:
+        validate_document(generation_schema, document)
+    except DocumentValidationError:
+        # Reviews can also bind partial JSON. Hash every field in those inputs because
+        # from_dict would discard unknown fields and supply defaults for missing ones.
+        return None
+    return PatternCatalog if generation_schema == "pattern-catalog" else BuildPlan
+
+
+def _generation_content_digest(
+    model: type[PatternCatalog | BuildPlan], document: dict[str, Any]
+) -> str:
+    """Keep the renderer's recursion budget independent of the reviewer's call depth."""
+
+    try:
+        return model.from_dict(document).content_digest
+    except RecursionError:
+        # Reopening a review adds frames that generation didn't need. Retry the same
+        # renderer at thread entry, where even a thread pool's frames would consume
+        # part of that budget. Leave the process recursion limit unchanged.
+        result: Future[str] = Future()
+
+        def render() -> None:
+            try:
+                result.set_result(model.from_dict(document).content_digest)
+            except BaseException as exc:
+                result.set_exception(exc)
+
+        start_new_thread(render, ())
+        return result.result()
+
+
 def _verify_bound_json_input(
     path: Path,
     *,
     label: str,
     expected_source_digest: str,
     expected_content_digest: str | None = None,
+    generation_schema: Literal["pattern-catalog", "build-plan"] | None = None,
 ) -> dict[str, Any]:
     data = _stable_read(path, label=label)
     if digest_bytes(data) != expected_source_digest:
         raise AdversarialReviewError(f"{label} bytes do not match the review subject")
     try:
         document = json.loads(data.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (ValueError, RecursionError) as exc:
         raise AdversarialReviewError(f"{label} is not valid JSON: {exc}") from exc
     if not isinstance(document, dict):
         raise AdversarialReviewError(f"{label} must be a JSON object")
-    if expected_content_digest is not None and digest_obj(document) != expected_content_digest:
+    if expected_content_digest is None:
+        return document
+    try:
+        model = _review_generation_model(document, generation_schema)
+        content_digest = (
+            digest_obj(document) if model is None else _generation_content_digest(model, document)
+        )
+    except (ValueError, RuntimeError) as exc:
+        raise AdversarialReviewError(f"{label} content cannot be verified: {exc}") from exc
+    if content_digest != expected_content_digest:
         raise AdversarialReviewError(f"{label} content does not match the review subject")
     return document
 
@@ -1567,12 +1619,14 @@ def verify_validator_adversarial_review(
         label="review pattern catalog",
         expected_source_digest=str(artifacts["pattern-catalog-source"]),
         expected_content_digest=str(artifacts["pattern-catalog"]),
+        generation_schema="pattern-catalog",
     )
     _verify_bound_json_input(
         Path(build_plan_path),
         label="review build plan",
         expected_source_digest=str(artifacts["build-plan-source"]),
         expected_content_digest=str(artifacts["build-plan"]),
+        generation_schema="build-plan",
     )
     _verify_bound_json_input(
         Path(acceptance_catalog_path),
