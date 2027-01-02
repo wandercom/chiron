@@ -171,6 +171,7 @@ def _answers(reply: str, count: int) -> list[tuple[bool, str, str]]:
             continue
         if (isinstance(value, list) and len(value) == count
                 and all(isinstance(row, dict) and isinstance(row.get("yes"), bool)
+                        and not isinstance(row.get("number"), bool)
                         and row.get("number") == number
                         for number, row in enumerate(value, 1))):
             return [(row["yes"], str(row.get("quote") or ""), str(row.get("why") or ""))
