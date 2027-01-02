@@ -190,9 +190,13 @@ def drill(factory: Path, python: Path, kindex_lite: Path, work: Path) -> dict[st
         sent = step("sending the block", [*record, "message", *named, "--from", "orchestrator",
                                           "--to", "validator", "--message-file", str(message)],
                     must=False)
+        channel = [str(python), str(factory / "harness/orchestrator_channel.py")]
+        activity = step("recording the planned launch", [
+            *channel, "append", "--root", str(root), "--kind", "pre_dispatch",
+            "--source", "validator", "--detail", "About to launch the tester."])
         filed = step("filing the block", [
-            str(python), str(factory / "harness/orchestrator_channel.py"), "report", "--root",
-            str(root), "--input", str(assessment(work))], must=False)
+            *channel, "report", "--root", str(root), "--input",
+            str(assessment(work, int(activity.stdout)))], must=False)
         on_record = [f"{name}: {line}"
                      for name in ("validator/inbox.jsonl", "lanes/validator.blocking")
                      if (root / name).is_file() for line in (root / name).read_text().splitlines()
@@ -244,14 +248,14 @@ def left(work: Path, seconds: float = 0) -> dict[int, str]:
         time.sleep(0.2)
 
 
-def assessment(work: Path) -> Path:
+def assessment(work: Path, cursor: int) -> Path:
     """An Orchestrator's filed decision to block, in the shape its own channel asks for."""
     path = work / "assessment.json"
     path.write_text(json.dumps({
-        "schema_version": "factory-orchestrator-assessment/2", "through_cursor": 0,
+        "schema_version": "factory-orchestrator-assessment/2", "through_cursor": cursor,
         "ultimate_goal": "Refunds that follow the policy.",
         "current_action": "The validator is about to launch the tester.",
-        "latest_input": "The ticket.", "latest_input_class": "initial-goal",
+        "latest_input": "The ticket.", "latest_input_class": "none",
         "classified_because": "It is the only input.", "direction_correct": False,
         "if_continued": "Both authors build on a contradiction.", "side_effects": ["Rework."],
         "desirable_outcome": False, "advances_goal": False, "aligned": False,
@@ -263,7 +267,8 @@ def assessment(work: Path) -> Path:
         "dispatch_context_mode": "chunk-specific", "kindex_state_updates": [],
         "recommended_strategy": "Settle the contract, then launch the tester.",
         "judging_pass_state": "active", "observed_harness_status": "open",
-        "run_state_basis": "harness.json is open.", "outstanding_work": ["The contract."],
+        "run_state_basis": "No lifecycle-terminal.json entry exists.",
+        "outstanding_work": ["The contract."],
         "decision": "block", "summary": BLOCK, "kindex_status": "unavailable",
         "kindex_context": [], "kindex_basis": "A drill has no history.",
     }))

@@ -161,6 +161,9 @@ public API is still pre-1.0.
 
 ### Fixed
 
+- The Orchestrator can file status reports on new runs. The channel now checks the run's
+  lifecycle record, and the weekly drill files its block at the cursor printed by `append`.
+
 - A question in a hosted lane takes only a lowercase `a` or `d`, and every hint says so.
 - A hosted lane says, at most once per question, that typed text was ignored because it is not `a` or
   `d` alone. A blank row keeps this and its other replies to a key out of an agent's `FACTORY_` line.

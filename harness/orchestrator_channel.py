@@ -40,6 +40,7 @@ from run_guidance import (  # noqa: E402
 from run_guidance import (  # noqa: E402
     assessment_state as guidance_assessment_state,
 )
+from run_record import SCHEMAS  # noqa: E402
 
 
 class OrchestratorChannelError(RuntimeError):
@@ -597,14 +598,30 @@ def _read_harness(root: pathlib.Path) -> dict[str, Any]:
         with os.fdopen(descriptor, encoding="utf-8") as stream:
             descriptor = -1
             document = json.load(stream)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (ValueError, RecursionError) as exc:
         raise OrchestratorChannelError("harness state is not valid UTF-8 JSON") from exc
     finally:
         if descriptor >= 0:
             os.close(descriptor)
-    if not isinstance(document, dict) or document.get("status") not in _HARNESS_STATES:
-        raise OrchestratorChannelError("harness status is missing or invalid")
+    if not isinstance(document, dict):
+        raise OrchestratorChannelError("harness.json must contain a run record")
+    if "status" in document:
+        status = document["status"]
+        if not isinstance(status, str) or status not in _HARNESS_STATES:
+            raise OrchestratorChannelError("harness status is invalid")
+    elif (
+        document.get("schema_version") not in SCHEMAS
+        or document.get("run_id") != root.resolve().name
+    ):
+        raise OrchestratorChannelError("unsupported harness schema or mismatched run_id")
     return document
+
+
+def _harness_state(root: pathlib.Path, harness: Mapping[str, Any]) -> str:
+    """A terminal entry overrides every valid retained status, even during teardown."""
+    if os.path.lexists(root / "lifecycle-terminal.json"):
+        return "closed"
+    return str(harness.get("status", "open"))
 
 
 def _guidance_expected(root: pathlib.Path, harness: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -981,7 +998,7 @@ def record_assessment(root: pathlib.Path, value: object) -> dict[str, Any]:
         assessment = _validate_assessment(
             value,
             highwater=highwater,
-            current_harness_state=str(harness["status"]),
+            current_harness_state=_harness_state(root, harness),
             pending_lane_questions=pending,
             guidance_expected=_guidance_expected(root, harness),
         )
