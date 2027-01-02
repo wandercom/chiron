@@ -615,7 +615,11 @@ def _compare_layers(
                 len(predecessors) == len(departed) == len(new_paths.get(oid, [])) == 1
             )
             if unique_relocation and _role(departed[0], c) != _role(path, hc):
-                classification = "scope_transition"
+                # Moving the importer cannot establish an unsupported target's layer.
+                target_path = identity["target"].removeprefix("path:")
+                classification = (
+                    "scope_transition" if _role(target_path, hc) is not None else "candidate_only"
+                )
             elif departed and not unique_relocation:
                 classification = "candidate_only"
             elif _exact_occurrences(h, cc, identity) and not any(

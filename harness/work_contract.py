@@ -237,12 +237,14 @@ def gaps(contract: dict[str, Any]) -> list[str]:
         found += [f"{row['id']}: applies to {name}, which no component defines"
                   for name in row["applies_to"] if name not in names]
 
-    owners: dict[str, list[str]] = {}
+    # Later definitions can add facts. Keep each owner's first spelling for each fact.
+    owners: dict[str, dict[str, str]] = {}
     for row in components:
-        # Count each fact once per component, keeping diagnostics in contract order.
-        for fact in dict.fromkeys(map(_same, row["owns"])):
-            owners.setdefault(fact, []).append(row["name"])
-    found += [f"{fact!r} is owned by {' and '.join(who)}; one fact has one owner (A1)"
+        name = row["name"]
+        owner = _same(name)
+        for fact in row["owns"]:
+            owners.setdefault(_same(fact), {}).setdefault(owner, name)
+    found += [f"{fact!r} is owned by {' and '.join(who.values())}; one fact has one owner (A1)"
               for fact, who in owners.items() if len(who) > 1]
 
     offered = {row["name"]: row["operations"] for row in components}

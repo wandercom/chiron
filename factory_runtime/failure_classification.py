@@ -49,6 +49,13 @@ def classify_terminal_failure(
     untrusted model-controlled evidence retained for the Validator only; stable
     ownership is derived from authenticated runtime state and the supervisor's
     closed termination vocabulary.
+
+    Keep all 11 paths together (T18) because failures can overlap and the
+    first match must determine the entire capsule. Both candidate summaries
+    must yield to the same nine checks. They need separate paths because a
+    zero exit cannot prove completion when a required lifecycle records only
+    a start. The phase summary tests cover each outcome and check that
+    precedence holds as evidence arrives in different orders.
     """
 
     _ = caller_stdout, caller_stderr
@@ -122,7 +129,10 @@ def classify_terminal_failure(
         owner="coder",
         code="candidate-failed-acceptance",
         summary=(
-            "The sealed oracle completed and the candidate did not satisfy "
+            "Behavior started without a recorded completion. "
+            "The candidate did not satisfy Validator acceptance."
+            if acceptance_lifecycle_required and acceptance_phase == "behavior-started"
+            else "The sealed oracle completed and the candidate did not satisfy "
             "Validator acceptance."
         ),
     )

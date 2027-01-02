@@ -1,6 +1,7 @@
 """Use the accepted scanners on immutable inputs, including the measured scratch tree."""
 
 import argparse
+from copy import deepcopy
 from pathlib import Path
 from typing import Any
 
@@ -84,12 +85,13 @@ def advisory(
         for snap in report["snapshots"].values()
     ):
         raise Refusal("incomplete-scope")
-    return report
+    # The native report includes the scanner's live limits.
+    return dict(report, scanner=deepcopy(report["scanner"]))
 
 
 def receipt(report: dict[str, Any]) -> dict[str, Any]:
-    """Bind all scanner findings without echoing source text or additional suggestions."""
-    return dict(
+    """Bind the full report and isolate each receipt without copying findings or suggestions."""
+    evidence = dict(
         schema=report["schema"],
         scanner=report["scanner"],
         digest=digest_obj(report),
@@ -103,6 +105,7 @@ def receipt(report: dict[str, Any]) -> dict[str, Any]:
             else dict(patch_count=len(report["patch_candidates"]))
         ),
     )
+    return deepcopy(evidence)
 
 
 def require_coverage(evidence: dict[str, Any]) -> None:

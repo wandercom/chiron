@@ -69,6 +69,12 @@ def _normalize(value: str) -> str:
     return value.strip().casefold()
 
 
+def _scope_ids(values: frozenset[str]) -> frozenset[str]:
+    """Scope IDs are opaque, so trim whitespace without folding case."""
+    stripped = (value.strip() for value in values)
+    return frozenset(scope for scope in stripped if scope)
+
+
 def _is_digest(value: str) -> bool:
     return bool(_SHA256_RE.fullmatch(value))
 
@@ -114,11 +120,7 @@ class ToolRule:
     def __post_init__(self) -> None:
         object.__setattr__(self, "tool_id", _normalize(self.tool_id))
         object.__setattr__(self, "tier", _normalize(self.tier))
-        object.__setattr__(
-            self,
-            "scope_ids",
-            frozenset(_normalize(scope) for scope in self.scope_ids if _normalize(scope)),
-        )
+        object.__setattr__(self, "scope_ids", _scope_ids(self.scope_ids))
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -226,11 +228,7 @@ class ToolAuthorization:
         object.__setattr__(self, "mode", _normalize(self.mode))
         object.__setattr__(self, "run_id", _normalize(self.run_id))
         object.__setattr__(self, "invocation_id", _normalize(self.invocation_id))
-        object.__setattr__(
-            self,
-            "scope_ids",
-            frozenset(_normalize(scope) for scope in self.scope_ids if _normalize(scope)),
-        )
+        object.__setattr__(self, "scope_ids", _scope_ids(self.scope_ids))
 
     def authority_body(self) -> dict[str, Any]:
         return {
@@ -290,7 +288,7 @@ class DenialProbe:
     def __post_init__(self) -> None:
         object.__setattr__(self, "probe_id", _normalize(self.probe_id))
         object.__setattr__(self, "tool_id", _normalize(self.tool_id))
-        object.__setattr__(self, "scope_id", _normalize(self.scope_id))
+        object.__setattr__(self, "scope_id", self.scope_id.strip())
         object.__setattr__(self, "run_id", _normalize(self.run_id))
 
     def authority_body(self) -> dict[str, Any]:
@@ -716,7 +714,7 @@ def authorize_tool_invocation(
         )
 
     normalized_tool = _normalize(tool_id)
-    normalized_scope = _normalize(scope_id)
+    normalized_scope = scope_id.strip()
     normalized_invocation = _normalize(invocation_id)
     rule = next((item for item in policy.rules if item.tool_id == normalized_tool), None)
     if rule is None:

@@ -352,6 +352,27 @@ class BuildPlanReport:
         }
 
 
+def _step_dependencies(
+    step_id: str, declarations: Mapping[str, list[BuildStep]]
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """Keep every declaration's edges, checking for repeated targets within each list."""
+    edges: list[str] = []
+    issues: list[str] = []
+    # Match BuildPlan.body() so reloading cannot change the order DFS visits these edges.
+    for step in sorted(declarations[step_id], key=lambda row: row.step_id):
+        targets = tuple(item.strip() for item in step.depends_on)
+        if len(targets) != len(set(targets)):
+            issues.append(f"build-step-dependency-duplicate:{step_id}")
+        for dependency in targets:
+            if dependency not in declarations:
+                issues.append(f"build-step-dependency-unknown:{step_id}:{dependency}")
+                continue
+            edges.append(dependency)
+            if dependency == step_id:
+                issues.append(f"build-step-dependency-self:{step_id}")
+    return tuple(edges), tuple(issues)
+
+
 def _cycle_nodes(dependencies: Mapping[str, tuple[str, ...]]) -> tuple[str, ...]:
     """Report both ends of each DFS back edge without consuming Python call frames."""
     visiting: set[str] = set()
@@ -484,7 +505,11 @@ def verify_build_plan(bundle: BuildPlanBundle) -> BuildPlanReport:
 
     if not plan.steps:
         issues.append("build-plan-steps-empty")
-    declared_ids = {step.step_id.strip() for step in plan.steps} - {""}
+    declarations: dict[str, list[BuildStep]] = {}
+    for step in plan.steps:
+        step_id = step.step_id.strip()
+        if step_id:
+            declarations.setdefault(step_id, []).append(step)
     selected_digests = {
         pattern_id: patterns[pattern_id].content_digest
         for pattern_id in {step.pattern_id for step in plan.steps}
@@ -516,15 +541,8 @@ def verify_build_plan(bundle: BuildPlanBundle) -> BuildPlanReport:
         step_references = {_canonicalize(ref) for ref in step.intent_backreferences}
         if len(step.intent_backreferences) != len(step_references):
             issues.append(f"build-step-intent-duplicate:{step_id}")
-        targets = tuple(item.strip() for item in step.depends_on)
-        dependencies[step_id] = tuple(item for item in targets if item in declared_ids)
-        if len(targets) != len(set(targets)):
-            issues.append(f"build-step-dependency-duplicate:{step_id}")
-        for dependency in targets:
-            if dependency == step_id:
-                issues.append(f"build-step-dependency-self:{step_id}")
-            elif dependency not in declared_ids:
-                issues.append(f"build-step-dependency-unknown:{step_id}:{dependency}")
+        dependencies[step_id], dependency_issues = _step_dependencies(step_id, declarations)
+        issues.extend(dependency_issues)
     issues.extend(sorted(binding_issues))
     for step_id in _cycle_nodes(dependencies):
         issues.append(f"build-step-dependency-cycle:{step_id}")
@@ -600,7 +618,7 @@ def verify_build_plan(bundle: BuildPlanBundle) -> BuildPlanReport:
         catalog_digest=catalog.content_digest,
         plan_digest=plan.content_digest,
         phase_artifact_digests=current_phase_digests,
-        verified_step_ids=tuple(sorted(declared_ids - invalid_bindings)),
+        verified_step_ids=tuple(sorted(declarations.keys() - invalid_bindings)),
         covered_expectation_count=len(linked_expectations),
         verified_oracle_link_count=verified_links,
         issues=unique,
