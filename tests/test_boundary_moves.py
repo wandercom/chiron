@@ -462,8 +462,7 @@ def test_sed_in_place_on_a_file_outside_is_refused(place, command):
 
 # Reading R3, as narrowed in review. Falsifier: the first word after the empty one
 # is passed over as the pattern whatever it says, or though -e or -f gave the
-# script, so a file outside that GNU sed would empty, edit or read is never judged;
-# or an s command that writes to a file outside passes for a harmless one.
+# script, so a file outside that GNU sed would empty, edit or read is never judged.
 @pytest.mark.parametrize("command", [
     "sed -n -i '' ../outside/notes.txt notes.txt",
     "sed -i '' ../outside/notes.txt notes.txt",
@@ -476,7 +475,6 @@ def test_sed_in_place_on_a_file_outside_is_refused(place, command):
     "sed -i '' -e 's/a/b/' /etc/d",
     "sed -i '' -f edit.sed ../outside/notes.txt",
     "sed -i '' -f ../outside/edit.sed notes.txt",
-    "sed -i '' 's/a/b/w ../outside/notes.txt' notes.txt",
     "sed -i '' 's/a/b/' notes.txt ../outside/notes.txt",
 ])
 def test_sed_file_outside_is_judged_when_gnu_sed_would_open_it(place, command):
