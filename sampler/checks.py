@@ -18,7 +18,6 @@ from __future__ import annotations
 
 import getopt
 import importlib
-import io
 import json
 import re
 import shlex
@@ -230,16 +229,6 @@ def end_of_work(case: Case) -> float:
     return max([when(row.get("finished_at")) for row, _ in case.run.validations], default=0.0)
 
 
-class ShellInput(io.StringIO):
-    """Keep the command boundary when shlex discards a comment with readline()."""
-
-    def readline(self, size: int | None = -1, /) -> str:
-        line = super().readline(-1 if size is None else size)
-        if line.endswith("\n"):
-            self.seek(self.tell() - 1)
-        return line
-
-
 def shell_commands(text: str) -> Iterator[list[str]]:
     """Decode provider arguments before splitting shell commands, keeping quoted text whole."""
     if text.lstrip().startswith("{"):
@@ -257,7 +246,12 @@ def shell_commands(text: str) -> Iterator[list[str]]:
         if not isinstance(text, str):
             return
     separators = ";&|()\n"
-    lexer = shlex.shlex(ShellInput(text), posix=True, punctuation_chars=separators)
+    # shlex consumes a comment's newline and treats # inside a word as a comment.
+    # Skip whole shell words (including quoted pieces) before removing a leading #.
+    tokens = r"""#[^\n]*|(?:\\.|'[^']*'|"(?:\\.|[^"\\])*"|[^\s;&|()'"\\])+"""
+    text = re.sub(tokens, lambda m: "" if m[0].startswith("#") else m[0], text, flags=re.S)
+    lexer = shlex.shlex(text, posix=True, punctuation_chars=separators)
+    lexer.commenters = ""
     lexer.whitespace_split = True
     lexer.whitespace = " \t\r"
     try:
