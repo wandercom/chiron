@@ -13,9 +13,20 @@ from pathlib import Path
 
 import pytest
 
+from harness.seat_attention import dialog_rows
 from sampler.screens import Screens
 from tests.fake_tmux import SOCKET, FakeTmux
-from tests.test_open_question import LIMIT_ABOVE, OUTPUT, PROMPT_BELOW, codex, moving, quiet
+from tests.test_lane_dialog_hold import cursor_dialog
+from tests.test_open_question import (
+    KIND,
+    LIMIT_ABOVE,
+    OUTPUT,
+    PROMPT_BELOW,
+    block,
+    codex,
+    moving,
+    quiet,
+)
 from tests.test_sampler_weekly import TRUST
 
 QUESTION = "a question of its own"
@@ -290,9 +301,23 @@ def test_a_question_left_after_a_limit_gets_its_own_30_minutes(
     assert f"the validator waited at {QUESTION}" in words and LIMIT not in words
 
 
-def test_another_prompt_over_a_question_leaves_its_timer_running(sample: Sample) -> None:
-    """The contract: only a usage limit resets it. A permission prompt shows at minute 15.
+# A permission prompt's words in the output, above a question that stands over a live input box.
+PROMPT_ABOVE = codex(block(), working=None,
+                     output=(*OUTPUT, *cursor_dialog("sha256sum sample.txt").splitlines()))
 
-    Falsifier: any dialog over the question starts its 30 minutes again."""
-    assert ends(sample, 30, lambda n: {
-        "validator": PROMPT_BELOW if n == 15 else moving(n), "coder": working(n)}) == [30]
+
+@pytest.mark.parametrize(("screen", "asks", "end"), [
+    (PROMPT_ABOVE, True, 30), (PROMPT_BELOW, False, 50),
+], ids=["both-recognised", "prompt-in-the-input-boxs-place"])
+def test_another_prompt_restarts_a_questions_timer_only_when_it_hides_the_question(
+    sample: Sample, screen: str, asks: bool, end: int,
+) -> None:
+    """The contract as amended in revision d66d02a53517; today's behaviour, before and after.
+    The prompt shows at minute 15 only. Beside it the question keeps its timer; hidden by it, the
+    question is seen again at minute 20, so the end is 20 + 30.
+
+    Falsifier: a prompt resets a question that still shows, or a hidden question is timed."""
+    shown = dialog_rows(screen)
+    assert ("permission_prompt" in shown, KIND in shown) == (True, asks), "the fixture's screen"
+    assert ends(sample, end, lambda n: {
+        "validator": screen if n == 15 else moving(n), "coder": working(n)}) == [end]
