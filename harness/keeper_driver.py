@@ -221,29 +221,34 @@ _SIGN_IN_PROMPT = re.compile(
 )
 
 
-def _screen_dialogs(doc: dict, name: str, role: str) -> set[str]:
+def _screen_dialogs(doc: dict, name: str, role: str) -> tuple[set[str], str]:
     """Check the pane on both sides of capture. A missing window can resolve to another."""
     target = f"={name}:={role}"
     generation = run_lifecycle._screen_generation(doc, target, role)
     if generation is None:
-        return set()
+        return set(), ""
     shown = run_lifecycle._tmux(doc, "capture-pane", "-pJ", "-t", generation[3])
     if shown.returncode or run_lifecycle._screen_generation(doc, target, role) != generation:
-        return set()
+        return set(), ""
     dialog = lane_watchdog.LaneWatch._dialog(shown.stdout, generation[-1]) or {}
     kinds = set(dialog.get("kinds", []))
     tail = shown.stdout.rstrip().splitlines()[-seat_attention.TAIL_LINES :]
     if _SIGN_IN.search("\n".join(tail)) or any(_SIGN_IN_PROMPT.match(line) for line in tail):
         kinds.add("sign-in")
-    return kinds
+    # Use the same capture for the count so a changing queue cannot mix two screens.
+    count = ""
+    if "open_question" in kinds:
+        row = seat_attention.dialog_rows(shown.stdout)["open_question"][0]
+        count = row.removeprefix("? ")
+    return kinds, count
 
 
 def _seat_attention(root: Path, doc: dict) -> tuple[str | None, bool]:
-    """Expose only seat names and recognized kinds, never prompts or screen contents."""
+    """Expose only seat names, counts and recognized kinds, never prompts or screen contents."""
     questions = []
     limited = False
     for role in defaults.COORDINATORS:
-        kinds = _screen_dialogs(doc, root.name, role)
+        kinds, count = _screen_dialogs(doc, root.name, role)
         if "usage_limit" in kinds:
             limited = True
             continue
@@ -252,7 +257,8 @@ def _seat_attention(root: Path, doc: dict) -> tuple[str | None, bool]:
             kinds.add(report[-1])
         if kinds:
             labels = ", ".join(kind.replace("_", " ") for kind in sorted(kinds))
-            questions.append(f"{role.capitalize()} shows a dialog ({labels}).")
+            number = f" {count}." if count else ""
+            questions.append(f"{role.capitalize()} shows a dialog ({labels}).{number}")
     return " ".join(questions) or None, limited
 
 

@@ -83,10 +83,27 @@ It names the question or the usage limit in the verdict. A role kept out that wa
 because no Factory rule broke. Claude Code's bypass warning needs both option rows,
 `No, exit` and `Yes, I accept`, together in either order with only blank rows between them.
 
+Only the latest successful reads count. A closed or unread window drops out of the
+verdict and loses its timers. A failed pane listing makes every window unread.
+Replacing a pane or restarting its process starts fresh timers even for identical
+text. Resizing alone does not. To end for inactivity, the sampler must read the
+Validator and every listed author. If the Validator's window disappears for good,
+the sample continues until the run records its end or the sample reaches its time
+limit (`--hours`, 4 by default). A closed author no longer counts. An unread
+window cannot prevent another eligible coordinator's prompt or limit from ending
+the sample.
+
 When Codex shows a question count and answer hint in the queue directly above its
 input box, the verdict says the seat waited at a question of its own. The agent may
 still be working. Changes to its clock or output leave the 30-minute timer running
-while the count stays the same. The sampler never opens or answers the question.
+while the count stays the same. Another prompt leaves the timer running while the
+sampler can still read the question on the same screen. A prompt that replaces
+the input box hides the question. Its timer starts over when the sampler sees
+the question again. A usage limit
+clears that timer and hides the question from the verdict. If the limit appears
+at minute 20, it can end the sample at minute 50. If it clears at minute 25,
+a remaining question starts over and can end the sample at minute 55.
+The sampler never opens or answers the question.
 
 So the machine's owner settles those questions beforehand, as for any run without a person: with
 `FACTORY_SEAT_TRUST=1`, which marks the made-up repository trusted in the agent's own settings, and

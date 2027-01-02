@@ -50,15 +50,29 @@ class Screens:
     root: Path
     folder: Path
     windows: dict[str, Window] = field(default_factory=dict)
+    panes: dict[str, tuple[str, str]] = field(default_factory=dict)
+    unread: set[str] = field(default_factory=set)
 
     def look(self, now: float) -> None:
-        for name, text in capture(self.root).items():
+        found = _capture(self.root)
+        # Only consecutive reads of the same process can share timers.
+        self.unread = {name for name, (_, text) in found.items() if text is None}
+        for name in list(self.windows):
+            if name not in found or name in self.unread or self.panes.get(name) != found[name][0]:
+                del self.windows[name]
+        self.panes = {name: pane for name, (pane, _) in found.items()}
+        for name, (_, text) in found.items():
+            if text is None:
+                continue
             self.seen(name, text, now)
 
     def seen(self, name: str, text: str, now: float) -> None:
         text = "\n".join(line.rstrip() for line in text.splitlines()).strip("\n")
         shown: dict[str, list[str]] = seat_attention.dialog_rows(text)
-        # A prompt appearing over a standing question must reset neither timer.
+        self.unread.discard(name)
+        # Only a usage limit interrupts the question beneath a prompt.
+        if "usage_limit" in shown:
+            shown.pop("open_question", None)
         kinds = list(shown)
         own = shown.pop("open_question", [])
         rows = [row for found in shown.values() for row in found]
@@ -92,12 +106,19 @@ class Screens:
             if window and ((window.asks and now - window.asked >= STILL_SECONDS)
                            or (window.own and now - window.own_since >= STILL_SECONDS)):
                 return True
+        if "validator" not in self.windows or self.unread - {"orchestrator"}:
+            return False
         working = [window for name, window in self.windows.items() if name != "orchestrator"]
-        return bool(working) and all(now - window.since >= STILL_SECONDS for window in working)
+        return all(now - window.since >= STILL_SECONDS for window in working)
 
 
 def capture(root: Path) -> dict[str, str]:
     """Each window of this run's own tmux server by name, and the text it shows."""
+    return {name: text for name, (_, text) in _capture(root).items() if text is not None}
+
+
+def _capture(root: Path) -> dict[str, tuple[tuple[str, str], str | None]]:
+    """Keep listed panes even when unread. An empty screen is a successful read."""
     doc = read_object(root / "harness.json")
     socket = str(doc.get("tmux_socket") or "")
     if not socket:
@@ -105,13 +126,20 @@ def capture(root: Path) -> dict[str, str]:
     environment = {**os.environ, **({"TMUX_TMPDIR": str(doc["tmux_tmpdir"])}
                                     if doc.get("tmux_tmpdir") else {})}
 
-    def tmux(*args: str) -> str:
-        done = subprocess.run(["tmux", "-L", socket, *args], env=environment, text=True,
-                              capture_output=True, stdin=subprocess.DEVNULL, check=False)
-        return done.stdout if done.returncode == 0 else ""
+    def tmux(*args: str) -> str | None:
+        try:
+            done = subprocess.run(["tmux", "-L", socket, *args], env=environment, text=True,
+                                  capture_output=True, stdin=subprocess.DEVNULL, check=False)
+        except (OSError, UnicodeError):
+            return None
+        return done.stdout if done.returncode == 0 else None
 
     found = {}
-    for line in tmux("list-panes", "-a", "-F", "#{pane_id} #{window_name}").splitlines():
-        pane, _, name = line.partition(" ")
-        found[name] = tmux("capture-pane", "-pJ", "-t", pane, "-S", f"-{ROWS}")
+    listing = tmux("list-panes", "-a", "-F", "#{pane_id} #{pane_pid} #{window_name}")
+    for line in (listing or "").splitlines():
+        parts = line.split(" ", 2)
+        if len(parts) != 3:
+            return {}
+        pane, pid, name = parts
+        found[name] = (pane, pid), tmux("capture-pane", "-pJ", "-t", pane, "-S", f"-{ROWS}")
     return found

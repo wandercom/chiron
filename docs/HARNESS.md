@@ -90,7 +90,9 @@ new Dash blocked events. The observer never answers a prompt or changes the agen
 permission settings; a person may inspect the actual seat if needed.
 
 Codex can keep working while a question of its own is open. The keeper names the
-coordinator showing it. The observer sends the Validator one
+coordinator showing it and gives the count without quoting the screen. It tells
+the person again when the count rises or falls, or when the queue empties and a
+question returns. An unchanged count alone causes no repeat. The observer sends the Validator one
 `FACTORY_SEAT_DIALOG_POSSIBLE` for the Orchestrator, and the lane watchdog tells both
 coordinators which author lane and slot show it. These inbox notices name
 `open_question` after two consecutive checks show the same question count in the
