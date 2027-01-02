@@ -168,3 +168,44 @@ def test_a_sub_agents_attachments_come_only_from_inside_the_project(
 def test_a_file_address_to_an_outside_file_is_refused(
         places: dict[str, str], tool: str, given: dict[str, Any]) -> None:
     assert not _allowed(places, tool, given)
+
+
+# Contract (chiron-488, round 2, A): Grok Build and Codex give the hook only the folder they
+# settled on, as the payload's top-level cwd. Outside the project it is denied and noted; inside
+# the hook is silent. Falsifier: the hook judges only tool_input, so a command run in home passes.
+@pytest.mark.parametrize("dialect, event, tool", [
+    ("grok", "hookEventName", "run_terminal_command"), ("codex", "hook_event_name", "Bash")])
+@pytest.mark.parametrize("folder", ["home", "project"])
+def test_the_hook_judges_the_folder_a_command_runs_in(
+        tmp_path: Path, places: dict[str, str], dialect: str, event: str, tool: str,
+        folder: str) -> None:
+    spool = tmp_path / "spool.jsonl"
+    answered = subprocess.run(
+        [sys.executable, "-I", "-S", str(ROOT / "harness/project_boundary.py"), "hook",
+         "--dialect", dialect, "--role", "tester", "--project", places["project"], "--server",
+         OWN, "--readable", places["readable"], "--spool", str(spool)],
+        input=json.dumps({event: "PreToolUse", "tool_name": tool,
+                          "tool_input": {"command": "pwd"}, "cwd": places[folder]}),
+        env={"PATH": os.environ["PATH"], "HOME": places["home"]},
+        capture_output=True, text=True, check=True).stdout
+    if folder == "project":
+        assert answered == "" and not spool.exists()
+        return
+    said = json.loads(answered)["hookSpecificOutput"]
+    assert said["permissionDecision"] == "deny"
+    assert "outside your project" in said["permissionDecisionReason"]
+    [note] = spool.read_text().splitlines()
+    assert "home" in note
+
+
+# Contract (chiron-488, round 2, B): a file address is refused wherever it leads, and the
+# refusal tells the model a plain path is the way to name a file. Falsifier: an address inside
+# the project is allowed, or refused without saying what to give instead.
+def test_refusing_a_file_address_inside_the_project_asks_for_a_plain_path(
+        places: dict[str, str]) -> None:
+    boundary = boundary_from(places["project"], readable=[places["readable"]], closed=[],
+                             lane_servers=[OWN])
+    address = f"file://{places['project']}/notes.txt"
+    decision = decide(boundary, "read_file", {"target_file": address}, cwd=places["project"],
+                      home=places["home"])
+    assert not decision.allowed and "plain path" in decision.refusal()
