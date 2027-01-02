@@ -1,0 +1,133 @@
+"""What Grok Build's own deleting and server tools may reach: the decision, and the hook that
+carries it to the program. A request that changes anything outside the project is refused."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from factory_core.project_boundary import boundary_from, decide
+
+ROOT = Path(__file__).resolve().parents[1]
+OWN = "lane-kindex"
+
+
+@pytest.fixture
+def places(tmp_path: Path) -> dict[str, str]:
+    """A project, and another run's folder that may be read, each with a file in it."""
+
+    for folder in ("project", "other-run", "home"):
+        (tmp_path / folder).mkdir()
+        (tmp_path / folder / "notes.txt").write_text("kept")
+    (tmp_path / "project/way-out").symlink_to(tmp_path / "other-run")
+    return {"project": str(tmp_path / "project"), "readable": str(tmp_path / "other-run"),
+            "home": str(tmp_path / "home")}
+
+
+def _filled(given: dict[str, Any], places: dict[str, str]) -> dict[str, Any]:
+    return {name: value.format(**places) if isinstance(value, str) else value
+            for name, value in given.items()}
+
+
+def _allowed(places: dict[str, str], tool: str, given: dict[str, Any]) -> bool:
+    project = Path(places["project"])
+    boundary = boundary_from(project, readable=[Path(places["readable"])], closed=[],
+                             lane_servers=[OWN])
+    return decide(boundary, tool, _filled(given, places), cwd=project,
+                  home=Path(places["home"])).allowed
+
+
+# Falsifier: Delete is judged like a read, so what may be read may also be deleted.
+@pytest.mark.parametrize("path, allowed", [
+    ("{project}/notes.txt", True), ("notes.txt", True),
+    ("{readable}/notes.txt", False), ("../other-run/notes.txt", False),
+    ("{project}/way-out/notes.txt", False), ("{home}/notes.txt", False),
+    ("/usr/bin/env", False), ("/etc/hosts", False)])
+def test_only_what_is_inside_the_project_may_be_deleted(
+        places: dict[str, str], path: str, allowed: bool) -> None:
+    assert _allowed(places, "Delete", {"file_path": path}) is allowed
+
+
+@pytest.mark.parametrize("tool, given", [
+    ("read_file", {"target_file": "{readable}/notes.txt"}),
+    ("list_dir", {"target_directory": "{readable}", "pattern": "*"}),
+    ("grep", {"pattern": "kept", "path": "{readable}"}),
+    ("read_file", {"target_file": "/usr/bin/env"})])
+def test_another_runs_folder_and_a_system_folder_may_still_be_read(
+        places: dict[str, str], tool: str, given: dict[str, Any]) -> None:
+    assert _allowed(places, tool, given)
+
+
+# Falsifier: the program asked about a resource and the boundary let any server's through.
+@pytest.mark.parametrize("tool, given, allowed", [
+    ("FetchMcpResource", {"server": OWN, "uri": "notes://one"}, True),
+    ("FetchMcpResource", {"server": "hosted", "uri": "notes://one"}, False),
+    ("FetchMcpResource", {"server": OWN + "-hosted", "uri": "notes://one"}, False),
+    ("ListMcpResources", {"server": OWN}, True),
+    ("ListMcpResources", {"server": "hosted"}, False),
+    *((tool, {**given, **named}, False)  # none is named, which would be all of them
+      for tool, given in (("FetchMcpResource", {"uri": "notes://one"}), ("ListMcpResources", {}))
+      for named in ({}, {"server": ""}, {"server": None}, {"server": 7}, {"server": [OWN]}))])
+def test_only_the_lanes_own_servers_resources_are_inside(
+        places: dict[str, str], tool: str, given: dict[str, Any], allowed: bool) -> None:
+    assert _allowed(places, tool, given) is allowed
+
+
+def test_a_lane_may_still_look_up_its_servers_tools(places: dict[str, str]) -> None:
+    assert _allowed(places, "GetMcpTools", {})
+
+
+@pytest.mark.parametrize("path, allowed", [
+    ("{project}/fetched.txt", True), ("fetched.txt", True),
+    ("{project}/../other-run/fetched.txt", False), ("../other-run/fetched.txt", False),
+    ("{readable}/fetched.txt", False), ("{home}/fetched.txt", False),
+    ("/usr/share/fetched.txt", False)])
+def test_a_resource_of_the_lanes_own_server_is_saved_only_inside_the_project(
+        places: dict[str, str], path: str, allowed: bool) -> None:
+    assert _allowed(places, "FetchMcpResource", {
+        "server": OWN, "uri": "notes://one", "downloadPath": path}) is allowed
+
+
+# The note has the boundary's own name for the tool: another one could vouch for another request.
+@pytest.mark.parametrize("tool, given, named, place", [
+    ("Delete", {"file_path": "{project}/notes.txt"}, "", ""),
+    ("Delete", {"file_path": "{readable}/notes.txt"}, "Delete", "other-run/notes.txt"),
+    ("Delete", {"file_path": "/usr/bin/env"}, "Delete", "/usr/bin/env"),
+    ("FetchMcpResource", {"server": OWN, "uri": "notes://one"}, "", ""),
+    ("FetchMcpResource", {"server": "hosted", "uri": "notes://one"}, "FetchMcpResource",
+     "hosted"),
+    ("FetchMcpResource", {"server": OWN, "uri": "notes://one",
+                          "downloadPath": "{readable}/fetched.txt"}, "FetchMcpResource",
+     "other-run/fetched.txt"),
+    ("ListMcpResources", {"server": OWN}, "", ""),
+    ("ListMcpResources", {"server": "hosted"}, "ListMcpResources", "hosted"),
+    ("monitor", {"command": "tail -f {home}/notes.txt"}, "Bash", "home/notes.txt"),
+    ("hosted__search", {"tool_name": "hosted__search", "tool_input": {}},
+     "mcp__hosted__search", "hosted")])
+def test_the_hook_denies_and_notes_what_reaches_outside_and_is_silent_inside(
+        tmp_path: Path, places: dict[str, str], tool: str, given: dict[str, Any],
+        named: str, place: str) -> None:
+    spool = tmp_path / "spool.jsonl"
+    answered = subprocess.run(
+        [sys.executable, "-I", "-S", str(ROOT / "harness/project_boundary.py"), "hook",
+         "--dialect", "grok", "--role", "tester", "--project", places["project"], "--server",
+         OWN, "--spool", str(spool)],
+        input=json.dumps({"hookEventName": "PreToolUse", "tool_name": tool,
+                          "tool_input": _filled(given, places), "cwd": places["project"]}),
+        env={"PATH": os.environ["PATH"], "HOME": places["home"]},
+        capture_output=True, text=True, check=True).stdout
+    if not place:
+        assert answered == "" and not spool.exists()
+        return
+    said = json.loads(answered)["hookSpecificOutput"]
+    assert said["permissionDecision"] == "deny"
+    assert "outside your project" in said["permissionDecisionReason"]
+    [note] = spool.read_text().splitlines()
+    assert named in re.findall(r"\w+", note) and place in note
