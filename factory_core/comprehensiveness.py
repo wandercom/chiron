@@ -40,6 +40,7 @@ import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from decimal import Decimal
+from fractions import Fraction
 from numbers import Number
 from typing import Any
 
@@ -175,13 +176,18 @@ class SubstanceRequirement:
 
 def _selector_matches(value: Any, equals: str) -> bool:
     label = _norm(equals)
-    if type(value) is int:
-        # Each decimal digit fits in four bits. Avoid formatting an unbounded
-        # integer when it cannot possibly fit the configured label.
-        if value.bit_length() > 4 * len(label):
+    if type(value) in (int, Fraction):
+        numerator, denominator = value.as_integer_ratio()
+        # Each decimal digit fits in four bits. Avoid formatting either integer
+        # if its digits cannot possibly fit the configured label.
+        if max(numerator.bit_length(), denominator.bit_length()) > 4 * len(label):
             return False
-        # Decimal preserves every digit even beyond Python's str(int) limit.
-        return str(Decimal(value)) == label
+        # Decimal preserves digits beyond Python's str(int) limit. Fraction
+        # spells whole numbers as the numerator alone.
+        text = str(Decimal(numerator))
+        if denominator != 1:
+            text += f"/{Decimal(denominator)}"
+        return text == label
     return _norm(value) == label
 
 
