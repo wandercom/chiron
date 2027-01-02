@@ -875,6 +875,12 @@ class Host:
     def say(self, text: str) -> None:
         self.show(text if text.endswith("\n") else text + "\n")
 
+    def say_apart(self, text: str) -> None:
+        """Say it below a blank row, wherever the agent's own text stopped: the watchdog reads
+        an agent's FACTORY_ line from the screen down to the next blank row."""
+
+        self.say("\n\n" + text)
+
     def keep(self, direction: str, frame: object) -> None:
         if self.frames_logged >= FRAME_LOG_LIMIT:
             return
@@ -1239,7 +1245,7 @@ class Host:
         if not self.waiting or (self.asking and not self.asking.get("answered")):
             return
         self.asking, self.waiting = self.waiting[0], self.waiting[1:]
-        self.asking.update(answered=False, told=False, hinted=False, ahead=False)
+        self.asking.update(answered=False, told=False, ahead=False)
         self.report("Notification", notification_type="permission_prompt")
         self.say(f"\n[asking the operator] {self.asking['what']}\n"
                  "  press a to allow this once, d to deny it, in lowercase (Caps Lock off). "
@@ -1283,7 +1289,8 @@ class Host:
 
         if keys and self.asking and not (self.asking.get("told") or self.asking.get("answered")):
             self.asking["told"] = True
-            self.say("  a key pressed before you could read this was ignored; it is still open")
+            self.say_apart(
+                "  a key pressed before you could read this was ignored; it is still open")
 
     def decision_answered(self, frame: dict) -> None:
         """Muse's reply to ``approval/decide``. A result settles nothing by itself. An error
@@ -1420,7 +1427,7 @@ class Host:
                 "requirementId": question["requirement"], "choiceId": chosen.get("choiceId"),
                 "commandId": uuid7()})
             self.decided = {**self.decided, sent: question}
-        self.say("  allowed once" if key == "a" else "  denied")
+        self.say_apart("  allowed once" if key == "a" else "  denied")
         return True
 
     # -- the session ---------------------------------------------------------------------
@@ -1591,7 +1598,7 @@ class Host:
             elif self.typed and self.asking and not (
                     self.asking.get("hinted") or self.asking.get("answered")):
                 self.asking["hinted"] = True
-                self.say("  ignored: press a or d alone, in lowercase")
+                self.say_apart("  ignored: press a or d alone, in lowercase")
             readable, _, _ = select.select([server.fileno()], [], [], 0)
             if server.fileno() in readable:
                 with server.accept()[0] as connection:

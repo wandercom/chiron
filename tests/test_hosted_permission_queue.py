@@ -1,7 +1,7 @@
 """Every permission request a hosted agent makes gets its own answer.
 
 Expected values come from rules R1-R11 of the agy-questions contract, revision 7, and K1-K3 of the
-hosted-keys contract, revision 4, and M1-M2 of the hosted-ignored contract, revision 2, never from
+hosted-keys contract, revision 4, and M1-M3 of the hosted-ignored contract, revision 3, never from
 a run of the host. The wire tests run the real wrapper and host in a pseudo-terminal, with the
 synthetic provider of test_hosted_transport_contract.py; no model is called. The direct tests hand
 provider frames to the host object as test_project_boundary.py does, so that arrival order is exact.
@@ -508,6 +508,53 @@ def test_a_key_meant_for_a_question_dropped_with_its_turn_does_not_answer_the_ne
 
 
 @pytest.mark.parametrize("hosted", ["agy"], indirect=True)
+@pytest.mark.parametrize("end", ["\n", ""], ids=["newline", "no-newline"])
+@pytest.mark.parametrize("kind, text", [("NEED", "db access"), ("QUESTION", "which port")])
+def test_the_lanes_own_lines_never_become_part_of_what_the_agent_asks(
+        window, kind: str, text: str, end: str) -> None:
+    """M3. Red when the watchdog, reading the screen, takes one of the lane's lines for the end of
+    the agent's own. What it reads from the agent's line with nothing below is what it must read."""
+
+    from harness.lane_watchdog import _screen_asks
+
+    said = f"FACTORY_{kind}: {text}"
+    alone = list(_screen_asks(f"{said}\n", kind))
+    assert len(alone) == 1 and text in alone[0]
+    session = window.prompts()[-1]["params"]["sessionId"]
+
+    def read_above(line: bytes, key: bytes, before: float = float("inf")) -> list[str]:
+        """What is read once the agent has spoken and then `key` has brought up `line`."""
+
+        start = len(window.pane)
+        window.feed({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": session, "update": {"sessionUpdate": "agent_message_chunk",
+                                             "content": {"type": "text", "text": said + end}}}})
+        window.wait(lambda: said.encode() in window.pane[start:])
+        window.press(key)
+        assert time.monotonic() < before, "machine too slow to type within half a second"
+        window.wait(lambda: line in window.pane[start:])
+        screen = window.pane[start:].decode(errors="replace")
+        # As the watchdog's terminal shows it: without colours, bells and carriage returns.
+        return list(_screen_asks(re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|[\r\x07]", "", screen), kind))
+
+    window.feed(*(window.ask(name) for name in ("first-question", "second-question",
+                                                "third-question")))
+    window.wait_shown("first-question")
+    assert read_above(IGNORED.strip(), b"x") == alone
+    time.sleep(1)  # clearly later
+    typed = time.monotonic()
+    window.press(b"a")
+    window.wait_shown("second-question")
+    early = b"a key pressed before you could read this was ignored; it is still open"
+    assert read_above(early, b"a", before=typed + LOCKED) == alone
+    _settle()
+    assert read_above(b"allowed once", b"a") == alone
+    window.wait_shown("third-question")
+    _settle()
+    assert read_above(b"denied", b"d") == alone
+
+
+@pytest.mark.parametrize("hosted", ["agy"], indirect=True)
 def test_a_request_made_while_no_turn_runs_is_cancelled_and_said(window) -> None:
     """R7. Red when such a request is left on screen, gets no outcome, or goes without a word."""
 
@@ -557,15 +604,27 @@ def test_a_refused_decision_leaves_its_question_open_to_answer_again(window) -> 
 
 @MUSE
 def test_a_refused_decision_is_asked_again_right_after_the_question_now_shown(window) -> None:
-    """R8. Red when the refused question is lost, replaces the one shown, or goes to the back."""
+    """R8, M1. Red when the refused question is lost, replaces the one shown, or goes to the back;
+    or when ignored input is said again of a question shown again, or not said of another one."""
+
+    def type_ignored(name: str, said: int) -> None:
+        window.wait_asked(name)
+        _settle()
+        window.press(b"x")
+        window.wait(lambda: window.pane.count(IGNORED) >= said)
+        time.sleep(1)  # clearly later
+        assert window.pane.count(IGNORED) == said
 
     names = ("first-question", "second-question", "third-question")
     window.hold_decisions()
     window.feed(*(window.ask(name) for name in names))
+    type_ignored("first-question", said=1)
     _answer_in_turn(window, names, ("first-question", b"a"))
     window.refuse_last_decision(-32603)
-    _answer_in_turn(window, names, ("second-question", b"d"), ("first-question", b"a"),
-                    ("third-question", b"d"))
+    type_ignored("second-question", said=2)
+    _answer_in_turn(window, names, ("second-question", b"d"))
+    type_ignored("first-question", said=2)
+    _answer_in_turn(window, names, ("first-question", b"a"), ("third-question", b"d"))
     assert window.answers(*names) == [("first-question", "yes"), ("second-question", "no"),
                                       ("first-question", "yes"), ("third-question", "no")]
 
