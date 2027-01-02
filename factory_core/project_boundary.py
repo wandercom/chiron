@@ -334,7 +334,7 @@ def _shell_commands(command: object) -> list[list[str]]:
         words = list(lexer)
     except ValueError:
         # An unmatched quote: split at the operators, but not inside `2>&1`, `&>` or `>|`.
-        return [part.strip("() \t").split() for part in
+        return [[word.strip("\"'") for word in part.strip("() \t").split()] for part in
                 re.split(r"[;\n]|(?<!>)\||(?<![<>])&(?!>)", script)]
     commands: list[list[str]] = [[]]
     comment = False
@@ -444,6 +444,7 @@ def _shell_targets(command: object, at: str = "") -> Iterator[Access]:
     # Where that, or a `cd` in the same command line, went, for the relative paths after it.
     moved = at.rstrip("/") + "/" if at else ""
     before, left = moved, list[str]()  # where `cd -` goes back to, and `popd`
+    physical = False  # after a move with -P, which folder `..` leaves by name is not known
     for words in _shell_commands(command):
         start = _command_start(words)
         name = posixpath.basename(words[start]) if start < len(words) else ""
@@ -506,18 +507,23 @@ def _shell_targets(command: object, at: str = "") -> Iterator[Access]:
         if re.fullmatch(r"[-+]\d+", folder) or name in ("pushd", "popd") and "-n" in arguments or (
                 name == "pushd" and folder.startswith("#")):
             yield Access("use", "the shell's folder stack", "Name the folder to go to instead")
+        elif physical and ".." in folder.split("/"):
+            yield Access("use", "a folder above one reached with -P",
+                         "Name the folder to go to instead")
         elif name != "popd" or left:
             if name == "popd":
                 path = left.pop()
             elif folder == "-":
                 path = before
             else:  # with no folder, or only a comment after it, it goes home
-                folder = "~" if folder.startswith("#") else folder.strip("\"'") or "."
+                folder = "~" if folder.startswith("#") else folder or "."
                 path = _from(moved, folder)[0]
                 yield from (Access("use", place) for place in (path, posixpath.normpath(path)))
             if name == "pushd":
                 left.append(moved)
             before, moved = moved, path and path.rstrip("/") + "/"
+        physical = physical or any(
+            _MOVE_OPTION.fullmatch(word) and "P" in word for word in arguments)
 
 
 def _patch_targets(value: object) -> Iterator[Access]:
@@ -528,8 +534,8 @@ def _patch_targets(value: object) -> Iterator[Access]:
                 yield Access("write", (matched.group(1) or matched.group(2)).strip())
 
 
-def _accesses(tool_name: str, tool_input: Mapping[str, object]) -> list[Access]:
-    """Everything one tool request reaches, as named by its input."""
+def _accesses(tool_name: str, tool_input: Mapping[str, object], here: str) -> list[Access]:
+    """Everything one tool request reaches, as named by its input, from the folder ``here``."""
 
     name = tool_name.strip()
     lowered = name.lower()
@@ -549,7 +555,7 @@ def _accesses(tool_name: str, tool_input: Mapping[str, object]) -> list[Access]:
             found.append(Access("network", target or name))
     if lowered in _SHELL_TOOLS:
         at = next((value for key, value in tool_input.items() if key.lower() in _RUN_IN
-                   and isinstance(value, str) and value), "")
+                   and isinstance(value, str) and value), here)
         found.extend(_shell_targets(tool_input.get("command") or tool_input.get("cmd"), at))
     if lowered in _PATCH_TOOLS or (lowered in _SHELL_TOOLS and "apply_patch" in str(
             tool_input.get("command") or "")):
@@ -608,7 +614,7 @@ def decide(boundary: Boundary, tool_name: str, tool_input: Mapping[str, object],
     system = [posixpath.normpath(root) for root in boundary.system]
     outside: list[Access] = []
     reasons: list[str] = []
-    for access in _accesses(tool_name, tool_input):
+    for access in _accesses(tool_name, tool_input, here):
         if access.refused:
             outside.append(access)
             reasons.append(access.refused)
