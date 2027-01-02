@@ -496,6 +496,16 @@ def test_the_lanes_log_names_each_tool_the_trial_does_not_know(tmp_path: Path) -
                 "ListMcpResources"} & set(re.findall(r"\w+", told[0]))
 
 
+# Falsifier: an optional tool is known by its name alone, and is asked with what it does not take.
+def test_an_optional_tool_that_takes_something_else_is_one_the_trial_does_not_know(
+        tmp_path: Path) -> None:
+    tools = {**SET_B, "Delete": ["file"]}
+    code, log = _start(tmp_path, _stand_in(tmp_path / "bin", tools=tools))
+    assert code == 3, log
+    told = [row for row in log.splitlines() if "the trial does not know" in row]
+    assert len(told) == 1 and "Delete" in re.findall(r"\w+", told[0]), log
+
+
 def _without(tools: dict[str, list[str]], *names: str) -> dict[str, list[str]]:
     return {name: takes for name, takes in tools.items() if name not in names}
 

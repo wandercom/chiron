@@ -37,11 +37,10 @@ def _filled(given: dict[str, Any], places: dict[str, str]) -> dict[str, Any]:
 
 
 def _allowed(places: dict[str, str], tool: str, given: dict[str, Any]) -> bool:
-    project = Path(places["project"])
-    boundary = boundary_from(project, readable=[Path(places["readable"])], closed=[],
+    boundary = boundary_from(places["project"], readable=[places["readable"]], closed=[],
                              lane_servers=[OWN])
-    return decide(boundary, tool, _filled(given, places), cwd=project,
-                  home=Path(places["home"])).allowed
+    return decide(boundary, tool, _filled(given, places), cwd=places["project"],
+                  home=places["home"]).allowed
 
 
 # Falsifier: Delete is judged like a read, so what may be read may also be deleted.
@@ -49,7 +48,7 @@ def _allowed(places: dict[str, str], tool: str, given: dict[str, Any]) -> bool:
     ("{project}/notes.txt", True), ("notes.txt", True),
     ("{readable}/notes.txt", False), ("../other-run/notes.txt", False),
     ("{project}/way-out/notes.txt", False), ("{home}/notes.txt", False),
-    ("/usr/bin/env", False), ("/etc/hosts", False)])
+    ("~/notes.txt", False), ("/usr/bin/env", False), ("/etc/hosts", False)])
 def test_only_what_is_inside_the_project_may_be_deleted(
         places: dict[str, str], path: str, allowed: bool) -> None:
     assert _allowed(places, "Delete", {"file_path": path}) is allowed
@@ -72,9 +71,10 @@ def test_another_runs_folder_and_a_system_folder_may_still_be_read(
     ("FetchMcpResource", {"server": OWN + "-hosted", "uri": "notes://one"}, False),
     ("ListMcpResources", {"server": OWN}, True),
     ("ListMcpResources", {"server": "hosted"}, False),
-    *((tool, {**given, **named}, False)  # none is named, which would be all of them
+    *((tool, {**given, **named}, False)  # none is named, or not by its exact name
       for tool, given in (("FetchMcpResource", {"uri": "notes://one"}), ("ListMcpResources", {}))
-      for named in ({}, {"server": ""}, {"server": None}, {"server": 7}, {"server": [OWN]}))])
+      for named in ({}, {"server": ""}, {"server": None}, {"server": 7}, {"server": [OWN]},
+                    {"server": "   "}, {"server": f" {OWN} "}))])
 def test_only_the_lanes_own_servers_resources_are_inside(
         places: dict[str, str], tool: str, given: dict[str, Any], allowed: bool) -> None:
     assert _allowed(places, tool, given) is allowed
