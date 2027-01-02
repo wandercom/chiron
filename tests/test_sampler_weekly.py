@@ -264,5 +264,7 @@ def test_the_drill_reports_what_the_real_launcher_did(tmp_path: Path) -> None:
     found = drill.drill(FACTORY, Path(sys.executable), drill.find_kindex() or Path(), tmp_path)
     assert found["stop"]["free"] == "active"
     assert "do not launch the tester" in found["stop"]["proof"][0]
+    filed = [line for line in found["stop"]["proof"] if "own filing of a block ended" in line]
+    assert len(filed) == 1 and "the Factory's own filing of a block ended 0:" in filed[0], filed
     assert found["kindex"]["coder"]["guidance"]["command"]
     assert found["kindex"]["coder"]["store"].startswith(str(tmp_path / "coder"))
