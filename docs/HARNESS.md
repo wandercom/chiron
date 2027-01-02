@@ -1193,10 +1193,13 @@ and they are not the same thing:
   terminal sandbox off for this session (its sandbox refuses to start the runtime's
   Python), and an allowlist of exactly the seat's harness programs under the runtime's
   Python (`dispatcher.py`, `run_record.py`, `inbox_wake.py`, `git_read.py`),
-  `dash_status.py`, `escalate.py post` (never its answers), `tmux_lane_message.sh`, `status.sh`,
+  `escalate.py post` (never its answers), `tmux_lane_message.sh`, `status.sh`,
   `ls`, and Kindex: its reads (typed
   `kin search`, `kin show` and `kin context` too), its session tags, and saving what the seat
-  learned. Changing or removing what is already there asks. The Kindex connection is the one
+  learned. Changing or removing what is already there asks. Of `dash_status.py`, either seat
+  may run `show --root` with this run's folder and `--help`, and the Validator `update` for this
+  run, which prints a report's arguments and writes nothing. `record`, which writes the report's
+  row, still asks. The Kindex connection is the one
   named `kindex`, or those the operator names in `~/.config/factory/config.toml`:
 
   ```toml

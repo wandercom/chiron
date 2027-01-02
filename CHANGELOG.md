@@ -25,8 +25,8 @@ public API is still pre-1.0.
   together for the Validator, and takes nothing it withheld as removed. A reviewer on
   the operator's plan gives the guidance, never one that bills an API key; `FACTORY_LANE_GUIDANCE` names one or turns it `off`. See
   [A lane's own Kindex](docs/HARNESS.md#a-lanes-own-kindex).
-- An Antigravity coordinator saves to the operator's Kindex, reads company knowledge through it,
-  types `kin search`, and runs `dash_status.py` without asking a person each time.
+- An Antigravity coordinator saves to the operator's Kindex, reads company knowledge through it
+  and types `kin search` without asking a person each time.
 - An Antigravity coordinator uses the operator's Kindex without asking under another name too,
   like `kindex-home`, once the operator names it in `[antigravity] kindex`; before, it waited at a
   permission question with nobody there to answer. A name that Antigravity doesn't list, or whose
@@ -161,6 +161,12 @@ public API is still pre-1.0.
 
 ### Fixed
 
+- An Antigravity coordinator seat reads the run's report status (`dash_status.py show` on its
+  own run, and `--help`) without waiting for a person, and as Validator prepares a report's
+  arguments (`update`, which writes nothing). Recording a report (`record`) asks.
+- A lane's sign-in check tells an unavailable agent, such as one the run was not set up with, from
+  a signed-out one. The launch is refused with exit 69 and shows the program's own message,
+  which the run's records leave out. It was reported as not signed in, with instructions to log in.
 - A Codex Coder or Tester starts on a machine where a Codex plugin brings MCP servers. Turning such
   a server off without naming its kind made Codex 0.180 refuse its whole configuration, so the
   author's first launch ended. A refusal now says what Codex wrote.

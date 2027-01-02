@@ -795,7 +795,7 @@ AGY_SEAT_KINDEX_COMMANDS = ("search", "show", "context")
 #: The harness programs a coordinator runs (prompts/orchestrate.md, the dispatcher loop and
 #: inbox_wake stop in the start prompt, status.sh in the field runs).
 AGY_SEAT_SCRIPTS = ("dispatcher.py", "run_record.py", "inbox_wake.py", "tmux_lane_message.sh",
-                    "status.sh", "git_read.py", "dash_status.py", "lane_needs.py")
+                    "status.sh", "git_read.py", "lane_needs.py")
 
 
 def agy_kindex_servers(home: Path, repository: Path,
@@ -843,7 +843,7 @@ def agy_kindex_servers(home: Path, repository: Path,
     return allowed, asks
 
 
-def agy_seat_settings(repository: str, root: Path, tools: Path, python: str,
+def agy_seat_settings(repository: str, root: Path, tools: Path, python: str, role: str,
                       kindex: Sequence[str] = ("kindex",)) -> str:
     """Antigravity's own per-session settings (`--settings`, never saved) for a coordinator
     seat, so its dispatcher loop (which is how it reads its inbox) runs with nobody at the pane.
@@ -866,6 +866,19 @@ def agy_seat_settings(repository: str, root: Path, tools: Path, python: str,
         allow += ([f"command(bash {path})", f"command({path})"] if script.endswith(".sh")
                   else [f"command({python} {path})", f"command(python3 {path})",
                         f"command(python {path})"])
+    # dash_status.py is allowed by command, not as a program. Either seat reads this run's report
+    # status, and the Validator, whose instructions have it report, also prepares its arguments:
+    # `update` prints them and writes nothing (an older run is told to name the run, not its
+    # folder: dash_status.instruction). `record` writes the report's row, and asks. What
+    # follows an allowed prefix can neither make these write nor point them at another run.
+    # Antigravity matches word by word, so a path with a space is quoted as a shell command has to.
+    native, status, run = (shlex.quote(str(path))
+                           for path in (python, tools / "dash_status.py", root))
+    reads = [f"show --root {run}", "--help"]
+    if role == "validator":
+        reads += [f"update --root {run}", f"update --run {root.name}"]
+    allow += [f"command({name} {status} {read})" for read in reads
+              for name in (native, "python3", "python")]
     # Raising an alarm must not itself wait for a person. Only ``post``: ``answer`` records the
     # person's own word, and ``resolve`` closes what they were told.
     allow += [f"command({name} {tools / 'escalate.py'} post)"
@@ -2158,7 +2171,7 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
                 for reason in asks:
                     print(f"factory: warning: {role} seat: {reason}", file=sys.stderr)
                 seat_settings = agy_seat_settings(doc["repository"], root, tools, sys.executable,
-                                                  kindex)
+                                                  role, kindex)
                 print(f"Factory {run}: the {role} seat is Antigravity's own interactive session. "
                       "It reads its inbox through its own dispatcher loop; its harness commands "
                       "Kindex, and git reads are allowed for this session only.")

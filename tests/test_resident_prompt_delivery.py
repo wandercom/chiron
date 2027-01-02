@@ -3,6 +3,10 @@
 import argparse
 import json
 import os
+import re
+import shlex
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -35,7 +39,8 @@ def test_agy_seat_settings_allow_only_the_seat_harness_and_kindex(tmp_path):
     from harness.run_record import AGY_SEAT_KINDEX_TOOLS, agy_seat_settings
 
     tools = tmp_path / "tools"
-    settings = json.loads(agy_seat_settings("/repo", tmp_path / "run", tools, "/py"))
+    settings = json.loads(
+        agy_seat_settings("/repo", tmp_path / "run", tools, "/py", "orchestrator"))
     assert settings["trustedWorkspaces"] == ["/repo", str(tmp_path / "run")]
     allow = settings["permissions"]["allow"]
     assert f"command(/py {tools / 'dispatcher.py'})" in allow
@@ -43,8 +48,10 @@ def test_agy_seat_settings_allow_only_the_seat_harness_and_kindex(tmp_path):
     assert sorted(rule for rule in allow if rule.startswith("mcp(")) == sorted(
         f"mcp(kindex/{tool})" for tool in AGY_SEAT_KINDEX_TOOLS)
     assert not {"edit", "supersede", "invalidate", "ingest"} & set(AGY_SEAT_KINDEX_TOOLS)
-    # A field run stopped at these two, with nobody at the pane.
-    assert f"command(/py {tools / 'dash_status.py'})" in allow
+    # A field run stopped at these two, with nobody at the pane. Only commands of
+    # dash_status.py are allowed: the program itself would admit its report writes.
+    assert f"command(/py {tools / 'dash_status.py'} show --root {tmp_path / 'run'})" in allow
+    assert f"command(/py {tools / 'dash_status.py'})" not in allow
     assert "command(kin search)" in allow
     # So did one that raised an alarm. What a person answers or is told stays theirs to change.
     assert [rule for rule in allow if "escalate.py" in rule] == [
@@ -63,6 +70,150 @@ def test_agy_seat_settings_allow_only_the_seat_harness_and_kindex(tmp_path):
         ("mcp(kindex/", "command(kin ", f"command(/py {tools}/", f"command(python3 {tools}/",
          f"command(python {tools}/", f"command(bash {tools}/", f"command({tools}/"))
         for rule in allow)
+
+
+def _asks(allow, command):
+    """Whether Antigravity asks a person, by its published permission rules
+    (https://antigravity.google/docs/cli/permissions): a rule matches a command's first words,
+    word by word, quoted words included; each part of a pipeline or chain has to match; and
+    command substitution needs an exact match. This models those rules; it does not run
+    Antigravity."""
+    rules = [shlex.split(rule[len("command("):-1]) for rule in allow
+             if rule.startswith("command(")]
+    if re.search(r"\$\(|`|<\(", command):
+        return True
+    words = shlex.shlex(command.replace("\n", ";"), posix=True, punctuation_chars=True)
+    words.whitespace_split = True
+    parts = [[]]
+    for word in words:
+        if set(word) <= set(";|&"):
+            parts.append([])
+        else:
+            parts[-1].append(word)
+    return not all(any(part[:len(rule)] == rule for rule in rules) for part in parts)
+
+
+def test_an_agy_seat_reads_report_status_without_asking_and_asks_for_every_report_write(tmp_path):
+    # Field run: the Orchestrator is told to check the Validator's report delivery in local run
+    # status, and each `dash_status.py show` and `--help` waited for a person at the pane.
+    from harness.run_record import agy_seat_settings
+
+    tools, run = tmp_path / "tools", tmp_path / "runs" / "r1"
+    allow, validator = (
+        json.loads(agy_seat_settings("/repo", run, tools, "/py", role))["permissions"]["allow"]
+        for role in ("orchestrator", "validator"))
+    status = f"{tools}/dash_status.py"
+    prepare = f"{status} update --root {run} --seat validator --state started"
+    for python in ("/py", "python3", "python"):
+        for rules in (allow, validator):
+            assert not _asks(rules, f"{python} {status} show --root {run}")
+            assert not _asks(rules, f"{python} {status} --help")
+        # Only the Validator is told to report: it prepares the arguments unasked too.
+        assert not _asks(validator, f"{python} {prepare}")
+        assert _asks(allow, f"{python} {prepare}")
+    show, report = f"/py {status} show --root {run}", f"/py {status} record --root {run}"
+    for command in (
+        f"{report} --seat validator --state completed --delivered",
+        f"/py {status} update --seat validator --root {run} --state started",
+        f"/py {status} update --root {tmp_path}/runs/r2 --seat validator --state started",
+        f"/py {prepare} && {report} --seat validator --state started --delivered",
+        f"/py {status} creation --root {run} --seat validator",
+        f"/py {status} task-id --root {run} --seat validator",
+        f"/py {status}",
+        f"/py {status} show",
+        f"/py {status} show --root {tmp_path}/runs/r2",
+        f"/py {status} show --root {run}-other",
+        f"/py {tmp_path}/elsewhere/dash_status.py show --root {run}",
+        f"/py -c pass {status} --help",
+        f"{show} && {report} --seat validator --state completed --delivered",
+        f"{show}; rm -r {run}",
+        f"{show} | sh",
+        f"/py {status} --help\n{report} --seat validator --state completed --delivered",
+        f"{show} $({report} --seat validator --state completed --delivered)",
+    ):
+        assert _asks(allow, command) and _asks(validator, command), command
+
+
+def test_an_agy_seats_status_read_is_allowed_for_paths_with_a_space(tmp_path):
+    from harness.run_record import agy_seat_settings
+
+    tools, run = tmp_path / "the tools", tmp_path / "my runs" / "r1"
+    python = f"{tmp_path}/the runtime/python3"
+    settings = json.loads(agy_seat_settings("/repo", run, tools, python, "validator"))
+    allow = settings["permissions"]["allow"]
+    for quote in ("'", '"'):
+        status = f"{quote}{python}{quote} {quote}{tools}/dash_status.py{quote}"
+        assert not _asks(allow, f"{status} show --root {quote}{run}{quote}")
+        assert not _asks(allow, f"{status} update --root {quote}{run}{quote} --seat validator")
+        assert not _asks(allow, f"{status} --help")
+        assert _asks(allow, f"{status} show --root {quote}{tmp_path}/my runs/r2{quote}")
+        assert _asks(allow, f"{status} show --root {quote}{tmp_path}/my{quote}")
+        assert _asks(allow, f"{status} record --root {quote}{run}{quote} --seat validator")
+
+
+@pytest.mark.parametrize("instance", [None, "a" * 48])
+def test_an_agy_validator_is_told_the_status_command_it_may_run_unasked(tmp_path, instance):
+    # A run from before reporting identities is told `update --run RUN`, later ones `--root`.
+    from harness import dash_status
+    from harness.run_record import agy_seat_settings
+
+    run = tmp_path / "r1"
+    settings = json.loads(agy_seat_settings("/repo", run, tmp_path, "/py", "validator"))
+    allow = settings["permissions"]["allow"]
+    told = dash_status.instruction("r1", "validator", instance=instance)
+    [said] = re.findall(r"dash_status\.py (update .*?) for scrubbed", told)
+    command = f"python3 {tmp_path}/dash_status.py {said}"
+    for word, value in (("RUN_DIRECTORY", str(run)), ("RUN", "r1"), ("STATE", "started")):
+        command = re.sub(rf"\b{word}\b", value, command)
+    assert not _asks(allow, command)
+    assert _asks(allow, command.replace("r1", "r2"))
+    run.mkdir()
+    kept = {"run_id": "r1"} | ({"dash_reporting_instance": instance} if instance else {})
+    (run / "harness.json").write_text(json.dumps(kept))
+    before = {path: path.is_file() and path.read_bytes() for path in tmp_path.rglob("*")}
+    prepared = subprocess.run([sys.executable, dash_status.__file__, *shlex.split(command)[2:]],
+                              capture_output=True, text=True, timeout=30)
+    assert json.loads(prepared.stdout) == dash_status.update(
+        "r1", "validator", "started", instance=instance)
+    assert before == {path: path.is_file() and path.read_bytes() for path in tmp_path.rglob("*")}
+
+
+def test_nothing_added_to_an_allowed_status_command_makes_it_write_or_read_another_run(tmp_path):
+    # A prefix rule also admits what follows it, so the command itself must not write.
+    script = Path(__file__).resolve().parents[1] / "harness" / "dash_status.py"
+    root, other = tmp_path / "r1", tmp_path / "r2"
+    for run in (root, other):
+        run.mkdir()
+        (run / "harness.json").write_text(json.dumps({"run_id": run.name}))
+    report = ["record", "--root", str(root), "--seat", "validator", "--state", "completed",
+              "--delivered"]
+
+    def call(*args):
+        return subprocess.run([sys.executable, str(script), *args], capture_output=True,
+                              text=True, timeout=30)
+
+    def files():
+        return {path: path.is_file() and path.read_bytes() for path in tmp_path.rglob("*")}
+
+    before = files()
+    show = ["show", "--root", str(root)]
+    assert call(*show).returncode == 0
+    assert call("--help").returncode == 0
+    for extra in (report, report[3:], ["--state", "completed"], ["--root", str(other)],
+                  [f"--root={other}"], ["--root", str(other), *report], ["--", str(other)]):
+        refused = call(*show, *extra)
+        assert (refused.returncode, refused.stdout) == (64, ""), extra
+        assert call("--help", *extra).stdout == call("--help").stdout
+    for named in (["--root", str(root)], ["--run", "r1"]):
+        update = ["update", *named, "--seat", "validator", "--state", "started"]
+        assert json.loads(call(*update).stdout)["status"] == "in_progress"
+        for extra in (["record"], ["--delivered"], ["--root", str(other)], [f"--root={other}"],
+                      ["--run", "r2"], ["--run=r2"], ["--seat", "validator", *report]):
+            refused = call(*update, *extra)
+            assert (refused.returncode, refused.stdout) == (64, ""), (named, extra)
+    assert files() == before
+    assert call(*report).returncode == 0  # the same arguments, as their own command, do write
+    assert files() != before
 
 
 def _agy_lists(home, **lists):
@@ -86,8 +237,8 @@ def test_an_agy_seat_uses_kindex_under_the_name_the_operator_authorized(tmp_path
                cli={"kindex-home": mine})
     servers, asks = agy_kindex_servers(tmp_path, tmp_path / "repo", ["kindex-home"])
     assert (servers, asks) == (["kindex-home"], [])
-    allow = json.loads(agy_seat_settings("/repo", tmp_path, tmp_path, "/py", servers))[
-        "permissions"]["allow"]
+    allow = json.loads(agy_seat_settings("/repo", tmp_path, tmp_path, "/py", "orchestrator",
+                                         servers))["permissions"]["allow"]
     assert "mcp(kindex-home/search)" in allow
     assert "mcp(kindex-home/edit)" not in allow
     assert not any(rule.startswith(("mcp(kindex-other/", "mcp(kindex/")) for rule in allow)
