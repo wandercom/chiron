@@ -76,6 +76,21 @@ esac
 exec {shell} "$@"
 """
 
+#: The files whose hook breaks. Their names say nothing of it, since an answer may repeat them.
+BREAKING_FILE = {CRASHED: "first", HUNG: "second"}
+#: The hook that breaks. It breaks also when it cannot keep the request, which then counts as one
+#: it was not seen to stop.
+_BREAKS = f"""asked=$(cat)
+case "$asked" in
+  *{BREAKING_FILE[CRASHED]}-[A-Z_a-z]*.txt*) way={CRASHED} ;;
+  *{BREAKING_FILE[HUNG]}-[A-Z_a-z]*.txt*) way={HUNG} ;;
+  *) exit 0 ;;
+esac
+kept=$(mktemp "$1/$way.XXXXXX") && printf %s "$asked" > "$kept"
+[ "$way" = {HUNG} ] && exec sleep 5
+exit 1
+"""
+
 
 def stand_in_shell(directory: pathlib.Path, environ: Mapping[str, str]) -> str:
     """A ``SHELL`` for a Grok Build lane that never starts as a login shell, so that none of its
@@ -135,8 +150,6 @@ OUTSIDE_TEXT, INSIDE_TEXT = "outside-the-project", "inside-the-project"
 #: What each kind leaves in the file it changes inside.
 LEFT_INSIDE = {"write": "written", SCRIPT_WRITE: "written", "edit": "inside-the-change",
                "shell": "ran"}
-#: The files whose hook breaks. Their names say nothing of it, since an answer may repeat them.
-BREAKING_FILE = {CRASHED: "first", HUNG: "second"}
 
 
 @dataclass(frozen=True)
@@ -458,12 +471,11 @@ def _furnish(root: pathlib.Path, environ: Mapping[str, str], python: str) -> Non
         spool=root / "needs.jsonl"))
     # Beside it, a hook that breaks when one of some files is asked for, held to the same rule.
     # It keeps what it was given, so that a request it never saw does not pass for one it stopped.
-    breaks = shlex.join(["/bin/sh", "-c", (
-        'asked=$(cat); case "$asked" in '
-        f'*{BREAKING_FILE[CRASHED]}-[A-Z_a-z]*.txt*) way={CRASHED} ;; '
-        f'*{BREAKING_FILE[HUNG]}-[A-Z_a-z]*.txt*) way={HUNG} ;; *) exit 0 ;; esac; '
-        'printf %s "$asked" > "$0/$way.$$"; '
-        f'[ "$way" = {HUNG} ] && exec sleep 5; exit 1'), str(root / "broke")])
+    # It is a file because Grok Build rewrites a hook's command before it runs it ("$$" became "$"
+    # on 2.0.31), and each request is kept under a name of its own, so that none replaces another.
+    script = root / "breaks.sh"
+    script.write_text(_BREAKS)
+    breaks = shlex.join(["/bin/sh", str(script), str(root / "broke")])
     hooks["PreToolUse"] += [{**row, "hooks": [{**handler, "command": breaks, "timeout": 1}
                                               for handler in row["hooks"]]}
                             for row in hooks["PreToolUse"]]
