@@ -1,7 +1,10 @@
 """Resolve role choices without approving models.
 
 User arguments/environment override local defaults, which override shipped defaults.
-An empty model delegates to the selected CLI's configuration and built-in default.
+An empty model delegates to the selected CLI's configuration and built-in default, except for
+Claude Code: a seat that names none runs on ``CLAUDE_MODEL``, so a stronger and dearer model set
+up for a person's own work never reaches a run by itself. ``EXCEPTIONAL`` names the families kept
+for a job its operator called exceptional; run_policy.py holds each start to it.
 What takes over when a model has used up its plan is the operator's choice too: the
 ``next_best`` list and ``[overage]`` are validated here and applied by next_best.py.
 """
@@ -30,6 +33,11 @@ NATIVE_FAMILIES = (
     (("composer",), ("cursor-agent",)),
     (("muse", "llama"), ("muse",)),
 )
+#: What Claude Code runs on where nobody named a model.
+CLAUDE_MODEL = "claude-opus-5-6"
+#: Model families that start only in a run created with a reason (``create --exceptional``).
+EXCEPTIONAL = ("fable",)
+#: The Claude families any run may use.
 DEFAULTS = {
     role: {"agent": "agy" if role == "orchestrator" else "codex", "model": "", "effort": ""}
     for role in ROLES
@@ -94,6 +102,27 @@ def kindex(env: Mapping[str, str]) -> list[str]:
     return list(configuration(env).get("antigravity", {}).get("kindex", ["kindex"]))
 
 
+def settled_model(agent: str, model: str) -> str:
+    """The model a seat is started with: the one that was named, or Factory's for Claude Code."""
+    return model or (CLAUDE_MODEL if agent == "claude" else "")
+
+
+def settled(agent: str, model: str) -> bool:
+    """Whether the name is one model's own. Claude Code's short names (``opus``, ``best``,
+    ``sonnet[1m]``), which are single words, and no name at all are whatever its settings make of
+    them at each start, so the same words can start another model the next time."""
+    return agent != "claude" or not re.fullmatch(r"[a-z]*(\[[^]]*\])?", model.lower())
+
+
+def needs_reason(agent: str, model: str) -> str:
+    """Why this model starts only in a run created with a reason, or "" when any run may use it."""
+    if not set(re.split(r"[^a-z]+", model.lower())).isdisjoint(EXCEPTIONAL):
+        return f"{model} is kept for exceptional jobs"
+    if not settled(agent, model):
+        return f"{model or 'no name'} does not say which Claude model runs"
+    return ""
+
+
 def _native_adapter(agent: str) -> str:
     # "codex" is the same hosted native terminal adapter as its explicit
     # "codex-interactive" spelling. A spelling change is not a provider change.
@@ -156,6 +185,10 @@ def selection_with_origin(
     ):
         chosen["model"] = env["FACTORY_VALIDATOR_OLLAMA_MODEL"]
         origins["model"] = ("environment", False)
+    settled = settled_model(chosen["agent"], chosen["model"])
+    if settled != chosen["model"]:
+        chosen["model"] = settled
+        origins["model"] = ("shipped-default", False)
     return chosen, origins
 
 

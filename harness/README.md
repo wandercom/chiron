@@ -14,6 +14,7 @@ the selected Validator and Orchestrator through `run_record.py start`. The recor
 the exact task bytes, repository, starting commit and tree, role selections and private
 run socket. `--runs PATH` selects the records directory; `--log PATH` selects optional
 human-readable output; `--budget USD` sets a ceiling for explicitly metered author work.
+`--exceptional WHY` keeps in the record why this job needs a model kept for exceptional jobs.
 
 The Validator prepares separate Coder and Tester repositories with `role_inputs.py prepare`,
 then starts the assigned native conversations through `tmux_lane.sh`. Author communication

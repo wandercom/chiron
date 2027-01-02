@@ -904,12 +904,16 @@ elif [ "$PANE_DEAD" = "1" ] || [ "$PANE_DEAD" = "missing" ]; then
   case "$AGENT" in codex-ollama|codex-interactive) ;;
     *)
       # A registry harness is restarted from its turn record, so the rules are asked from it too.
-      exec 5< <("$FACTORY_PYTHON" - "$TURN_RECORD" "$AGENT" <<'PY'
+      exec 5< <("$FACTORY_PYTHON" - "$TURN_RECORD" "$AGENT" "$D" <<'PY'
 import json, sys
+sys.path.insert(0, sys.argv[3])
+from model_settings import settled_model
 record = json.load(open(sys.argv[1], encoding="utf-8"))
 if record.get("schema_version") != "factory-lane-turn/1" or record.get("agent") != sys.argv[2]:
     raise SystemExit("lane-message: the turn record does not match this lane")
-fields = [record.get("model", ""), record.get("effort", ""), record.get("billing", ""),
+# A lane that named no model goes on with the one Factory names: what Claude Code would pick can have changed.
+# No apostrophe in here: the bash macOS ships counts them inside <( ).
+fields = [settled_model(sys.argv[2], record.get("model", "")), record.get("effort", ""), record.get("billing", ""),
           record.get("env_file", ""), record.get("executable", ""), *record.get("extra", [])]
 if any(not isinstance(field, str) or "\0" in field for field in fields):
     raise SystemExit("lane-message: the turn record is malformed")
@@ -934,7 +938,7 @@ PY
   POLICY=$("$FACTORY_PYTHON" "$D/run_policy.py" --resume --runs "$FACTORY_RUNS_ROOT" \
     --run "$RUN" --role "$LANE" --agent "$AGENT" --model "$MODEL" \
     ${ASKED_EFFORT[@]+"${ASKED_EFFORT[@]}"}) || {
-    echo "lane-message: the run rules could not be asked: ${POLICY%%$'\n'*}" >&2; exit 70;
+    echo "lane-message: nothing was restarted: ${POLICY//$'\n'/; }" >&2; exit 70;
   }
   POLICY_FAST="${POLICY%%$'\n'*}"
   if [ "$AGENT" = codex-interactive ]; then
