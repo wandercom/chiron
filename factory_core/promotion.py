@@ -37,7 +37,7 @@ from __future__ import annotations
 
 import fnmatch
 import re
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -61,9 +61,9 @@ from factory_core.criticality import (
     CriticalityProfile,
     CriticalityResolution,
     ResolvedSurface,
-    normalize_label,
-    resolve_criticality,
 )
+from factory_core.criticality import normalize_label as _normalize_label
+from factory_core.criticality import resolve_criticality as _resolve_labels
 from factory_core.evidence import EvidenceIntegrity
 from factory_core.independence import (
     IndependenceRecord,
@@ -71,7 +71,8 @@ from factory_core.independence import (
     verify_independence,
 )
 from factory_core.manifest import SegregationPolicy, digest_obj
-from factory_core.monitors import Monitor, MonitorSetReport, verify_monitor_set
+from factory_core.monitors import Monitor as _Monitor
+from factory_core.monitors import MonitorSetReport, verify_monitor_set
 from factory_core.provenance import (
     IntentBackreference,
     ProvenanceBundle,
@@ -304,6 +305,48 @@ class NamedEvidence:
         )
 
 
+def _surface_identity(surface_id: str) -> str:
+    """Only plan labels are case-insensitive. A reserved ID embeds a literal filename."""
+    namespace, separator, filename = surface_id.lstrip().partition(":")
+    if separator and namespace.casefold() == "path":
+        return f"path:{filename}"
+    return _normalize_label(surface_id)
+
+
+class _SurfaceReference(str):
+    """Distinguish surface IDs from ordinary labels that may also start with 'path:'."""
+
+
+def _promotion_label(value: str) -> str:
+    if isinstance(value, _SurfaceReference):
+        return _surface_identity(value)
+    return _normalize_label(value)
+
+
+normalize_label = _promotion_label
+
+
+@dataclass(frozen=True)
+class _PromotionMonitor(_Monitor):
+    """A promotion input can name a host filename that label normalization would erase."""
+
+    def __post_init__(self) -> None:
+        surface_id = _surface_identity(self.surface_id)
+        super().__post_init__()
+        object.__setattr__(self, "surface_id", surface_id)
+
+
+Monitor = _PromotionMonitor
+
+
+def _monitor_from_dict(raw: Mapping[str, Any]) -> _Monitor:
+    # Ordinary monitor records must still round-trip as the shared dataclass.
+    surface_id = str(raw.get("surface_id", ""))
+    if _surface_identity(surface_id) != _normalize_label(surface_id):
+        return Monitor.from_dict(raw)
+    return _Monitor.from_dict(raw)
+
+
 @dataclass(frozen=True)
 class Quarantine:
     """Time-bounded Standard flake debt."""
@@ -315,7 +358,7 @@ class Quarantine:
 
     def authority_body(self, surface_id: str) -> dict[str, Any]:
         return {
-            "surface_id": normalize_label(surface_id),
+            "surface_id": _surface_identity(surface_id),
             "owner": self.owner,
             "expires_at": self.expires_at,
             "rationale": self.rationale,
@@ -363,6 +406,9 @@ class SurfaceObservation:
     oracle_receipt: str = ""
     flake_receipt: str = ""
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "surface_id", _SurfaceReference(self.surface_id))
+
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> SurfaceObservation:
         quarantine_raw = raw.get("quarantine")
@@ -403,9 +449,12 @@ class SpecialistReview:
     passed: bool
     evidence: EvidenceIntegrity | None = None
 
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "surface_id", _SurfaceReference(self.surface_id))
+
     def authority_body(self) -> dict[str, Any]:
         return {
-            "surface_id": normalize_label(self.surface_id),
+            "surface_id": _surface_identity(self.surface_id),
             "reviewer": self.reviewer,
             "candidate_digest": self.candidate_digest,
             "criticality_profile_digest": self.criticality_profile_digest,
@@ -443,9 +492,9 @@ class RiskAcceptance:
             "owner": self.owner,
             "surface_ids": sorted(
                 {
-                    normalize_label(surface_id)
+                    _surface_identity(surface_id)
                     for surface_id in self.surface_ids
-                    if normalize_label(surface_id)
+                    if _surface_identity(surface_id)
                 }
             ),
             "candidate_digest": self.candidate_digest,
@@ -499,7 +548,8 @@ def _derive_disturbed_surfaces(
     its export by being called, not by intending to be).
     """
 
-    paths = sorted({str(path).strip() for path in changed_paths if str(path).strip()})
+    # Whitespace is filename data, including when it is the entire name.
+    paths = sorted({path for path in changed_paths if path})
     if surface_map is None:
         return _SurfaceDerivation(unmapped_paths=tuple(paths), map_missing=bool(paths))
     globs = sorted(surface_map.keys())
@@ -527,6 +577,57 @@ def _derive_disturbed_surfaces(
     )
 
 
+def _implicit_path(surface_id: str) -> ResolvedSurface:
+    """An unmapped file has no plan control, side effects, or discretionary budget."""
+    return ResolvedSurface(
+        surface_id=surface_id,
+        component_id="",
+        declared_criticality="",
+        effective_criticality=CRITICALITY_CRITICAL,
+        decided_by="",
+        wrong_cost="",
+        required_evidence_ids=BASE_REQUIRED_EVIDENCE_IDS,
+        standard_flake_budget=0,
+        side_effect_surface_ids=(),
+    )
+
+
+def _resolve_promotion_criticality(
+    profile: CriticalityProfile,
+    disturbed_surface_ids: Iterable[str],
+    policy: SegregationPolicy,
+    evaluated_at: int = 0,
+) -> CriticalityResolution:
+    """Resolve plan labels through their topology and literal path roots independently."""
+    labels: list[str] = []
+    paths: dict[str, ResolvedSurface] = {}
+    for reference in disturbed_surface_ids:
+        surface_id = _surface_identity(reference)
+        if surface_id.startswith("path:"):
+            paths[surface_id] = _implicit_path(surface_id)
+        elif surface_id:
+            labels.append(surface_id)
+
+    # Even a paths-only diff needs the profile's structural checks. In that case
+    # there are no plan roots, so only the profile diagnostics apply.
+    plan = _resolve_labels(profile, labels or paths, policy, evaluated_at)
+    if not paths:
+        return plan
+
+    surfaces = {surface.surface_id: surface for surface in plan.surfaces} if labels else {}
+    surfaces.update(paths)
+    unclassified = tuple(f"surface-unclassified:{surface_id}" for surface_id in paths)
+    return CriticalityResolution(
+        surfaces=tuple(surfaces[key] for key in sorted(surfaces)),
+        highest_criticality=CRITICALITY_CRITICAL,
+        blocking_issues=plan.blocking_issues,
+        reports=tuple(dict.fromkeys((plan.reports if labels else ()) + unclassified)),
+    )
+
+
+resolve_criticality = _resolve_promotion_criticality
+
+
 @dataclass(frozen=True)
 class PromotionRequest:
     """All evidence and authority records for one exact candidate.
@@ -534,6 +635,10 @@ class PromotionRequest:
     ``lane`` is declared rather than inferred. A capability and a correction do not have the same
     oracle available, and guessing which one produced this candidate would guess which controls
     apply to it.
+
+    For monitors on unmapped files, supply the raw records to ``from_dict`` or construct them
+    with ``factory_core.promotion.Monitor``. A previously normalized surface label cannot
+    recover the filename's original spelling.
     """
 
     candidate_digest: str = ""
@@ -557,7 +662,7 @@ class PromotionRequest:
     provenance: ProvenanceBundle | None = None
     tool_policy: ToolPolicyBundle | None = None
     independence: IndependenceRecord | None = None
-    monitors: tuple[Monitor, ...] = ()
+    monitors: tuple[_Monitor, ...] = ()
     monitor_declared_unit_count: int = 0
     correction: CorrectionRecord | None = None
 
@@ -614,7 +719,7 @@ class PromotionRequest:
                 else None
             ),
             monitors=tuple(
-                Monitor.from_dict(item) for item in _mapping_sequence(raw.get("monitors"))
+                _monitor_from_dict(item) for item in _mapping_sequence(raw.get("monitors"))
             ),
             monitor_declared_unit_count=_as_int(
                 raw.get("monitor_declared_unit_count"),
@@ -665,7 +770,7 @@ def promotion_attestation_subject(
     observations = sorted(
         (
             {
-                "surface_id": normalize_label(observation.surface_id),
+                "surface_id": _surface_identity(observation.surface_id),
                 "oracle_adequate": observation.oracle_adequate,
                 "live_result": normalize_label(observation.live_result) or "missing",
                 "live_evidence_digest": _integrity_digest(observation.live_evidence),
@@ -723,9 +828,7 @@ def promotion_attestation_subject(
         "candidate_digest": request.candidate_digest,
         "lane": normalize_label(request.lane),
         "criticality_profile_digest": profile.content_digest,
-        "changed_paths": sorted(
-            str(path).strip() for path in request.changed_paths if str(path).strip()
-        ),
+        "changed_paths": sorted(path for path in request.changed_paths if path),
         "surface_map": (
             {str(k): str(v) for k, v in sorted(request.surface_map.items())}
             if request.surface_map is not None
@@ -1608,9 +1711,9 @@ def _validate_risk_acceptance(
     reports: list[str],
 ) -> bool:
     covered = {
-        normalize_label(surface_id)
+        _surface_identity(surface_id)
         for surface_id in risk.surface_ids
-        if normalize_label(surface_id)
+        if _surface_identity(surface_id)
     }
     prohibited = covered & critical_surface_ids
     if prohibited:
