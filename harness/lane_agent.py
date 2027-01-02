@@ -1239,7 +1239,11 @@ def run_lane(
                     if grok is not None:
                         grok, held = held, {}
                         child_env.update(author_config.grok_environment(child_env))
-                        grok_build.prove(launcher.path, child_env)
+                        untried = grok_build.prove(launcher.path, child_env)
+                        if untried:
+                            _append(log, ("lane-agent: this cursor-agent offers tools the trial "
+                                          "does not know, so they were not tried: "
+                                          f"{', '.join(untried)}\n").encode())
                     # Its own Kindex's guidance comes after the boundary at every event.
                     pre_tool = lane_guidance.merged(
                         held, lane_guidance.entries(dialect, guidance) if guidance else {})
