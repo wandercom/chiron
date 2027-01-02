@@ -98,6 +98,8 @@ ESCAPE_S = 0.3
 ESCAPE = re.compile(r"\x1b+(?:\[\[?[0-?]*[ -/]*[@-Z\\-~]|O[0-9;]*[@-~]"
                     r"|[]PX^_][^\x07\x1b]*(?:\x07|\x1b\\|(?=\x1b[^\\]))|[^][OPX^_\x1b])")
 ESCAPE_BEGUN = re.compile(r"\x1b+(?:\[\[?[0-?]*[ -/]*|O[0-9;]*|[]PX^_][^\x07\x1b]*\x1b?)?\Z")
+#: A colour or style sequence: the only kind that leaves the cursor where it was for certain.
+STYLE = re.compile(r"\x1b+\[[0-9;:]*m")
 #: A style sequence begun but not finished at the end of a piece of an agent's text.
 STYLE_BEGUN = re.compile(r"\x1b+(?:\[[0-?]*[ -/]*)?\Z")
 #: The only input that can answer a question: one of the letters, once or repeated, and Enter.
@@ -684,6 +686,7 @@ class Host:
     typed = False  # whether the last read held any typed character, escape sequences aside
     newlines = 2  # how many the pane ends with, other whitespace and styles aside; 2: a blank row
     cut = ""  # the start of a style sequence whose rest the agent has not sent yet
+    moved = False  # whether another sequence since the host's last line makes ``newlines`` unknown
     apart = False  # whether the agent's next words go one blank row below what the pane holds
 
     def __init__(self, args: argparse.Namespace, provider: list[str]) -> None:
@@ -871,12 +874,14 @@ class Host:
         begun = STYLE_BEGUN.search(plain)
         self.cut = begun.group() if begun else ""
         plain = plain[:len(plain) - len(self.cut)]
+        self.moved = self.moved or "\x1b" in STYLE.sub("", whole).removesuffix(self.cut)
         words = plain.rstrip()
         if self.apart and words:
             self.apart = False
             lead = plain[:len(plain) - len(plain.lstrip())].count("\n")
             text = text[:at] + "\n" * (2 - self.newlines - lead) + text[at:]
-        self.newlines = plain[len(words):].count("\n") + (0 if words else self.newlines)
+        self.newlines = 0 if self.moved else (
+            plain[len(words):].count("\n") + (0 if words else self.newlines))
         self.pane.extend(text.encode("utf-8", "replace"))
         if len(self.pane) > PANE_LIMIT:
             del self.pane[:len(self.pane) - PANE_LIMIT]
@@ -897,7 +902,7 @@ class Host:
         """Show a line of this program's own, one blank row below whatever came before it: the
         watchdog reads an agent's FACTORY_ line from the screen down to the next blank row."""
 
-        self.apart, self.cut = False, ""
+        self.apart, self.cut, self.moved = False, "", False
         text = "\n" * (2 - self.newlines) + text.lstrip("\n")
         self.show(text if text.endswith("\n") else text + "\n")
 
