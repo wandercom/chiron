@@ -167,6 +167,7 @@ public API is still pre-1.0.
 - A lane's sign-in check tells an unavailable agent, such as one the run was not set up with, from
   a signed-out one. The launch is refused with exit 69 and shows the program's own message,
   which the run's records leave out. It was reported as not signed in, with instructions to log in.
+- A hosted Muse or Antigravity lane keeps every open permission request and asks them one at a time.
 - A Codex Coder or Tester starts on a machine where a Codex plugin brings MCP servers. Turning such
   a server off without naming its kind made Codex 0.180 refuse its whole configuration, so the
   author's first launch ended. A refusal now says what Codex wrote.

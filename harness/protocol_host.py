@@ -656,6 +656,8 @@ def confined_command(provider: Sequence[str], checked: dict, role: str,
 class Host:
     """One provider server and the one session this lane has in it."""
 
+    waiting: tuple[dict, ...] = ()  # questions not shown yet, oldest first; ``asking`` is shown
+
     def __init__(self, args: argparse.Namespace, provider: list[str]) -> None:
         self.args = args
         self.protocol = args.protocol
@@ -1019,9 +1021,12 @@ class Host:
                       "what": f"{_dict(params.get('subject')).get('kind')} "
                               f"{params.get('toolName')}: {str(params.get('rawArgs'))[:400]}"})
         elif method == "approval/resolved":
-            if self.asking and self.asking["id"] == str(params.get("approvalId")):
+            settled = str(params.get("approvalId"))
+            self.waiting = tuple(q for q in self.waiting if q["id"] != settled)
+            if self.asking and self.asking["id"] == settled:
                 self.asking = None
                 self.say("[approval settled]")
+                self.ask_next()
         elif "id" in frame:
             # A request this client does not serve is said to be unserved, never satisfied.
             self.write({"jsonrpc": "2.0", "id": frame["id"],
@@ -1147,6 +1152,9 @@ class Host:
     def next_acp(self) -> None:
         """Send the next message, only when no prompt is in flight and its answer is in."""
 
+        if self.flight is None:
+            # No turn is running, so a question still open is an ended turn's: never answered.
+            self.asking, self.waiting = None, ()
         if self.flight is None and self.backlog:
             text = self.backlog.popleft()
             self.say(f"\n[prompt] {text.splitlines()[0][:120]}")
@@ -1162,9 +1170,17 @@ class Host:
     def ask(self, question: dict) -> None:
         if self.outside_project(question):
             return
-        self.asking = question
+        self.waiting = (*self.waiting, question)
+        self.ask_next()
+
+    def ask_next(self) -> None:
+        """Show the oldest waiting question, unless one is shown and not yet answered."""
+
+        if not self.waiting or (self.asking and not self.asking.get("answered")):
+            return
+        self.asking, self.waiting = self.waiting[0], self.waiting[1:]
         self.report("Notification", notification_type="permission_prompt")
-        self.say(f"\n[asking the operator] {question['what']}\n"
+        self.say(f"\n[asking the operator] {self.asking['what']}\n"
                  "  press a to allow this once, d to deny it. Nothing is decided for you, "
                  "and no choice that lasts beyond this request is offered here.")
 
@@ -1214,24 +1230,36 @@ class Host:
         project_boundary.refuse(
             lane=str(bound.get("role")), tool=tool, decision=decision,
             spool=pathlib.Path(bound["spool"]) if bound.get("spool") else None)
-        self.asking = question
         self.say(f"\n[outside the project: refused] {question['what']}")
         # A provider that offers no refusal for this request alone is still told no, with
         # the refusal it does offer. With none at all the request stays open as a question:
         # it is not dropped as if it had been answered, and it cannot be allowed.
         question["refused"] = True
-        if not self.decide("d", lasting=True):
-            return False
-        self.asking = None
-        return True
+        return self.answer(question, "d", lasting=True)
 
-    def decide(self, key: str, *, lasting: bool = False) -> bool:
-        """Answer the open question; True once an answer is sent. ``lasting`` lets a denial
-        use one that outlives this request where no once-only one is offered."""
+    def decide(self, key: str) -> bool:
+        """Answer the shown question, once, and show the next; True once the key is used up.
+        One that offers no usable refusal goes to the back on d, still open, if others wait."""
 
         question = self.asking
-        if question is None or key not in ("a", "d"):
+        if question is None or question.get("answered") or key not in ("a", "d"):
             return False
+        if not self.answer(question, key):
+            if key == "a" or not self.waiting:
+                return False
+            self.asking, self.waiting = None, (*self.waiting, question)
+            self.ask_next()
+            return True
+        question["answered"] = True
+        if question["kind"] == "permission":
+            self.asking = None  # Muse's stays until ``approval/resolved`` or the next question
+        self.ask_next()
+        return True
+
+    def answer(self, question: dict, key: str, *, lasting: bool = False) -> bool:
+        """Send the answer to this question; True once it is sent. ``lasting`` lets a denial
+        use one that outlives this request where no once-only one is offered."""
+
         if key == "a" and question.get("refused"):
             self.say("  this reaches outside the lane's project, so it is not allowed here")
             return False
@@ -1242,7 +1270,6 @@ class Host:
             if chosen is None and key == "a":
                 self.say("  this request offers no allow-once choice; d denies it")
                 return False
-            self.asking = None
             self.write({"jsonrpc": "2.0", "id": question["id"], "result": {"outcome": (
                 {"outcome": "selected", "optionId": chosen.get("optionId")}
                 if chosen is not None else {"outcome": "cancelled"})}})
@@ -1428,7 +1455,8 @@ class Host:
                 except (BlockingIOError, InterruptedError):
                     typed = ""
                 for key in typed.lower():
-                    self.decide(key)
+                    if self.decide(key):
+                        break  # the rest was typed before the next question was shown
             if server.fileno() in readable:
                 with server.accept()[0] as connection:
                     connection.settimeout(5)
