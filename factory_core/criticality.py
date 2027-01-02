@@ -22,7 +22,8 @@ from __future__ import annotations
 
 from collections import deque
 from collections.abc import Iterable, Mapping, Sequence
-from dataclasses import dataclass
+from copy import copy
+from dataclasses import dataclass, field
 from typing import Any
 
 from factory_core.manifest import SegregationPolicy, digest_obj
@@ -94,6 +95,9 @@ class SurfaceControl:
 
     ``side_effect_surface_ids`` is declarative topology. Closure over it enforces inheritance
     for every edge supplied, but does not prove that no real edge was omitted.
+
+    Within a profile, ``required_evidence_ids`` includes every requirement for this ID.
+    Serialization retains this row's own selection for the reviewed profile digest.
     """
 
     surface_id: str
@@ -104,6 +108,7 @@ class SurfaceControl:
     side_effect_surface_ids: tuple[str, ...] = ()
     required_evidence_ids: frozenset[str] = frozenset()
     standard_flake_budget: int = 0
+    _declared_evidence_ids: frozenset[str] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "surface_id", normalize_label(self.surface_id))
@@ -129,6 +134,7 @@ class SurfaceControl:
                 if normalize_label(item)
             ),
         )
+        object.__setattr__(self, "_declared_evidence_ids", self.required_evidence_ids)
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> SurfaceControl:
@@ -155,9 +161,38 @@ class SurfaceControl:
             "decided_by": self.decided_by,
             "wrong_cost": self.wrong_cost,
             "side_effect_surface_ids": list(self.side_effect_surface_ids),
-            "required_evidence_ids": sorted(self.required_evidence_ids),
+            "required_evidence_ids": sorted(self._declared_evidence_ids),
             "standard_flake_budget": self.standard_flake_budget,
         }
+
+    def _with_requirements(self, required: frozenset[str]) -> SurfaceControl:
+        """Keep the reviewed declaration intact when another profile reuses this row."""
+
+        if required == self.required_evidence_ids:
+            return self
+        control = copy(self)
+        object.__setattr__(control, "required_evidence_ids", required)
+        return control
+
+
+def _share_evidence_requirements(
+    surfaces: tuple[SurfaceControl, ...],
+) -> tuple[SurfaceControl, ...]:
+    """A duplicate declaration cannot cancel evidence selected for the same surface."""
+
+    requirements: dict[str, set[str]] = {}
+    for surface in surfaces:
+        if surface.surface_id and surface._declared_evidence_ids:
+            ids = requirements.setdefault(surface.surface_id, set())
+            ids.update(surface._declared_evidence_ids)
+
+    # Resolution reads the first control and promotion indexes the last. Both
+    # must see every selection, even one made only by a middle declaration.
+    by_id = {name: frozenset(ids) for name, ids in requirements.items()}
+    return tuple(
+        surface._with_requirements(by_id.get(surface.surface_id, surface._declared_evidence_ids))
+        for surface in surfaces
+    )
 
 
 @dataclass(frozen=True)
@@ -180,6 +215,7 @@ class CriticalityProfile:
     critical_ratification_delegates: frozenset[str] = frozenset()
 
     def __post_init__(self) -> None:
+        object.__setattr__(self, "surfaces", _share_evidence_requirements(self.surfaces))
         object.__setattr__(
             self,
             "required_gate_ids",
@@ -318,6 +354,15 @@ def _effective_class(
     return (declared if valid else CRITICALITY_CRITICAL), tuple(reports)
 
 
+def _declared_side_effects(controls: Sequence[SurfaceControl]) -> tuple[str, ...]:
+    """Keep the declared order for a unique ID and sort the union for a duplicate ID."""
+
+    if len(controls) == 1:
+        return controls[0].side_effect_surface_ids
+    targets = {target for control in controls for target in control.side_effect_surface_ids}
+    return tuple(sorted(targets))
+
+
 def resolve_criticality(
     profile: CriticalityProfile,
     disturbed_surface_ids: Iterable[str],
@@ -327,24 +372,24 @@ def resolve_criticality(
     """Resolve explicit disturbances plus declared side effects to their highest class.
 
     Unknown or invalidly classified surfaces become implicit Critical entries. Duplicate
-    profile entries and invalid flake budgets are structural policy defects and block rather
-    than relying on whichever duplicate happened to be indexed first.
+    surface IDs and invalid flake budgets block promotion. For a duplicate ID, the report
+    keeps the first declaration's classification and follows every declaration's side effects.
     """
 
     blocking: list[str] = []
     reports: list[str] = []
-    controls: dict[str, SurfaceControl] = {}
+    controls: dict[str, list[SurfaceControl]] = {}
 
     for profile_control in profile.surfaces:
         if not profile_control.surface_id:
             blocking.append("surface-id-missing")
             continue
-        if profile_control.surface_id in controls:
+        declarations = controls.setdefault(profile_control.surface_id, [])
+        if declarations:
             blocking.append(f"surface-id-duplicate:{profile_control.surface_id}")
-            continue
-        if profile_control.standard_flake_budget < 0:
+        elif profile_control.standard_flake_budget < 0:
             blocking.append(f"standard-flake-budget-invalid:{profile_control.surface_id}")
-        controls[profile_control.surface_id] = profile_control
+        declarations.append(profile_control)
 
     roots = tuple(
         dict.fromkeys(
@@ -367,8 +412,8 @@ def resolve_criticality(
             continue
         visited.add(surface_id)
 
-        resolved_control = controls.get(surface_id)
-        if resolved_control is None:
+        surface_controls = controls.get(surface_id)
+        if surface_controls is None:
             reports.append(f"surface-unclassified:{surface_id}")
             resolved.append(
                 ResolvedSurface(
@@ -385,6 +430,8 @@ def resolve_criticality(
             )
             continue
 
+        resolved_control = surface_controls[0]
+        side_effect_ids = _declared_side_effects(surface_controls)
         if profile_digest is None:
             profile_digest = profile.content_digest
         effective, classification_reports = _effective_class(
@@ -403,10 +450,10 @@ def resolve_criticality(
                     BASE_REQUIRED_EVIDENCE_IDS | resolved_control.required_evidence_ids
                 ),
                 standard_flake_budget=max(0, resolved_control.standard_flake_budget),
-                side_effect_surface_ids=resolved_control.side_effect_surface_ids,
+                side_effect_surface_ids=side_effect_ids,
             )
         )
-        queue.extend(resolved_control.side_effect_surface_ids)
+        queue.extend(side_effect_ids)
 
     resolved.sort(key=lambda item: item.surface_id)
     highest = max(
