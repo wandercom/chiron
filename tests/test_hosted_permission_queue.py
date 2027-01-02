@@ -1,10 +1,10 @@
 """Every permission request a hosted agent makes gets its own answer.
 
 Expected values come from rules R1-R11 of the agy-questions contract, revision 7, and K1-K3 of the
-hosted-keys contract, revision 4, never from a run of the host. The wire tests run the real wrapper
-and host in a pseudo-terminal, with the synthetic provider of test_hosted_transport_contract.py; no
-model is called. The direct tests hand provider frames to the host object as
-test_project_boundary.py does, so that arrival order is exact.
+hosted-keys contract, revision 4, and M1-M3 of the hosted-ignored contract, revision 3, never from
+a run of the host. The wire tests run the real wrapper and host in a pseudo-terminal, with the
+synthetic provider of test_hosted_transport_contract.py; no model is called. The direct tests hand
+provider frames to the host object as test_project_boundary.py does, so that arrival order is exact.
 """
 
 from __future__ import annotations
@@ -12,10 +12,13 @@ from __future__ import annotations
 import json
 import os
 import re
+import select
 import subprocess
+import sys
 import termios
 import threading
 import time
+import tty
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -27,6 +30,7 @@ from tests.test_project_boundary import _host, world  # noqa: F401
 
 CHOICES = ("yes", "no", "always")
 LOCKED = 0.5  # R3: seconds for which a question that took another's place accepts no key
+IGNORED = b"  ignored: press a or d alone, in lowercase"  # M1, word for word
 
 
 def _settle() -> None:
@@ -266,43 +270,62 @@ def test_two_requests_open_at_once_each_get_their_own_answer(window) -> None:
     assert window.answers(*names) == [("first-question", "yes"), ("second-question", "no")]
 
 
-@pytest.mark.parametrize("keys", [b"aa", b"a" * 200], ids=["double-press", "long-paste"])
+@pytest.mark.parametrize("keys, early", [(b"aa", b"a"), (b"a" * 200, b"a"), (b"a", b"x")],
+                         ids=["double-press", "long-paste", "stray-key"])
 def test_keys_typed_before_a_following_question_can_be_read_are_thrown_away(
-        window, keys: bytes) -> None:
-    """R3b. Red when the second key of one read, or a key of a later read within half a second,
-    answers a question nobody has read; or when the lane drops keys without a word."""
+        window, keys: bytes, early: bytes) -> None:
+    """R3b, M1, M2. Red when the second key of one read, or a key of a later read within half a
+    second, answers a question nobody has read; or when the lane drops an early a or d without a
+    word, or says anything of another early key. Red too when ignored input is not said once for
+    each question, is said with nothing typed or of keys thrown away, or when either line stops
+    the other."""
 
     names = ("first-question", "second-question")
     window.feed(*(window.ask(name) for name in names))
     window.wait_shown("first-question")
     _settle()  # only so that all of the first question's text is in
     usual = window.text_from("first-question").replace(*names).splitlines()
+    assert window.pane.count(IGNORED) == 0
+    window.press(b"x")
+    window.wait(lambda: IGNORED in window.pane)
+    window.press(b"x")
+    time.sleep(1)  # clearly later, as below
+    assert window.pane.count(IGNORED) == 1
     typed = time.monotonic()
     window.press(keys)
     window.wait_shown("second-question")
-    window.press(b"a")
+    window.press(early)
     # The second question was shown after `typed`, so this bounds the last key's age from above.
     assert time.monotonic() - typed < LOCKED, "machine too slow to type within half a second"
     _settle()
     assert window.answers(*names) == [("first-question", "yes")]
     said = window.text_from("second-question").splitlines()
-    assert [line for line in said if line.strip() and line not in usual]
+    dropped = [line for line in said if line.strip() and line not in usual]
+    assert bool(dropped) == (early in b"ad"), dropped
+    assert window.pane.count(IGNORED) == 1
+    window.press(b"x")
+    window.wait(lambda: window.pane.count(IGNORED) == 2)
+    time.sleep(1)
     window.press(b"d")
     window.wait(lambda: len(window.answers(*names)) == 2)
     assert window.answers(*names) == [("first-question", "yes"), ("second-question", "no")]
 
 
 @pytest.mark.parametrize("hosted", ["agy"], indirect=True)
-def test_a_key_typed_before_a_new_request_arrives_does_not_answer_it(window) -> None:
-    """R3a. Red when a key left in the terminal answers the question that appears after it."""
+@pytest.mark.parametrize("early", [b"a", b"x"], ids=["answer-letter", "stray-key"])
+def test_a_key_typed_before_a_new_request_arrives_does_not_answer_it(
+        window, early: bytes) -> None:
+    """R3a, M2. Red when a key left in the terminal answers the question that appears after it,
+    or is said to be ignored though no question was open."""
 
-    window.press(b"a")
+    window.press(early)
     window.feed(window.ask("first-question"))
     window.wait_shown("first-question")
     _settle()
     window.press(b"d")
     window.wait(lambda: window.answers("first-question"))
     assert window.answers("first-question") == [("first-question", "no")]
+    assert IGNORED not in window.pane
 
 
 def test_a_double_press_does_not_answer_a_request_that_arrives_just_after(window) -> None:
@@ -351,23 +374,23 @@ def test_a_key_meant_for_a_question_muse_settled_does_not_answer_the_next_reques
 
 
 @pytest.mark.parametrize("hosted", ["agy"], indirect=True)
-@pytest.mark.parametrize("pieces, gap, key, choice", [
-    ((b"A",), 0, b"d", "no"),
-    ((b"D",), 0, b"a", "yes"),
-    ((b"\x1b[A",), 0, b"d", "no"),
-    ((b"\x1b[", b"D"), 0.2, b"a", "yes"),
-    ((b"bad",), 0, b"d", "no"),
-    ((b"\x1b[200~a\x1b[201~",), 0, b"d", "no"),
-    ((b"\x1b]11;rgb:", b"00/", b"dada/adad\x07"), 0.2, b"d", "no"),
-    # The lane looks about every 0.2 seconds: it reads ESC [, next finds nothing, then finds the a.
-    ((b"\x1b[", b"a"), 0.45, b"d", "no"),
-    ((b"\x1b",), 0, b"d", "no"),
+@pytest.mark.parametrize("pieces, gap, key, choice, said", [
+    ((b"A",), 0, b"d", "no", 1),
+    ((b"D",), 0, b"a", "yes", 1),
+    ((b"\x1b[A",), 0, b"d", "no", 0),
+    ((b"\x1b[", b"D"), 0.2, b"a", "yes", 0),
+    ((b"bad",), 0, b"d", "no", 1),
+    ((b"\x1b[200~a\x1b[201~",), 0, b"d", "no", 1),
+    ((b"\x1b]11;rgb:", b"00/", b"dada/adad\x07"), 0.2, b"d", "no", 0),
+    ((b"\x1b",), 0, b"d", "no", 0),
 ], ids=["capital-a", "capital-d", "arrow-whole", "arrow-in-two", "pasted-word", "bracketed-paste",
-        "terminal-reply", "late-letter", "lone-escape"])
+        "terminal-reply", "lone-escape"])
 def test_input_that_is_not_one_answer_letter_is_ignored_and_a_later_key_answers(
-        window, pieces: tuple[bytes, ...], gap: float, key: bytes, choice: str) -> None:
-    """K1, K3. Red when a letter inside such input answers, or when what was ignored holds back a
-    key typed clearly later."""
+        window, pieces: tuple[bytes, ...], gap: float, key: bytes, choice: str,
+        said: int) -> None:
+    """K1, K3, M1, M2. Red when a letter inside such input answers, when what was ignored holds
+    back a key typed clearly later, when the lane does not say, once, that it ignored characters or
+    a paste, or when it says so of escape sequences, which terminals also send by themselves."""
 
     window.feed(window.ask("first-question"))
     window.wait_shown("first-question")
@@ -377,23 +400,26 @@ def test_input_that_is_not_one_answer_letter_is_ignored_and_a_later_key_answers(
         if n < len(pieces):
             time.sleep(gap)
             assert time.monotonic() - typed < gap + 0.1, "machine too slow to type in time"
+    window.wait(lambda: window.pane.count(IGNORED) >= said)
     time.sleep(1)  # "clearly later": a person's pause, and more only makes it clearer
     assert window.answers("first-question") == []
     window.press(key)
     window.wait(lambda: window.answers("first-question"))
     assert window.answers("first-question") == [("first-question", choice)]
+    assert window.pane.count(IGNORED) == said
 
 
 @pytest.mark.parametrize("hosted", ["agy"], indirect=True)
 @pytest.mark.parametrize("keys, choice", [(b"a\r", "yes"), (b"d\n", "no")], ids=["cr", "lf"])
 def test_a_letter_followed_by_enter_answers(window, keys: bytes, choice: str) -> None:
-    """K1. Red when Enter typed with the letter makes the lane ignore both."""
+    """K1, M1. Red when Enter typed with the letter makes the lane ignore both, or say it did."""
 
     window.feed(window.ask("first-question"))
     window.wait_shown("first-question")
     window.press(keys)
     window.wait(lambda: window.answers("first-question"))
     assert window.answers("first-question") == [("first-question", choice)]
+    assert IGNORED not in window.pane
 
 
 @pytest.mark.parametrize("hosted", ["muse"], indirect=True)
@@ -440,10 +466,12 @@ def test_questions_left_from_an_ended_turn_are_cancelled_and_dropped(window) -> 
 
 
 @pytest.mark.parametrize("hosted", ["agy"], indirect=True)
+@pytest.mark.parametrize("early", [b"a", b"x"], ids=["answer-letter", "stray-key"])
 def test_a_key_meant_for_a_question_dropped_with_its_turn_does_not_answer_the_next_turns(
-        window) -> None:
-    """R3b with R7. Red when a key typed within half a second of the drop answers the question
-    a new turn has just asked, or when that question takes no key afterwards either."""
+        window, early: bytes) -> None:
+    """R3b with R7, M2. Red when a key typed within half a second of the drop answers the question
+    a new turn has just asked, or is said to be ignored, or when that question takes no key
+    afterwards either."""
 
     names = ("first-question", "second-question")
     # The session's echo of the first message is its receipt. Only then, and with no question on
@@ -468,7 +496,7 @@ def test_a_key_meant_for_a_question_dropped_with_its_turn_does_not_answer_the_ne
     window.wait(lambda: len(window.prompts()) == 2)
     window.feed(window.ask("second-question"))
     window.wait_shown("second-question")
-    window.press(b"a")
+    window.press(early)
     # The question was dropped after `typed`, so this bounds the key's distance from above.
     assert time.monotonic() - typed < LOCKED, "machine too slow to type within half a second"
     _settle()
@@ -476,6 +504,54 @@ def test_a_key_meant_for_a_question_dropped_with_its_turn_does_not_answer_the_ne
     window.press(b"d")
     window.wait(lambda: len(window.answers(*names)) == 2)
     assert window.answers(*names) == [("first-question", "cancelled"), ("second-question", "no")]
+    assert IGNORED not in window.pane
+
+
+@pytest.mark.parametrize("hosted", ["agy"], indirect=True)
+@pytest.mark.parametrize("end", ["\n", ""], ids=["newline", "no-newline"])
+@pytest.mark.parametrize("kind, text", [("NEED", "db access"), ("QUESTION", "which port")])
+def test_the_lanes_own_lines_never_become_part_of_what_the_agent_asks(
+        window, kind: str, text: str, end: str) -> None:
+    """M3. Red when the watchdog, reading the screen, takes one of the lane's lines for the end of
+    the agent's own. What it reads from the agent's line with nothing below is what it must read."""
+
+    from harness.lane_watchdog import _screen_asks
+
+    said = f"FACTORY_{kind}: {text}"
+    alone = list(_screen_asks(f"{said}\n", kind))
+    assert len(alone) == 1 and text in alone[0]
+    session = window.prompts()[-1]["params"]["sessionId"]
+
+    def read_above(line: bytes, key: bytes, before: float = float("inf")) -> list[str]:
+        """What is read once the agent has spoken and then `key` has brought up `line`."""
+
+        start = len(window.pane)
+        window.feed({"jsonrpc": "2.0", "method": "session/update", "params": {
+            "sessionId": session, "update": {"sessionUpdate": "agent_message_chunk",
+                                             "content": {"type": "text", "text": said + end}}}})
+        window.wait(lambda: said.encode() in window.pane[start:])
+        window.press(key)
+        assert time.monotonic() < before, "machine too slow to type within half a second"
+        window.wait(lambda: line in window.pane[start:])
+        screen = window.pane[start:].decode(errors="replace")
+        # As the watchdog's terminal shows it: without colours, bells and carriage returns.
+        return list(_screen_asks(re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|[\r\x07]", "", screen), kind))
+
+    window.feed(*(window.ask(name) for name in ("first-question", "second-question",
+                                                "third-question")))
+    window.wait_shown("first-question")
+    assert read_above(IGNORED.strip(), b"x") == alone
+    time.sleep(1)  # clearly later
+    typed = time.monotonic()
+    window.press(b"a")
+    window.wait_shown("second-question")
+    early = b"a key pressed before you could read this was ignored; it is still open"
+    assert read_above(early, b"a", before=typed + LOCKED) == alone
+    _settle()
+    assert read_above(b"allowed once", b"a") == alone
+    window.wait_shown("third-question")
+    _settle()
+    assert read_above(b"denied", b"d") == alone
 
 
 @pytest.mark.parametrize("hosted", ["agy"], indirect=True)
@@ -528,15 +604,27 @@ def test_a_refused_decision_leaves_its_question_open_to_answer_again(window) -> 
 
 @MUSE
 def test_a_refused_decision_is_asked_again_right_after_the_question_now_shown(window) -> None:
-    """R8. Red when the refused question is lost, replaces the one shown, or goes to the back."""
+    """R8, M1. Red when the refused question is lost, replaces the one shown, or goes to the back;
+    or when ignored input is said again of a question shown again, or not said of another one."""
+
+    def type_ignored(name: str, said: int) -> None:
+        window.wait_asked(name)
+        _settle()
+        window.press(b"x")
+        window.wait(lambda: window.pane.count(IGNORED) >= said)
+        time.sleep(1)  # clearly later
+        assert window.pane.count(IGNORED) == said
 
     names = ("first-question", "second-question", "third-question")
     window.hold_decisions()
     window.feed(*(window.ask(name) for name in names))
+    type_ignored("first-question", said=1)
     _answer_in_turn(window, names, ("first-question", b"a"))
     window.refuse_last_decision(-32603)
-    _answer_in_turn(window, names, ("second-question", b"d"), ("first-question", b"a"),
-                    ("third-question", b"d"))
+    type_ignored("second-question", said=2)
+    _answer_in_turn(window, names, ("second-question", b"d"))
+    type_ignored("first-question", said=2)
+    _answer_in_turn(window, names, ("first-question", b"a"), ("third-question", b"d"))
     assert window.answers(*names) == [("first-question", "yes"), ("second-question", "no"),
                                       ("first-question", "yes"), ("third-question", "no")]
 
@@ -633,6 +721,37 @@ class _Direct:
 
 
 AGENTS = pytest.mark.parametrize("agent", ["agy", "muse"])
+
+
+def test_a_letter_that_ends_a_slow_escape_sequence_is_not_a_typed_letter(
+        world: dict[str, Path], monkeypatch: pytest.MonkeyPatch) -> None:  # noqa: F811
+    """K1, K3. Red when one look that finds nothing makes the lane forget an unfinished sequence,
+    so that its last letter answers, or when a letter typed alone a second later does not count.
+    The terminal is real; the clock is the test's, at the host's documented time.monotonic()."""
+
+    master, slave = os.openpty()
+    with os.fdopen(master, "wb", buffering=0) as keyboard, os.fdopen(slave) as terminal:
+        tty.setcbreak(terminal)
+        lane = _Direct(world, "agy")
+        with monkeypatch.context() as patch:
+            now = 1000.0
+            patch.setattr(sys, "stdin", terminal)
+            patch.setattr(time, "monotonic", lambda: now)
+            lane.ask("one")
+
+            def look(at: float, typed: bytes = b"") -> list[str]:
+                nonlocal now
+                now = 1000.0 + at
+                if typed:
+                    keyboard.write(typed)
+                    assert select.select([terminal], [], [], 5)[0], "the keys never arrived"
+                return list(lane.host.read_keys())
+
+            assert look(0, b"\x1b[") == []
+            assert look(0.2) == []
+            assert look(0.4, b"a") == []
+            assert [look(at) for at in (0.6, 0.8, 1.0, 1.2)] == [[]] * 4
+            assert look(1.4, b"a") == ["a"]
 
 
 @AGENTS

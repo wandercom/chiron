@@ -677,6 +677,7 @@ class Host:
     begun = ""  # the start of an escape sequence whose rest has not been read yet
     begun_at = 0.0
     can_answer = False  # whether all that was last read, as it came, was an ``ANSWER``
+    typed = False  # whether the last read held any typed character, escape sequences aside
 
     def __init__(self, args: argparse.Namespace, provider: list[str]) -> None:
         self.args = args
@@ -873,6 +874,12 @@ class Host:
 
     def say(self, text: str) -> None:
         self.show(text if text.endswith("\n") else text + "\n")
+
+    def say_apart(self, text: str) -> None:
+        """Say it below a blank row, wherever the agent's own text stopped: the watchdog reads
+        an agent's FACTORY_ line from the screen down to the next blank row."""
+
+        self.say("\n\n" + text)
 
     def keep(self, direction: str, frame: object) -> None:
         if self.frames_logged >= FRAME_LOG_LIMIT:
@@ -1262,6 +1269,7 @@ class Host:
             if not part:
                 break
             text += part
+        self.typed = False
         if not text:
             if time.monotonic() - self.begun_at > ESCAPE_S:
                 self.begun = ""
@@ -1272,15 +1280,17 @@ class Host:
         text = ESCAPE.sub("", text)
         rest = ESCAPE_BEGUN.search(text)
         self.begun, self.begun_at = rest.group() if rest else "", time.monotonic()
-        return "".join(key for key in text[:rest.start() if rest else None].lower()
-                       if key in "ad")
+        text = text[:rest.start() if rest else None]
+        self.typed = bool(text)
+        return "".join(key for key in text.lower() if key in "ad")
 
     def throw_away(self, keys: str) -> None:
         """Say, once each time a question is shown, that keys came too early to answer it."""
 
         if keys and self.asking and not (self.asking.get("told") or self.asking.get("answered")):
             self.asking["told"] = True
-            self.say("  a key pressed before you could read this was ignored; it is still open")
+            self.say_apart(
+                "  a key pressed before you could read this was ignored; it is still open")
 
     def decision_answered(self, frame: dict) -> None:
         """Muse's reply to ``approval/decide``. A result settles nothing by itself. An error
@@ -1417,7 +1427,7 @@ class Host:
                 "requirementId": question["requirement"], "choiceId": chosen.get("choiceId"),
                 "commandId": uuid7()})
             self.decided = {**self.decided, sent: question}
-        self.say("  allowed once" if key == "a" else "  denied")
+        self.say_apart("  allowed once" if key == "a" else "  denied")
         return True
 
     # -- the session ---------------------------------------------------------------------
@@ -1585,6 +1595,10 @@ class Host:
                     if self.decide(key):
                         self.throw_away(typed[at:])  # typed before the next one was shown
                         break
+            elif self.typed and self.asking and not (
+                    self.asking.get("hinted") or self.asking.get("answered")):
+                self.asking["hinted"] = True
+                self.say_apart("  ignored: press a or d alone, in lowercase")
             readable, _, _ = select.select([server.fileno()], [], [], 0)
             if server.fileno() in readable:
                 with server.accept()[0] as connection:
