@@ -147,10 +147,8 @@ func (s nixFlakesStep) Apply(_ context.Context, env *Env) error {
 	return err
 }
 
-// cloneStep clones a repository and checks out a pinned revision. An existing
-// checkout is accepted only when it tracks the same origin, is clean, and is
-// at the pinned revision; anything else blocks with the reason, because a
-// checkout the installer did not produce is the user's to reconcile.
+// cloneStep requires a clean checkout of the expected origin. Commit pins
+// are minimums, while named refs select an exact commit.
 type cloneStep struct {
 	id, title, repo, ref, dest string
 }
@@ -181,46 +179,158 @@ func (c *cloneStep) Check(ctx context.Context, env *Env) (Status, string, error)
 	if normalizeRepo(origin) != normalizeRepo(c.repo) {
 		return StatusBlocked, fmt.Sprintf("%s tracks %s, expected %s", c.dest, origin, c.repo), nil
 	}
-	if dirty, _ := env.Output(ctx, "git", "-C", c.dest, "status", "--porcelain"); dirty != "" {
-		return StatusBlocked, c.dest + " has uncommitted changes; commit or stash them before the installer touches it", nil
-	}
 	head, err := env.Output(ctx, "git", "-C", c.dest, "rev-parse", "HEAD")
 	if err != nil {
 		return StatusBlocked, "cannot read HEAD of " + c.dest, nil
 	}
-	if shaRE.MatchString(c.ref) {
-		if strings.HasPrefix(head, c.ref) {
-			return StatusDone, shortRef(head), nil
-		}
-		// The pin is a minimum: a checkout already past it (an engineer on dev,
-		// kept current by `wander-tooling sync`) is left where it is, not moved back.
-		if _, err := env.Output(ctx, "git", "-C", c.dest, "merge-base", "--is-ancestor", c.ref, "HEAD"); err == nil {
-			return StatusDone, shortRef(head) + ", includes the pin " + shortRef(c.ref), nil
-		}
-		return StatusMissing, fmt.Sprintf("at %s, pinned %s; will fetch and check out the pin", shortRef(head), shortRef(c.ref)), nil
+	target, ref, err := c.resolveTarget(ctx, env)
+	if err != nil {
+		return StatusBlocked, err.Error(), nil
 	}
-	// A branch or tag was requested explicitly; accept whatever it resolves to.
-	return StatusDone, shortRef(head) + " (" + c.ref + ")", nil
+	status := StatusDone
+	detail := shortRef(head) + " (" + c.ref + ")"
+	if ref == "" {
+		// A pin is a minimum. Leave descendants where they are.
+		if strings.HasPrefix(head, c.ref) {
+			detail = shortRef(head)
+		} else if _, err := env.Output(ctx, "git", "-C", c.dest, "merge-base", "--is-ancestor", target, "HEAD"); err == nil {
+			detail = shortRef(head) + ", includes the pin " + shortRef(c.ref)
+		} else {
+			status = StatusMissing
+			detail = fmt.Sprintf("at %s, pinned %s; will fetch and check out the pin", shortRef(head), shortRef(c.ref))
+		}
+	} else if head != target {
+		status = StatusMissing
+		detail = fmt.Sprintf("at %s; will fetch and check out %s", shortRef(head), c.ref)
+	}
+	if err := c.requireClean(ctx, env, status == StatusMissing); err != nil {
+		return StatusBlocked, err.Error(), nil
+	}
+	return status, detail, nil
+}
+
+func (c *cloneStep) requireClean(ctx context.Context, env *Env, moving bool) error {
+	args := []string{"-C", c.dest, "status", "--porcelain", "--untracked-files=normal"}
+	if moving {
+		// Installed checkouts contain ignored build outputs. Only a move
+		// needs to guard against overwriting ignored files.
+		args = append(args, "--ignored")
+		// Status can hide edits under assume-unchanged or skip-worktree.
+		// Refuse to move if we cannot verify cleanliness without changing the index.
+		files, err := env.Output(ctx, "git", "-C", c.dest, "ls-files", "-v", "-z")
+		if err != nil {
+			return fmt.Errorf("cannot inspect index of %s: %w", c.dest, err)
+		}
+		for _, entry := range strings.Split(files, "\x00") {
+			if len(entry) > 0 && (entry[0] == 'S' || (entry[0] >= 'a' && entry[0] <= 'z')) {
+				return fmt.Errorf("cannot verify %s is clean: index hides working tree changes", c.dest)
+			}
+		}
+	}
+	dirty, err := env.Output(ctx, "git", args...)
+	if err != nil {
+		return fmt.Errorf("cannot check working tree of %s: %w", c.dest, err)
+	}
+	if dirty != "" {
+		return fmt.Errorf("%s has uncommitted changes; commit or stash them before the installer touches it", c.dest)
+	}
+	return nil
+}
+
+// An empty fetch ref denotes a minimum pin. Keep full local pins usable
+// offline, but check origin for named refs before treating a prefix as a pin.
+func (c *cloneStep) resolveTarget(ctx context.Context, env *Env) (commit, ref string, err error) {
+	hex := shaRE.MatchString(c.ref)
+	var localPin string
+	if hex {
+		ids, err := env.Output(ctx, "git", "-C", c.dest, "rev-parse", "--disambiguate="+c.ref)
+		if err != nil {
+			return "", "", fmt.Errorf("cannot check object ID %q: %w", c.ref, err)
+		}
+		if matches := strings.Fields(ids); len(matches) == 1 {
+			kind, err := env.Output(ctx, "git", "-C", c.dest, "cat-file", "-t", matches[0])
+			if err != nil {
+				return "", "", fmt.Errorf("cannot inspect object %q: %w", matches[0], err)
+			}
+			if kind == "commit" {
+				localPin = matches[0]
+				if len(c.ref) == 40 {
+					return localPin, "", nil
+				}
+			}
+		}
+	}
+	// Check must see upstream changes without fetching into the checkout.
+	branch, tag := "refs/heads/"+c.ref, "refs/tags/"+c.ref
+	out, err := env.Output(ctx, "git", "-C", c.dest, "ls-remote", "origin", branch, tag, tag+"^{}")
+	if err != nil {
+		// Offline, only accept a unique local commit without a conflicting
+		// tag or branch already known to this checkout.
+		if localPin != "" {
+			names, listErr := env.Output(ctx, "git", "-C", c.dest, "for-each-ref", "--format=%(refname)", branch, tag, "refs/remotes/origin/"+c.ref)
+			if listErr == nil && names == "" {
+				return localPin, "", nil
+			}
+		}
+		return "", "", fmt.Errorf("cannot query origin for %q: %w", c.ref, err)
+	}
+	refs := make(map[string]string)
+	for _, line := range strings.Split(out, "\n") {
+		if id, name, ok := strings.Cut(line, "\t"); ok {
+			refs[name] = id
+		}
+	}
+	// Prefer branches, then peeled annotated tags, then lightweight tags.
+	for _, name := range []string{branch, tag + "^{}", tag} {
+		if id := refs[name]; id != "" {
+			return id, strings.TrimSuffix(name, "^{}"), nil
+		}
+	}
+	if localPin != "" {
+		return localPin, "", nil
+	}
+	if hex {
+		// The pinned commit may only become available after fetching.
+		return c.ref, "", nil
+	}
+	return "", "", fmt.Errorf("cannot resolve origin branch or tag %q", c.ref)
 }
 
 func (c *cloneStep) Apply(ctx context.Context, env *Env) error {
-	if !IsDir(filepath.Join(c.dest, ".git")) {
+	existing := IsDir(filepath.Join(c.dest, ".git"))
+	if !existing {
 		if err := os.MkdirAll(filepath.Dir(c.dest), 0o755); err != nil && !env.DryRun {
 			return err
 		}
 		if err := env.Run(ctx, "", "git", "clone", c.repo, c.dest); err != nil {
 			return err
 		}
-	} else if err := env.Run(ctx, c.dest, "git", "fetch", "--quiet", "origin"); err != nil {
-		return err
 	}
-	// Detached checkout of the pin. For a branch name this still lands on the
-	// remote-tracking tip rather than a possibly stale local branch.
+
 	target := c.ref
-	if !shaRE.MatchString(c.ref) {
-		target = "origin/" + c.ref
+	fetch := []string{"fetch", "--quiet", "origin"}
+	if !env.DryRun {
+		commit, ref, err := c.resolveTarget(ctx, env)
+		if err != nil {
+			return err
+		}
+		target = commit
+		// A single-branch clone's default fetch may exclude this ref.
+		if ref != "" {
+			fetch = append(fetch, ref)
+		}
 	}
-	if err := env.Run(ctx, c.dest, "git", "checkout", "--quiet", "--detach", target); err != nil {
+	if existing {
+		if err := env.Run(ctx, c.dest, "git", fetch...); err != nil {
+			return err
+		}
+	}
+	if !env.DryRun {
+		if err := c.requireClean(ctx, env, true); err != nil {
+			return err
+		}
+	}
+	if err := env.Run(ctx, c.dest, "git", "checkout", "--quiet", "--no-overwrite-ignore", "--detach", target); err != nil {
 		return fmt.Errorf("checkout %s: %w (does the revision exist upstream?)", c.ref, err)
 	}
 	return nil
