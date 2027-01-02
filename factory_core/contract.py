@@ -39,7 +39,7 @@ from typing import Any
 # --------------------------------------------------------------------------- #
 
 _PARAM_SEGMENT = re.compile(r"\{[^}]*\}")
-_SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.\-]*://[^/]*")
+_SCHEME = re.compile(r"^[a-zA-Z][a-zA-Z0-9+.\-]*://[^/?#]*")
 
 
 def normalize_path(path: str) -> str:

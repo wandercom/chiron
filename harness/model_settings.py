@@ -1,12 +1,18 @@
-"""Resolve role choices without approving models or substituting after failures.
+"""Resolve role choices without approving models.
 
 User arguments/environment override local defaults, which override shipped defaults.
-An empty model delegates to the selected CLI's configuration and built-in default.
+An empty model delegates to the selected CLI's configuration and built-in default, except for
+Claude Code: a seat that names none runs on ``CLAUDE_MODEL``, so a stronger and dearer model set
+up for a person's own work never reaches a run by itself. ``EXCEPTIONAL`` names the families kept
+for a job its operator called exceptional; run_policy.py holds each start to it.
+What takes over when a model has used up its plan is the operator's choice too: the
+``next_best`` list and ``[overage]`` are validated here and applied by next_best.py.
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import re
 import shutil
@@ -22,10 +28,16 @@ NATIVE_FAMILIES = (
     (("claude", "opus", "sonnet", "haiku", "fable"), ("claude",)),
     (("gpt", "codex", "sol", "o1", "o3", "o4"), ("codex", "codex-interactive")),
     (("gemini", "argon"), ("agy",)),
-    (("grok",), ("grok",)),
+    # Cursor is the supported route for Grok; the Grok CLI has no adapter (owner, 2026-12-29).
+    (("grok",), ("cursor-agent",)),
     (("composer",), ("cursor-agent",)),
     (("muse", "llama"), ("muse",)),
 )
+#: What Claude Code runs on where nobody named a model.
+CLAUDE_MODEL = "claude-opus-5-6"
+#: Model families that start only in a run created with a reason (``create --exceptional``).
+EXCEPTIONAL = ("fable",)
+#: The Claude families any run may use.
 DEFAULTS = {
     role: {"agent": "agy" if role == "orchestrator" else "codex", "model": "", "effort": ""}
     for role in ROLES
@@ -39,7 +51,8 @@ def configuration(env: Mapping[str, str]) -> dict:
     if path.exists() or "FACTORY_CONFIG" in env:
         with path.open("rb") as stream:
             config = tomllib.load(stream)
-        unknown = config.keys() - {"roles", "system_one"}
+        unknown = config.keys() - {"roles", "system_one", "run_rules", "next_best", "overage",
+                                   "antigravity"}
         roles = config.get("roles", {})
         if unknown or not isinstance(roles, dict) or roles.keys() - set(ROLES):
             raise ValueError(f"invalid role defaults in {path}")
@@ -48,25 +61,66 @@ def configuration(env: Mapping[str, str]) -> dict:
                 raise ValueError(f"invalid settings for {name} in {path}")
             if any(not isinstance(v, str) or "\0" in v for v in settings.values()):
                 raise ValueError(f"role choices must be literal strings in {path}")
+        # Older files may still hold this; nothing reads a shell profile any more.
         screen = config.get("system_one", {})
         if (not isinstance(screen, dict) or screen.keys() - {"profile"}
                 or ("profile" in screen and not isinstance(screen["profile"], bool))):
             raise ValueError(f"invalid System One settings in {path}")
+        rules = config.get("run_rules")
+        if rules is not None and (
+                not isinstance(rules, dict) or not {"file"} <= rules.keys() <= {"file", "engine"}
+                or any(not isinstance(v, str) or not v.strip() for v in rules.values())):
+            raise ValueError(f"[run_rules] needs a file and may name an engine in {path}")
+        following = config.get("next_best", [])
+        if not isinstance(following, list) or any(
+                not isinstance(choice, dict) or not choice.get("agent")
+                or choice.keys() - set(FIELDS)
+                or any(not isinstance(v, str) or "\0" in v for v in choice.values())
+                for choice in following):
+            raise ValueError(f"each [[next_best]] names an agent and may name its model and "
+                             f"effort in {path}")
+        overage = config.get("overage", {})
+        approved = overage.get("approved", []) if isinstance(overage, dict) else None
+        if (not isinstance(approved, list) or overage.keys() - {"approved"}
+                or any(not isinstance(v, str) or not v.strip() for v in approved)):
+            raise ValueError(f"[overage] approved lists agents, agent/model names or \"*\" "
+                             f"in {path}")
+        antigravity = config.get("antigravity", {})
+        named = antigravity.get("kindex", []) if isinstance(antigravity, dict) else None
+        # A name goes into a permission rule: nothing that could widen one.
+        if (not isinstance(named, list) or antigravity.keys() - {"kindex"}
+                or any(not isinstance(v, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", v)
+                       for v in named)):
+            raise ValueError(f"[antigravity] kindex lists connection names in {path}")
         return config
     return {}
 
 
-def system_one_profile(environ: Mapping[str, str] | None = None) -> bool:
-    """Resolve explicit profile permission; never inspect a profile or credential value."""
-    env = os.environ if environ is None else environ
-    configured = configuration(env).get("system_one", {}).get("profile", False)
-    if "FACTORY_SYSTEM_ONE_PROFILE" in env:
-        value = env["FACTORY_SYSTEM_ONE_PROFILE"]
-        if value not in {"0", "1"}:
-            raise ValueError("FACTORY_SYSTEM_ONE_PROFILE must be 0 or 1")
-        return value == "1"
-    return configured
+def kindex(env: Mapping[str, str]) -> list[str]:
+    """The connections the operator says are their Kindex, by Antigravity's names for them.
+    Without a list it is ``kindex``, the name `kin setup-antigravity-mcp` gives it."""
+    return list(configuration(env).get("antigravity", {}).get("kindex", ["kindex"]))
 
+
+def settled_model(agent: str, model: str) -> str:
+    """The model a seat is started with: the one that was named, or Factory's for Claude Code."""
+    return model or (CLAUDE_MODEL if agent == "claude" else "")
+
+
+def settled(agent: str, model: str) -> bool:
+    """Whether the name is one model's own. Claude Code's short names (``opus``, ``best``,
+    ``sonnet[1m]``), which are single words, and no name at all are whatever its settings make of
+    them at each start, so the same words can start another model the next time."""
+    return agent != "claude" or not re.fullmatch(r"[a-z]*(\[[^]]*\])?", model.lower())
+
+
+def needs_reason(agent: str, model: str) -> str:
+    """Why this model starts only in a run created with a reason, or "" when any run may use it."""
+    if not set(re.split(r"[^a-z]+", model.lower())).isdisjoint(EXCEPTIONAL):
+        return f"{model} is kept for exceptional jobs"
+    if not settled(agent, model):
+        return f"{model or 'no name'} does not say which Claude model runs"
+    return ""
 
 
 def _native_adapter(agent: str) -> str:
@@ -119,15 +173,33 @@ def selection_with_origin(
             origins.update(model=(origin, True), effort=(origin, True))
         chosen.update(layer)
         origins.update({field: (origin, False) for field in layer})
+
+    # A switch to Ollama discards the previous agent's model. A surviving
+    # --model or FACTORY_VALIDATOR_MODEL wins even when deliberately empty.
+    model_origin, reset_by_agent = origins["model"]
+    if (
+        role == "validator"
+        and chosen["agent"] == "ollama"
+        and "FACTORY_VALIDATOR_OLLAMA_MODEL" in env
+        and (reset_by_agent or model_origin in {"local-config", "shipped-default"})
+    ):
+        chosen["model"] = env["FACTORY_VALIDATOR_OLLAMA_MODEL"]
+        origins["model"] = ("environment", False)
+    settled = settled_model(chosen["agent"], chosen["model"])
+    if settled != chosen["model"]:
+        chosen["model"] = settled
+        origins["model"] = ("shipped-default", False)
     return chosen, origins
 
 
-def validate_selection(chosen: Mapping[str, str]) -> None:
+def validate_selection(chosen: Mapping[str, str], role: str | None = None) -> None:
     if not chosen["agent"] or any("\0" in value for value in chosen.values()):
         raise RouteSelectionError(
             "invalid-selection", "role choices must name an agent and contain no NUL bytes",
         )
     require_native_model(chosen["agent"], chosen["model"])
+    if role in {"coder", "tester"} or chosen["effort"] == "persistent":
+        author_effort(chosen["agent"], chosen["effort"], chosen["model"])
 
 
 def resolve(
@@ -137,7 +209,7 @@ def resolve(
     environ: Mapping[str, str] | None = None,
 ) -> dict[str, str]:
     chosen, _ = selection_with_origin(role, explicit=explicit, environ=environ)
-    validate_selection(chosen)
+    validate_selection(chosen, role)
     return chosen
 
 
@@ -149,8 +221,16 @@ def executable_on_path(name: str, path: str) -> str | None:
     return found if os.path.isabs(found) else os.path.join(os.getcwd(), found)
 
 
-def author_effort(agent: str, effort: str) -> None:
+def author_effort(agent: str, effort: str, model: str = "") -> None:
     """The author-launch syntax, independent of provider availability."""
+    # This is the native Codex reasoning option, not the resident-lane flag.
+    if effort == "persistent":
+        if agent not in {"codex", "codex-interactive"} or model != "gpt-6.3-astra":
+            raise RouteSelectionError(
+                "invalid-selection",
+                "persistent effort requires hosted Codex and explicit gpt-6.3-astra",
+            )
+        return
     if effort not in {"", "minimal", "low", "medium", "high", "xhigh", "max"}:
         raise RouteSelectionError(
             "invalid-selection", "--effort must be minimal|low|medium|high|xhigh|max",
@@ -160,6 +240,41 @@ def author_effort(agent: str, effort: str) -> None:
             "invalid-selection",
             f"{agent} takes its effort from the model name or config, not --effort",
         )
+
+
+def retained_codex_effort(record: object, original_model: str) -> str:
+    """Validate metadata only; never authorize or perform session recovery."""
+    if not isinstance(record, dict):
+        raise ValueError("turn record metadata is malformed")
+    effort = record.get("effort", "")
+    model = record.get("model", "")
+    if not isinstance(effort, str) or not isinstance(model, str):
+        raise ValueError("turn record metadata is malformed")
+    if effort == "persistent" and (
+        record.get("agent") not in ("codex", "codex-interactive")
+        or model != original_model
+    ):
+        raise ValueError("turn record adapter/model differs from original launch")
+    author_effort("codex-interactive", effort, model)
+    return effort
+
+
+def read_retained_codex_effort(path: Path, original_model: str) -> str:
+    """Read only literal turn metadata; duplicate or non-JSON values are malformed."""
+    def unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        result: dict[str, object] = {}
+        for key, value in pairs:
+            if key in result:
+                raise ValueError("turn record metadata is malformed")
+            result[key] = value
+        return result
+
+    def invalid_constant(value: str) -> None:
+        raise ValueError("turn record metadata is malformed")
+
+    with path.open(encoding="utf-8") as stream:
+        record = json.load(stream, object_pairs_hook=unique, parse_constant=invalid_constant)
+    return retained_codex_effort(record, original_model)
 
 
 def author_local_model(agent: str, model: str, legacy: str = "") -> str:
@@ -219,8 +334,7 @@ def require_native_model(agent: str, model: str) -> None:
     if agent == "grok":
         raise RouteSelectionError(
             "native-adapter-unsupported",
-            f"Grok model {model!r} requires native Grok, but Factory has no Grok adapter; "
-            "choose an explicitly supported native route or wait for its adapter"
+            f"the Grok CLI has no Factory adapter; run Grok model {model!r} on cursor-agent"
         )
     if agent in LOCAL_ADAPTERS or agent == "kickoff" or not model:
         return
@@ -229,10 +343,9 @@ def require_native_model(agent: str, model: str) -> None:
         if (any(name == prefix or name.startswith(prefix + "-") for prefix in prefixes)
                 and agent not in native):
             route = " or ".join(native)
-            suffix = "; Factory has no Grok adapter" if native == ("grok",) else ""
             raise RouteSelectionError(
                 "native-route-mismatch",
-                f"model {model!r} cannot run on {agent!r}; use native {route}{suffix}; "
+                f"model {model!r} cannot run on {agent!r}; use native {route}; "
                 "no model or harness was substituted"
             )
 

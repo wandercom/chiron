@@ -308,6 +308,28 @@ def test_legacy_retained_prompts_are_not_rewritten_on_start(started_run) -> None
         assert (root / relative).read_bytes() == original
 
 
+@pytest.mark.parametrize("agent", ["agy", "codex"])
+def test_a_run_from_before_reporting_identities_resumes_with_its_saved_prompt(
+    started_run, monkeypatch: pytest.MonkeyPatch, agent: str
+) -> None:
+    # Claim: a run whose saved Validator prompt names the run, not its folder, still starts
+    # again on those same bytes.
+    # Falsifier: the instruction for such a run is reworded, so its resume is refused with
+    # "retained initial coordinator prompt changed".
+    root, _, _, capture, _ = started_run
+    monkeypatch.setenv("FACTORY_VALIDATOR_AGENT", agent)
+    path = root / "harness.json"
+    document = json.loads(path.read_text())
+    del document["dash_reporting_instance"]
+    path.write_text(json.dumps(document))
+    capture()
+    saved = root / "validator" / "initial-prompt.txt"
+    original = saved.read_bytes()
+    assert b"Use dash_status.py update --run RUN --seat validator --state STATE" in original
+    capture()
+    assert saved.read_bytes() == original
+
+
 def test_legacy_kickoff_brief_is_not_rewritten_on_start(
     started_run, monkeypatch: pytest.MonkeyPatch
 ) -> None:

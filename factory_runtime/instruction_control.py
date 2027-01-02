@@ -543,6 +543,17 @@ def verify_effective_directive_contract(
         )
 
 
+def _canonical_heading_start(doctrine: str, marker: str) -> int:
+    """Require a complete heading line and reject repeated markers even in prose."""
+
+    heading = re.search(rf"^{re.escape(marker)}\r?$", doctrine, flags=re.MULTILINE)
+    if heading is None or doctrine.count(marker) != 1:
+        raise InstructionControlError(
+            "INVALID_ROLE_CONTRACT", "canonical role doctrine headings are missing or duplicated"
+        )
+    return heading.start()
+
+
 def compile_role_contract(*, doctrine_bytes: bytes, role: str) -> dict[str, Any]:
     """Compile the shared foundation plus exactly one canonical role section."""
 
@@ -557,19 +568,13 @@ def compile_role_contract(*, doctrine_bytes: bytes, role: str) -> dict[str, Any]
         raise InstructionControlError(
             "INVALID_ROLE_CONTRACT", "role doctrine is not UTF-8"
         ) from exc
-    shared_marker = "## Shared foundation"
-    role_markers = {
-        name: f"## Directive — {role_title}" for name, role_title in _ROLE_TITLES.items()
+    shared_start = _canonical_heading_start(doctrine, "## Shared foundation")
+    role_starts = {
+        name: _canonical_heading_start(doctrine, f"## Directive — {role_title}")
+        for name, role_title in _ROLE_TITLES.items()
     }
-    if doctrine.count(shared_marker) != 1 or any(
-        doctrine.count(marker) != 1 for marker in role_markers.values()
-    ):
-        raise InstructionControlError(
-            "INVALID_ROLE_CONTRACT", "canonical role doctrine headings are missing or duplicated"
-        )
-    shared_start = doctrine.index(shared_marker)
-    first_role = min(doctrine.index(marker) for marker in role_markers.values())
-    role_start = doctrine.index(role_markers[role])
+    first_role = min(role_starts.values())
+    role_start = role_starts[role]
     later = [
         match.start()
         for match in re.finditer(r"^## ", doctrine, flags=re.MULTILINE)

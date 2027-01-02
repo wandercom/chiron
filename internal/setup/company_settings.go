@@ -1,0 +1,119 @@
+package setup
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/url"
+	"os"
+	"regexp"
+	"strings"
+)
+
+// CompanySettings is operator-provided setup data, not a grant. It contains
+// no credential values, and is never loaded from an implicit repository path.
+type CompanySettings struct {
+	SchemaVersion int              `json:"schema_version"`
+	Kinbase       *KinbaseSettings `json:"kinbase,omitempty"`
+	// Policy named the files of a guard that setup no longer installs. It has
+	// no effect, and is read so that a settings file which still has it loads.
+	Policy *AgentPolicySettings `json:"agent_policy,omitempty"`
+}
+
+type KinbaseSettings struct {
+	URL            string `json:"url"`
+	OIDCClientID   string `json:"oidc_client_id"`
+	RootPublicKey  string `json:"root_public_key"`
+	DopplerProject string `json:"doppler_project"`
+	DopplerConfig  string `json:"doppler_config"`
+	FactsTokenName string `json:"facts_token_name"`
+	OIDCSecretName string `json:"oidc_client_secret_name"`
+}
+
+type AgentPolicySettings struct {
+	OpenCodeFilename string `json:"opencode_filename"`
+	PiFilename       string `json:"pi_filename"`
+}
+
+const maxCompanyConfigBytes = 64 * 1024
+
+// LoadCompanySettings accepts only one bounded, versioned, typed object from
+// the explicitly chosen local file. No credentials or raw file data are
+// included in errors. No provider is contacted by loading/validating it.
+func LoadCompanySettings(path string) (CompanySettings, error) {
+	var s CompanySettings
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxCompanyConfigBytes {
+		return s, fmt.Errorf("company settings must be a regular file at most %d bytes", maxCompanyConfigBytes)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return s, fmt.Errorf("cannot open company settings: %w", err)
+	}
+	defer f.Close()
+	st, err := f.Stat()
+	if err != nil || !st.Mode().IsRegular() || st.Size() > maxCompanyConfigBytes {
+		return s, fmt.Errorf("company settings must be a regular file at most %d bytes", maxCompanyConfigBytes)
+	}
+	b, err := io.ReadAll(io.LimitReader(f, maxCompanyConfigBytes+1))
+	if err != nil || len(b) > maxCompanyConfigBytes {
+		return s, fmt.Errorf("cannot read bounded company settings")
+	}
+	d := json.NewDecoder(bytes.NewReader(b))
+	d.DisallowUnknownFields()
+	if err := d.Decode(&s); err != nil {
+		return CompanySettings{}, fmt.Errorf("invalid company settings JSON or unknown field")
+	}
+	if err := d.Decode(new(any)); err != io.EOF {
+		return CompanySettings{}, fmt.Errorf("company settings must contain exactly one JSON object")
+	}
+	if err := s.Validate(); err != nil {
+		return CompanySettings{}, err
+	}
+	return s, nil
+}
+
+var (
+	settingIdentifier = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9_.-]{0,253}$`)
+	secretIdentifier  = regexp.MustCompile(`^[A-Z][A-Z0-9_]{0,127}$`)
+	rootPublicKey     = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
+)
+
+func (s CompanySettings) Validate() error {
+	if s.SchemaVersion != 1 {
+		return fmt.Errorf("company settings schema_version must be 1")
+	}
+	if s.Kinbase != nil {
+		if err := s.Kinbase.validate(); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (k KinbaseSettings) validate() error {
+	u, err := url.Parse(k.URL)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil ||
+		u.RawQuery != "" || u.ForceQuery || u.Fragment != "" || u.Opaque != "" ||
+		!(u.Path == "" || u.Path == "/") || u.RawPath != "" || strings.TrimSpace(k.URL) != k.URL {
+		return fmt.Errorf("kinbase.url must be an HTTPS origin without credentials, query, or fragment")
+	}
+	for _, v := range []struct{ name, val string }{
+		{"oidc_client_id", k.OIDCClientID}, {"doppler_project", k.DopplerProject}, {"doppler_config", k.DopplerConfig},
+	} {
+		if !settingIdentifier.MatchString(v.val) {
+			return fmt.Errorf("kinbase.%s must be a nonempty identifier", v.name)
+		}
+	}
+	if !rootPublicKey.MatchString(k.RootPublicKey) {
+		return fmt.Errorf("kinbase.root_public_key must be the 64-hex-character public key")
+	}
+	if !secretIdentifier.MatchString(k.FactsTokenName) || !secretIdentifier.MatchString(k.OIDCSecretName) {
+		return fmt.Errorf("kinbase secret references must be nonempty uppercase names (not values)")
+	}
+	if k.FactsTokenName == k.OIDCSecretName {
+		return fmt.Errorf("kinbase token and client-secret references must be distinct")
+	}
+	return nil
+}

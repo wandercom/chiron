@@ -68,6 +68,17 @@ case "$AGENT" in
     [ "${CURSOR_EXEC##*/}" = cursor-agent ] || fail "Cursor requires the dedicated cursor-agent executable"
     VERSION=$(provider "$CURSOR_EXEC" --version 2>/dev/null) || \
       fail "cursor-agent CLI is not runnable ($(at "$CURSOR_EXEC"))"
+    if [[ "$VERSION" =~ ^[Gg]rok(\ [Bb]uild)?\ [0-9] ]]; then
+      # Grok Build, which installs itself under this name (grok_build.py). It takes every option
+      # a lane passes and lists only some in its help, so it is asked to take them: it refuses
+      # an option it does not know before it answers --version, and starts nothing.
+      SAID=$(provider "$CURSOR_EXEC" --workspace "$PWD" --trust --model any \
+        --resume=00000000-0000-4000-8000-000000000000 --version 2>&1) || \
+        fail "cursor-agent is Grok Build and does not take a lane's options ($VERSION at $(at "$CURSOR_EXEC")): ${SAID%%$'\n'*}"
+      CONTRACT="grok-build-native-terminal-v1"
+      printf '%s\n%s' "$CONTRACT" "$VERSION"
+      exit 0
+    fi
     HELP=$(provider "$CURSOR_EXEC" --help 2>/dev/null) || HELP=""
     # The interactive program; no print-mode flag is required because none is used.
     # Nor any blanket approval flag; --trust (every turn passes it) trusts only the lane's clone.

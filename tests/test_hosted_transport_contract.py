@@ -4,6 +4,7 @@ Oracle: tests/contracts/hosted_transport.md, approved hosted-only scope. These t
 intentionally cannot qualify Signet enforcement; required security must refuse.
 """
 
+import fcntl
 import hashlib
 import importlib
 import json
@@ -21,11 +22,13 @@ pytest_plugins = ["tests.test_native_claude_contract"]
 
 SID = "12345678-1234-4234-8234-123456789abc"
 FAKE = r"""
-import json, os, pathlib, sys, time, threading, queue
+import fcntl, json, os, pathlib, sys, time, threading, queue
 
 folder = pathlib.Path(__file__).parent
 agent = pathlib.Path(sys.argv[0]).name
 args = sys.argv[1:]
+# Held until this process ends, however it ends: read_log() sees by it that the log has a writer.
+fcntl.flock(os.open(folder / "rpc.jsonl", os.O_WRONLY | os.O_CREAT, 0o644), fcntl.LOCK_SH)
 
 
 def log(**r):
@@ -419,6 +422,21 @@ while True:
 """
 
 
+def read_log(path):
+    """The stand-in's log. A last line without its newline is skipped only while a stand-in runs."""
+
+    if not path.exists():
+        return []
+    with path.open() as log:
+        try:
+            fcntl.flock(log, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            text = log.read()
+        except BlockingIOError:
+            text = log.read()
+            text = text[: text.rfind("\n") + 1]
+    return [json.loads(line) for line in text.splitlines()]
+
+
 def until(predicate, child=None, diagnostic=None):
     end = time.monotonic() + 7
     while time.monotonic() < end:
@@ -509,8 +527,7 @@ def hosted(tmp_path, monkeypatch, request):
             return p
 
         def rows(self):
-            p = folder / "rpc.jsonl"
-            return [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
+            return read_log(folder / "rpc.jsonl")
 
         def state(self):
             p = folder / "coder-persistent.json"
@@ -760,6 +777,9 @@ def test_active_turn_respects_native_queue_or_acp_busy_boundary(hosted):
         assert len(wire_prompts) == 1, "second ACP write was buffered during unresolved first turn"
         assert result.get("state") != "observed"
     else:
+        # The provider can log its turn before the wrapper has heard of it. Until then the lane
+        # answers busy, takes nothing and never comes back to it, so the sender has to ask again.
+        until(lambda: lane.send(mid).get("state") != "busy", p, lane.root / "wrapper-0.log")
         until(
             lambda: len([r for r in lane.rows() if "prompt" in r]) == 2,
             p,

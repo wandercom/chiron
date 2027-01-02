@@ -38,6 +38,17 @@ def _path_env(layout: inst.Layout, tmp_path: Path) -> str:
     claude_dir.mkdir(exist_ok=True)
     (claude_dir / "claude").write_text("#!/bin/sh\n", encoding="utf-8")
     (claude_dir / "claude").chmod(0o755)
+    for name, option, banner in (
+        ("kin", "--version", "kin 0.48.0"),
+        ("kindex-lite", "--help", "Usage: kindex-lite"),
+        ("tmux", "-V", "tmux 3.4"),
+    ):
+        executable = claude_dir / name
+        executable.write_text(
+            f'#!/bin/sh\n[ "$#" = 1 ] && [ "$1" = "{option}" ] || exit 2\necho "{banner}"\n',
+            encoding="utf-8",
+        )
+        executable.chmod(0o755)
     return os.pathsep.join([str(layout.bindir), str(claude_dir)])
 
 

@@ -151,16 +151,22 @@ class _Module:
         self.take(b")")
         return args
 
-    def call(self) -> Call:
-        name, start = self.take()
-        binding = self.imports.get(name.decode())
-        if binding is None or self.current != b"(":
+    def call_site(self) -> tuple[str, Span, list[_Argument]]:
+        raw, start = self.take()
+        name = raw.decode()
+        if not valid_name(name, binding=True) or self.current != b"(":
             raise Unsupported("unsupported-call-or-statement")
         args = self.arguments()
-        return Call(binding, (start, self.end), args)
+        return name, (start, self.end), args
+
+    def imported_binding(self, name: str) -> _Binding:
+        binding = self.imports.get(name)
+        if binding is None:
+            raise Unsupported("unsupported-call-or-statement")
+        return binding
 
     def parse(self) -> list[Call]:
-        calls = []
+        sites = []
         while self.current:
             if self.current == b";":
                 self.take()
@@ -182,12 +188,13 @@ class _Module:
             elif _string(self.current):
                 self.take()
             else:
-                calls.append(self.call())
+                sites.append(self.call_site())
             if self.current not in (b"", b";") and not _NEWLINE.search(
                 self.data, self.end, self.tokens[self.i][1]
             ):
                 raise Unsupported("unsupported-statement-boundary")
-        return calls
+        # Static imports bind throughout the module, including before their declarations.
+        return [Call(self.imported_binding(name), span, args) for name, span, args in sites]
 
 
 def direct_calls(data: bytes) -> list[Call]:

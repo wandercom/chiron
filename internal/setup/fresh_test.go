@@ -67,10 +67,38 @@ func python312(extra map[string]string) map[string]string {
 	return py
 }
 
+// The pinned devshell has no Intel Mac build, so an Intel Mac stops before its
+// checkout moves there. Everyone else, and a ref the person chose, goes on.
+func TestAnIntelMacStopsBeforeItsDevshellMoves(t *testing.T) {
+	older := allComponents()
+	older.DevshellRef = "cef6c1a9fc25e050e3f08e48eaffaace4937bee7"
+	for _, c := range []struct {
+		name, goarch, translated string
+		o                        Options
+		want                     bool
+	}{
+		{"Intel", "amd64", "0", allComponents(), true},
+		{"Apple silicon", "arm64", "0", allComponents(), false},
+		{"Intel program on Apple silicon", "amd64", "1", allComponents(), false},
+		{"without the devshell", "amd64", "0", kindexOptions(), false},
+		{"on an older devshell", "amd64", "0", older, false},
+	} {
+		env := testEnv(t, c.o)
+		fakeMachine{"sysctl": {"-n sysctl.proc_translated": c.translated}}.install(t, env)
+		next, got := intelMac(context.Background(), env, "darwin", c.goarch)
+		if got != c.want {
+			t.Errorf("%s: stopped = %v, want %v", c.name, got, c.want)
+		}
+		if got && !strings.Contains(next.Text, "--components kindex") {
+			t.Errorf("%s: no way forward in %q", c.name, next.Text)
+		}
+	}
+}
+
 func TestPreflightNamesEveryMissingBuildToolAtOnce(t *testing.T) {
 	env := testEnv(t, kindexOptions())
 	fakeMachine{"git": nil, "curl": nil, "bash": nil, "apt-get": nil}.install(t, env)
-	next := installGaps(env, (&preflightStep{}).gaps(context.Background(), env, "linux"), "linux")
+	next, _ := installGaps(env, (&preflightStep{}).gaps(context.Background(), env, "linux"), "linux")
 	for _, want := range []string{"a C compiler", "make", "Python 3.12 or newer"} {
 		if !strings.Contains(next.Text, want) {
 			t.Errorf("%q not named: %s", want, next.Text)
@@ -87,7 +115,7 @@ func TestPreflightForTheFactoryAloneNamesMakeNotACompiler(t *testing.T) {
 	o.Components = []Component{ComponentFactory}
 	env := testEnv(t, o)
 	fakeMachine{"git": nil, "curl": nil, "bash": nil, "apt-get": nil}.install(t, env)
-	next := installGaps(env, (&preflightStep{}).gaps(context.Background(), env, "linux"), "linux")
+	next, _ := installGaps(env, (&preflightStep{}).gaps(context.Background(), env, "linux"), "linux")
 	if !strings.Contains(next.Text, "make") || strings.Contains(next.Text, "a C compiler") {
 		t.Fatalf("want make named and no C compiler: %s", next.Text)
 	}
@@ -98,7 +126,7 @@ func TestPreflightFindsAPythonWithoutVenv(t *testing.T) {
 	env := testEnv(t, kindexOptions())
 	fakeMachine{"git": nil, "curl": nil, "bash": nil, "cc": nil, "make": nil, "apt-get": nil,
 		"python3.12": python312(map[string]string{"-c import venv, ensurepip": fail})}.install(t, env)
-	next := installGaps(env, (&preflightStep{}).gaps(context.Background(), env, "linux"), "linux")
+	next, _ := installGaps(env, (&preflightStep{}).gaps(context.Background(), env, "linux"), "linux")
 	if !strings.Contains(next.Text, "venv module") || len(next.Cmds) != 1 || !strings.HasSuffix(next.Cmds[0], "apt-get install -y python3.12-venv") {
 		t.Fatalf("expected python3.12-venv, got %q %q", next.Text, next.Cmds)
 	}
@@ -108,10 +136,106 @@ func TestPreflightFindsAPythonWithoutVenv(t *testing.T) {
 func TestPreflightOnAMacAsksForTheCommandLineTools(t *testing.T) {
 	env := testEnv(t, kindexOptions())
 	fakeMachine{"git": nil, "curl": nil, "bash": nil, "cc": nil, "make": nil, "xcode-select": {"-p": fail}}.install(t, env)
-	next := installGaps(env, (&preflightStep{}).gaps(context.Background(), env, "darwin"), "darwin")
+	next, _ := installGaps(env, (&preflightStep{}).gaps(context.Background(), env, "darwin"), "darwin")
 	cmds := strings.Join(next.Cmds, "\n")
 	if !strings.Contains(next.Text, "Command Line Tools") || !strings.Contains(cmds, "xcode-select --install") || !strings.Contains(cmds, "brew install python@3.13") {
 		t.Fatalf("expected the Command Line Tools and Python, got %q %q", next.Text, next.Cmds)
+	}
+}
+
+func TestPreflightBlockedDetailNamesHomebrewFirst(t *testing.T) {
+	for _, answer := range []string{"", fail} {
+		env := testEnv(t, kindexOptions())
+		fakeMachine{"git": nil, "curl": nil, "bash": nil, "xcode-select": {"-p": answer}}.install(t, env)
+		gaps := (&preflightStep{}).gaps(context.Background(), env, "darwin")
+		_, detail := installGaps(env, gaps, "darwin")
+		hint := strings.Index(detail, "Homebrew comes first: https://brew.sh.")
+		cmd := strings.Index(detail, "brew install python@3.13")
+		if hint < 0 || cmd <= hint {
+			t.Fatalf("expected Homebrew before the Python command, got %q", detail)
+		}
+	}
+}
+
+func TestPreflightIgnoresBrewDirectory(t *testing.T) {
+	env := testEnv(t, kindexOptions())
+	fakeMachine{"git": nil, "curl": nil, "bash": nil, "xcode-select": nil}.install(t, env)
+	bin := filepath.Join(t.TempDir(), ".local", "bin")
+	must(t, os.MkdirAll(filepath.Join(bin, "brew"), 0o755))
+	env.searchDirs = []string{bin}
+
+	gaps := (&preflightStep{}).gaps(context.Background(), env, "darwin")
+	next, detail := installGaps(env, gaps, "darwin")
+	const hint = "Homebrew comes first: https://brew.sh."
+	if !strings.Contains(next.Text, hint) || !strings.Contains(detail, hint+" (brew install python@3.13)") {
+		t.Fatalf("expected Homebrew before installing Python, got %q and %q", next.Text, detail)
+	}
+}
+
+func TestPreflightIgnoresBrewNotExecutableByOwner(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root can run a file without its execute bit")
+	}
+	env := testEnv(t, kindexOptions())
+	fakeMachine{"git": nil, "curl": nil, "bash": nil, "xcode-select": nil}.install(t, env)
+	bin := filepath.Join(t.TempDir(), ".local", "bin")
+	must(t, os.MkdirAll(bin, 0o755))
+	path := filepath.Join(bin, "brew")
+	must(t, os.WriteFile(path, nil, 0o600))
+	must(t, os.Chmod(path, 0o641))
+	env.searchDirs = []string{bin}
+
+	gaps := (&preflightStep{}).gaps(context.Background(), env, "darwin")
+	next, detail := installGaps(env, gaps, "darwin")
+	const hint = "Homebrew comes first: https://brew.sh."
+	if !strings.Contains(next.Text, hint) || !strings.Contains(detail, hint+" (brew install python@3.13)") {
+		t.Fatalf("expected Homebrew before installing Python, got %q and %q", next.Text, detail)
+	}
+}
+
+func TestPreflightFindsBrewAfterDirectory(t *testing.T) {
+	env := testEnv(t, kindexOptions())
+	fakeMachine{"git": nil, "curl": nil, "bash": nil, "xcode-select": nil}.install(t, env)
+	root := t.TempDir()
+	nix := filepath.Join(root, ".nix-profile", "bin")
+	bin := filepath.Join(root, "opt", "homebrew", "bin")
+	must(t, os.MkdirAll(filepath.Join(nix, "brew"), 0o755))
+	must(t, os.MkdirAll(bin, 0o755))
+	must(t, os.WriteFile(filepath.Join(bin, "brew"), []byte("#!/bin/sh\n"), 0o755))
+	env.searchDirs = []string{nix, bin}
+
+	gaps := (&preflightStep{}).gaps(context.Background(), env, "darwin")
+	next, detail := installGaps(env, gaps, "darwin")
+	if next.Text != "Missing: Python 3.12 or newer." || detail != "missing Python 3.12 or newer (brew install python@3.13)" {
+		t.Fatalf("expected only Python guidance, got %q and %q", next.Text, detail)
+	}
+}
+
+func TestPreflightHomebrewPrerequisite(t *testing.T) {
+	const missingPython = "Missing: Python 3.12 or newer."
+	for _, tc := range []struct {
+		name, goos string
+		tools      fakeMachine
+		want       string
+	}{
+		{"no brew", "darwin", fakeMachine{"xcode-select": nil}, missingPython + " Homebrew comes first: https://brew.sh."},
+		{"with brew", "darwin", fakeMachine{"xcode-select": nil, "brew": nil}, missingPython},
+		{"only Command Line Tools", "darwin", fakeMachine{"python3.12": python312(nil)}, "Missing: the Xcode Command Line Tools (a C compiler and make)."},
+		{"Linux", "linux", fakeMachine{"cc": nil, "make": nil, "apt-get": nil}, missingPython},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := testEnv(t, kindexOptions())
+			tc.tools["git"], tc.tools["curl"], tc.tools["bash"] = nil, nil, nil
+			tc.tools.install(t, env)
+			gaps := (&preflightStep{}).gaps(context.Background(), env, tc.goos)
+			next, detail := installGaps(env, gaps, tc.goos)
+			if strings.Contains(detail, "Homebrew") != strings.Contains(tc.want, "Homebrew") {
+				t.Fatalf("unexpected Homebrew guidance in blocked detail %q", detail)
+			}
+			if got := next.Text; got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

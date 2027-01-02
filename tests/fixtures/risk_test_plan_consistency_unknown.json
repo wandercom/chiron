@@ -1,0 +1,446 @@
+{
+  "authority": "none",
+  "basis": "caller-supplied-advisory-pathway-inventory",
+  "critical_unmet": [
+    {
+      "category": "boundary",
+      "critical": true,
+      "evidence_ref": null,
+      "id": "same",
+      "outcome": "unknown",
+      "pathway_id": "critical-a",
+      "weighted_case_share": null
+    },
+    {
+      "category": "recovery",
+      "critical": true,
+      "evidence_ref": null,
+      "id": "same",
+      "outcome": "unknown",
+      "pathway_id": "critical-b",
+      "weighted_case_share": null
+    },
+    {
+      "category": "boundary",
+      "critical": true,
+      "evidence_ref": "fixture-failure-fail",
+      "id": "failure",
+      "outcome": "fail",
+      "pathway_id": "critical-a",
+      "weighted_case_share": null
+    }
+  ],
+  "effects": 0,
+  "inventory_id": "fixture-mixed",
+  "pathways": [
+    {
+      "cases": [
+        {
+          "category": "boundary",
+          "evidence_ref": "fixture-failure-fail",
+          "id": "failure",
+          "outcome": "fail"
+        },
+        {
+          "category": "boundary",
+          "evidence_ref": "fixture-normal-pass",
+          "id": "normal",
+          "outcome": "pass"
+        },
+        {
+          "category": "boundary",
+          "evidence_ref": null,
+          "id": "same",
+          "outcome": "unknown"
+        }
+      ],
+      "critical": true,
+      "effective_weight": {
+        "basis_points": 20,
+        "denominator": 500,
+        "numerator": 1
+      },
+      "failed_case_count": 1,
+      "floor_basis_points": 20,
+      "id": "critical-a",
+      "normalized_weight": null,
+      "observed_case_count": 2,
+      "observed_coverage": {
+        "basis_points": 6667,
+        "denominator": 3,
+        "numerator": 2
+      },
+      "passed_case_count": 1,
+      "passed_coverage": {
+        "basis_points": 3333,
+        "denominator": 3,
+        "numerator": 1
+      },
+      "traffic_count": 0,
+      "traffic_share": {
+        "basis_points": 0,
+        "denominator": 1,
+        "numerator": 0
+      },
+      "unknown_case_count": 1
+    },
+    {
+      "cases": [
+        {
+          "category": "recovery",
+          "evidence_ref": null,
+          "id": "same",
+          "outcome": "unknown"
+        }
+      ],
+      "critical": true,
+      "effective_weight": {
+        "basis_points": 20,
+        "denominator": 500,
+        "numerator": 1
+      },
+      "failed_case_count": 0,
+      "floor_basis_points": 20,
+      "id": "critical-b",
+      "normalized_weight": null,
+      "observed_case_count": 0,
+      "observed_coverage": {
+        "basis_points": 0,
+        "denominator": 1,
+        "numerator": 0
+      },
+      "passed_case_count": 0,
+      "passed_coverage": {
+        "basis_points": 0,
+        "denominator": 1,
+        "numerator": 0
+      },
+      "traffic_count": 1,
+      "traffic_share": {
+        "basis_points": 0,
+        "denominator": 20002302,
+        "numerator": 1
+      },
+      "unknown_case_count": 1
+    },
+    {
+      "cases": [
+        {
+          "category": "boundary",
+          "evidence_ref": "fixture-same-fail",
+          "id": "same",
+          "outcome": "fail"
+        }
+      ],
+      "critical": false,
+      "effective_weight": {
+        "basis_points": 4999,
+        "denominator": 10001151,
+        "numerator": 5000000
+      },
+      "failed_case_count": 1,
+      "floor_basis_points": 0,
+      "id": "ordinary-a",
+      "normalized_weight": null,
+      "observed_case_count": 1,
+      "observed_coverage": {
+        "basis_points": 10000,
+        "denominator": 1,
+        "numerator": 1
+      },
+      "passed_case_count": 0,
+      "passed_coverage": {
+        "basis_points": 0,
+        "denominator": 1,
+        "numerator": 0
+      },
+      "traffic_count": 10000000,
+      "traffic_share": {
+        "basis_points": 4999,
+        "denominator": 10001151,
+        "numerator": 5000000
+      },
+      "unknown_case_count": 0
+    },
+    {
+      "cases": [
+        {
+          "category": "recovery",
+          "evidence_ref": null,
+          "id": "same",
+          "outcome": "unknown"
+        }
+      ],
+      "critical": false,
+      "effective_weight": {
+        "basis_points": 0,
+        "denominator": 1111239,
+        "numerator": 50
+      },
+      "failed_case_count": 0,
+      "floor_basis_points": 0,
+      "id": "ordinary-m",
+      "normalized_weight": null,
+      "observed_case_count": 0,
+      "observed_coverage": {
+        "basis_points": 0,
+        "denominator": 1,
+        "numerator": 0
+      },
+      "passed_case_count": 0,
+      "passed_coverage": {
+        "basis_points": 0,
+        "denominator": 1,
+        "numerator": 0
+      },
+      "traffic_count": 900,
+      "traffic_share": {
+        "basis_points": 0,
+        "denominator": 1111239,
+        "numerator": 50
+      },
+      "unknown_case_count": 1
+    },
+    {
+      "cases": [
+        {
+          "category": "recovery",
+          "evidence_ref": null,
+          "id": "same",
+          "outcome": "unknown"
+        }
+      ],
+      "critical": false,
+      "effective_weight": {
+        "basis_points": 0,
+        "denominator": 1111239,
+        "numerator": 50
+      },
+      "failed_case_count": 0,
+      "floor_basis_points": 0,
+      "id": "ordinary-n",
+      "normalized_weight": null,
+      "observed_case_count": 0,
+      "observed_coverage": {
+        "basis_points": 0,
+        "denominator": 1,
+        "numerator": 0
+      },
+      "passed_case_count": 0,
+      "passed_coverage": {
+        "basis_points": 0,
+        "denominator": 1,
+        "numerator": 0
+      },
+      "traffic_count": 900,
+      "traffic_share": {
+        "basis_points": 0,
+        "denominator": 1111239,
+        "numerator": 50
+      },
+      "unknown_case_count": 1
+    },
+    {
+      "cases": [
+        {
+          "category": "boundary",
+          "evidence_ref": "fixture-same-fail",
+          "id": "same",
+          "outcome": "fail"
+        }
+      ],
+      "critical": false,
+      "effective_weight": null,
+      "failed_case_count": 1,
+      "floor_basis_points": null,
+      "id": "ordinary-z",
+      "normalized_weight": null,
+      "observed_case_count": 1,
+      "observed_coverage": {
+        "basis_points": 10000,
+        "denominator": 1,
+        "numerator": 1
+      },
+      "passed_case_count": 0,
+      "passed_coverage": {
+        "basis_points": 0,
+        "denominator": 1,
+        "numerator": 0
+      },
+      "traffic_count": 10000001,
+      "traffic_share": {
+        "basis_points": 4999,
+        "denominator": 20002302,
+        "numerator": 10000001
+      },
+      "unknown_case_count": 0
+    },
+    {
+      "cases": [
+        {
+          "category": "normal",
+          "evidence_ref": "fixture-normal-pass",
+          "id": "normal",
+          "outcome": "pass"
+        }
+      ],
+      "critical": false,
+      "effective_weight": {
+        "basis_points": 0,
+        "denominator": 10001151,
+        "numerator": 250
+      },
+      "failed_case_count": 0,
+      "floor_basis_points": 0,
+      "id": "pass-only",
+      "normalized_weight": null,
+      "observed_case_count": 1,
+      "observed_coverage": {
+        "basis_points": 10000,
+        "denominator": 1,
+        "numerator": 1
+      },
+      "passed_case_count": 1,
+      "passed_coverage": {
+        "basis_points": 10000,
+        "denominator": 1,
+        "numerator": 1
+      },
+      "traffic_count": 500,
+      "traffic_share": {
+        "basis_points": 0,
+        "denominator": 10001151,
+        "numerator": 250
+      },
+      "unknown_case_count": 0
+    },
+    {
+      "cases": [
+        {
+          "category": "normal",
+          "evidence_ref": "fixture-normal-pass",
+          "id": "normal",
+          "outcome": "pass"
+        },
+        {
+          "category": "boundary",
+          "evidence_ref": null,
+          "id": "same",
+          "outcome": "unknown"
+        }
+      ],
+      "critical": false,
+      "effective_weight": {
+        "basis_points": 0,
+        "denominator": 1,
+        "numerator": 0
+      },
+      "failed_case_count": 0,
+      "floor_basis_points": 0,
+      "id": "zero",
+      "normalized_weight": null,
+      "observed_case_count": 1,
+      "observed_coverage": {
+        "basis_points": 5000,
+        "denominator": 2,
+        "numerator": 1
+      },
+      "passed_case_count": 1,
+      "passed_coverage": {
+        "basis_points": 5000,
+        "denominator": 2,
+        "numerator": 1
+      },
+      "traffic_count": 0,
+      "traffic_share": {
+        "basis_points": 0,
+        "denominator": 1,
+        "numerator": 0
+      },
+      "unknown_case_count": 1
+    }
+  ],
+  "prioritized_unmet": [
+    {
+      "category": "boundary",
+      "critical": true,
+      "evidence_ref": null,
+      "id": "same",
+      "outcome": "unknown",
+      "pathway_id": "critical-a",
+      "weighted_case_share": null
+    },
+    {
+      "category": "recovery",
+      "critical": true,
+      "evidence_ref": null,
+      "id": "same",
+      "outcome": "unknown",
+      "pathway_id": "critical-b",
+      "weighted_case_share": null
+    },
+    {
+      "category": "boundary",
+      "critical": true,
+      "evidence_ref": "fixture-failure-fail",
+      "id": "failure",
+      "outcome": "fail",
+      "pathway_id": "critical-a",
+      "weighted_case_share": null
+    },
+    {
+      "category": "boundary",
+      "critical": false,
+      "evidence_ref": "fixture-same-fail",
+      "id": "same",
+      "outcome": "fail",
+      "pathway_id": "ordinary-a",
+      "weighted_case_share": null
+    },
+    {
+      "category": "recovery",
+      "critical": false,
+      "evidence_ref": null,
+      "id": "same",
+      "outcome": "unknown",
+      "pathway_id": "ordinary-m",
+      "weighted_case_share": null
+    },
+    {
+      "category": "recovery",
+      "critical": false,
+      "evidence_ref": null,
+      "id": "same",
+      "outcome": "unknown",
+      "pathway_id": "ordinary-n",
+      "weighted_case_share": null
+    },
+    {
+      "category": "boundary",
+      "critical": false,
+      "evidence_ref": "fixture-same-fail",
+      "id": "same",
+      "outcome": "fail",
+      "pathway_id": "ordinary-z",
+      "weighted_case_share": null
+    },
+    {
+      "category": "boundary",
+      "critical": false,
+      "evidence_ref": null,
+      "id": "same",
+      "outcome": "unknown",
+      "pathway_id": "zero",
+      "weighted_case_share": null
+    }
+  ],
+  "revision": "fixture-one",
+  "weight_status": "unknown",
+  "weighted_observed_coverage": null,
+  "weighted_passed_coverage": null,
+  "window": {
+    "end": "2026-01-02T00:00:00Z",
+    "start": "2026-01-01T00:00:00Z"
+  },
+  "worst_weighted_residual": null
+}

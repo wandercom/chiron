@@ -9,18 +9,18 @@ and how to read the final message, session id and cost back out of its output.
 
 Claude Code is never a headless turn (founder, 2026-11-13). Its entry builds the arguments of
 the operator's own interactive session, which ``native_session.py`` hosts on a terminal: no
-print mode, no API key, and nothing that replaces or discards the operator's settings, hooks,
-plugins or MCP servers. The lane's scoped Kindex is added beside them. One exception: a Claude
-lane disables the operator's Kindex plugin, whose session-start prime reads the operator's own
-graph, and is primed from its scoped Kindex instead.
+print mode, no API key, and nothing that replaces or discards the operator's settings, hooks
+or plugins. An author lane leaves out every other memory than its own scoped Kindex: the
+operator's MCP servers and home instructions (``author_config``), and their Kindex plugin, whose
+session-start prime reads the operator's own graph.
 
 Each harness is data here; launchers (``tmux_lane.sh``, ``factory.sh``,
 ``tmux_lane_message.sh``) ask the registry instead of carrying per-vendor branches, and a new
 harness is one entry.
 
 Each model runs in its own vendor's harness where one exists (it was trained there): Claude in
-Claude Code, GPT in Codex, Gemini in Antigravity, Muse in Muse Code, Grok in its native CLI
-(not yet adapted), and GLM in Claude Code pointed at the local Ollama server.
+Claude Code, GPT in Codex, Gemini in Antigravity, Muse in Muse Code, Grok in Cursor's agent
+(the Grok CLI has no adapter), and GLM in Claude Code pointed at the local Ollama server.
 
 Billing (founder direction, 2026-10-16): a seat runs on the operator's signed-in plan, never on a
 per-use API key, unless the operator launches it metered. ``api_env`` names the variables that
@@ -61,6 +61,16 @@ import native_session  # noqa: E402
 import signet_hooks  # noqa: E402
 
 BILLINGS = ("plan", "metered")
+
+
+def codex_bills_key(said: str) -> bool:
+    """Whether ``codex login status`` says that Codex is signed in with an API key."""
+    return "api key" in said.lower()
+
+
+def claude_bills_key(status: Mapping[str, object]) -> bool:
+    """Whether ``claude auth status --json`` does not say that the subscription pays."""
+    return status.get("authMethod") in ("api_key", None) or bool(status.get("apiKeySource"))
 TURN_RECORD = "factory-lane-turn/1"
 # The address Ollama serves its Anthropic-compatible Messages API on; claude-ollama talks to
 # nothing else, so no Anthropic key can leave the machine through it.
@@ -110,12 +120,11 @@ class Harness:
     api_env: tuple[str, ...] = ()  # variables that switch the harness to per-use API billing
     plan: bool = True  # the harness has a signed-in plan path
     metered: bool = True  # the Factory may launch it on per-use billing; False: plan only
-    # Whether a lane's memory is its own. "lane-only": the lane sees its scoped Kindex and no
-    # MCP server of the operator's (a private configuration; the operator's settings are not
-    # loaded). "beside-operator": the operator's settings and MCP servers are intact and the
-    # lane's Kindex is added beside them, so any memory server the operator configured is
-    # visible to the lane too. Independence of Coder and Tester then rests on their separate
-    # inputs and clones, not on memory, and a launch says so.
+    # Whether a lane's memory is its own. "lane-only": the lane's scoped Kindex is its one MCP
+    # server; the operator's own servers, connectors and session memory are left out by the
+    # client's own launch options (author_config). "beside-operator": the client has no such
+    # option, so the operator's servers load beside the lane's Kindex. The project boundary
+    # refuses their tools wherever the client shows a call before making it, and a launch says so.
     memory: str = "lane-only"
     # How this provider's interactive program reports its lifecycle to the lane wrapper
     # (native_session.DIALECTS), or "" when it is not hosted as a native session.
@@ -142,6 +151,8 @@ class Harness:
     # when neither is open. Stated where the registry is read, so the
     # limit is a recorded blocker and never a silent difference.
     native_blocker: str = ""
+    # Coordinator delivery requires a hosted inbox, beyond author lane messaging.
+    coordinator_inbox: bool = False
 
     def turn(self, *, model: str, effort: str, cwd: Path, resume: str = "",
              last_message_file: str = "", max_turns: int = 400,
@@ -560,7 +571,8 @@ CURSOR_LANE_SERVER = LANE_SERVER
 class CursorAgent(Harness):
     """Cursor's agent CLI, interactive (Grok and the other models Cursor serves): the
     operator's own sign-in, rules, hooks and MCP servers, all untouched and all still loaded.
-    The model name carries the reasoning effort (``grok-4.7-xhigh``).
+    The model name carries the reasoning effort (``grok-4.7-xhigh``). The command may be Grok
+    Build, which installs itself under this name: see ``grok_build.py``.
 
     The lane's hooks and its Kindex reach it the one lane-scoped way Cursor offers: the
     project files ``.cursor/hooks.json`` and ``.cursor/mcp.json`` in the lane's own clone,
@@ -808,24 +820,27 @@ def describe_lane(name: str) -> tuple[Harness, str, bool]:
     chosen = harness(base)
     return chosen, chosen.native_blocker if blocker is None else blocker, resumable
 
+_CODEX_KINDEX = (f"- Your Kindex is the MCP server named {LANE_SERVER} (its tools may be shown "
+                 f"under {LANE_SERVER.replace('-', '_')}).\n")
+
 HARNESSES: Mapping[str, Harness] = {
     "claude": ClaudeCode("claude", "claude", ("CLAUDE_CONFIG_DIR", "IS_SANDBOX"), True,
                          api_env=("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN",
                                   "ANTHROPIC_BASE_URL", "CLAUDE_CODE_USE_BEDROCK",
-                                  "CLAUDE_CODE_USE_VERTEX"), memory="beside-operator",
+                                  "CLAUDE_CODE_USE_VERTEX"), memory="lane-only",
                          dialect="claude",
                          start_requires=(
                              "Claude Code asks its own folder-trust question for a directory "
                              "it has not seen; answer it in the lane's window. Until the "
                              "session reports starting it is `starting` and nothing is typed "
                              "to it."),
-                         metered=False),
+                         metered=False, coordinator_inbox=True),
     "claude-ollama": ClaudeOllama("claude-ollama", "claude", ("IS_SANDBOX",), True,
-                                  memory="beside-operator", dialect="claude"),
+                                  memory="lane-only", dialect="claude"),
     # `codex exec`, with the operator's whole configuration. Only the lane agent `codex-ollama`
     # still runs on this entry; the lane agent `codex` is `codex-interactive` (LANE_VARIANTS).
     "codex": Codex("codex", "codex", ("CODEX_HOME",), True, api_env=("OPENAI_API_KEY",),
-                   memory="beside-operator", native_blocker=_BLOCKERS["codex"]),
+                   native_blocker=_BLOCKERS["codex"], protocol_note=_CODEX_KINDEX),
     # Not resumable by the Factory yet, for the reasons its blocker gives. Antigravity's own
     # resume is untouched: `turn(resume=<id>)` builds `--conversation <id>`.
     # Resumable by the Factory: a lane message to an ended session restarts it with Codex's
@@ -833,7 +848,7 @@ HARNESSES: Mapping[str, Harness] = {
     # was run against Codex itself, and what only against a stand-in, is in its blocker.
     "codex-interactive": CodexInteractive(
         "codex-interactive", "codex", ("CODEX_HOME",), True, api_env=("OPENAI_API_KEY",),
-        memory="beside-operator", dialect="codex",
+        dialect="codex", protocol_note=_CODEX_KINDEX,
         native_blocker=_BLOCKERS["codex-interactive"],
         start_requires=(
             "The lane is launched trusting its own folder and its own report hooks (the "
@@ -857,8 +872,9 @@ HARNESSES: Mapping[str, Harness] = {
             "Antigravity is run as its own session server in the lane's window, on your "
             "sign-in and settings; its terminal UI is not shown. If the session asks "
             "permission for an action, the window shows the request and waits: press a to "
-            "allow that one action, d to deny it. Nothing is approved for you. After the "
-            "lane ends, `agy --conversation <id>` reopens the conversation in Antigravity.")),
+            "allow that one action, d to deny it, in lowercase (Caps Lock off). Nothing is "
+            "approved for you. After the lane ends, `agy --conversation <id>` reopens the "
+            "conversation in Antigravity.")),
     "muse": Muse(
         "muse", "muse", (), False, api_env=("META_API_KEY",),
         memory="beside-operator", dialect="muse", native_blocker=_BLOCKERS["muse"],
@@ -870,8 +886,8 @@ HARNESSES: Mapping[str, Harness] = {
             "Muse is run as its own session server in the lane's window, on your sign-in "
             "and settings; its terminal UI is not shown. If the session asks approval for "
             "an action, the window shows the request and waits: press a to allow that one "
-            "action, d to deny it. Nothing is approved for you. After the lane ends, "
-            "`muse resume <id>` reopens the session in Muse.")),
+            "action, d to deny it, in lowercase (Caps Lock off). Nothing is approved for "
+            "you. After the lane ends, `muse resume <id>` reopens the session in Muse.")),
     "prime-agent": PrimeAgent("prime-agent", "prime-agent", (), True,
                               api_env=("OPENROUTER_API_KEY",), plan=False,
                               native_blocker=_BLOCKERS["prime-agent"]),
@@ -889,9 +905,10 @@ HARNESSES: Mapping[str, Harness] = {
         protocol_note=(
             f"- Your Kindex is the MCP server named {CURSOR_LANE_SERVER}. It is this lane's own. "
             "Do not call the\n  server named kindex: it is not this lane's memory. The files "
-            ".cursor/hooks.json,\n  .cursor/mcp.json and .cursor/cli.json are this lane's "
-            "runtime configuration, not the work:\n  do not edit them, and never add them to "
-            "a commit (not with git add -f either).\n"),
+            ".cursor/hooks.json,\n  .cursor/mcp.json and .cursor/cli.json (and "
+            ".grok/config.toml and .grok/hooks/factory-lane.json\n  where they are) are this "
+            "lane's runtime configuration, not the work:\n  do not edit them, and never add "
+            "them to a commit (not with git add -f either).\n"),
         start_requires=(
             "The lane's clone is trusted with --trust, so Cursor asks no workspace question. "
             "The Factory adds two project rules in the clone's .cursor/cli.json: "
@@ -910,6 +927,12 @@ HARNESSES: Mapping[str, Harness] = {
             "has its own commit-msg hook. "
             "Until the session reports starting it is `starting` and nothing is typed to it.")),
 }
+
+
+def coordinator_wake_resume(name: str) -> bool:
+    """A seat must host inbox delivery and continue its retained conversation."""
+    adapter = HARNESSES.get(name)
+    return bool(adapter and adapter.coordinator_inbox and adapter.resumable)
 
 
 def harness(name: str) -> Harness:

@@ -81,13 +81,11 @@ def normalize_independence_label(value: str) -> str:
 
 
 def _as_str_tuple(value: Any) -> tuple[str, ...]:
-    if value is None:
-        return ()
     if isinstance(value, str):
         return (value,)
     if isinstance(value, (list, tuple, set, frozenset)):
-        return tuple(str(item) for item in value)
-    return (str(value),)
+        return tuple(item for item in value if isinstance(item, str))
+    return ()
 
 
 def tier_rank(tier: str) -> int:

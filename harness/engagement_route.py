@@ -13,7 +13,9 @@ them, so nothing routes without landing in one.
 
 `item` is a question the run would otherwise have asked. `announce` is a
 consequential action about to be taken. Both print the routing as JSON and
-exit 0. Only a genuine impasse (`--impasse`: no role in the run knows what
+exit 0 on success. A busy or unterminated announcement register produces a
+refusal on stderr and exit 70 without appending or printing success.
+Only a genuine impasse (`--impasse`: no role in the run knows what
 needs doing) ever answers "block", and only that item waits; an announced
 action is recorded with its inverse and proceeds at every engagement.
 """
@@ -21,6 +23,8 @@ action is recorded with its inverse and proceeds at every engagement.
 from __future__ import annotations
 
 import argparse
+import fcntl
+import io
 import json
 import pathlib
 import shlex
@@ -66,6 +70,7 @@ REGISTERS = {
     NOTIFY_CHANNEL: "escalations.jsonl",
 }
 SIDE_EFFECTS = "side-effects.jsonl"
+ANNOUNCEMENT_REGISTER = pathlib.Path("registers") / SIDE_EFFECTS
 _MAX_SUBJECT = 4096
 
 
@@ -83,6 +88,60 @@ def _append(root: pathlib.Path, filename: str, row: dict[str, object]) -> pathli
         handle.write(json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n")
         handle.flush()
     return path
+
+
+class AnnouncementRefused(OSError):
+    """The register rejected the announcement before any write was attempted."""
+
+
+def _append_announcement(root: pathlib.Path, row: dict[str, object]) -> None:
+    path = root / ANNOUNCEMENT_REGISTER
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        # Close can repeat a failed flush, so keep it inside the error boundary.
+        with open(path, "a+b") as handle:
+            _lock_announcement_register(handle)
+            _require_record_boundary(_register_tail(handle))
+            handle.write(_announcement_line(row))
+            handle.flush()
+    except AnnouncementRefused:
+        raise
+    except OSError as exc:
+        raise OSError(
+            f"could not confirm append to {ANNOUNCEMENT_REGISTER} under --root: {exc}. "
+            "The announcement may be partial or already recorded. "
+            "Inspect the register and repair any partial entry before retrying. "
+            "Do not retry if the announcement is complete."
+        ) from exc
+
+
+def _lock_announcement_register(handle: io.BufferedRandom) -> None:
+    try:
+        fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except OSError as exc:
+        raise AnnouncementRefused(
+            f"could not lock {ANNOUNCEMENT_REGISTER} under --root: {exc}. "
+            "No announcement was appended. It is safe to retry when the lock is available."
+        ) from exc
+
+
+def _register_tail(handle: io.BufferedRandom) -> bytes:
+    size = handle.seek(0, io.SEEK_END)
+    handle.seek(max(0, size - 1))
+    return handle.read(1)
+
+
+def _require_record_boundary(tail: bytes) -> None:
+    # An interrupted write can leave a fragment that would swallow the next row.
+    if tail not in (b"", b"\n"):
+        raise AnnouncementRefused(
+            f"unterminated register entry in {ANNOUNCEMENT_REGISTER} under --root. "
+            "Repair the entry before retrying."
+        )
+
+
+def _announcement_line(row: dict[str, object]) -> bytes:
+    return (json.dumps(row, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
 
 
 def _channel(root: pathlib.Path) -> str | None:
@@ -250,7 +309,7 @@ def _announce(arguments: argparse.Namespace) -> int:
         "inverse": arguments.inverse or None,
         "disposition": "proceeded",
     }
-    _append(root, SIDE_EFFECTS, record)
+    _append_announcement(root, record)
     print(json.dumps(record, sort_keys=True, separators=(",", ":")))
     return 0
 

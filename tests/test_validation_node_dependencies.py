@@ -222,10 +222,9 @@ def pnpm_operator_home(tmp_path, monkeypatch):
     monkeypatch.setenv("COREPACK_HOME", str(home))
     monkeypatch.delenv("PNPM_HOME", raising=False)
     monkeypatch.delenv("XDG_DATA_HOME", raising=False)
-    # Disable validate's System One HTTP probe via either key or profile loading.
+    # Disable validate's System One HTTP probe.
     monkeypatch.delenv("TYPESAFE_API_KEY", raising=False)
     monkeypatch.delenv("JMC_JEV_API_KEY", raising=False)
-    monkeypatch.setenv("FACTORY_SYSTEM_ONE_PROFILE", "0")
     return home
 
 

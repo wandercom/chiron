@@ -351,6 +351,10 @@ runpy.run_path(sys.argv[0], run_name="__main__")
 
 
 def cli(root: Path, mode: str, command: str, *arguments: str, token: bool = False):
+    return bare_cli(mode, command, "--root", str(root), *arguments, token=token)
+
+
+def bare_cli(mode: str, *arguments: str, token: bool = False):
     env = {
         "HOME": os.environ["HOME"],
         "XDG_CONFIG_HOME": os.environ["XDG_CONFIG_HOME"],
@@ -361,7 +365,7 @@ def cli(root: Path, mode: str, command: str, *arguments: str, token: bool = Fals
     if token:
         env["HERALD_FACTORY_TOKEN"] = "synthetic-cli-token"
     return subprocess.run(
-        [sys.executable, "-c", CLI_BOOTSTRAP, str(CLI), command, "--root", str(root), *arguments],
+        [sys.executable, "-c", CLI_BOOTSTRAP, str(CLI), *arguments],
         env=env, capture_output=True, text=True, timeout=10,
     )
 
@@ -385,6 +389,68 @@ def test_cli_reporting_degradation_exits_successfully(
         result = cli(root, mode, "post", *arguments, token=token)
     assert result.returncode == 0, result.stdout + result.stderr
     assert_retained(root, json.loads(result.stdout))
+
+
+ALARM = ("--level", "important", "--key", "decision", "--summary", "Retained CLI evidence")
+
+
+def files(folder: Path) -> dict[Path, bytes | None]:
+    return {path: path.read_bytes() if path.is_file() else None for path in folder.rglob("*")}
+
+
+@pytest.mark.parametrize("spelled", [
+    ("--root", "{own}", "--root", "{other}"),
+    ("--root", "{other}", "--root", "{own}"),
+    ("--root", "{own}", "--root={other}"),
+    ("--root={own}", "--root={other}"),
+    ("--root", "{own}", "--roo", "{other}"),
+    ("--root", "{own}", "--ro={other}"),
+    ("--r", "{own}", "--r={other}"),
+    ("--root", "{own}", "--root", "{own}"),
+], ids=" ".join)
+@pytest.mark.parametrize("apart", [False, True], ids=["together", "apart"])
+def test_an_alarm_that_names_its_run_more_than_once_is_refused_and_writes_nothing(
+    tmp_path: Path, spelled: tuple[str, ...], apart: bool
+) -> None:
+    """A seat may run the command unasked when it starts with its own run. Falsifier: a second
+    --root wins, and the alarm lands in another run's record."""
+    own, other = tmp_path / "own", tmp_path / "other"
+    own.mkdir()
+    other.mkdir()
+    words = [word.format(own=own, other=other) for word in spelled]
+    first = 1 if "=" in words[0] else 2
+    before = files(tmp_path)
+    refused = (bare_cli("off", "post", *words[:first], *ALARM, *words[first:]) if apart
+               else bare_cli("off", "post", *words, *ALARM))
+    assert refused.returncode != 0
+    assert refused.stderr.strip()
+    assert files(tmp_path) == before
+
+
+@pytest.mark.parametrize("arguments", [
+    ("--root", "{own}", *ALARM), ("--root={own}", *ALARM), ("--roo", "{own}", *ALARM),
+    (*ALARM, "--root", "{own}"),
+    ("--root", "{own}", *ALARM, "--detail=--root=elsewhere"),
+], ids=["apart", "joined", "shortened", "last", "named in a text"])
+def test_an_alarm_that_names_its_run_once_is_kept_there(
+    tmp_path: Path, arguments: tuple[str, ...]
+) -> None:
+    own = tmp_path / "own"
+    own.mkdir()
+    result = bare_cli("off", "post", *(word.format(own=own) for word in arguments))
+    assert result.returncode == 0, result.stderr
+    assert assert_retained(own, json.loads(result.stdout))["summary"] == "Retained CLI evidence"
+
+
+def test_the_alarms_help_says_that_the_run_comes_first_and_writes_nothing(tmp_path: Path) -> None:
+    """A seat that asks for help unasked learns the one order it may use, and can't add to it."""
+    own = tmp_path / "own"
+    own.mkdir()
+    before = files(tmp_path)
+    shown = bare_cli("off", "post", "--help", "--root", str(own), *ALARM)
+    assert shown.returncode == 0
+    assert "--root" in shown.stdout and "first" in shown.stdout
+    assert files(tmp_path) == before
 
 
 @pytest.mark.parametrize("invalid", ["mode", "key", "interval", "root-write", "resolve-mode"])

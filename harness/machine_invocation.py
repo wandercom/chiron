@@ -143,7 +143,8 @@ def _task_sha(parent: int) -> str:
 def _metadata(root: pathlib.Path, fd: int) -> dict[str, Any]:
     raw = _read(fd, "harness.json")
     doc = json.loads(raw, object_pairs_hook=_closed_object)
-    if (not isinstance(doc, dict) or doc.get("schema_version") != "factory-harness/3"
+    if (not isinstance(doc, dict) or doc.get("schema_version")
+            not in ("factory-harness/3", "factory-harness/4")
             or doc.get("run_id") != root.name or not _SLOT.fullmatch(root.name)
             or not isinstance(doc.get("task_digest"), str)
             or not _TASK.fullmatch(doc["task_digest"])):

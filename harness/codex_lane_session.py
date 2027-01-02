@@ -24,6 +24,7 @@ if __name__ == "__main__":
     # anything else is imported, and holds no entry read against the working directory.
     trusted_start.complete()
 
+import author_config  # noqa: E402
 import codex_hook_admission  # noqa: E402
 import validator_boundary  # noqa: E402
 from lane_dialogue import (  # noqa: E402
@@ -177,13 +178,21 @@ def run_turn(
         codex_hook_admission.check_command(command, pathlib.Path.cwd())
     except codex_hook_admission.HookAdmissionError as exc:
         raise SessionError(str(exc)) from exc
-    bounded = validator_boundary.model_command(
-        command, boundary_record, (role or "").split("-", 1)[0], pathlib.Path.cwd())
-    if bounded is not command:
+
+    def within(argv: list[str]) -> list[str]:
+        bounded = validator_boundary.model_command(
+            argv, boundary_record, (role or "").split("-", 1)[0], pathlib.Path.cwd())
         # The boundary program is trusted and runs here until it becomes the confined
         # command: started isolated, it imports nothing by way of the lane's clone.
-        bounded = trusted_start.isolated(bounded)
-    command = bounded
+        return trusted_start.isolated(bounded) if bounded is not argv else argv
+
+    if role is not None and pathlib.Path(command[0]).name == "codex":
+        # As in an interactive author lane (harness/lane_agent.py): its lane's server alone.
+        options = author_config.codex_arguments(
+            command[0], pathlib.Path.cwd(), trusted_start.without_otel(os.environ),
+            within=within)
+        command = [command[0], *options, *command[1:]]
+    command = within(command)
     event_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     event_descriptor = os.open(
         event_path,
@@ -261,7 +270,8 @@ def main() -> int:
             role=arguments.role,
             boundary_record=arguments.boundary_record,
         )
-    except (OSError, SessionError, validator_boundary.BoundaryError) as exc:
+    except (OSError, SessionError, author_config.NotConfined,
+            validator_boundary.BoundaryError) as exc:
         print(f"codex-lane-session refused: {exc}", file=sys.stderr)
         return 70
 

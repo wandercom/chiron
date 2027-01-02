@@ -17,7 +17,7 @@ import pytest
 from packaging.requirements import Requirement
 
 from harness.validator_boundary import Boundary
-from tests.test_hosted_transport_contract import FAKE
+from tests.test_hosted_transport_contract import FAKE, read_log
 from tests.test_native_claude_contract import execute, launch
 
 pytest_plugins = ["tests.test_native_claude_contract"]
@@ -303,8 +303,7 @@ log(invocation_guarded=guarded_invocation, invocation_args=args)
     assert result.returncode == 0, result.stdout + result.stderr
 
     def rows():
-        path = case["bin_dir"] / "rpc.jsonl"
-        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+        return read_log(case["bin_dir"] / "rpc.jsonl")
 
     def state():
         path = run / "tmux-lanes/coder-persistent.json"

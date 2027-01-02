@@ -21,7 +21,8 @@ from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
-_RUN_SCHEMA = "factory-harness/3"
+from factory_runtime.version import RUN_SCHEMAS
+
 _RUN_NAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")
 _SHA = re.compile(r"[0-9a-f]{40}")
 _ATTEMPT = re.compile(r"[0-9a-f]{32}")
@@ -364,7 +365,7 @@ def validator_context(
         task_digest = _digest(task)
         base = meta.get("resolved_commit")
         if (
-            meta.get("schema_version") != _RUN_SCHEMA or meta.get("run_id") != run
+            meta.get("schema_version") not in RUN_SCHEMAS or meta.get("run_id") != run
             or meta.get("task_digest") != task_digest
             or not isinstance(base, str) or not _SHA.fullmatch(base)
         ):

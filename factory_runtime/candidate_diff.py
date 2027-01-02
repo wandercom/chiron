@@ -356,26 +356,22 @@ def _tree_object_id(entries: Sequence[Mapping[str, Any]], algorithm: str) -> str
             node = existing
         if parts[-1] in node:
             raise CandidateDiffError("Git baseline repeats a path")
-        node[parts[-1]] = dict(entry)
+        # Only directories are dictionaries, so a file can never acquire children.
+        node[parts[-1]] = (str(entry["git_mode"]), str(entry["object_id"]))
 
     def address(node: Mapping[str, Any]) -> str:
         encoded: list[tuple[bytes, bytes]] = []
         for name, value in node.items():
             name_bytes = name.encode("utf-8")
-            # A directory may itself contain a child named "path".
-            if isinstance(value, Mapping) and not isinstance(value.get("path"), str):
+            if isinstance(value, dict):
                 child = address(value)
                 sort_key = name_bytes + b"/"
                 body = b"40000 " + name_bytes + b"\0" + bytes.fromhex(child)
             else:
-                assert isinstance(value, Mapping)
+                git_mode, object_id = value
                 sort_key = name_bytes
                 body = (
-                    str(value["git_mode"]).encode("ascii")
-                    + b" "
-                    + name_bytes
-                    + b"\0"
-                    + bytes.fromhex(str(value["object_id"]))
+                    git_mode.encode("ascii") + b" " + name_bytes + b"\0" + bytes.fromhex(object_id)
                 )
             encoded.append((sort_key, body))
         payload = b"".join(body for _key, body in sorted(encoded, key=lambda item: item[0]))
@@ -482,7 +478,7 @@ def _change_side(
     *,
     path: str,
 ) -> dict[str, Any] | None:
-    """Normalize an old/new row side and reject partially populated tuples."""
+    """Validate each side before classification and reconstruction share it."""
 
     values = (
         row.get(f"{side}_type"),
@@ -494,9 +490,12 @@ def _change_side(
         raise CandidateDiffError(f"candidate change has a partial {side} tuple: {path}")
     if not any(present):
         return None
+    mode = values[1]
+    if type(mode) is not int or not 0 <= mode <= 0o777:
+        raise CandidateDiffError(f"candidate change has an invalid {side} mode: {path}")
     return {
         "entry_type": values[0],
-        "mode": values[1],
+        "mode": mode,
         "content_digest": values[2],
     }
 
@@ -790,8 +789,13 @@ def _verify_change_set(
     changes = change.get("changes")
     if not isinstance(changes, list):
         raise CandidateDiffError("candidate change set has no change rows")
-    paths = [str(row.get("path", "")) for row in changes if isinstance(row, Mapping)]
-    if len(paths) != len(changes) or paths != sorted(paths) or len(paths) != len(set(paths)):
+    paths = []
+    for row in changes:
+        path = row.get("path") if isinstance(row, Mapping) else None
+        if not isinstance(path, str) or not path:
+            raise CandidateDiffError("candidate change path must be a nonempty string")
+        paths.append(path)
+    if paths != sorted(paths) or len(paths) != len(set(paths)):
         raise CandidateDiffError("candidate change-set paths are not canonical and unique")
     if digest_obj(paths) != change.get("changed_path_digest"):
         raise CandidateDiffError("candidate changed-path digest does not re-derive")
@@ -799,7 +803,7 @@ def _verify_change_set(
     resulting = dict(baseline)
     for raw in changes:
         assert isinstance(raw, Mapping)
-        path = _canonical_path(str(raw["path"]).encode())
+        path = _canonical_path(raw["path"].encode())
         old = resulting.get(path)
         row_old = _change_side(raw, "old", path=path)
         row_new = _change_side(raw, "new", path=path)
@@ -816,15 +820,10 @@ def _verify_change_set(
             raise CandidateDiffError(f"candidate change has the wrong old mode: {path}")
         if (None if old is None else old["content_digest"]) != raw.get("old_digest"):
             raise CandidateDiffError(f"candidate change has the wrong old digest: {path}")
-        if raw.get("new_type") is None:
+        if row_new is None:
             resulting.pop(path, None)
         else:
-            resulting[path] = {
-                "path": path,
-                "entry_type": str(raw["new_type"]),
-                "mode": int(raw["new_mode"]),
-                "content_digest": str(raw["new_digest"]),
-            }
+            resulting[path] = {"path": path, **row_new}
     if any(row["entry_type"] != "file" for row in resulting.values()):
         raise CandidateDiffError("resulting candidate contains an unmaterialized non-file entry")
     reconstructed_candidate = digest_obj(

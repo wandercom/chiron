@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import sys
 from pathlib import Path
 from typing import Any
@@ -18,6 +19,7 @@ from factory_runtime.state_admission import (
 
 _MAX_BOUNDARY_FILE_BYTES = 5_242_880
 _MAX_FEEDBACK_FIXTURE_BYTES = 1_048_576
+_MAX_PHOLUS_FIXTURE_BYTES = 262_144
 
 
 class _VersionAction(argparse.Action):
@@ -36,6 +38,16 @@ class _SinglePin(argparse.Action):
         if getattr(namespace, self.dest, None) is not None:
             parser.error("repeated refactor argument")
         setattr(namespace, self.dest, values)
+
+
+class _PholusSingleInput(argparse.Action):
+    """Reject repeated explicit input selectors as command syntax, before any read."""
+
+    def __call__(self, parser: argparse.ArgumentParser, namespace: argparse.Namespace,
+                 values: object, option_string: str | None = None) -> None:
+        if getattr(namespace, self.dest, None) is not None:
+            parser.error(f"repeated {option_string} selector")
+        setattr(namespace, self.dest, True if self.nargs == 0 else values)
 
 
 class _ReceiptOption(argparse.Action):
@@ -70,11 +82,30 @@ def _parser(
     )
     prepared.add_argument("--fixture", required=True, type=Path, action="append",
                           help="one regular synthetic prepared request JSON file")
+    prepared_queue = commands.add_parser(
+        "prepare-queue-handoff", allow_abbrev=False,
+        help="render a revisioned queue receipt for an exact local repository commit",
+    )
+    prepared_queue.add_argument("--fixture", required=True, type=Path, action="append")
+    prepared_queue.add_argument("--repo", required=True, type=Path)
+    prepared_queue.add_argument("--repository-id", required=True)
     routing = commands.add_parser(
         "product-routing", allow_abbrev=False, help="report synthetic product routing advice",
     )
     routing.add_argument("--fixture", required=True, type=Path, action="append",
                          help="one regular synthetic product routing JSON file")
+    pholus = commands.add_parser(
+        "pholus-spec", allow_abbrev=False,
+        help="compile or evaluate synthetic specification reports",
+    )
+    pholus_operations = pholus.add_subparsers(dest="pholus_operation", required=True)
+    for operation in ("compile", "evaluate"):
+        report = pholus_operations.add_parser(operation, allow_abbrev=False)
+        source = report.add_mutually_exclusive_group(required=True)
+        source.add_argument("--fixture", type=Path, action=_PholusSingleInput,
+                            help="one regular JSON file")
+        source.add_argument("--stdin", action=_PholusSingleInput, nargs=0,
+                            help="one explicit noninteractive JSON stream")
     layer = commands.add_parser(
         "arch-layer-scan", allow_abbrev=False, help="report declared TypeScript layer direction",
     )
@@ -153,6 +184,17 @@ def _parser(
         route_status.add_argument(f"--{field}")
     route_status.add_argument("--runtime-dir", action="append", default=[])
     route_status.add_argument("--check-catalog", action="store_true")
+    trust = commands.add_parser(
+        "native-trust-handoff", allow_abbrev=False,
+        help="read-only prepared author trust handoff; never grants launch or native trust",
+    )
+    trust.add_argument("run")
+    trust.add_argument("--runs", required=True, action=_PholusSingleInput)
+    trust.add_argument("--role", required=True, choices=("coder", "tester"),
+                       action=_PholusSingleInput)
+    trust.add_argument("--agent", required=True, action=_PholusSingleInput)
+    trust.add_argument("--transport-observation", required=True,
+                       choices=("unknown", "denied", "available"), action=_PholusSingleInput)
     observation = commands.add_parser(
         "provider-observation", allow_abbrev=False,
         help="normalize one bounded synthetic provider observation from stdin",
@@ -180,6 +222,24 @@ def _parser(
                           "else .factory/runs in the current directory)")
     ordinary.add_argument("--log")
     ordinary.add_argument("--budget", type=float)
+    ordinary.add_argument("--exceptional", metavar="WHY",
+                          help="why this job needs a model kept for exceptional jobs")
+    commands.add_parser("keeper", help="maintain a pool of local Factory runs")
+    commands.add_parser("receipts", help="tell a Synedrion ledger which builds passed and merged")
+    commands.add_parser("report", help="say what this machine's Factory runs show")
+    resume = commands.add_parser("resume", help="restart an incomplete Factory run")
+    resume.add_argument("run")
+    resume.add_argument("--runs", help="runs directory")
+    resume.add_argument("--seat", choices=["orchestrator"],
+                        help="start only this seat again, in the run's live session")
+    hand_on = commands.add_parser(
+        "hand-on", help="move a role whose model has used up its plan to the next best model")
+    hand_on.add_argument("run")
+    hand_on.add_argument("--slot", required=True,
+                         help="validator, orchestrator, or the author lane's slot")
+    hand_on.add_argument("--from", dest="sender", default="host",
+                         help="the role that asks")
+    hand_on.add_argument("--runs", help="runs directory")
     attach = commands.add_parser("attach", help="open a run's private tmux session")
     attach.add_argument("run")
     attach.add_argument("--runs", help="runs directory (default: $FACTORY_RUNS_DIR, "
@@ -413,6 +473,63 @@ def _product_routing_fixture(paths: list[Path]) -> int:
         return 2
     print(report)
     return 0
+
+
+def _pholus_fixture(arguments: argparse.Namespace) -> int:
+    """Explicit fixture-only ingress for the pure specification and oracle reports."""
+    from factory_runtime.pholus_spec import compile_spec, evaluate_test_intent
+
+    def unique_object(items: list[tuple[str, Any]]) -> dict[str, Any]:
+        if len(dict(items)) != len(items):
+            raise ValueError("duplicate JSON member")
+        return dict(items)
+
+    def reject_constant(_value: str) -> Any:
+        raise ValueError("nonfinite JSON number")
+
+    def encode(value: Any) -> bytes:
+        return json.dumps(value, sort_keys=True, separators=(",", ":"),
+                          ensure_ascii=False, allow_nan=False).encode("utf-8", errors="strict")
+
+    try:
+        path = arguments.fixture
+        stdin_selected = arguments.stdin is True
+        if (path is not None) == stdin_selected:
+            raise ValueError("one explicit input required")
+        if path is not None:
+            raw = read_stable_regular_bytes(
+                path, label="Pholus fixture", max_bytes=_MAX_PHOLUS_FIXTURE_BYTES,
+            )
+        else:
+            stream = sys.stdin
+            if stream is None or stream.isatty():
+                raise ValueError("noninteractive stream required")
+            reader = getattr(stream, "buffer", None)
+            if reader is None:
+                raise ValueError("binary input stream required")
+            raw = reader.read(_MAX_PHOLUS_FIXTURE_BYTES + 1)
+        if len(raw) > _MAX_PHOLUS_FIXTURE_BYTES:
+            raise ValueError("fixture too large")
+        packet = json.loads(raw.decode("utf-8", errors="strict"), object_pairs_hook=unique_object,
+                            parse_constant=reject_constant)
+        if not isinstance(packet, dict):
+            raise ValueError("fixture object required")
+        # Reject nonfinite numbers and lone surrogates even in ignored input fields.
+        encode(packet)
+        if arguments.pholus_operation == "compile":
+            report = compile_spec(packet)
+            disposition = report["scoped_report"]["disposition"]
+        else:
+            if set(packet) != {"intent", "observed"}:
+                raise ValueError("evaluate fixture envelope")
+            report = evaluate_test_intent(packet["intent"], packet["observed"])
+            disposition = report["disposition"]
+        rendered = encode(report)
+    except (OSError, ValueError, TypeError, RecursionError):
+        print('{"error":"invalid-pholus-fixture"}', file=sys.stderr)
+        return 2
+    sys.stdout.buffer.write(rendered + b"\n")
+    return 2 if disposition == "invalid-input" else 0
 
 
 def _read_object(path: str) -> dict[str, Any]:
@@ -809,6 +926,11 @@ def main(argv: list[str] | None = None) -> int:
     """Run one command; all refused controls exit non-zero with no traceback laundering."""
 
     raw = sys.argv[1:] if argv is None else argv
+    if raw[:1] in (["keeper"], ["receipts"], ["report"]):
+        name = {"keeper": "keeper_cli.py", "receipts": "ci_receipts.py",
+                "report": "run_report.py"}[raw[0]]
+        script = Path(__file__).resolve().parents[1] / "harness" / name
+        os.execv(sys.executable, [sys.executable, str(script), *raw[1:]])
     if raw[:1] == ["review-scan"]:
         from factory_runtime.review_scan import ReviewParser, review_command
 
@@ -826,12 +948,24 @@ def main(argv: list[str] | None = None) -> int:
             return 0
         if arguments.command == "product-routing":
             return _product_routing_fixture(arguments.fixture)
+        if arguments.command == "pholus-spec":
+            return _pholus_fixture(arguments)
         if arguments.command == "prepare-request":
             if len(arguments.fixture) != 1:
                 raise ValueError("prepare-request requires exactly one --fixture")
             from factory_runtime.prepared_request import prepare_request, read_fixture
             print(json.dumps(prepare_request(read_fixture(arguments.fixture[0])),
                              sort_keys=True, allow_nan=False))
+            return 0
+        if arguments.command == "prepare-queue-handoff":
+            if len(arguments.fixture) != 1:
+                raise ValueError("prepare-queue-handoff requires exactly one --fixture")
+            from factory_runtime.prepared_request import prepare_queue_handoff, read_fixture
+
+            print(json.dumps(prepare_queue_handoff(
+                read_fixture(arguments.fixture[0]), repository=arguments.repo,
+                repository_id=arguments.repository_id,
+            ), sort_keys=True, allow_nan=False))
             return 0
         if arguments.command == "arch-feedback":
             if len(arguments.fixture) != 1:
@@ -866,6 +1000,29 @@ def main(argv: list[str] | None = None) -> int:
                 return 2
             print(json.dumps(receipt, sort_keys=True, allow_nan=False))
             return 0
+        if arguments.command == "native-trust-handoff":
+            import subprocess
+
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}", arguments.run):
+                raise ValueError("invalid run name")
+
+            root = Path(__file__).resolve().parents[1]
+            script = root / "harness/native_trust_handoff.py"
+            if not script.is_file():
+                raise ValueError("native-trust-handoff requires the installed Factory harness")
+            command = [sys.executable, str(script), arguments.run,
+                       f"--runs={arguments.runs}", f"--role={arguments.role}",
+                       f"--agent={arguments.agent}",
+                       f"--transport-observation={arguments.transport_observation}"]
+            env = {
+                **os.environ,
+                "PYTHONSAFEPATH": "1",
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "PYTHONPATH": os.pathsep.join(
+                    str(item) for item in (root / "harness/trusted_startup", root / "harness", root)
+                ),
+            }
+            return subprocess.run(command, check=False, env=env).returncode
         if arguments.command == "route-status":
             import subprocess
 
@@ -929,11 +1086,15 @@ def main(argv: list[str] | None = None) -> int:
                                        expected_digest=arguments.expect_digest)
             print(json.dumps(result, sort_keys=True, separators=(",", ":")))
             return 0
-        if arguments.command == "attach":
+        if arguments.command in {"attach", "resume", "hand-on"}:
             script = Path(__file__).resolve().parents[1] / "harness/run_record.py"
             runs = arguments.runs or os.environ.get("FACTORY_RUNS_DIR") or ".factory/runs"
-            os.execv(sys.executable, [sys.executable, str(script), "attach",
-                                     "--runs", runs, "--run", arguments.run])
+            seat = getattr(arguments, "seat", None)
+            os.execv(sys.executable, [sys.executable, str(script), arguments.command,
+                                     "--runs", runs, "--run", arguments.run,
+                                     *(["--seat", seat] if seat else []),
+                                     *(["--slot", arguments.slot, "--from", arguments.sender]
+                                       if arguments.command == "hand-on" else [])])
         if arguments.command == "run":
             import importlib.util
             import subprocess
@@ -943,7 +1104,7 @@ def main(argv: list[str] | None = None) -> int:
             runs = arguments.runs or os.environ.get("FACTORY_RUNS_DIR") or ".factory/runs"
             command = ["bash", str(script), arguments.run, arguments.task,
                        "--repo", arguments.repo, "--runs", runs]
-            for key in ("log", "budget"):
+            for key in ("log", "budget", "exceptional"):
                 value = getattr(arguments, key)
                 if value is not None:
                     command.extend([f"--{key}", str(value)])

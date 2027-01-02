@@ -241,20 +241,19 @@ def launch(case):
     pytest.fail('Factory reported start but no selected native launcher was observed')
 
 
-@pytest.mark.parametrize('launcher_kind', ['executable', 'shell-function'])
-def test_coordinator_uses_selected_interactive_native_launcher(native_case, launcher_kind):
-    if launcher_kind == 'shell-function':
-        executable = native_case['bin_dir'] / 'cl'
-        hidden = native_case['bin_dir'] / 'native-recorder'
-        executable.rename(hidden)
-        # This is a synthetic test profile, never the operator's real profile.
-        (native_case['home'] / '.bash_profile').write_text(
-            'cl() { exec ' + shlex.quote(str(hidden)) + ' "$@"; }\n')
+@pytest.mark.parametrize('start_up_file', [False, True])
+def test_coordinator_uses_selected_interactive_native_launcher(native_case, start_up_file):
+    read = native_case['home'] / 'start-up-file-read'
+    if start_up_file:
+        # Synthetic files. A `cl` they define is never used, because nothing reads them.
+        for name in ('.profile', '.bash_profile', '.bashrc'):
+            (native_case['home'] / name).write_text(
+                f": > {shlex.quote(str(read))}\ncl() {{ exit 99; }}\n")
         native_case['env']['SHELL'] = '/bin/bash'
     events = launch(native_case)
+    assert not read.exists()
     for event in events:
-        expected = 'cl' if launcher_kind == 'executable' else 'native-recorder'
-        assert event['launcher'] == expected, event
+        assert event['launcher'] == 'cl', event
         assert event['stdin_tty'] and event['stdout_tty'], event
         assert not event['api_key_present'], event
         assert event['home'] == str(native_case['home'])
@@ -454,9 +453,11 @@ def test_author_launch_respects_native_launcher(native_case, tmp_path):
         assert not event['api_key_present']
         assert event['home'] == str(native_case['home'])
         assert event['profile'] == str(native_case['profile'])
-        forbidden = {'-p', '--print', '--strict-mcp-config', '--setting-sources',
+        forbidden = {'-p', '--print', '--setting-sources',
                      '--permission-mode', '--dangerously-skip-permissions'}
         assert not forbidden & set(event['argv'])
+        # An author gets its own run's knowledge server and none of the operator's.
+        assert '--strict-mcp-config' in event['argv']
     # A preflight must examine the same selected launcher/account as execution.
     probes = [e for e in read_events(native_case['log'])[before:] if 'argv' in e
               and e['argv'] == ['auth', 'status', '--json']]
@@ -596,10 +597,9 @@ def test_user_launcher_permission_choice_is_preserved(native_case):
     executable = native_case['bin_dir'] / 'cl'
     recorder = native_case['bin_dir'] / 'native-recorder'
     executable.rename(recorder)
-    (native_case['home'] / '.bash_profile').write_text(
-        'cl() { exec ' + shlex.quote(str(recorder))
-        + ' --dangerously-skip-permissions "$@"; }\n')
-    native_case['env']['SHELL'] = '/bin/bash'
+    executable.write_text('#!/bin/sh\nexec ' + shlex.quote(str(recorder))
+                          + ' --dangerously-skip-permissions "$@"\n')
+    executable.chmod(0o755)
     for event in launch(native_case):
         assert event['launcher'] == 'native-recorder'
         assert event['argv'].count('--dangerously-skip-permissions') == 1

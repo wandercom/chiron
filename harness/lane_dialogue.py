@@ -61,7 +61,9 @@ def _lane_argument(value: str) -> str:
 # prose, an answer or a status probe.
 _SENDERS = frozenset({"validator", "orchestrator", "watchdog"})
 _SPEC_AUTHORITIES = frozenset({"task-specification", "ratified-spec"})
-_AUTHORITIES = _SPEC_AUTHORITIES | {"human-answer", "runtime-protocol"}
+# ``validator-decision``: the Validator's answer to a need (harness/lane_needs.py), which
+# decides what the Validator did about a request outside the project and binds no question.
+_AUTHORITIES = _SPEC_AUTHORITIES | {"human-answer", "runtime-protocol", "validator-decision"}
 _THREAD = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
     r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
@@ -276,6 +278,10 @@ def _validate(rows: Sequence[Mapping[str, object]]) -> None:
                 if (row.get("question_id") is not None or sender != "watchdog"
                         or authority != "runtime-protocol"):
                     raise LaneDialogueError("only the watchdog may plan a wrap-up notice")
+            elif kind == "need-answer":
+                if (row.get("question_id") is not None or sender != "validator"
+                        or authority != "validator-decision"):
+                    raise LaneDialogueError("only the Validator may answer a need")
             elif kind == "spec-answer":
                 question_id = row.get("question_id")
                 if sender != "validator" or authority not in (_SPEC_AUTHORITIES | {"human-answer"}):
@@ -592,6 +598,10 @@ def plan_message(
         elif message_kind == "wrap-up":
             if question_id is not None or sender != "watchdog" or authority != "runtime-protocol":
                 raise LaneDialogueError("only the watchdog may send a wrap-up notice")
+        elif message_kind == "need-answer":
+            if (question_id is not None or sender != "validator"
+                    or authority != "validator-decision"):
+                raise LaneDialogueError("only the Validator may answer a need")
         elif message_kind == "spec-answer":
             if sender != "validator" or authority not in {"human-answer", "task-specification"}:
                 raise LaneDialogueError("only the Validator may answer a specification question")
@@ -606,7 +616,8 @@ def plan_message(
                 raise LaneDialogueError("question was corrected as a tool echo")
         else:
             raise LaneDialogueError(
-                "message kind must be status-probe, spec-answer, progress-review or wrap-up"
+                "message kind must be status-probe, spec-answer, need-answer, progress-review "
+                "or wrap-up"
             )
         delivered = {
             str(row["message_id"]) for row in rows if row.get("record_type") == "message-delivered"
@@ -703,6 +714,14 @@ def run_engagement(root: pathlib.Path) -> str:
         return INTERACTIVE
 
 
+def question_notice(row: dict[str, Any]) -> tuple[str, str]:
+    """The id and text of a pending question's notice to the Validator (validator_input,
+    kind ``worker-question``). Whoever sees the question first posts it; the id tells it once."""
+    question_id, lane = str(row["question_id"]), str(row["lane"])
+    return (f"worker-question:{question_id}",
+            f"FACTORY_QUESTION_PENDING {question_id} from {lane}: answer it through lane_dialogue")
+
+
 def pending_questions(root: pathlib.Path, lane: str | None = None) -> list[dict[str, Any]]:
     if lane is not None and not _is_lane(lane):
         raise LaneDialogueError("pending-question lane must be coder or tester[-instance]")
@@ -746,7 +765,8 @@ def main() -> int:
     plan.add_argument("--sender", choices=sorted(_SENDERS), required=True)
     plan.add_argument("--lane", type=_lane_argument, required=True)
     plan.add_argument(
-        "--kind", choices=("status-probe", "spec-answer", "progress-review", "wrap-up"),
+        "--kind", choices=("status-probe", "spec-answer", "need-answer", "progress-review",
+                           "wrap-up"),
         required=True,
     )
     plan.add_argument("--message-file", type=pathlib.Path, required=True)

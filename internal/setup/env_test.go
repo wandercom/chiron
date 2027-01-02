@@ -46,9 +46,6 @@ func TestClaudeSettingsSymlinkIsWrittenThroughAndKept(t *testing.T) {
 	if m["theme"] != "dark" {
 		t.Fatal("unrelated settings key lost in the link target")
 	}
-	if _, ok := m["hooks"]; !ok {
-		t.Fatal("installer settings did not reach the link target")
-	}
 	if !Exists(target + BackupSuffix) {
 		t.Fatal("the link target was not backed up beside itself")
 	}
@@ -58,7 +55,7 @@ func TestCodexConfigTOMLSymlinkIsWrittenThroughAndKept(t *testing.T) {
 	o := allComponents()
 	o.Agents = []AgentID{AgentCodex}
 	env := testEnv(t, o)
-	_, config, _ := codexPaths(env.Opts)
+	_, config := codexPaths(env.Opts)
 	target := linkIntoDotfiles(t, env.Opts.Home, config, "model = \"mine\"\n")
 
 	must(t, configureCodex(context.Background(), env, nil))
@@ -70,8 +67,7 @@ func TestCodexConfigTOMLSymlinkIsWrittenThroughAndKept(t *testing.T) {
 		t.Fatalf("user key lost in the link target:\n%s", b)
 	}
 	// The same checks configuredCodex makes, against the link's target.
-	if !codexConfigHas(target, "features", "hooks") ||
-		!codexConfigHas(target, "mcp_servers.kindex", "command", kindexCommand(env.Opts)) {
+	if !codexConfigHas(target, "mcp_servers.kindex", "command", kindexCommand(env.Opts)) {
 		t.Fatalf("installer's edits did not reach the link target:\n%s", b)
 	}
 }

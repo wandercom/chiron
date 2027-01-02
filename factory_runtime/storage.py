@@ -26,6 +26,7 @@ from pathlib import Path
 from typing import Any
 
 from factory_runtime.kindex_workspace import NO_INDEX_MARKER, mark_no_index
+from factory_runtime.version import RUN_SCHEMAS
 
 SCHEMA = "factory-run-archive/1"
 
@@ -191,7 +192,7 @@ def _pid_inactive(pid: object) -> None:
 def _active(root: Path) -> None:
     """Check known process records and exact run socket, never kill anything."""
     record = _json_record(root / "harness.json")
-    if record.get("schema_version") != "factory-harness/3" or record.get("run_id") != root.name:
+    if record.get("schema_version") not in RUN_SCHEMAS or record.get("run_id") != root.name:
         raise ValueError("unknown run ownership/schema; only ordinary Factory runs are supported")
     socket = record.get("tmux_socket", "")
     expected = "factory-" + hashlib.sha256(str(root).encode()).hexdigest()[:20]

@@ -62,8 +62,8 @@ def test_historical_generic_binding_does_not_block_unrelated_codex_queue(tmp_pat
 
 def test_legacy_generic_binding_change_and_new_creation_refuse(tmp_path):
     _, marker, legacy, _, root, _, doc = legacy_fixture(tmp_path)
-    with pytest.raises(ValueError, match="unexpected entry"):
-        run_record.agent_entrypoints(str(legacy.parent))
+    # A new run never starts a role through the generic name; the entry is left alone.
+    assert list(run_record.agent_entrypoints(str(legacy.parent))) == ["codex"]
     new = executable(tmp_path / "other" / "agent", "#!/bin/sh\nexit 94\n")
     legacy.unlink()
     legacy.symlink_to(new)

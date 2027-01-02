@@ -91,6 +91,9 @@ def test_attribution_uses_retained_identity_and_never_invents_missing_version(
     legacy_doc = json.loads(record_path.read_text())
     retained = legacy_doc.pop("factory_version")
     retained.pop("name")
+    legacy_doc["schema_version"] = retained["harness_schema"] = run_record.LEGACY_SCHEMA
+    del legacy_doc["run_rules"]
+    (legacy_root / "run-rules.json").unlink()
     record_path.write_text(json.dumps(legacy_doc))
     monkeypatch.setenv("FACTORY_VALIDATOR_AGENT", "kickoff")
     with pytest.raises(ValueError, match="startup failed"):

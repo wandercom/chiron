@@ -231,14 +231,13 @@ func TestAgentsGetTheLeanKindexServerWithoutTheDevshell(t *testing.T) {
 	if len(servers) != 1 {
 		t.Fatalf("only kindex comes without the devshell, got %v", servers)
 	}
-	// Beside a devshell, whose kindex can be older, the devshell's other
-	// servers come in and kindex stays the new one.
+	// Beside a devshell, whose kindex can be older, kindex stays the new one.
 	env.Opts.Components = append(env.Opts.Components, ComponentDevshell)
 	byName := map[string]string{}
 	for _, s := range mcpServers(env.Opts) {
 		byName[s.Name] = s.Command
 	}
-	if byName["kindex"] != env.Opts.LocalBin("kin-mcp") || byName["constrain"] != env.Opts.DevshellBin("constrain-mcp") {
+	if byName["kindex"] != env.Opts.LocalBin("kin-mcp") {
 		t.Fatalf("with the devshell: %v", byName)
 	}
 }

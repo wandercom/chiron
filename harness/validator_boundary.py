@@ -46,12 +46,16 @@ CA_ENVIRONMENT_KEYS = frozenset({
     "CURL_CA_BUNDLE", "NIX_SSL_CERT_FILE",
 })
 
+# What the run rules settled for a session's own program (harness/run_policy.py), passed only
+# when set. Kept out of ENVIRONMENT_KEYS for the same reason: the pinned digest is unchanged.
+POLICY_ENVIRONMENT_KEYS = frozenset({"CLAUDE_CODE_DISABLE_FAST_MODE"})
+
 
 def seat_environment(environment: dict[str, str]) -> dict[str, str]:
     """Select permitted names without inspecting/logging credential values."""
     certificates = environment.get("FACTORY_PASS_CA_CERTS") == "1"
     return {name: value for name, value in environment.items()
-            if name in ENVIRONMENT_KEYS
+            if name in ENVIRONMENT_KEYS or name in POLICY_ENVIRONMENT_KEYS
             or (certificates and value and (name in CA_ENVIRONMENT_KEYS or name == "FACTORY_PASS_CA_CERTS"))}
 
 

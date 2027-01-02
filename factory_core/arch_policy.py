@@ -21,6 +21,9 @@ def _selector(value: Any, package: bool) -> bool:
     if any(part in ("", ".", "..") for part in value.removesuffix("/").split("/")):
         return False
     if package:
+        # json.loads combines valid UTF-16 pairs, so any remaining surrogate is unpaired.
+        if re.search(r"[\ud800-\udfff]", value):
+            return False
         return bool(re.fullmatch(r"(?:@[^/\s]+/)?[^@/\s][^/\s]*", value))
     return not re.match(r"^[a-zA-Z]:/", value)
 

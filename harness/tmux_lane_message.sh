@@ -20,10 +20,10 @@ unset _factory_harness
 # shellcheck source=harness/factory_python.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/factory_python.sh"
 
-RUN="${1:?usage: tmux_lane_message.sh <run> <validator|orchestrator|watchdog> <slot: coder|tester[-instance][.round]> <status|answer|review|wrapup|idle> [options]}"
+RUN="${1:?usage: tmux_lane_message.sh <run> <validator|orchestrator|watchdog> <slot: coder|tester[-instance][.round]> <status|answer|need|review|wrapup|idle> [options]}"
 SENDER="${2:?sender}"
 SLOT="${3:?slot}"
-KIND="${4:?status|answer|review|wrapup|idle}"
+KIND="${4:?status|answer|need|review|wrapup|idle}"
 shift 4
 case "$SENDER" in validator|orchestrator|watchdog) ;; *) echo "lane-message: invalid sender" >&2; exit 64 ;; esac
 # A slot names one launched round of a lane exactly as tmux_lane.sh printed it: the role, an
@@ -33,10 +33,10 @@ case "$SENDER" in validator|orchestrator|watchdog) ;; *) echo "lane-message: inv
 }
 LANE="${BASH_REMATCH[1]}"
 WINDOW="${BASH_REMATCH[1]}${BASH_REMATCH[2]}"
-case "$KIND" in status|answer|review|wrapup|idle) ;; *) echo "lane-message: kind must be status|answer|review|wrapup|idle" >&2; exit 64 ;; esac
+case "$KIND" in status|answer|need|review|wrapup|idle) ;; *) echo "lane-message: kind must be status|answer|need|review|wrapup|idle" >&2; exit 64 ;; esac
 case "$SENDER:$KIND" in
   watchdog:wrapup|watchdog:idle) ;;
-  watchdog:*|*:wrapup|orchestrator:review) echo "lane-message: $SENDER may not send $KIND" >&2; exit 77 ;;
+  watchdog:*|*:wrapup|orchestrator:review|orchestrator:need) echo "lane-message: $SENDER may not send $KIND" >&2; exit 77 ;;
 esac
 
 # The lane's pane, found by exact window name first: tmux resolves a missing "$RUN:$WINDOW" to
@@ -59,6 +59,7 @@ lane_pane_state() {
 
 RUNS_ARG="${FACTORY_RUNS_DIR:-${HARNESS_DIR:-.factory}/runs}"
 QUESTION_ID=""
+NEED_ID=""
 ANSWER_FILE=""
 BASIS=""
 AUTHORITY=""
@@ -75,6 +76,7 @@ while [ "$#" -gt 0 ]; do
       echo "lane-message: --native-session-file is no longer accepted: an interactive Codex lane is never continued through \`codex exec\`. A hosted codex-interactive lane whose session has ended is restarted by an ordinary lane message, with Codex's own resume, and needs no option. A Codex TUI that an earlier Factory started with nothing hosting it is not continued by the Factory: continue it yourself with \`codex resume <session id>\` in a window of your own, or start a hosted session with tmux_lane.sh launch --agent codex-interactive --replace-session '<why>'" >&2
       exit 64 ;;
     --question-id) QUESTION_ID="$2"; shift 2 ;;
+    --need-id) NEED_ID="$2"; shift 2 ;;
     --answer-file) ANSWER_FILE="$2"; shift 2 ;;
     --basis) BASIS="$2"; shift 2 ;;
     --authority) AUTHORITY="$2"; shift 2 ;;
@@ -114,7 +116,7 @@ LANE_EXITS="$TMUX_ROOT/$SLOT-exits.jsonl"
 TURN_RECORD="$TMUX_ROOT/$SLOT-turn.json"
 "$FACTORY_PYTHON" "$D/lane_admission.py" --root "$ROOT" --run "$RUN" --role "$LANE" \
   --lane "$WINDOW" --action message --slot "$SLOT" || exit 70
-PERSISTENT=$("$FACTORY_PYTHON" - "$LAUNCHES" "$TURN_RECORD" <<'PY'
+TRANSPORT=$("$FACTORY_PYTHON" - "$LAUNCHES" "$TURN_RECORD" <<'PY'
 import json, pathlib, sys
 path, turn = map(pathlib.Path, sys.argv[1:])
 if path.is_symlink():
@@ -124,6 +126,7 @@ active = [row for row in rows if row.get("status") == "active"]
 if len(active) != 1 or type(active[0].get("persistent", False)) is not bool:
     raise SystemExit("lane-message: retained launch transport is missing or malformed")
 persistent = active[0].get("persistent", False)
+recorded = True
 if active[0].get("agent") in {"claude", "claude-ollama", "cursor-agent", "muse", "agy"} and not persistent:
     raise SystemExit(
         "lane-message: this lane was launched in print mode by an earlier Factory, and print "
@@ -143,6 +146,7 @@ if persistent:
     if turn.is_symlink() or not turn.is_file():
         raise SystemExit("lane-message: missing persistent turn record")
     record = json.loads(turn.read_text())
+    recorded = "effort" in record
     if (record.get("schema_version") != "factory-lane-turn/1"
             or record.get("agent") != active[0].get("agent")
             or record.get("agent") not in {"claude", "claude-ollama", "cursor-agent", "muse",
@@ -152,9 +156,10 @@ if persistent:
 elif turn.is_file() and not turn.is_symlink():
     if json.loads(turn.read_text()).get("persistent", False) is not False:
         raise SystemExit("lane-message: launch and turn transports disagree")
-print("1" if persistent else "0")
+print(int(persistent), int(recorded))
 PY
 ) || exit 70
+read -r PERSISTENT EFFORT_RECORDED <<< "$TRANSPORT"
 
 if [ "$KIND" = "idle" ]; then
   if [ "$PERSISTENT" = 1 ]; then
@@ -270,8 +275,10 @@ if native is not None and not (
         isinstance(native, dict) and isinstance(native.get("dir"), str) and native["dir"]
         and (native.get("claude_launcher") is None or isinstance(native["claude_launcher"], str))):
     raise SystemExit("lane-message: retained native session fields are malformed")
-values += ((native or {}).get("dir", ""), (native or {}).get("claude_launcher") or "",
-           active[0].get("prompt_path") or "")
+values += ((active[0].get("kindex") or {}).get("command_path", ""),
+           ((active[0].get("kindex") or {}).get("guidance") or {}).get("command") or "",
+           (native or {}).get("dir", ""), (native or {}).get("claude_launcher") or "",
+           active[0].get("prompt_path") or "", active[0].get("readable_roots") or "")
 # The Codex config overrides that selected the lane model (launches before 0.8.15 have none).
 config = active[0].get("model_config") or []
 if not isinstance(config, list):
@@ -308,6 +315,12 @@ IFS= read -r -d '' BOUNDARY_RECORD <&3 || {
 IFS= read -r -d '' WALL_CAP_S <&3 || {
   echo "lane-message: retained wall cap is missing or malformed" >&2; exit 70;
 }
+IFS= read -r -d '' KINDEX_COMMAND <&3 || {
+  echo "lane-message: retained Kindex command is missing or malformed" >&2; exit 70;
+}
+IFS= read -r -d '' KINDEX_HOOKS <&3 || {
+  echo "lane-message: retained Kindex guidance is missing or malformed" >&2; exit 70;
+}
 IFS= read -r -d '' NATIVE_DIR <&3 || {
   echo "lane-message: retained native session directory is missing or malformed" >&2; exit 70;
 }
@@ -316,6 +329,9 @@ IFS= read -r -d '' NATIVE_LAUNCHER <&3 || {
 }
 IFS= read -r -d '' LAUNCH_PROMPT <&3 || {
   echo "lane-message: retained first prompt path is missing or malformed" >&2; exit 70;
+}
+IFS= read -r -d '' READABLE_ROOTS <&3 || {
+  echo "lane-message: retained readable roots are missing or malformed" >&2; exit 70;
 }
 MODEL_CONFIG=()
 while IFS= read -r -d '' OVERRIDE <&3; do MODEL_CONFIG+=("$OVERRIDE"); done
@@ -372,7 +388,8 @@ fi
 MESSAGE_TMP="$(mktemp "${TMPDIR:-/tmp}/factory-lane-message.XXXXXX")"
 FULL_TMP="$(mktemp "${TMPDIR:-/tmp}/factory-lane-full.XXXXXX")"
 INPUT_TMP="$(mktemp "${TMPDIR:-/tmp}/factory-lane-input.XXXXXX")"
-trap 'rm -f "$MESSAGE_TMP" "$FULL_TMP" "$INPUT_TMP"' EXIT
+NEED_TMP="$(mktemp "${TMPDIR:-/tmp}/factory-lane-need.XXXXXX")"
+trap 'rm -f "$MESSAGE_TMP" "$FULL_TMP" "$INPUT_TMP" "$NEED_TMP"' EXIT
 # An answer past the inline ceiling travels as a digest-pinned file the lane reads (#41), in the
 # FACTORY_RELAY pointer form relay_file.sh and inject.sh already use.
 INPUTS="$TMUX_ROOT/$SLOT-inputs"
@@ -446,6 +463,34 @@ PY
     else
       SUFFIX=$'\n'"Weigh it against the specification's own words. If it shows your approach will miss a requirement, change course now; if you are certain it misreads the specification, say so in one sentence, or ask your one question in the protocol's question form. Whatever you change, keep what already works: rerun the checks that passed before and restore any you break. Then continue the assigned work."$'\n'
     fi
+  elif [ "$KIND" = "need" ]; then
+    # The Validator's answer to a need (harness/lane_needs.py): a request the lane made, or
+    # was refused, for something outside its project. The decision is recorded there first,
+    # after the Orchestrator's diagnosis; this only carries the recorded words to the lane.
+    [ -z "$VERDICT$REVIEW_FILE$QUESTION_ID$AUTHORITY$ANSWER_FILE$BASIS" ] || {
+      echo "lane-message: need takes only --need-id: the lane is sent the answer as recorded" >&2; exit 64; }
+    [ -n "$NEED_ID" ] || {
+      echo "lane-message: need requires --need-id" >&2; exit 64; }
+    DECISION=$("$FACTORY_PYTHON" - "$D" "$ROOT" "$NEED_ID" "$WINDOW" "$NEED_TMP" <<'PY'
+import pathlib, sys
+sys.path.insert(0, sys.argv[1])
+import lane_needs
+answer = lane_needs.answered(pathlib.Path(sys.argv[2]), sys.argv[3])
+if answer is None:
+    raise SystemExit("lane-message: the Validator has not recorded a decision on this need "
+                     "(lane_needs.py answer)")
+if answer.get("lane") != sys.argv[4]:
+    raise SystemExit("lane-message: this need is not this lane's")
+pathlib.Path(sys.argv[5]).write_text(answer["text"], encoding="utf-8")
+print(answer["decision"])
+PY
+    ) || exit 77
+    BODY_FILE="$NEED_TMP"
+    AUTHORITY="validator-decision"
+    BASIS="Validator decision on need $NEED_ID"
+    MESSAGE_KIND="need-answer"
+    PREFIX="FACTORY_NEED_ANSWER need_id=$NEED_ID decision=$DECISION"$'\n'"The Validator's answer to a request for something outside your project. Carry on with the task inside the project."$'\n'
+    SUFFIX=""
   else
     [ -z "$VERDICT$REVIEW_FILE" ] || { echo "lane-message: --verdict and --review-file belong to review" >&2; exit 64; }
     [ "$SENDER" = "validator" ] || {
@@ -775,13 +820,13 @@ fi
 
 SAFE_HOME="${HOME:?lane-message: HOME is required for Codex authentication}"
 SAFE_USER="${USER:-$(id -un)}"
-SAFE_PATH="${PATH:?lane-message: PATH is required}"
+IFS= read -r -d '' SAFE_PATH < <("$FACTORY_PYTHON" "$D/lane_agent.py" host-path \
+  --path="${PATH:?lane-message: PATH is required}") || exit 70
 SAFE_TMPDIR="${TMPDIR:-/tmp}"
 SAFE_TERM="${TERM:-xterm-256color}"
 SAFE_SHELL="${SHELL:-/bin/bash}"
 # The generated lane commands are quoted for Bash, and tmux hands a one-string command to
 # its default-shell. Start them as "$LANE_BASH" -c <command>, on the Bash running this script.
-# SAFE_SHELL stays the operator's login shell: the lane resolves their Claude launcher in it.
 LANE_BASH="$BASH"
 SAFE_LANG="${LANG:-en_US.UTF-8}"
 SAFE_CODEX_HOME="${CODEX_HOME:-$SAFE_HOME/.codex}"
@@ -789,6 +834,8 @@ SAFE_CODEX_HOME="${CODEX_HOME:-$SAFE_HOME/.codex}"
 # the launch carried over the operator's Codex config, else the model the operator named. The
 # Model choices stay literal shell arguments, including display names with spaces.
 LOCAL_ARGS=""
+TURN_EFFORT=""
+CONFIG_EFFORT=""
 if [ "$AGENT" = "codex-ollama" ]; then
   printf -v LOCAL_ARGS -- '--oss --local-provider ollama -m %q' "$MODEL"
 elif [ "$AGENT" = codex-interactive ] && [ "${#MODEL_CONFIG[@]}" -eq 0 ] && [ -n "$MODEL" ]; then
@@ -797,9 +844,9 @@ fi
 # A Codex lane launched with --effort recorded it (agents.py turn-record); its ended hosted
 # session is restarted at the same, with the launch's own guard configuration.
 if [ -f "$TURN_RECORD" ] && [ ! -L "$TURN_RECORD" ] && [ "$AGENT" = codex-interactive ]; then
-  TURN_EFFORT=$("$FACTORY_PYTHON" -c 'import json,sys; print(json.load(open(sys.argv[1])).get("effort",""))' "$TURN_RECORD")
-  case "$TURN_EFFORT" in ""|minimal|low|medium|high|xhigh|max) ;; *) echo "lane-message: the turn record's effort is malformed" >&2; exit 70 ;; esac
-  [ -z "$TURN_EFFORT" ] || LOCAL_ARGS="${LOCAL_ARGS:+$LOCAL_ARGS }-c model_reasoning_effort=$TURN_EFFORT"
+  TURN_EFFORT=$("$FACTORY_PYTHON" -I -B -c 'import sys; from pathlib import Path; sys.path.insert(0,sys.argv[1]); from model_settings import read_retained_codex_effort; print(read_retained_codex_effort(Path(sys.argv[2]),sys.argv[3]))' "$D" "$TURN_RECORD" "$MODEL" 2>/dev/null) || {
+    echo "lane-message: the turn record's effort is malformed" >&2; exit 70;
+  }
   # Retain only the launch's explicit guard configuration. Do not re-read operator hooks or
   # accept arbitrary extra arguments as a way around resume's fixed permission profile.
   GUARD_RESUME=$(env -i HOME="$SAFE_HOME" USER="$SAFE_USER" PATH="$SAFE_PATH" \
@@ -816,7 +863,13 @@ RESUME_ARGS="$LOCAL_ARGS"
 for OVERRIDE in ${MODEL_CONFIG[@]+"${MODEL_CONFIG[@]}"}; do
   printf -v QUOTED -- '-c %q' "$OVERRIDE"
   RESUME_ARGS="${RESUME_ARGS:+$RESUME_ARGS }$QUOTED"
+  case "$OVERRIDE" in model_reasoning_effort=*)
+    CONFIG_EFFORT="${OVERRIDE#*=}"; CONFIG_EFFORT="${CONFIG_EFFORT//\"/}" ;;
+  esac
 done
+# As at launch, the effort the operator named comes after the config's own, so it wins.
+[ -z "$TURN_EFFORT" ] || RESUME_ARGS="${RESUME_ARGS:+$RESUME_ARGS }-c model_reasoning_effort=$TURN_EFFORT"
+RESTART_EFFORT="${TURN_EFFORT:-$CONFIG_EFFORT}"
 PANE_DEAD=$(lane_pane_state)
 # The watchdog ends the live turn just before it delivers a wrap-up; give the pane that long to die.
 [[ "$WAIT_IDLE" =~ ^[0-9]{1,3}$ ]] || { echo "lane-message: --wait-idle takes whole seconds" >&2; exit 64; }
@@ -848,6 +901,50 @@ if [ "$PANE_DEAD" = "0" ]; then
   echo "lane-message: queued $MESSAGE_ID to $RUN:$SLOT, NOT delivered: it reaches the lane at its next turn boundary, with no receipt"
   exit 0
 elif [ "$PANE_DEAD" = "1" ] || [ "$PANE_DEAD" = "missing" ]; then
+  case "$AGENT" in codex-ollama|codex-interactive) ;;
+    *)
+      # A registry harness is restarted from its turn record, so the rules are asked from it too.
+      exec 5< <("$FACTORY_PYTHON" - "$TURN_RECORD" "$AGENT" "$D" <<'PY'
+import json, sys
+sys.path.insert(0, sys.argv[3])
+from model_settings import settled_model
+record = json.load(open(sys.argv[1], encoding="utf-8"))
+if record.get("schema_version") != "factory-lane-turn/1" or record.get("agent") != sys.argv[2]:
+    raise SystemExit("lane-message: the turn record does not match this lane")
+# A lane that named no model goes on with the one Factory names: what Claude Code would pick can have changed.
+# No apostrophe in here: the bash macOS ships counts them inside <( ).
+fields = [settled_model(sys.argv[2], record.get("model", "")), record.get("effort", ""), record.get("billing", ""),
+          record.get("env_file", ""), record.get("executable", ""), *record.get("extra", [])]
+if any(not isinstance(field, str) or "\0" in field for field in fields):
+    raise SystemExit("lane-message: the turn record is malformed")
+sys.stdout.write("".join(field + "\0" for field in fields))
+PY
+)
+      { IFS= read -r -d '' TURN_MODEL <&5 && IFS= read -r -d '' TURN_EFFORT <&5 &&
+        IFS= read -r -d '' TURN_BILLING <&5 && IFS= read -r -d '' TURN_ENV_FILE <&5 &&
+        IFS= read -r -d '' TURN_EXECUTABLE <&5; } || {
+        echo "lane-message: the turn record could not be read" >&2; exit 70;
+      }
+      TURN_EXTRA=()
+      while IFS= read -r -d '' PART <&5; do TURN_EXTRA+=("--extra-arg=$PART"); done
+      exec 5<&-
+      MODEL="$TURN_MODEL"; RESTART_EFFORT="$TURN_EFFORT" ;;
+  esac
+  ASKED_EFFORT=(--effort "$RESTART_EFFORT")
+  [ -n "$RESTART_EFFORT" ] || [ "$EFFORT_RECORDED" = 1 ] || ASKED_EFFORT=()
+  # A restarted session keeps the model it began with, whatever the run rules now cap, and
+  # takes their present word on Fast, asked about the model and effort it restarts on. When
+  # nothing says the effort they are not asked and Fast is off. Last, so nothing outranks it.
+  POLICY=$("$FACTORY_PYTHON" "$D/run_policy.py" --resume --runs "$FACTORY_RUNS_ROOT" \
+    --run "$RUN" --role "$LANE" --agent "$AGENT" --model "$MODEL" \
+    ${ASKED_EFFORT[@]+"${ASKED_EFFORT[@]}"}) || {
+    echo "lane-message: nothing was restarted: ${POLICY//$'\n'/; }" >&2; exit 70;
+  }
+  POLICY_FAST="${POLICY%%$'\n'*}"
+  if [ "$AGENT" = codex-interactive ]; then
+    FAST_ARGS=$(factory_policy_codex_args "$POLICY_FAST")
+    [ -z "$FAST_ARGS" ] || RESUME_ARGS="${RESUME_ARGS:+$RESUME_ARGS }$FAST_ARGS"
+  fi
   # The profile the launch recorded (workspace, the lane's .git, Kinbase's own paths); a lane
   # launched before it was kept gets it built now.
   if [ -f "$TMUX_ROOT/$SLOT-codex-profile" ]; then
@@ -871,9 +968,11 @@ elif [ "$PANE_DEAD" = "1" ] || [ "$PANE_DEAD" = "missing" ]; then
   # The resumed lane gets the same scoped Kindex it launched with (launches before 0.8.8 had none).
   KINDEX_C=""
   [ -z "$KINDEX_OVERRIDE" ] || printf -v KINDEX_C -- '-c %q' "$KINDEX_OVERRIDE"
+  # As at launch: the lane's own `kin` first, except within a kernel boundary (tmux_lane.sh).
+  [ "$BOUNDARY_RECORD" = null ] || KINDEX_COMMAND=""
   factory_otel_env
   printf -v ENV_PREFIX '%s HOME=%q USER=%q PATH=%q TMPDIR=%q TERM=%q SHELL=%q LANG=%q CODEX_HOME=%q FACTORY_RUNS_DIR=%q HARNESS_RUN_ROOT=%q' \
-    "$FACTORY_OTEL_ENV_PREFIX" "$SAFE_HOME" "$SAFE_USER" "$LANE_PATH" "$SAFE_TMPDIR" "$SAFE_TERM" "$SAFE_SHELL" "$SAFE_LANG" "$SAFE_CODEX_HOME" \
+    "$FACTORY_OTEL_ENV_PREFIX" "$SAFE_HOME" "$SAFE_USER" "${KINDEX_COMMAND:+$KINDEX_COMMAND:}$LANE_PATH" "$SAFE_TMPDIR" "$SAFE_TERM" "$SAFE_SHELL" "$SAFE_LANG" "$SAFE_CODEX_HOME" \
     "$FACTORY_RUNS_ROOT" "$ROOT"
   for CA_SETTING in ${FACTORY_CA_ENV[@]+"${FACTORY_CA_ENV[@]}"}; do
     printf -v CA_QUOTED ' %q' "$CA_SETTING"
@@ -886,6 +985,13 @@ elif [ "$PANE_DEAD" = "1" ] || [ "$PANE_DEAD" = "missing" ]; then
   ENV_PREFIX+="$STARTUP_ENV"
   # As at launch (tmux_lane.sh): the operator's Kindex hooks stay silent in a resumed lane too.
   ENV_PREFIX+=" KINDEX_REVIEW_WORKER=1"
+  printf -v KINDEX_ENV ' KIN_PROJECT_PATH=%q FACTORY_LANE_KINDEX_HOOKS=%q' "$REPOSITORY" "$KINDEX_HOOKS"
+  ENV_PREFIX+="$KINDEX_ENV"
+  printf -v READABLE_ENV ' FACTORY_READABLE_ROOTS=%q' "$READABLE_ROOTS"
+  ENV_PREFIX+="$READABLE_ENV"
+  case "$AGENT:$POLICY_FAST" in claude:off|claude-ollama:off)
+    ENV_PREFIX+=" CLAUDE_CODE_DISABLE_FAST_MODE=1" ;;
+  esac
   # The launch's cache settings, carried in one variable for the provider's program alone
   # (as at launch): none of them is set under its own name on a trusted program.
   ENV_PREFIX+="${LANE_ENV_ASSIGN:+ $LANE_ENV_ASSIGN}"
@@ -935,26 +1041,6 @@ elif [ "$PANE_DEAD" = "1" ] || [ "$PANE_DEAD" = "missing" ]; then
     *)
       # A registry harness resumes its own session with the arguments, env file and billing it
       # launched with (its turn record); the wrapper keeps recording the session and billing.
-      exec 5< <("$FACTORY_PYTHON" - "$TURN_RECORD" "$AGENT" <<'PY'
-import json, sys
-record = json.load(open(sys.argv[1], encoding="utf-8"))
-if record.get("schema_version") != "factory-lane-turn/1" or record.get("agent") != sys.argv[2]:
-    raise SystemExit("lane-message: the turn record does not match this lane")
-fields = [record.get("model", ""), record.get("effort", ""), record.get("billing", ""),
-          record.get("env_file", ""), record.get("executable", ""), *record.get("extra", [])]
-if any(not isinstance(field, str) or "\0" in field for field in fields):
-    raise SystemExit("lane-message: the turn record is malformed")
-sys.stdout.write("".join(field + "\0" for field in fields))
-PY
-)
-      { IFS= read -r -d '' TURN_MODEL <&5 && IFS= read -r -d '' TURN_EFFORT <&5 &&
-        IFS= read -r -d '' TURN_BILLING <&5 && IFS= read -r -d '' TURN_ENV_FILE <&5 &&
-        IFS= read -r -d '' TURN_EXECUTABLE <&5; } || {
-        echo "lane-message: the turn record could not be read" >&2; exit 70;
-      }
-      TURN_EXTRA=()
-      while IFS= read -r -d '' PART <&5; do TURN_EXTRA+=("--extra-arg=$PART"); done
-      exec 5<&-
       HOSTED_TURN_ARGS=()
       [ "$HOSTED_RESUME" != 1 ] || HOSTED_TURN_ARGS=(--persistent)
       TURN=()

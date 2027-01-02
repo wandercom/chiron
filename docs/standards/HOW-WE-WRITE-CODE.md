@@ -29,6 +29,8 @@ A reader learns what happens in six lines, and trusts each name to keep its prom
 
 **W3. One level of abstraction per composition.** A composition never mixes a delegation call with a raw query, a loop or an assignment. A name that braids two decisions — one check over both the headers and the body — is a design smell. Resolve it rather than implement it.
 
+Write the answer in near-English first. At the workflow level, name the business steps in the order the contract requires and express them as peer calls. Then open one step, describe what it does at that level, and repeat until the operation is concrete. Do not put a peer workflow step beside the SQL, loop, or branch that implements it. A decision can branch and an adapter can do I/O; keep each at its own level. W7 applies this rule to decisions and effects. Do not add a wrapper that only renames a call (W17).
+
 **W4. Names are promises. Use the agreed vocabulary.** The words in the code match the words in the spec and the tickets. A Booking is not a Reservation. A Listing is not a Property. If you need a new word, agree it with the human who owns the spec ([AUTHORITY.md](AUTHORITY.md) H1). Don't coin it in a variable name.
 
 ---
@@ -39,7 +41,7 @@ A reader learns what happens in six lines, and trusts each name to keep its prom
 
 **W6. Loop by default.** Accept a collection. A single item is a list of one. `getListings(ids)`, not `getListing(id)` called in a loop by every caller. Plural becomes the common case; start there.
 
-**W7. Push dependencies to the edge.** Network, database, clock, randomness and other services live at the module boundary and are passed in. Core logic stays pure. Pure code tests in microseconds, with no mocks and no global state.
+**W7. Push dependencies to the edge.** Keep domain decisions deterministic: pass in the facts they need, including the relevant time, IDs and policy values. Return a typed outcome: no change, a refusal, or a proposed effect with the data it needs. The core does not read globals or call a repository, network, clock or effectful callback. The shell reads from the authority, runs the decision and applies it. Recheck mutable prerequisites in the owning transaction or atomic claim (W10–W11); an intent is not a commit. The shell owns durable obligations, retries and unknown outcomes (W8–W12). If an effect produces a fact needed for the next decision, pass that fact into the next pure step. Test the decision against an independent scenario with no mocks, then test the real boundary and its failures. Use the smallest seam that keeps this visible; no new layer or rewrite just to fit the pattern. See [Scott Wlaschin, Six approaches to dependency injection](https://fsharpforfunandprofit.com/posts/dependencies/).
 
 ---
 

@@ -144,6 +144,12 @@ def normalize(client: str, payload: Any, fixed: dict[str, Any]) -> dict[str, Any
         server, separator, tool = name[len("mcp__"):].partition("__")
         if separator and tool:
             name = f"mcp__{_cursor_kindex(server)}__{tool}"
+    if client == "codex" and name.startswith("mcp__"):
+        # A Codex author's own Kindex, by either spelling Codex may give the server's name. A
+        # coordinator has no such server: there `kindex` is the operator's, as configured.
+        server, separator, tool = name[len("mcp__"):].partition("__")
+        if separator and server.replace("_", "-") == CURSOR_LANE_KINDEX:
+            name = f"mcp__{CANONICAL_KINDEX}__{tool}"
     # Cursor's documented Shell is the same operation as Signet's canonical Bash.
     if client == "cursor-agent" and name == "Shell":
         name = "Bash"

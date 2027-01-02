@@ -47,12 +47,24 @@ Validator's attention has no control at all, so the watcher, not a person, does 
   first quiet check, which a hang must outlast, tells no one. A held dialog is also messaged
   at once to the Orchestrator and the Validator (``_tell_dialog``), once per dialog digest.
   A wait that lasts ``REASSESS_S`` (4 hours) is told again, with a wake.
+- **Next best model.** A usage-limit notice that stands unchanged for ``next_best.CONFIRM_S``
+  (2 minutes) is a *possible* limit: no agent we run reports one as an event, so both seats are
+  told once what the lane shows and the command that hands its role on, and the lane is left as
+  it is. Newer output under the notice, an unreadable pane or new work cancels it. When a seat
+  runs that command (``hand-on``), the next check hands the role on, if the lane is still at the
+  limit and inside its caps: the lane is stopped (``refusal-lane-used-up``), and once its exit is
+  verified the selection is recorded as used up and both seats get the replacement launch. Where
+  the operator approved overage the seats are told first that the lane keeps its role, and are
+  asked only if the limit still stands after ``next_best.OVERAGE_GRACE_S`` (10 minutes). A
+  qualification probe is never handed on.
 - **Cap stop.** A metered lane runs under a spend cap. None of the agents we run exposes a live
   spend figure, so the enforced proxy is wall-clock time: spend is estimated as
   ``usd_per_hour x active time`` (the rate declared at launch) and the lane is stopped
   (``refusal-lane-cap``) when the estimate reaches the cap or the declared wall-clock cap
   passes, whichever comes first. Like an explicit cancellation (``close``, an operator's stop),
-  a cap stops a lane whatever it is doing.
+  a cap stops a lane whatever it is doing, and before its role could be handed on. Where the
+  operator approved overage for the lane's model the spend cap stops nothing: both seats are told
+  once that the estimate has passed it (``lane-over-budget``) and the work goes on.
 - **Turn-end notice.** A persistent lane's session reports each turn's end (a terminal
   session's stop report, a stream session's completed or failed turn). Each one is told to the
   Validator once (``FACTORY_LANE_TURN_ENDED``, with a ``lane-turn-ended`` wake), when the
@@ -113,10 +125,12 @@ import argparse
 import datetime
 import decimal
 import hashlib
+import importlib
 import json
 import os
 import pathlib
 import re
+import shlex
 import signal
 import stat
 import subprocess
@@ -124,6 +138,9 @@ import sys
 import time
 from collections.abc import Callable, Mapping
 from typing import Any
+
+seat_attention = (importlib.import_module("harness.seat_attention") if __package__
+                  else importlib.import_module("seat_attention"))
 
 
 class LaneWatchError(RuntimeError):
@@ -141,7 +158,8 @@ def _load_json(path: pathlib.Path) -> dict[str, Any]:
 LANE_WATCH_SCHEMA = "factory-lane-watch/1"
 LANE_OUTPUT_SCHEMA = "factory-lane-output/1"
 QUALIFICATION_SCHEMA = "factory-lane-qualification/1"
-LANE_FINAL = frozenset({"done", "exited", "stalled", "capped", "superseded"})
+LANE_FINAL = frozenset({"done", "exited", "stalled", "capped", "superseded",
+                        "used-up"})
 DEFAULT_READ_ALLOWANCE_S = 15 * 60
 DEFAULT_STALL_WINDOW_S = 20 * 60
 DEFAULT_POLL_S = 30
@@ -174,15 +192,15 @@ _NEXT_ROUND = ("once this round has ended, the lane's next round is launched wit
 #: showing it. Never advice that does not clear that kind.
 DIALOG_STEPS = {
     # tmux_lane.sh adds --dangerously-skip-permissions to Claude Code only for
-    # FACTORY_LANE_SANDBOX=off; a launcher that is the operator's shell function adds its own.
+    # FACTORY_LANE_SANDBOX=off; the operator's own launcher may add it too.
     # "No, exit" ends Claude Code (its BypassPermissionsModeDialog, 2.1.336).
     "bypass_permissions": (
         "It is Claude Code's confirmation of --dangerously-skip-permissions, which the launcher "
         "passes only for FACTORY_LANE_SANDBOX=off. A person at the run must accept it, or "
         "choose 'No, exit', which ends the lane, in the lane's window. To not show it again, "
         f"{_NEXT_ROUND}, with FACTORY_LANE_SANDBOX on (unset): the agent then asks its own "
-        "permission questions instead. If the lane's launcher is the operator's own shell "
-        "function, it chooses its own flags and this does not apply."),
+        "permission questions instead. If the operator's own launcher passes that flag itself, "
+        "this does not apply."),
     # seat_trust.py, applied by lane_agent.py to Claude Code and Codex lanes.
     "folder_trust": (
         f"{_PERSON_AT_RUN} For a Claude Code or Codex lane, so its next round does not ask, "
@@ -412,9 +430,38 @@ def _lane_dialogue() -> Any:
     return lane_dialogue
 
 
-def _questions_in(text: str) -> list[str]:
-    """The ``FACTORY_QUESTION`` questions in typed response fields, never tool output."""
-    parse = _lane_dialogue().questions_in
+def _lane_needs() -> Any:
+    _lane_dialogue()  # puts the harness on the import path
+    import lane_needs
+
+    return lane_needs
+
+
+def _next_best() -> Any:
+    harness = str(pathlib.Path(__file__).resolve().parent)
+    if harness not in sys.path:
+        sys.path.insert(0, harness)
+    import next_best
+
+    return next_best
+
+
+def _log_limit(launch: Mapping[str, Any], start: int) -> tuple[str, int] | None:
+    """The usage limit a lane with no terminal of its own ends its log at, or None. Only what
+    the log holds from ``start`` on counts: a slot's log is shared by every life it had."""
+    try:
+        with open(str(launch.get("lane_log") or ""), "rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            stream.seek(max(start, stream.tell() - 8192))
+            tail = stream.read().decode("utf-8", "replace")
+    except OSError:
+        return None
+    notice: tuple[str, int] | None = _next_best().at_limit(tail, log=True)
+    return notice
+
+
+def _asked_in(text: str, parse: Callable[[str], list[str]]) -> list[str]:
+    """What ``parse`` finds in the agent's own typed response fields, never in tool output."""
     found: list[str] = []
     for line in text.splitlines():
         if not line.startswith("{"):
@@ -434,7 +481,7 @@ _TOLD_CAP = 200
 _OWED_CAP = 50
 
 _SCREEN_CHROME = re.compile(r"^[\s│┃|●⏺•>*-]+|[\s│┃|]+$")
-_SCREEN_MARKER = re.compile(r"FACTORY_QUESTION:[ \t]*(.*)")
+_SCREEN_MARKER = re.compile(r"FACTORY_(QUESTION|NEED):[ \t]*(.*)")
 #: A row that ends an agent's message block instead of continuing a question in it: a blank
 #: row (inside a box too), a prompt row, a new message's bullet, or box drawing alone.
 _SCREEN_BLOCK_END = re.compile(
@@ -445,8 +492,9 @@ QUESTION_SCREEN_ROWS = 12
 SCREEN_QUESTION_AGENTS = ("cursor-agent", "agy")
 
 
-def _screen_questions(screen: str) -> list[str]:
-    """The ``FACTORY_QUESTION`` questions a pane shows, past an agent UI's bullets and borders.
+def _screen_asks(screen: str, kind: str = "QUESTION") -> list[str]:
+    """The ``FACTORY_QUESTION`` questions, or with ``kind`` the ``FACTORY_NEED`` needs, a pane
+    shows, past an agent UI's bullets and borders.
 
     An agent's TUI wraps its own text at the pane's width, which capture-pane -J cannot
     rejoin, so a question is its marker row's text and the rows that continue it, up to the
@@ -457,9 +505,9 @@ def _screen_questions(screen: str) -> list[str]:
     found = []
     for index, line in enumerate(rows):
         marker = _SCREEN_MARKER.fullmatch(_SCREEN_CHROME.sub("", line))
-        if marker is None:
+        if marker is None or marker.group(1) != kind:
             continue
-        parts = [marker.group(1).strip()]
+        parts = [marker.group(2).strip()]
         for following in rows[index + 1:index + 1 + QUESTION_SCREEN_ROWS]:
             if _SCREEN_BLOCK_END.match(following) or _SCREEN_MARKER.search(following):
                 break
@@ -851,16 +899,34 @@ class LaneWatch:
             raise LaneWatchError(f"{self.journal} holds no single active launch to watch")
         return active[0]
 
-    def _pending_question(self, role: str) -> bool:
+    def _pending_question(self, role: str, state: dict[str, Any]) -> bool:
+        """Whether the lane has a question pending; each one not yet told is posted to the
+        Validator's input path (a typed session's question is seen by no pane watcher)."""
         harness = str(pathlib.Path(__file__).resolve().parent)
         if harness not in sys.path:
             sys.path.insert(0, harness)
         try:
-            from lane_dialogue import pending_questions
+            from lane_dialogue import pending_questions, question_notice
 
-            return bool(pending_questions(self.root, role))
+            pending = pending_questions(self.root, role)
         except Exception:  # noqa: BLE001 - an unreadable journal must not disarm the watch
             return False
+        told = state.setdefault("questions_told", [])
+        fresh = [question_notice(row) for row in pending]
+        validator_input = self._input()
+        posted = False
+        try:
+            for notice_id, text in fresh:
+                if notice_id not in told:
+                    validator_input.post(self.root, notice_id, "worker-question", "host", text,
+                                         wait_s=validator_input.run_record.SUPERVISOR_WAIT_S)
+                    told.append(notice_id)
+                    posted = True
+        except (OSError, ValueError):
+            pass  # a locked record: posted at the next check, told once by its id
+        if posted:
+            self._deliver_notices()
+        return bool(pending)
 
     def _scan_output(self, launch: Mapping[str, Any], state: dict[str, Any]) -> bool | None:
         log = pathlib.Path(str(launch.get("lane_log", "")))
@@ -893,7 +959,8 @@ class LaneWatch:
                 and not state["discard_log_fragment"]
         except OSError:
             state["log_drained"] = False
-        self._forward_questions(launch, state, _questions_in(text))
+        self._forward_questions(launch, state, _asked_in(text, _lane_dialogue().questions_in))
+        self._owe_needs(state, _asked_in(text, _lane_needs().needs_in))
         if launch.get("terminal"):
             # Screen text cannot distinguish the assistant from a displayed tool fixture.
             # Its wrapper can prove exit, but cannot certify an agent completion claim.
@@ -984,6 +1051,25 @@ class LaneWatch:
             told.append(entry["key"])
             del told[:-_TOLD_CAP]
 
+    def _tell_open_question(self, launch: Mapping[str, Any], state: dict[str, Any]) -> None:
+        """Confirm the count twice, independently of any prompt holding the lane."""
+        dialog = state.get("dialog") or {}
+        digest = dialog.get("digest") if "open_question" in dialog.get("kinds", []) else None
+        if not digest and state.get("evidence", {}).get("pane") is None:
+            state["question_seen"] = None
+            return
+        previous = state.get("question_digest")
+        if previous != digest:
+            state.get("seats_told", {}).pop(f"open_question:{previous}", None)
+            state.update(question_digest=digest, question_told=False)
+        seen, state["question_seen"] = state.get("question_seen"), digest
+        if digest and seen == digest and not state.get("question_told"):
+            lane = launch.get("lane") or self.slot
+            state["question_told"] = self._tell_seats(
+                state, f"open_question:{digest}",
+                f"The {lane} lane (slot {self.slot}) has a question open (open_question). "
+                "The agent may still be working. Nothing here answers it.")
+
     def _tell_dialog(self, launch: Mapping[str, Any], state: dict[str, Any]) -> None:
         """Tell both seats, without waiting out the stall window, when a live pane shows a held
         dialog: a lane at its agent's own dialog does nothing. Only once the same dialog digest
@@ -992,6 +1078,7 @@ class LaneWatch:
         a failed write is retried at the next check; a live read showing no held dialog clears
         both, so the same dialog shown again later is told again. An unreadable read decides
         nothing."""
+        self._tell_open_question(launch, state)
         dialog = state.get("dialog")
         kinds = [kind for kind in (dialog.get("kinds") or []) if kind in HELD_DIALOGS] \
             if isinstance(dialog, dict) else []
@@ -1013,6 +1100,229 @@ class LaneWatch:
                 f"harness answers it. {advice} Tell the human in their conversation which lane "
                 "waits and why; do not ask them to run tmux commands."):
             state["dialog_told"] = digest
+
+    def _own(self, launch: Mapping[str, Any]) -> dict[str, str]:
+        return {"agent": str(launch.get("agent") or ""), "model": str(launch.get("model") or "")}
+
+    def _overage(self, launch: Mapping[str, Any]) -> bool:
+        """Whether paid use past the plan is approved for this lane: at its launch and still."""
+        return ((launch.get("caps") or {}).get("overage") is True
+                and not isinstance(launch.get("qualify"), Mapping)
+                and bool(_next_best().overage_approved(self.root, self._own(launch))))
+
+    def _following(self, launch: Mapping[str, Any], now: float) -> dict[str, str] | None:
+        """What may take the lane's role over now: the first listed choice not used up."""
+        next_best, own = _next_best(), self._own(launch)
+        listed = launch.get("next_best")
+        left = [choice for choice in next_best.remaining(
+                    self.root, listed if isinstance(listed, list) else [], now)
+                if not next_best.same(own, choice)]
+        return left[0] if left else None
+
+    def _hand_on_command(self) -> str:
+        import run_record
+
+        command: str = run_record.operator_command(
+            "hand-on", self.root.name, self.root.parent, "--slot", self.slot)
+        return command
+
+    def _possible(self, launch: Mapping[str, Any], state: dict[str, Any], shown: str,
+                  now: float) -> bool:
+        """Tell both seats that the lane looks used up, and how its role is handed on."""
+        next_best, lane = _next_best(), str(launch.get("lane") or self.slot)
+        who = f"The {lane} lane ({next_best.spoken(self._own(launch))})"
+        following = self._following(launch, now)
+        if isinstance(launch.get("qualify"), Mapping):
+            way_on = ("It is a qualification probe, so it is not handed on: its caps end it, or "
+                      "retire it.")
+        elif following is None:
+            way_on = ("No other model is left to take its role over, so it waits for the limit to "
+                      "reset. Tell the human: the work goes on sooner if they name another model "
+                      "with [[next_best]] or approve paid use with [overage], and resume the run "
+                      "(docs/NEXT-BEST.md).")
+        else:
+            way_on = ("Look at its window. If it has really stopped there, hand the role on now, "
+                      "without waiting for the reset and without asking anyone: "
+                      f"`{self._hand_on_command()}`. {next_best.spoken(following)} takes it over, "
+                      "even if it already holds another role. If it is working, do nothing.")
+        return self._tell_seats(
+            state, f"possible-limit:{self.slot}:{state.get('lives')}:"
+                   f"{(state.get('limit') or {}).get('seen', '')}",
+            f"FACTORY_POSSIBLE_LIMIT: {who} seems to have used up its plan. Its own output ends "
+            f"at: {shown[:300]!r}. That is what the screen or log says, not a report from the "
+            f"provider, so the lane keeps its role. {way_on}")
+
+    def _watch_limit(self, launch: Mapping[str, Any], state: dict[str, Any], now: float) -> None:
+        """Follow the lane's own usage-limit notice and tell both seats once it has stood. It
+        never ends or moves the lane. A notice an inbox was too busy for is told at the next
+        check."""
+        next_best = _next_best()
+        limit = next_best.Limit(state.setdefault("limit", {}))
+        if state.get("evidence", {}).get("pane") is None:
+            limit.unknown()
+            return
+        notice = state.get("limit_row")
+        meaning = limit.see(notice, state["evidence"]["pane"], self._overage(launch), now)
+        if meaning == "paid" and self._tell_seats(
+                state, f"overage:{self.slot}:{state.get('lives')}",
+                f"The {launch.get('lane') or self.slot} lane "
+                f"({next_best.spoken(self._own(launch))}) shows its plan's usage limit. Paid "
+                "use past the plan is approved for this model, "
+                "so it keeps its role; do not stop the work for it. What the provider has charged "
+                "is unknown here: look into the spend and tell the human. You are told again if "
+                "the limit still stands in a few minutes."):
+            limit.said("paid")
+        elif (meaning == "possible" and notice
+              and self._possible(launch, state, str(notice[0]), now)):
+            limit.said("possible")
+
+    def _request_path(self) -> pathlib.Path:
+        return self.lanes / f"{self.slot}-hand-on.json"
+
+    def hand_on(self, by: str) -> str:
+        """Ask for this lane's role to be handed on, and say what happens next. The lane's own
+        watcher does it at its next check. A lane that already ended at its limit has nothing
+        left to stop, so its replacement launch is given at once."""
+        next_best, launch = _next_best(), self.launch()
+        state, now = _load_json(self.state_path), self.now()
+        if isinstance(launch.get("qualify"), Mapping):
+            raise LaneWatchError("a qualification probe is not handed on; its caps end it")
+        status = state.get("status")
+        if status == "used-up":
+            return self._replacement(launch, now)
+        following = self._following(launch, now)
+        if following is None:
+            raise LaneWatchError("no other model is left to take the role over")
+        if status in LANE_FINAL:
+            shown = state.get("limit_ended")
+            if not isinstance(shown, str):
+                raise LaneWatchError(f"the lane ended ({status}), and not at a usage limit")
+            next_best.record(self.root, str(launch.get("role") or ""), self._own(launch), shown,
+                             now, by)
+            state["status"] = "used-up"
+            told = self._replacement(launch, now)
+            self._tell_seats(state, f"used-up:{self.slot}:{state.get('lives')}", told)
+            self._write_state(state)
+            return told
+        if status not in {None, "watching"}:
+            raise LaneWatchError(f"the lane is {status}; it has to be running to be handed on")
+        seen = next_best.Limit(dict(state.get("limit") or {})).standing(now)
+        if not seen:
+            raise LaneWatchError(
+                "the lane does not stand at a usage limit that its watcher has confirmed: it "
+                "works, it could not be read, or its notice has not stood unchanged for two "
+                "minutes yet. Look again, and ask then if it is still there")
+        temporary = self._request_path().with_suffix(".tmp")
+        temporary.write_text(json.dumps({"schema": "factory-hand-on/1", "by": by,
+                                         "launch": launch["ts"], "seen": seen,
+                                         "ts": _iso(now)}) + "\n",
+                             encoding="utf-8")
+        temporary.replace(self._request_path())
+        return (f"asked: the {self.slot} lane's watcher checks that it is still at its limit, "
+                f"stops it, and then tells both seats how {next_best.spoken(following)} is started")
+
+    def _asked_to_hand_on(self, launch: Mapping[str, Any], state: dict[str, Any],
+                          now: float) -> bool:
+        """Whether a seat asked for this launch's role to be handed on and the lane still stands
+        at the very limit that was there when it asked. Anything else ends the request: work, a
+        resumed turn, a check that could read nothing, or a later limit, which needs a request
+        of its own. The lane is then left alone and both seats are told."""
+        path = self._request_path()
+        request = _load_json(path)
+        if not request:
+            return False
+        if request.get("launch") != launch["ts"]:
+            path.unlink(missing_ok=True)  # it was for an earlier lane in this slot
+            return False
+        limit = _next_best().Limit(state.get("limit") or {})
+        why = ""
+        if isinstance(launch.get("qualify"), Mapping):
+            why = "it is a qualification probe"
+        elif self._following(launch, now) is None:
+            why = "no other model is left to take it over"
+        elif not limit.state.get("row") or limit.state.get("passed"):
+            why = "it is not at a usage limit now"
+        elif not request.get("seen") or limit.standing(now) != request["seen"]:
+            limit.asked_too_early()
+            why = ("it worked, changed or could not be read after this was asked, or its watcher "
+                   "was restarted. If it stands at a limit again you are told, and can ask again")
+        if why:
+            if self._tell_seats(state, f"not-handed-on:{self.slot}:{request.get('ts')}",
+                                f"The {self.slot} lane keeps its role: {why}."):
+                path.unlink(missing_ok=True)
+            return False
+        state["hand_on"] = {"by": str(request.get("by") or "host"),
+                            "shown": str(state["limit_row"][0])}
+        return True
+
+    def _handed_on(self, launch: Mapping[str, Any], state: dict[str, Any], now: float) -> bool:
+        """The old lane is verified gone: put its selection on record as used up and give both
+        seats the replacement launch. False while an inbox is too busy for it."""
+        asked = state.get("hand_on") or {}
+        _next_best().record(self.root, str(launch.get("role") or ""), self._own(launch),
+                            str(asked.get("shown") or ""), now, str(asked.get("by") or "host"))
+        self._request_path().unlink(missing_ok=True)
+        return self._tell_seats(state, f"used-up:{self.slot}:{state.get('lives')}",
+                                self._replacement(launch, now))
+
+    def _replacement(self, launch: Mapping[str, Any], now: float) -> str:
+        next_best, taken = _next_best(), self._following(launch, now)
+        role, caps = str(launch.get("role") or ""), launch.get("caps") or {}
+        ended = (f"FACTORY_ROLE_HANDED_ON: the {launch.get('lane') or self.slot} lane "
+                 f"({next_best.spoken(self._own(launch))}) has ended at its usage limit.")
+        if taken is None:
+            return (f"{ended} No other model is left now to take the {role} over. Tell the human: "
+                    "the work goes on sooner if they name another model with [[next_best]] or "
+                    "approve paid use with [overage], and resume the run (docs/NEXT-BEST.md).")
+        command = [str(pathlib.Path(__file__).resolve().parent / "tmux_lane.sh"), self.root.name,
+                   role, "launch", "--runs", str(self.root.parent), "--repo",
+                   str(launch.get("repository")), "--prompt", "BRIEF", "--round", "TAG",
+                   "--replace-session", "its model used up its plan", "--agent", taken["agent"]]
+        for field in ("model", "effort"):
+            command += [f"--{field}", taken[field]] if taken.get(field) else []
+        command += ["--instance", str(launch["instance"])] if launch.get("instance") else []
+        note = ""
+        if not next_best.agents.describe_lane(taken["agent"])[0].plan:
+            command += ["--metered", "--spend-cap-usd", str(caps.get("spend_cap_usd") or "CAP"),
+                        "--usd-per-hour", "RATE"]
+            note = (" It bills per use, so name its own rate, and a cap the run's budget allows.")
+        elif launch.get("metered"):
+            note = " It runs on its plan, so the last lane's spend cap does not apply to it."
+        return (f"{ended} {next_best.spoken(taken)} takes the {role} over, even if it already "
+                "holds another role. The Validator starts it now, without waiting for the reset "
+                f"and without asking: `{shlex.join(command)}`, with a brief that hands over where "
+                f"the work stands.{note} Keep the other options the last lane was launched with "
+                f"({self.journal.name}). Its commits and files are still in its clone. The "
+                "Orchestrator checks that the work goes on.")
+
+    def _ended_at_limit(self, launch: Mapping[str, Any], state: dict[str, Any]) -> bool:
+        """For a lane that failed on its own (one with no terminal to wait in): whether its own
+        last output is a usage limit, kept for ``hand_on``. True once both seats know."""
+        notice = _log_limit(launch, int(state.get("life_log", 0)))
+        if notice is None or state.get("limit_ended_told"):
+            return True
+        state["limit_ended"] = notice[0]
+        state["limit_ended_told"] = self._possible(launch, state, notice[0], self.now())
+        return bool(state["limit_ended_told"])
+
+    def _tell_over_budget(self, launch: Mapping[str, Any], state: dict[str, Any],
+                          spend_cap: object, rate: object, spend: object) -> None:
+        """Say once that the estimate has passed the cap of a lane with approved overage. It
+        keeps working, and nothing here knows what the provider has charged."""
+        if state.get("over_budget_told"):
+            return
+        lane = str(launch.get("lane") or self.slot)
+        if not state.get("over_budget_woken"):
+            self._wake(launch, "lane-over-budget",
+                       f"estimated past its spend cap of ${spend_cap} (declared rate ${rate}/h); "
+                       "overage is approved, so it keeps working", refusal=False)
+            state["over_budget_woken"] = True
+        state["over_budget_told"] = self._tell_seats(
+            state, f"over-budget:{self.slot}",
+            f"The {lane} lane has passed its ${spend_cap} cap by estimate: about ${spend} at the "
+            f"declared ${rate} an hour. What the provider has charged is unknown here. Overage is "
+            "approved for its model, so it keeps working; do not stop the work for it. Look into "
+            "why it ran past the estimate and tell the human the spend.")
 
     def _tell_seats(self, state: dict[str, Any], key: str, text: str) -> bool:
         """Message the Orchestrator and the Validator (each inbox write wakes its seat), waiting
@@ -1277,8 +1587,14 @@ class LaneWatch:
         except (OSError, subprocess.SubprocessError):
             shown = None
         if shown is not None and shown.returncode == 0:
-            self._forward_questions(launch, state, _screen_questions(shown.stdout),
-                                    screen=True)
+            self._forward_questions(launch, state, _screen_asks(shown.stdout), screen=True)
+            # Scrollback shows an old ask again, so each is recorded once, as a question is.
+            told = state.setdefault("needs_told", [])
+            fresh = [need for need in _screen_asks(shown.stdout, "NEED")
+                     if _question_key(need) not in told]
+            self._owe_needs(state, fresh)
+            told.extend(dict.fromkeys(_question_key(need) for need in fresh))
+            del told[:-_TOLD_CAP]
             self._write_state(state)
 
     def _deliver_notices(self) -> None:
@@ -1311,7 +1627,8 @@ class LaneWatch:
         except OSError:
             size = None
         pane = None
-        state["dialog"] = None  # only this check's live read shows one: not a dead or lost pane
+        # Only this check's live read shows one: not a dead or lost pane.
+        state["dialog"] = state["limit_row"] = None
         try:
             resolved = window_id(str(launch.get("tmux_target", "")), self.tmux)
             if resolved is not None:
@@ -1321,6 +1638,10 @@ class LaneWatch:
                     pane = hashlib.sha256(_settled(shown.stdout).encode()).hexdigest()
                     if dead.stdout.strip() == "0" and launch.get("prompt_via") == "terminal":
                         state["dialog"] = self._dialog(shown.stdout, self._pane_width(resolved))
+                        state["limit_row"] = _next_best().at_limit(shown.stdout)
+                    elif dead.stdout.strip() == "0":
+                        state["limit_row"] = _log_limit(
+                            launch, int(state.get("life_log", 0)))
         except (OSError, subprocess.SubprocessError):
             pane = None
         return {"pane": pane, "log": size, "processes": state.get("tree_cpu")}
@@ -1334,20 +1655,15 @@ class LaneWatch:
     @staticmethod
     def _dialog(screen: str, width: int | None = None) -> dict[str, Any] | None:
         """The host dialog a live pane shows: a usage limit (an approval above it is stale), or
-        the held dialogs; None for neither."""
-        harness = str(pathlib.Path(__file__).resolve().parent)
-        if harness not in sys.path:
-            sys.path.insert(0, harness)
-        from seat_attention import PATTERNS, TAIL_LINES, dialog_rows, shaped
-
-        rows = dialog_rows(screen)
+        held dialogs, or an open question when the input box is available."""
+        rows = seat_attention.dialog_rows(screen)
         # A held dialog is at the bottom of the pane: words like it in output further up are not.
         lines = screen.splitlines()
         while lines and not lines[-1].strip():
             lines.pop()  # as dialog_rows reads it: a fresh pane's empty rows are not text
         tail = [index for index, line in enumerate(lines) if line.strip()][-DIALOG_BOTTOM_ROWS:]
         bottom = [lines[index] for index in tail]
-        first = max(0, len(lines) - TAIL_LINES)
+        first = max(0, len(lines) - seat_attention.TAIL_LINES)
         # The pane's width as tmux reports it; unknown, tmux's default for a pane created
         # without one, or wider if the capture holds a longer row.
         width = width or max([DEFAULT_PANE_WIDTH, *(len(line.rstrip()) for line in lines)])
@@ -1356,15 +1672,21 @@ class LaneWatch:
             kinds = ["usage_limit"]
         else:
             for kind in HELD_DIALOGS:
-                pattern = PATTERNS[kind]
+                pattern = seat_attention.PATTERNS[kind]
                 if kind in rows and any(pattern.search(line) for line in bottom):
                     kinds.append(kind)
-                elif shaped(kind, lines[first:]) and (
+                elif seat_attention.shaped(kind, lines[first:]) and (
                         span := _wrapped_match(lines, tail, first, width, pattern)) is not None:
                     rows[kind] = span
                     kinds.append(kind)
-        digest = hashlib.sha256(json.dumps([rows[kind] for kind in kinds]).encode()).hexdigest()
-        return {"kinds": kinds, "digest": digest[:16]} if kinds else None
+
+        # A prompt replaces the input box and hides any queued question.
+        if not kinds and "open_question" in rows:
+            kinds.append("open_question")
+        if not kinds:
+            return None
+        data = json.dumps([rows[kind] for kind in kinds]).encode()
+        return {"kinds": kinds, "digest": hashlib.sha256(data).hexdigest()[:16]}
 
     def _wait(self, state: Mapping[str, Any], native: Mapping[str, Any],
               pending: bool, on_record: bool = False) -> tuple[str, str] | None:
@@ -1374,12 +1696,15 @@ class LaneWatch:
         dialog = state.get("dialog")
         if isinstance(dialog, dict) and dialog.get("kinds") == ["usage_limit"]:
             return "usage-limit", ("its provider's usage limit is reached; that is a wait on no "
-                                   "one at the run, and it goes on when the limit resets")
+                                   "one at the run. It goes on when a seat hands its role on, "
+                                   "with approved paid use or when the limit resets")
         if isinstance(dialog, dict):
-            kinds = ", ".join(dialog.get("kinds") or [])
-            return (f"dialog:{kinds}:{dialog.get('digest')}",
-                    f"its pane shows a host dialog ({kinds}) that nothing here answers; read its "
-                    "window")
+            names = dialog.get("kinds") or []
+            kinds = ", ".join(kind for kind in names if kind not in seat_attention.NOTICE_ONLY)
+            if kinds:
+                return (f"dialog:{kinds}:{dialog.get('digest')}",
+                        f"its pane shows a host dialog ({kinds}) that nothing here answers; "
+                        "read its window")
         phase = native.get("phase")
         # ``on_record``: an unreadable session record, briefly, after a turn end on record.
         if (phase in SESSION_WAITS or on_record) and self._session(native) != "dead":
@@ -1543,6 +1868,12 @@ class LaneWatch:
         if prior.get("status") == "stopping" and new_life:
             raise LaneWatchError("cannot resume a lane whose requested stop is unverified")
         if prior.get("status") in {"watching", "paused", "wrapping", "stopping"} and not new_life:
+            if prior["status"] != "stopping" and prior.get("limit"):
+                # What an earlier watcher saw stand is not seen now: this one confirms a limit
+                # for itself, and a request bound to the earlier sight is over. A stop that is
+                # already on record goes on.
+                _next_best().Limit(prior["limit"]).unknown()
+                self._write_state(prior)
             return prior
         # A turn resumed after this watcher's own pause or wrap-up continues the same work: the
         # stall window carries on from where it stood, with no fresh read allowance.
@@ -1567,6 +1898,9 @@ class LaneWatch:
                 if new_life and log_offset is not None
                 else int(prior.get("log_offset", 0))
             ),
+            # Where this life's own output begins: an earlier life's limit is not this one's.
+            "life_log": (int(log_offset) if new_life and log_offset is not None
+                         else int(prior.get("log_offset", 0))),
             "commits": list(prior.get("commits", [])),
             "hold_ts": None,
             "reviews": int(prior.get("reviews", 0)),
@@ -1597,6 +1931,17 @@ class LaneWatch:
             "questions_told": [
                 key for key in prior.get("questions_told", []) if isinstance(key, str)
             ][-_TOLD_CAP:] if isinstance(prior.get("questions_told"), list) else [],
+            "needs_told": [
+                key for key in prior.get("needs_told", []) if isinstance(key, str)
+            ][-_TOLD_CAP:] if isinstance(prior.get("needs_told"), list) else [],
+            "needs_owed": [
+                need for need in prior.get("needs_owed", []) if isinstance(need, str)
+            ][-_OWED_CAP:] if isinstance(prior.get("needs_owed"), list) else [],
+            # How far each refusal spool has been read: a slot's spool outlives a life.
+            "needs_read": {
+                path: offset for path, offset in prior["needs_read"].items()
+                if type(offset) is int
+            } if isinstance(prior.get("needs_read"), dict) else {},
             "questions_owed": [
                 entry for entry in prior.get("questions_owed", [])
                 if isinstance(entry, dict) and isinstance(entry.get("key"), str)
@@ -1758,6 +2103,9 @@ class LaneWatch:
                     self._finish(launch, state, "capped", active, spend)
                     return "capped"
             return status
+        if status == "used-up" and not self._handed_on(launch, state, self.now()):
+            self._write_state(state)
+            return "stopping"  # a seat's inbox was busy: it is told before the lane ends
         output = self._finish(launch, state, status, active, spend)
         self._wake(launch, str(state["stop_kind"]),
                    f"lane exit verified: {state['stop_detail']}"
@@ -1776,8 +2124,60 @@ class LaneWatch:
             if state.get("questions_owed"):
                 self._settle_questions(state)
                 self._write_state(state)
+        try:
+            self._settle_needs(self.launch(), _load_json(self.state_path))
+        except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+            pass  # what could not be read, recorded or told now is at the next check
         self._deliver_notices()
         return verdict
+
+    def _owe_needs(self, state: dict[str, Any], needs: list[str]) -> None:
+        """Each ``FACTORY_NEED:`` the lane asked for, kept in the watch state with the place it
+        was read up to until it is recorded (``_settle_needs``). The lane is not paused for it."""
+        owed = state.setdefault("needs_owed", [])
+        # The refusal's own example of an ask, shown back on a screen, is none.
+        owed.extend(need for need in needs if not need.startswith("<") and need not in owed)
+        del owed[:-_OWED_CAP]
+
+    def _settle_needs(self, launch: Mapping[str, Any], state: dict[str, Any]) -> None:
+        """Record what the lane was refused, then what it asked for, and tell the coordinators
+        (lane_needs.py). In that order: a lane is refused first and asks for it after."""
+        channel = _lane_needs()
+        try:
+            self._ingest_needs(launch, state)
+            owed = state.get("needs_owed") or []
+            while owed:
+                try:
+                    channel.record_need(self.root, lane=str(launch.get("lane") or self.slot),
+                                        origin="asked", text=owed[0])
+                except channel.JournalUnusable:
+                    raise
+                except channel.NeedsError:
+                    pass  # it is no need this channel can hold
+                owed.pop(0)
+                self._write_state(state)
+        finally:
+            channel.tell_owed(self.root)
+
+    def _ingest_needs(self, launch: Mapping[str, Any], state: dict[str, Any]) -> None:
+        """Record the refusals the lane's project-boundary hook spooled where it could write:
+        its private runtime, in the run's lane folder or in its clone's .git. Whatever a row
+        says, it is this lane's."""
+        name = f"{self.slot}-needs-spool.jsonl"
+        places = [self.lanes / name, self.lanes / f"{self.slot}-agent-home" / name]
+        if launch.get("repository"):
+            places.append(pathlib.Path(str(launch["repository"])) / ".git" / "factory-runtime"
+                          / self.slot / "agent" / name)
+        read = dict(state.get("needs_read") or {})
+        for spool in places:
+            _, offset = _lane_needs().ingest(
+                self.root, spool, lane=str(launch.get("lane") or self.slot),
+                offset=int(read.get(str(spool), 0)))
+            if offset:
+                read[str(spool)] = offset
+        if state and read != (state.get("needs_read") or {}):
+            state["needs_read"] = read
+            self._write_state(state)
 
     def _check(self) -> str:
         launch = self.launch()
@@ -1815,7 +2215,7 @@ class LaneWatch:
             if commit["sha"] not in known:
                 state["commits"].append(commit)
                 known.add(commit["sha"])
-        pending = self._pending_question(str(launch.get("lane") or launch.get("role", "")))
+        pending = self._pending_question(str(launch.get("lane") or launch.get("role", "")), state)
         if pending:
             state["hold_ts"] = current
         claimed = self._scan_output(launch, state)
@@ -1838,6 +2238,9 @@ class LaneWatch:
         if exits and state.get("log_drained") and self._exit_verified(launch, state):
             successful = exits[-1]["rc"] == 0 and not exits[-1]["stopped_by_signal"]
             status = "done" if state["completion_claim"] and successful else "exited"
+            if status == "exited" and not successful and not self._ended_at_limit(launch, state):
+                self._write_state(state)
+                return "watching"  # a seat's inbox was busy: it is told before the lane ends
             rc = f" rc={exits[-1]['rc']}"
             output = self._finish(launch, state, status, active, spend)
             self._wake(
@@ -1858,6 +2261,7 @@ class LaneWatch:
         state["evidence"] = evidence = self._evidence(launch, state)
         state["evidence_at"] = current
         self._tell_dialog(launch, state)
+        self._watch_limit(launch, state, current)
         elapsed = current - float(read_at) if isinstance(read_at, (int, float)) else None
         # A persistent lane's new native turn starts its own window (persistent_lane.py).
         native = self._native_turn()
@@ -1891,7 +2295,8 @@ class LaneWatch:
         idle = current - clock + (float(state.get("stall_carry_s", 0.0)) if clock == anchor
                                   else 0.0)
         wall_cap, spend_cap = caps.get("wall_cap_s"), caps.get("spend_cap_usd")
-        uncapped = wall_cap is None and (spend_cap is None or rate is None)
+        overage = self._overage(launch)
+        uncapped = wall_cap is None and (spend_cap is None or rate is None or overage)
         limit = float(watch.get("hold_limit_s") or HOLD_LIMIT_S) if uncapped else None
         progress = current - max(anchor, last_commit, turn)  # since a commit or a new turn
 
@@ -1918,10 +2323,17 @@ class LaneWatch:
         elif spend is not None and spend_cap is not None and spend >= decimal.Decimal(
             str(spend_cap)
         ):
-            reason = f"spend cap of ${spend_cap} reached (declared rate ${rate}/h)"
+            if overage:
+                self._tell_over_budget(launch, state, spend_cap, rate,
+                                       spend.quantize(decimal.Decimal("0.01")))
+            else:
+                reason = f"spend cap of ${spend_cap} reached (declared rate ${rate}/h)"
         if reason:
             return self._request_end(launch, state, "capped", "refusal-lane-cap",
                                      f"{reason}; {summary}")
+        if self._asked_to_hand_on(launch, state, current):
+            return self._request_end(launch, state, "used-up", "refusal-lane-used-up",
+                                     f"its role is handed on at its usage limit; {summary}")
 
         if limit is not None and progress > limit:  # elapsed time asks for a decision
             self._escalate_hold(launch, state, native, progress, limit,
