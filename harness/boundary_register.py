@@ -47,6 +47,7 @@ import pathlib
 import re
 import stat
 import sys
+import unicodedata
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from typing import Any
@@ -90,7 +91,6 @@ MAX_REGISTER_BYTES = 4 * 1024 * 1024
 
 _ID = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 _HEX = re.compile(r"^[0-9a-f]{64}$")
-_TOKEN_CHARS = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-")
 _PLACEHOLDER = re.compile(
     r"^(?:todo|tbd|tbc|assumed|placeholder|changeme|x{3,}|\?+)$",
     re.IGNORECASE,
@@ -130,8 +130,19 @@ class Report:
         return not self.findings
 
 
+def _is_token_char(text: str, at: int) -> bool:
+    """Combining marks inherit their base's role so styled punctuation stays a boundary."""
+    while at > 0 and unicodedata.category(text[at]).startswith("M"):
+        at -= 1
+    char = text[at]
+    return char.isalpha() or char in "0123456789_-"
+
+
 def contains_token(haystack: str, value: str) -> bool:
     """Return whether ``value`` occurs in ``haystack`` as a whole token.
+
+    Unicode letters, ASCII digits, ``_`` and ``-`` are identifier characters, as are
+    combining marks attached to them.
 
     A value that begins (ends) with an identifier character must not be preceded
     (followed) by one, so ``svc-auth`` is not found inside ``svc-auth-runtime`` and
@@ -146,15 +157,20 @@ def contains_token(haystack: str, value: str) -> bool:
     if not value:
         return False
     joiners = {char for char in "./" if char in value}
+    starts_token = _is_token_char(value, 0)
+    ends_token = _is_token_char(value, len(value) - 1)
 
     def continues(at: int, step: int) -> bool:
         if not 0 <= at < len(haystack):
             return False
-        char = haystack[at]
-        if char in _TOKEN_CHARS:
+        if _is_token_char(haystack, at):
             return True
         beyond = at + step
-        return char in joiners and 0 <= beyond < len(haystack) and haystack[beyond] in _TOKEN_CHARS
+        return (
+            haystack[at] in joiners
+            and 0 <= beyond < len(haystack)
+            and _is_token_char(haystack, beyond)
+        )
 
     start = 0
     while True:
@@ -162,8 +178,8 @@ def contains_token(haystack: str, value: str) -> bool:
         if index < 0:
             return False
         end = index + len(value)
-        before = value[0] not in _TOKEN_CHARS or not continues(index - 1, -1)
-        after = value[-1] not in _TOKEN_CHARS or not continues(end, 1)
+        before = not starts_token or not continues(index - 1, -1)
+        after = not ends_token or not continues(end, 1)
         if before and after:
             return True
         start = index + 1
