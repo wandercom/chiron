@@ -23,7 +23,8 @@ public API is still pre-1.0.
   delete, notebook edit, server calls, server resources and scripts, and the lane's log names each
   offered tool it does not know. For every author, the project boundary now refuses to delete a file
   outside the project or to save a fetched resource there, and to read the resources of a server
-  that is not the lane's. See
+  that is not the lane's. It also holds the pictures handed to a sub-agent to the project, and
+  refuses a file address (`file:///...`) in any field that names a path. See
   [`cursor-agent` may be Grok Build](docs/HARNESS.md#cursor-agent-may-be-grok-build).
 - The Coder and the Tester each start from the `.kin` at their checkout and change it in their
   own copy, with Kindex's background guidance on. Neither sees the other's records or advice

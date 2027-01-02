@@ -78,12 +78,17 @@ _RESOURCE_TOOLS = frozenset({"fetchmcpresource", "listmcpresources"})
 _PATH_KEYS = frozenset({
     "file_path", "path", "notebook_path", "dir_path", "directory", "target_file",
     "absolute_path", "filepath", "filename", "file", "paths", "absolute_paths",
-    "target_directory", "cwd", "workdir", "working_directory",
+    "target_directory", "cwd", "workdir", "working_directory", "file_attachments",
 })
 #: Those of them that say where a command runs.
 _RUN_IN = ("cwd", "workdir", "working_directory")
 #: Input keys that say where a tool saves what it gets: a write, whatever else the tool does.
 _SAVE_KEYS = frozenset({"downloadpath"})
+#: The input key of the files (pictures) handed to a sub-agent: each one is read.
+_ATTACHMENTS = "file_attachments"
+#: A file address (``file:///x``). A path field takes only a plain path, so it is refused
+#: wherever it leads, never decoded or resolved.
+_FILE_ADDRESS = re.compile(r"^file:/", re.IGNORECASE)
 _URL = re.compile(r"^(?:https?|ftp|ssh|git|s3|gs)://", re.IGNORECASE)
 _SCP_LIKE = re.compile(r"^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:")
 #: This host's own loopback: a program of the project, under test, is not off the host.
@@ -136,6 +141,8 @@ class Access:
 
     kind: str  # "read", "write", "use" (shell: read or run), "network" or "server"
     target: str
+    #: Set when the request is refused whatever the target is.
+    refused: str = ""
 
 
 @dataclass(frozen=True)
@@ -515,19 +522,33 @@ def _accesses(tool_name: str, tool_input: Mapping[str, object]) -> list[Access]:
                                     or tool_input.get("command")))
     kind = "write" if lowered in _WRITE_TOOLS else "read"
     for key, value in tool_input.items():
-        if key.lower() in _SAVE_KEYS:
-            found.extend(Access("write", text) for text in _strings(value) if text)
-        if key.lower() not in _PATH_KEYS:
+        lowered_key = key.lower()
+        if lowered_key in _SAVE_KEYS:
+            found.extend(_path_access("write", text) for text in _strings(value) if text)
+        if lowered_key == _ATTACHMENTS and not isinstance(value, (list, tuple, type(None))):
+            # Text is never parsed as a list here, only refused.
+            found.append(Access("read", f"{key} that is not a list",
+                                f"{key} must be a list of paths"))
+            continue
+        if lowered_key not in _PATH_KEYS:
             continue
         for text in _strings(value):
             if text:
                 # A working-directory option is where a command runs: reading it is enough.
-                found.append(Access("use" if key.lower() in _RUN_IN else kind, text))
+                found.append(_path_access("use" if lowered_key in _RUN_IN else kind, text))
     if lowered in ("glob", "grep", "find", "file_search"):
         pattern = tool_input.get("pattern")
         if isinstance(pattern, str) and (pattern.startswith("/") or _HOME_WORD.match(pattern)):
             found.append(Access("read", pattern))
     return found
+
+
+def _path_access(kind: str, text: str) -> Access:
+    """What a path field names: refused outright when it is a file address."""
+
+    if _FILE_ADDRESS.match(text):
+        return Access(kind, text, "a file address is not a path: name the file by its path")
+    return Access(kind, text)
 
 
 def _expand_home(target: str, home: str) -> str:
@@ -552,6 +573,10 @@ def decide(boundary: Boundary, tool_name: str, tool_input: Mapping[str, object],
     outside: list[Access] = []
     reasons: list[str] = []
     for access in _accesses(tool_name, tool_input):
+        if access.refused:
+            outside.append(access)
+            reasons.append(access.refused)
+            continue
         if access.kind == "server":
             if access.target not in boundary.lane_servers:
                 outside.append(access)

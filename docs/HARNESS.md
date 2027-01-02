@@ -486,7 +486,9 @@ server's tools with it.
 
 A tool the trial does not know, or a known name with other parameters, is not tried. The lane
 starts, and its log names the tool. Sub-agents are not in the trial; their requests were refused
-when tried by hand on 2.0.31. A script's import and its server calls are not tried either.
+when tried by hand on 2.0.31, and the pictures handed to one (`Task`'s `file_attachments`)
+are held to the project like any other path. A script's import and its server calls are not
+tried either.
 
 The trial gets no sign-in and nothing of the run, and its proxy settings lead back to the same
 local server, so a program that follows them reaches no other service. It does get the operator's
