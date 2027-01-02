@@ -13,7 +13,6 @@ import socket
 import subprocess
 import sys
 import time
-from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -453,10 +452,9 @@ def until(predicate, child=None, diagnostic=None):
     )
 
 
-@contextmanager
-def hosted_lane(tmp_path, provider):
-    """A lane with a run, home and provider of its own under `tmp_path`; H must be importable."""
-
+@pytest.fixture(params=["agy", "muse"])
+def hosted(tmp_path, monkeypatch, request):
+    monkeypatch.syspath_prepend(str(H))
     driver = importlib.import_module("persistent_lane")
     dialogue = importlib.import_module("lane_dialogue")
     root = tmp_path / "run"
@@ -468,7 +466,7 @@ def hosted_lane(tmp_path, provider):
     home.mkdir()
     config = home / "settings.json"
     config.write_text('{"sentinel":"operator policy untouched"}')
-    executable = folder / provider
+    executable = folder / request.param
     executable.write_text(f"#!{sys.executable}\n" + FAKE)
     executable.chmod(0o755)
     prompt = root / "prompt"
@@ -491,7 +489,7 @@ def hosted_lane(tmp_path, provider):
         "--prompt-arg",
         str(prompt),
         "--session-agent",
-        provider,
+        request.param,
         "--session-file",
         str(folder / "coder-thread-id"),
         "--persistent",
@@ -504,7 +502,7 @@ def hosted_lane(tmp_path, provider):
     streams = []
 
     class Lane:
-        agent = provider
+        agent = request.param
 
         def start(self, extra=None, message=None):
             stream = (root / f"wrapper-{len(children)}.log").open("w")
@@ -557,27 +555,18 @@ def hosted_lane(tmp_path, provider):
     lane.shell_marker = tmp_path / "must-not-execute"
     lane.command = command
     lane.env = env
-    try:
-        yield lane
-    finally:
-        for p in children:
-            if p.poll() is None:
-                p.terminate()
-            try:
-                p.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                p.kill()
-                p.wait()
-        for stream in streams:
-            stream.close()
+    yield lane
+    for p in children:
+        if p.poll() is None:
+            p.terminate()
+        try:
+            p.wait(timeout=5)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            p.wait()
+    for stream in streams:
+        stream.close()
     assert config.read_text() == '{"sentinel":"operator policy untouched"}'
-
-
-@pytest.fixture(params=["agy", "muse"])
-def hosted(tmp_path, monkeypatch, request):
-    monkeypatch.syspath_prepend(str(H))
-    with hosted_lane(tmp_path, request.param) as lane:
-        yield lane
 
 
 def test_signet_required_refuses_before_any_provider_spawn(hosted):

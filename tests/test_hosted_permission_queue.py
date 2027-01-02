@@ -9,32 +9,24 @@ provider frames to the host object as test_project_boundary.py does, so that arr
 
 from __future__ import annotations
 
-import functools
 import json
 import os
 import re
 import select
+import shlex
 import subprocess
 import sys
 import termios
 import threading
 import time
 import tty
-from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from tests.test_hosted_transport_contract import (  # noqa: F401
-    FAKE,
-    H,
-    hosted,
-    hosted_lane,
-    until,
-)
+from tests.test_hosted_transport_contract import FAKE, H, hosted, until  # noqa: F401
 from tests.test_project_boundary import _host, world  # noqa: F401
 
 CHOICES = ("yes", "no", "always")
@@ -43,8 +35,8 @@ IGNORED = b"  ignored: press a or d alone, in lowercase"  # M1, word for word
 
 
 def _settle() -> None:
-    """Let R3's half second pass. The contract names real time and no clock to inject; a longer
-    wait never changes a result, so a slow machine cannot turn a test red here."""
+    """Let R3's half second pass in real time. A longer wait never changes a result, so a slow
+    machine cannot turn a test red here. A test that must act within a limit holds the clock."""
 
     time.sleep(LOCKED + 0.25)
 
@@ -150,15 +142,67 @@ threading.Thread(target=send_feed, daemon=True).start()
     return source
 
 
-@contextmanager
-def _open_window(lane: Any) -> Iterator[SimpleNamespace]:
+# Runs the program it is given, as Python would. Only the host's own time.monotonic can be held,
+# by a file named "hold"; each reading leaves a file saying which clock it was. The libraries
+# imported here first keep the real clock for their own timeouts.
+CLOCK = """
+import os, runpy, subprocess, sys, threading, time
+from pathlib import Path
+
+folder, program = Path(__file__).parent, sys.argv[1]
+sys.executable, sys.argv = str(folder / "python"), sys.argv[1:]  # helpers get this Python too
+if not sys.flags.isolated:
+    sys.path[0] = os.path.dirname(program)
+real, held_at = time.monotonic, None
+
+
+def monotonic():
+    global held_at
+    if (folder / "hold").exists():
+        held_at = real() if held_at is None else held_at
+        (folder / "read-held").touch()
+        return held_at
+    held_at = None
+    (folder / "read-running").touch()
+    return real()
+
+
+if os.path.basename(program) == "protocol_host.py":
+    time.monotonic = monotonic
+runpy.run_path(program, run_name="__main__")
+"""
+
+
+def _python_with_a_clock(folder: Path) -> str:
+    """A stand-in for this Python. A lane starts its helpers with the Python it was started with,
+    isolated from the environment, so this is how a clock reaches the host."""
+
+    folder.mkdir()
+    (folder / "clock.py").write_text(CLOCK)
+    python = folder / "python"
+    real, clock = shlex.quote(sys.executable), shlex.quote(str(folder / "clock.py"))
+    python.write_text(f"""#!/bin/sh
+flags=
+while [ "$1" = -I ] || [ "$1" = -S ]; do flags="$flags $1"; shift; done
+case "$1" in *.py) exec {real} $flags {clock} "$@";; esac
+exec {real} $flags "$@"
+""")
+    python.chmod(0o755)
+    return str(python)
+
+
+@pytest.fixture
+def window(hosted):  # noqa: F811
     """A running hosted lane whose first turn is open, and the terminal a person sees it in."""
 
+    lane = hosted
     executable = lane.folder / lane.agent
     executable.write_text(executable.read_text().splitlines()[0] + "\n" + _provider())
     (lane.folder / "hold-turn").touch()
     master, slave = os.openpty()
-    child = subprocess.Popen(lane.command, cwd=lane.project, env=lane.env,
+    clock = lane.root / "clock"
+    command = [_python_with_a_clock(clock), *lane.command[1:]]
+    child = subprocess.Popen(command, cwd=lane.project, env=lane.env,
                              preexec_fn=lambda: os.login_tty(slave))
     os.close(slave)
     pane = bytearray()
@@ -182,6 +226,20 @@ def _open_window(lane: Any) -> Iterator[SimpleNamespace]:
             (lane.root / "pane.log").write_bytes(bytes(pane))
             print(pane.decode(errors="replace"))
             raise
+
+    def hold_clock() -> None:
+        """Stop the host's clock. Fails unless the host is then seen to read the stopped one."""
+
+        (clock / "hold").touch()
+        wait((clock / "read-held").exists)
+
+    def let_clock_go() -> None:
+        """Let it run again, and give the host time to act on what it then reads."""
+
+        (clock / "read-running").unlink()
+        (clock / "hold").unlink()
+        wait((clock / "read-running").exists)
+        _settle()
 
     def prompts() -> list[dict[str, Any]]:
         return [r["request"] for r in lane.rows()
@@ -248,7 +306,8 @@ def _open_window(lane: Any) -> Iterator[SimpleNamespace]:
             wait_shown=wait_shown, answers=answers, press=lambda keys: os.write(master, keys),
             ask=ask, text_from=text_from, wait_asked=wait_asked, end_turn=end_turn, pane=pane,
             received=received, hold_decisions=hold_decisions,
-            refuse_last_decision=refuse_last_decision)
+            refuse_last_decision=refuse_last_decision, hold_clock=hold_clock,
+            let_clock_go=let_clock_go)
     finally:
         if child.poll() is None:
             child.terminate()
@@ -259,46 +318,6 @@ def _open_window(lane: Any) -> Iterator[SimpleNamespace]:
             child.wait()
         os.close(master)
         reader.join(timeout=5)
-
-
-@pytest.fixture
-def window(hosted):  # noqa: F811
-    with ExitStack() as stack:
-        opened = stack.enter_context(_open_window(hosted))
-        opened.close = stack.close  # for a test that goes on in another window
-        yield opened
-
-
-class _TooSlow(Exception):
-    """The test's own typing took too long, so this try says nothing about the product."""
-
-
-def _in_time(quick: bool) -> None:
-    """Throw this try away unless the test typed quickly enough; its test needs `_three_tries`."""
-
-    if not quick:
-        raise _TooSlow("machine too slow to type in time")
-
-
-def _three_tries(test: Callable[..., None]) -> Callable[..., None]:
-    """Run `test` again in a fresh window when its typing was too slow, and for nothing else."""
-
-    @functools.wraps(test)
-    def run(window: SimpleNamespace, **given: Any) -> None:
-        try:
-            return test(window=window, **given)
-        except _TooSlow:
-            window.close()
-        for again in ("try-2", "try-3"):
-            try:
-                with (hosted_lane(window.lane.root.parent / again, window.agent) as lane,
-                      _open_window(lane) as fresh):
-                    return test(window=fresh, **given)
-            except _TooSlow:
-                pass
-        pytest.skip("machine too slow to type in time, in each of 3 tries")
-
-    return run
 
 
 def test_two_requests_open_at_once_each_get_their_own_answer(window) -> None:
@@ -320,7 +339,6 @@ def test_two_requests_open_at_once_each_get_their_own_answer(window) -> None:
 
 @pytest.mark.parametrize("keys, early", [(b"aa", b"a"), (b"a" * 200, b"a"), (b"a", b"x")],
                          ids=["double-press", "long-paste", "stray-key"])
-@_three_tries
 def test_keys_typed_before_a_following_question_can_be_read_are_thrown_away(
         window, keys: bytes, early: bytes) -> None:
     """R3b, M1, M2. Red when the second key of one read, or a key of a later read within half a
@@ -340,18 +358,17 @@ def test_keys_typed_before_a_following_question_can_be_read_are_thrown_away(
     window.press(b"x")
     time.sleep(1)  # clearly later, as below
     assert window.pane.count(IGNORED) == 1
-    typed = time.monotonic()
+    window.hold_clock()
     window.press(keys)
     window.wait_shown("second-question")
     window.press(early)
-    # The second question was shown after `typed`, so this bounds the last key's age from above.
-    _in_time(time.monotonic() - typed < LOCKED)
     _settle()
     assert window.answers(*names) == [("first-question", "yes")]
     said = window.text_from("second-question").splitlines()
     dropped = [line for line in said if line.strip() and line not in usual]
     assert bool(dropped) == (early in b"ad"), dropped
     assert window.pane.count(IGNORED) == 1
+    window.let_clock_go()
     window.press(b"x")
     window.wait(lambda: window.pane.count(IGNORED) == 2)
     time.sleep(1)
@@ -377,7 +394,6 @@ def test_a_key_typed_before_a_new_request_arrives_does_not_answer_it(
     assert IGNORED not in window.pane
 
 
-@_three_tries
 def test_a_double_press_does_not_answer_a_request_that_arrives_just_after(window) -> None:
     """R3b. Red when the second press answers a question that came up, with nothing open before
     it, less than half a second after the first press answered another."""
@@ -385,23 +401,21 @@ def test_a_double_press_does_not_answer_a_request_that_arrives_just_after(window
     names = ("first-question", "second-question")
     window.feed(window.ask("first-question"))
     window.wait_shown("first-question")
-    typed = time.monotonic()
+    window.hold_clock()
     window.press(b"a")
     window.wait(lambda: window.answers(*names))
     window.feed(window.ask("second-question"))
     window.wait_shown("second-question")
     window.press(b"a")
-    # Bounds both spans from above: answer to second question, and second question to this key.
-    _in_time(time.monotonic() - typed < LOCKED)
     _settle()
     assert window.answers(*names) == [("first-question", "yes")]
+    window.let_clock_go()
     window.press(b"d")
     window.wait(lambda: len(window.answers(*names)) == 2)
     assert window.answers(*names) == [("first-question", "yes"), ("second-question", "no")]
 
 
 @pytest.mark.parametrize("hosted", ["muse"], indirect=True)
-@_three_tries
 def test_a_key_meant_for_a_question_muse_settled_does_not_answer_the_next_request(window) -> None:
     """R3b. Red when Muse settles the only open question and a key typed for it answers the
     request that arrives straight after."""
@@ -411,14 +425,14 @@ def test_a_key_meant_for_a_question_muse_settled_does_not_answer_the_next_reques
     window.wait_shown("first-question")
     settled = {"sessionId": window.prompts()[-1]["params"]["sessionId"],
                "approvalId": "first-question"}
-    typed = time.monotonic()
+    window.hold_clock()
     window.feed({"jsonrpc": "2.0", "method": "approval/resolved", "params": settled},
                 window.ask("second-question"))
     window.wait_shown("second-question")
     window.press(b"a")
-    _in_time(time.monotonic() - typed < LOCKED)
     _settle()
     assert window.answers(*names) == []
+    window.let_clock_go()
     window.press(b"d")
     window.wait(lambda: window.answers(*names))
     assert window.answers(*names) == [("second-question", "no")]
@@ -436,7 +450,6 @@ def test_a_key_meant_for_a_question_muse_settled_does_not_answer_the_next_reques
     ((b"\x1b",), 0, b"d", "no", 0),
 ], ids=["capital-a", "capital-d", "arrow-whole", "arrow-in-two", "pasted-word", "bracketed-paste",
         "terminal-reply", "lone-escape"])
-@_three_tries
 def test_input_that_is_not_one_answer_letter_is_ignored_and_a_later_key_answers(
         window, pieces: tuple[bytes, ...], gap: float, key: bytes, choice: str,
         said: int) -> None:
@@ -446,15 +459,15 @@ def test_input_that_is_not_one_answer_letter_is_ignored_and_a_later_key_answers(
 
     window.feed(window.ask("first-question"))
     window.wait_shown("first-question")
+    window.hold_clock()
     for n, piece in enumerate(pieces, start=1):
-        typed = time.monotonic()
         window.press(piece)
         if n < len(pieces):
             time.sleep(gap)
-            _in_time(time.monotonic() - typed < gap + 0.1)
     window.wait(lambda: window.pane.count(IGNORED) >= said)
     time.sleep(1)  # "clearly later": a person's pause, and more only makes it clearer
     assert window.answers("first-question") == []
+    window.let_clock_go()
     window.press(key)
     window.wait(lambda: window.answers("first-question"))
     assert window.answers("first-question") == [("first-question", choice)]
@@ -519,7 +532,6 @@ def test_questions_left_from_an_ended_turn_are_cancelled_and_dropped(window) -> 
 
 @pytest.mark.parametrize("hosted", ["agy"], indirect=True)
 @pytest.mark.parametrize("early", [b"a", b"x"], ids=["answer-letter", "stray-key"])
-@_three_tries
 def test_a_key_meant_for_a_question_dropped_with_its_turn_does_not_answer_the_next_turns(
         window, early: bytes) -> None:
     """R3b with R7, M2. Red when a key typed within half a second of the drop answers the question
@@ -544,16 +556,15 @@ def test_a_key_meant_for_a_question_dropped_with_its_turn_does_not_answer_the_ne
     window.feed(window.ask("first-question"))
     window.wait_shown("first-question")
     assert len(window.prompts()) == 1
-    typed = time.monotonic()
+    window.hold_clock()
     window.end_turn()
     window.wait(lambda: len(window.prompts()) == 2)
     window.feed(window.ask("second-question"))
     window.wait_shown("second-question")
     window.press(early)
-    # The question was dropped after `typed`, so this bounds the key's distance from above.
-    _in_time(time.monotonic() - typed < LOCKED)
     _settle()
     assert window.answers(*names) == [("first-question", "cancelled")]
+    window.let_clock_go()
     window.press(b"d")
     window.wait(lambda: len(window.answers(*names)) == 2)
     assert window.answers(*names) == [("first-question", "cancelled"), ("second-question", "no")]
@@ -563,7 +574,6 @@ def test_a_key_meant_for_a_question_dropped_with_its_turn_does_not_answer_the_ne
 @pytest.mark.parametrize("hosted", ["agy"], indirect=True)
 @pytest.mark.parametrize("end", ["\n", ""], ids=["newline", "no-newline"])
 @pytest.mark.parametrize("kind, text", [("NEED", "db access"), ("QUESTION", "which port")])
-@_three_tries
 def test_the_lanes_own_lines_never_become_part_of_what_the_agent_asks(
         window, kind: str, text: str, end: str) -> None:
     """M3. Red when the watchdog, reading the screen, takes one of the lane's lines for the end of
@@ -576,7 +586,7 @@ def test_the_lanes_own_lines_never_become_part_of_what_the_agent_asks(
     assert len(alone) == 1 and text in alone[0]
     session = window.prompts()[-1]["params"]["sessionId"]
 
-    def read_above(line: bytes, key: bytes, before: float = float("inf")) -> list[str]:
+    def read_above(line: bytes, key: bytes) -> list[str]:
         """What is read once the agent has spoken and then `key` has brought up `line`."""
 
         start = len(window.pane)
@@ -585,7 +595,6 @@ def test_the_lanes_own_lines_never_become_part_of_what_the_agent_asks(
                                              "content": {"type": "text", "text": said + end}}}})
         window.wait(lambda: said.encode() in window.pane[start:])
         window.press(key)
-        _in_time(time.monotonic() < before)
         window.wait(lambda: line in window.pane[start:])
         screen = window.pane[start:].decode(errors="replace")
         # As the watchdog's terminal shows it: without colours, bells and carriage returns.
@@ -596,12 +605,12 @@ def test_the_lanes_own_lines_never_become_part_of_what_the_agent_asks(
     window.wait_shown("first-question")
     assert read_above(IGNORED.strip(), b"x") == alone
     time.sleep(1)  # clearly later
-    typed = time.monotonic()
+    window.hold_clock()
     window.press(b"a")
     window.wait_shown("second-question")
     early = b"a key pressed before you could read this was ignored; it is still open"
-    assert read_above(early, b"a", before=typed + LOCKED) == alone
-    _settle()
+    assert read_above(early, b"a") == alone
+    window.let_clock_go()
     assert read_above(b"allowed once", b"a") == alone
     window.wait_shown("third-question")
     _settle()
@@ -716,19 +725,19 @@ def test_a_late_error_for_an_old_step_does_not_reopen_it(window) -> None:
 
 
 @MUSE
-@_three_tries
 def test_a_key_meant_for_the_old_step_does_not_answer_the_new_one(window) -> None:
     """R10 with R3. Red when a new step that takes the shown one's place takes a key at once."""
 
     window.feed(window.ask("first-question"))
     window.wait_shown("first-question")
     _settle()
-    before, typed = len(window.pane), time.monotonic()
+    before = len(window.pane)
+    window.hold_clock()
     window.feed(window.ask("first-question", step=1))
     window.wait(lambda: b"first-question" in window.pane[before:])
     window.press(b"a")
-    _in_time(time.monotonic() - typed < LOCKED)
     _settle()
+    window.let_clock_go()
     window.press(b"d")
     window.wait(lambda: window.answers("first-question"))
     assert window.answers("first-question") == [("first-question", "no")]
