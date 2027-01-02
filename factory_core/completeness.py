@@ -128,14 +128,21 @@ class InventoryRow:
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> InventoryRow:
-        row_id = raw.get("id", "")
-        # Proxies can pass isinstance but lack the string storage str.__str__ requires.
+        def text(field: str, default: str = "") -> str:
+            value = raw.get(field, default)
+            # String enums can display a member name instead of the text JSON stores.
+            # Proxies can pass isinstance but lack the string storage str.__str__ requires.
+            if issubclass(type(value), str):
+                return str.__str__(value)
+            rendered = str(value)
+            return rendered.strip() if field == "id" else rendered
+
         return cls(
-            id=str.__str__(row_id) if issubclass(type(row_id), str) else str(row_id).strip(),
-            dimension=str(raw.get("dimension", "")).strip(),
-            status=str(raw.get("status", STATUS_GAP)),
-            source=str(raw.get("source", "")),
-            detail=str(raw.get("detail", "")),
+            id=text("id"),
+            dimension=text("dimension").strip(),
+            status=text("status", STATUS_GAP),
+            source=text("source"),
+            detail=text("detail"),
         )
 
     def to_dict(self) -> dict[str, Any]:
