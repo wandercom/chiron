@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import json
 import pathlib
 import re
@@ -130,9 +131,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     except (RepoRulesError, OSError) as exc:
         print(f"repo_rules: {exc}", file=sys.stderr)
         return 1
+    # Choose one encoding before printing so a later path cannot split the inventory.
+    output = sys.stdout
+    if isinstance(output, io.TextIOWrapper):
+        try:
+            for entry in manifest["files"]:
+                entry["path"].encode(output.encoding)
+        except UnicodeEncodeError:
+            output.reconfigure(encoding="utf-8", errors="surrogateescape")
     for entry in manifest["files"]:
-        label = entry.get("id") or entry.get("symlink") or ""
-        print(f"{entry['path']}\t{label}".rstrip())
+        label = (entry.get("id") or entry.get("symlink") or "").rstrip()
+        print(f"{entry['path']}\t{label}" if label else entry["path"])
     return 0
 
 
