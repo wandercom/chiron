@@ -8,6 +8,7 @@ import re
 import shutil
 import stat
 import subprocess
+from collections import Counter
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import BinaryIO
@@ -92,16 +93,37 @@ def completion(root: Path) -> Completion | None:
     if "checks" not in found and not track_path.exists():
         return Completion(evidence, None)
     track = read(track_path, {})
-    checks = found.get("checks")
     if (
         not run_lifecycle.PR_URL.fullmatch(url) or not run_lifecycle.SHA.fullmatch(head)
         or not isinstance(track, dict) or track.get("url") != url or track.get("head") != head
-        or not isinstance(checks, list) or not checks
-        or any(not isinstance(check, dict) or not check.get("name")
-               or check.get("state") != "SUCCESS" for check in checks)
+        or not _checks_complete(found.get("checks"), track.get("expected_checks", []))
     ):
         return Completion(None, None, "completion-evidence-invalid")
     return Completion(evidence, head)
+
+
+def _checks_complete(checks: object, expected: object) -> bool:
+    """Only the first slash in a tracked name separates the workflow from the check."""
+    if not isinstance(checks, list) or not checks or not isinstance(expected, list):
+        return False
+    observed: Counter[tuple[str, str]] = Counter()
+    for check in checks:
+        if not isinstance(check, dict) or not check.get("name") or check.get("state") != "SUCCESS":
+            return False
+        if expected:
+            workflow = check.get("workflow")
+            if workflow is None:
+                workflow = ""
+            if not isinstance(workflow, str) or not isinstance(check["name"], str):
+                return False
+            observed[workflow, check["name"]] += 1
+    for required in expected:
+        if not isinstance(required, str):
+            return False
+        workflow, separator, name = required.partition("/")
+        if not separator or observed[workflow, name] != 1:
+            return False
+    return True
 
 
 def final(root: Path) -> bool:
