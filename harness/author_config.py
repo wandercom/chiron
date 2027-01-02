@@ -126,8 +126,8 @@ def codex_arguments(executable: str, cwd: pathlib.Path, environ: Mapping[str, st
             raise NotConfined(f"{said} did not run ({type(error).__name__})") from error
         if done.returncode != 0:
             # Its own first lines name the setting it stopped at; the operator is to put it right.
-            status = importlib.import_module(
-                "harness.dash_status" if __package__ else "dash_status")
+            status = (importlib.import_module("harness.dash_status") if __package__
+                      else importlib.import_module("dash_status"))
             why = status.scrub(done.stderr[:300])
             raise NotConfined(f"{said} ended with {done.returncode}" + (f" ({why})" if why else ""))
         return done.stdout
