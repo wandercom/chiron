@@ -550,7 +550,7 @@ def _path_access(kind: str, text: str) -> Access:
     """What a path field names: refused outright when it is a file address."""
 
     if _FILE_ADDRESS.match(text):
-        return Access(kind, text,
+        return Access(kind, "a file address",
                       "A file address is refused wherever it leads: give a plain path instead")
     return Access(kind, text)
 
