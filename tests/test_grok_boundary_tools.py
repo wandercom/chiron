@@ -58,7 +58,8 @@ def test_only_what_is_inside_the_project_may_be_deleted(
     ("read_file", {"target_file": "{readable}/notes.txt"}),
     ("list_dir", {"target_directory": "{readable}", "pattern": "*"}),
     ("grep", {"pattern": "kept", "path": "{readable}"}),
-    ("read_file", {"target_file": "/usr/bin/env"})])
+    # The folder itself: a file in it may be a link to a place that is no system folder.
+    ("list_dir", {"target_directory": "/usr/bin"})])
 def test_another_runs_folder_and_a_system_folder_may_still_be_read(
         places: dict[str, str], tool: str, given: dict[str, Any]) -> None:
     assert _allowed(places, tool, given)
@@ -101,7 +102,8 @@ def test_a_resource_of_the_lanes_own_server_is_saved_only_inside_the_project(
     # The same file may be read, so it is the deleting that is refused.
     ("read_file", {"target_file": "{readable}/notes.txt"}, "", ""),
     ("Delete", {"file_path": "{readable}/notes.txt"}, "Delete", "other-run/notes.txt"),
-    ("Delete", {"file_path": "/usr/bin/env"}, "Delete", "/usr/bin/env"),
+    # The note has the real place, and on some machines this file is a link to another one.
+    ("Delete", {"file_path": "/usr/bin/env"}, "Delete", os.path.realpath("/usr/bin/env")),
     ("FetchMcpResource", {"server": OWN, "uri": "notes://one"}, "", ""),
     ("FetchMcpResource", {"server": "hosted", "uri": "notes://one"}, "FetchMcpResource",
      "hosted"),
