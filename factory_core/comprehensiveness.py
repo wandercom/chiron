@@ -39,6 +39,9 @@ from __future__ import annotations
 import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
+from decimal import Decimal
+from fractions import Fraction
+from numbers import Number
 from typing import Any
 
 # The verdicts. Generic factory vocabulary, not target-specific.
@@ -161,7 +164,7 @@ class SubstanceRequirement:
         """The first conditional whose selector field matches, else the base spec. Selector
         comparison is normalized (str, trim, casefold) — a discrete structural lookup."""
         for cond in self.conditional_specs:
-            if _norm(submission.get(cond.when_field)) == _norm(cond.equals):
+            if _selector_matches(submission.get(cond.when_field), cond.equals):
                 return cond.spec
         return self.spec
 
@@ -171,7 +174,26 @@ class SubstanceRequirement:
         return FieldGap(rule_id=self.rule_id, detail=self.detail)
 
 
+def _selector_matches(value: Any, equals: str) -> bool:
+    label = _norm(equals)
+    if type(value) in (int, Fraction):
+        numerator, denominator = value.as_integer_ratio()
+        # Each decimal digit fits in four bits. Avoid formatting either integer
+        # if its digits cannot possibly fit the configured label.
+        if max(numerator.bit_length(), denominator.bit_length()) > 4 * len(label):
+            return False
+        # Decimal preserves digits beyond Python's str(int) limit. Fraction
+        # spells whole numbers as the numerator alone.
+        text = str(Decimal(numerator))
+        if denominator != 1:
+            text += f"/{Decimal(denominator)}"
+        return text == label
+    return _norm(value) == label
+
+
 def _norm(value: Any) -> str:
+    if isinstance(value, Number) and not isinstance(value, bool):
+        value = str(value)
     return value.strip().casefold() if isinstance(value, str) else ""
 
 

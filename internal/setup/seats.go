@@ -43,7 +43,7 @@ type Seats struct {
 // Antigravity orchestrates, Codex codes and Grok tests through Cursor's agent.
 func DefaultSeats() Seats {
 	return Seats{
-		Validator:    Seat{Agent: "claude", Model: "claude-opus-5-5"},
+		Validator:    Seat{Agent: "claude", Model: "claude-opus-5-6"},
 		Orchestrator: Seat{Agent: "agy", Model: "gemini-4-carbon-high"},
 		Coder:        Seat{Agent: "codex", Model: "gpt-6.2-sol"},
 		Tester:       Seat{Agent: "cursor-agent", Model: "grok-4.7-high"},

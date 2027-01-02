@@ -588,6 +588,8 @@ def _orchestrator_watch(root: Path, doc: dict[str, Any], state: dict[str, Any]) 
     elif coverage == "clear":
         state["native_told"] = None
 
+    # A failed capture breaks confirmation without clearing a notice already sent.
+    previous_question = state.pop("question_seen", None)
     target = f"={run}:=orchestrator"
     try:
         generation = _screen_generation(doc, target)
@@ -608,8 +610,19 @@ def _orchestrator_watch(root: Path, doc: dict[str, Any], state: dict[str, Any]) 
     identity = generation[:-1]
     if state.get("screen_generation") != identity:
         state.update(screen_generation=identity, dialog_seen=None, dialog_told=None,
-                     screen_covered=None)
+                     screen_covered=None, question_told=None)
+        previous_question = None
     dialog = lane_watchdog.LaneWatch._dialog(shown.stdout, generation[-1]) or {}
+    question = dialog.get("digest") if "open_question" in dialog.get("kinds", []) else None
+    state["question_seen"] = question
+    if state.get("question_told") != question:
+        state["question_told"] = None
+        if question and previous_question == question and publish(
+                f"FACTORY_SEAT_DIALOG_POSSIBLE (from host): run {run}'s Orchestrator "
+                "shows an open question (open_question). The agent may still be working. "
+                f"Inspect its window ({attach}, window orchestrator). "
+                "Nothing here answers it."):
+            state["question_told"] = question
     raw_kinds = [kind for kind in dialog.get("kinds", [])
                  if kind in (*lane_watchdog.HELD_DIALOGS, "usage_limit")]
     digest = dialog.get("digest")

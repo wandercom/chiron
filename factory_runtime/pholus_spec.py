@@ -616,8 +616,7 @@ def _coverage_view(required, declared):
         state = declared["kind"]
         view = {"kind": state}
         if state != "complete":
-            subjects = list(required) if required else ["kind"]
-            gaps = [(family, "coverage-" + state) for family in subjects]
+            gaps = [(family, "coverage-" + state) for family in required]
         return view, gaps
     view = {family: declared[family] for family in sorted(declared)}
     for family in required:

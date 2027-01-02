@@ -98,7 +98,7 @@ HTTP request headers.
 
 ### Choosing models
 
-User choices win: lane `--agent/--model/--effort`, then `FACTORY_<ROLE>_AGENT/MODEL/EFFORT`, then role defaults in `~/.config/factory/config.toml` (or `FACTORY_CONFIG`), then shipped defaults. Shipped adapters are Codex for Validator/Coder/Tester and Agy for Orchestrator; no model name is mandated. An empty model uses the selected CLI's configured model, then that CLI's built-in default. A malformed or explicitly missing configuration reports an error instead of silently falling back. Recognized hosted model families must use their own native harness; a model unavailable on that harness is not routed to another provider. Cursor uses the dedicated `cursor-agent` executable, never the ambiguous `agent` alias. Grok runs on `cursor-agent`, which is also setup's default Tester; the Grok CLI has no Factory adapter and is refused.
+User choices win: lane `--agent/--model/--effort`, then `FACTORY_<ROLE>_AGENT/MODEL/EFFORT`, then role defaults in `~/.config/factory/config.toml` (or `FACTORY_CONFIG`), then shipped defaults. Shipped adapters are Codex for Validator/Coder/Tester and Agy for Orchestrator; no model name is mandated. An empty model uses the selected CLI's configured model, then that CLI's built-in default, except on Claude Code, where it is `claude-opus-5-6`: the model you chose there for your own work does not reach a run by itself. A malformed or explicitly missing configuration reports an error instead of silently falling back. Recognized hosted model families must use their own native harness; a model unavailable on that harness is not routed to another provider. Cursor uses the dedicated `cursor-agent` executable, never the ambiguous `agent` alias. Grok runs on `cursor-agent`, which is also setup's default Tester; the Grok CLI has no Factory adapter and is refused.
 
 For example, local defaults may contain:
 
@@ -107,6 +107,23 @@ For example, local defaults may contain:
 agent = "claude"
 model = "your-selected-model"
 ```
+
+Claude Fable is kept for exceptional jobs. A seat starts on it only in a run that was created with
+the reason, which stays in the run's record (`exceptional_job` in `harness.json`); any other run
+refuses it and says how to go on. That is Factory's own rule, whatever a machine's run rules say:
+
+```sh
+factory run my-task task.md --repo /path/to/repo --exceptional "why it needs this model"
+```
+
+The reason permits the model and does not choose it: name it for the seat that needs it, as above.
+The job queue gives no reason, so its jobs never start on Fable. A run created before this rule
+goes on with what it already started, and starts nothing new on Fable. Name a Claude model in full,
+as in `claude-opus-5-6`: what `opus`, `best` or `default` starts is up to your Claude Code settings
+at that moment, so such a name needs the reason too, also when a seat restarts. A lane from before
+this rule that named no model restarts on `claude-opus-5-6`. Two things Factory can't see: with no
+model named, Cursor and Antigravity use the one chosen in their own settings, and a provider's own
+id that doesn't say Fable is taken for the ordinary model you chose it as.
 
 Changing the agent explicitly drops a different agent's model/effort defaults unless those are also assigned. Resuming a conversation preserves its recorded selection.
 

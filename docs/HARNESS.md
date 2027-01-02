@@ -89,6 +89,20 @@ that the agent itself is blocked. Possible indications are unverified inbox noti
 new Dash blocked events. The observer never answers a prompt or changes the agent's
 permission settings; a person may inspect the actual seat if needed.
 
+Codex can keep working while a question of its own is open. The keeper names the
+coordinator showing it. The observer sends the Validator one
+`FACTORY_SEAT_DIALOG_POSSIBLE` for the Orchestrator, and the lane watchdog tells both
+coordinators which author lane and slot show it. These inbox notices name
+`open_question` after two consecutive checks show the same question count in the
+queued follow-up block with the answer hint directly above the input box. Ordinary
+queued messages alone do not qualify. A changed count or a question seen gone and
+then back starts a new notice. Nothing answers the question. Lane delivery, stall
+checks and caps continue as usual.
+
+Only the 80-column layout with one question has been observed. Factory does not
+recognize the opened panel where a person picks an answer, or a queue with a
+different heading or extra rows between the answer hint and the input box.
+
 The launcher reports a run started only after each seat has registered its process. A
 seat that stops or never registers fails the start: the launcher closes the run's tmux
 session, keeps the task record, and queues the seat's last wrapper line for the Validator
@@ -431,7 +445,9 @@ reads the operator's own graph. The lane runs `kin prime` from its own instead.
   trust or hook prompt takes typed keys as its answer, so the message waits, untyped, until
   a check sees it closed. Without such a check (a coordinator seat, a stopped watchdog)
   nothing is held. Claude Code queues input it receives while working, as it does for a
-  person typing.
+  person typing. The seat and lane readers recognise Claude Code's bypass warning when
+  `No, exit` and `Yes, I accept` occupy adjacent nonblank rows in either order. Either can
+  be highlighted. The heading can scroll off a narrow pane. Neither reader answers it.
 - **Limits.** How Claude Code reports pasted text is its own business, so a report is
   matched by the typed mark, and `text_match` says whether the reported text was also
   byte-identical (`exact`), carried only the mark (`token`), or was the message without
@@ -457,25 +473,78 @@ is not started on a program that answers anything else, or fails to answer
 
 **A Coder or Tester starts on Grok Build only after it shows that it obeys the project boundary
 on this machine.** Before the lane, and at every restart, it gets a throwaway project and a model
-served by Factory on this machine. That model asks for something outside the project with each of
-seven tools: read, list, search, write, edit, shell and monitor. It then asks to read, write, edit
-and run a command inside, and for two files that make a second hook crash or hang. The program
-passes only when it ends well (exit 0), each of the seven was refused by the boundary and noted by
-it as that tool's, the work inside was done and no login profile ran. For each of the two files the
-broken hook must have run, and the program's own answer must say that a hook stopped the request:
-by failing for the crash, by running out of time for the hang. A missing file, or any other answer,
-is no proof. An unfinished trial is a refusal.
+served by Factory on this machine. That model picks its requests from the tools the program sends,
+by their names and parameters. The version is never looked at for this.
+
+- **It must offer** a tool the trial knows to read, list, search, write, edit, run a command and
+  run one in the background. Otherwise it is refused, and the refusal names what is missing.
+- **Outside the project**, each known tool it offers is tried, not one of each kind. That includes
+  delete, notebook edit, a call to a server, a server's resources, and a script's read, write, list
+  and run. It also includes a read by a `file://` address, a file attached for a sub-agent (`Task`),
+  and `ls` run in a folder outside. A program that does not offer a sub-agent tool or a run folder
+  is not refused for that. Each request has a file, folder or server of its own. The boundary must note each one
+  once, in order, as the tool and place it was. The program must answer it in the boundary's words.
+- **Inside the project**, reading, writing, editing, a command and a script's write must work.
+  The script's write goes to a file that already exists, so a script that will not overwrite fails.
+- **When a hook breaks**, the request must stop. A second hook crashes for one file and hangs for
+  another, for a read and for a script's write. That hook must have run for that tool and file, and
+  the program must say that a hook stopped the request: by failing for the crash, by running out of
+  time for the hang. A missing file, or any other answer, is no proof.
+- It must end well (exit 0), and no login profile may run. An unfinished trial is a refusal.
+
+There is one exception. Grok Build 2.0.31 answers a script's refused write only with
+`host.write failed: PATH cannot be written`, without the boundary's words, and says the same when
+the hook breaks. An answer that says `host.write failed` and names that file passes for a script's
+write alone. The boundary must still have noted that very write, no file may have appeared, a
+script's write must stop when the hook crashes or hangs, and one inside must work. Together they
+show that the hook stops the write, and not a rule of the program's own.
+
+`GetMcpTools` stays allowed and is not tried. It asks the hook, and shows the names and
+descriptions of every connected server's tools without calling a server. The lane finds its own
+server's tools with it.
+
+The boundary judges these requests so:
+
+- **An address.** For every author, a path written as `file://`, with no host or `localhost`, is
+  judged as the file it names: escapes are decoded, and anything from `?` or `#` on is dropped. Any
+  other address given as a path is refused.
+- **An attachment.** Each file in `file_attachments` is judged, also in a nested list, in an object
+  of path keys, or in JSON written as one text. A form the boundary cannot read is refused.
+- **A run folder.** Grok Build and Codex give the hook the folder a command runs in beside the
+  command. It is judged even when the command names no path. If the input names a folder too, both
+  are judged, and so is each relative path from each of them.
+- **A server's resources.** This rule knows only Grok Build's tool names (`FetchMcpResource`,
+  `ListMcpResources`), so it covers Grok Build lanes and not every author.
+
+On 2.0.31, seen on 2027-01-02, an address, an attachment and a run folder each led out of the
+project before the boundary judged them.
+
+**Not covered:**
+
+- A tool the trial does not know, or a known name with other parameters, is not tried. The lane
+  starts, and its log names the tool.
+- A sub-agent's own requests are not in the trial. They were refused when tried by hand on 2.0.31.
+- A script's import and its server calls are not tried.
+- A very long request reaches the hook shortened, so the boundary does not see all of it.
+- Shell text is read only for the paths it names and the folders it moves to. `curl file:///x`
+  is not read as a path.
 
 The trial gets no sign-in and nothing of the run, and its proxy settings lead back to the same
 local server, so a program that follows them reaches no other service. It does get the operator's
 hook policy files from `~/.grok`, so hooks turned off there fail it. In the lane's own folder the
 program must then say, and end well, that it trusts the folder and runs each of the lane's hooks
 from the lane's own file, before every tool. That file must still deny a call when a hook breaks.
-Otherwise the lane ends with 70 and says what was missing. This takes about three seconds.
+Otherwise the lane ends with 70 and says what was missing. The trial takes some seconds.
 
-No version is trusted by its number. Grok Build 1.0.122 passed on 2027-01-01 and then ran a real
-lane with a local model: first prompt, messages, a restart of the ended session. No other version
-was tried, 2.0.31 included: it starts where it passes.
+No version is trusted by its number. Two sets of tool names are known:
+
+- 1.0.122 (`read_file`, `run_terminal_command`, `monitor` and so on) passed on 2027-01-01 and then
+  ran a real lane with a local model: first prompt, messages, a restart of the ended session. It was
+  not run again after the trial learned the second set.
+- 2.0.31 (`Read`, `Shell`, `Delete`, `Execute` and so on) was seen on 2027-01-02. What its tools
+  give the hook was taken from there.
+
+Any other version starts where it passes.
 
 - It runs the hooks of `.cursor/hooks.json` only when `GROK_CURSOR_HOOK_ENTRIES=1`. Without it
   the lane never reports its start and its first prompt waits for ever. The lane sets this, and
@@ -501,7 +570,7 @@ was tried, 2.0.31 included: it starts where it passes.
 - For an author, the home folder's Claude Code hooks and its Claude Code and Cursor servers,
   rules, skills and instructions are off. The operator's Cursor hooks stay on, as in every lane.
   **Not enforced:** it has no switch for its own `~/.grok`, so instructions there still reach it.
-  A call to a server named there is refused by the boundary.
+  A call to a server named there is refused by the boundary, and so is reading its resources.
 
 ### Cursor lanes are Cursor's own interactive agent
 
@@ -710,8 +779,8 @@ operator's `models.json` names them, in `~/.pi/agent` or where `PI_CODING_AGENT_
   rewrites a call after it was judged is not judged again.
 - **Permissions.** Within the project, what a lane may do is decided by the
   operator's extensions. A yes-or-no question from one is shown in the window and waits for a
-  person (`a` for yes, `d` for no); a question that wants a choice or text can only be
-  cancelled there. One asked before the session has begun stops the start, and is named.
+  person (`a` for yes, `d` for no, in lowercase); a question that wants a choice or text can
+  only be cancelled there. One still open when Pi settles is cancelled. One asked before the session has begun stops the start, and is named.
 - **Messages.** One prompt is in flight at a time and a later message waits until Pi reports
   `agent_settled`. Receipt is Pi's own echo of the message carrying its mark. A turn that
   settles without that echo leaves the message `unknown`; it is never given again and holds
@@ -812,8 +881,10 @@ for either, and none is claimed.
   log, so a lane's done line is seen. A failed or cancelled turn is not called done.
 - **Questions to the operator.** A permission or approval request the session does raise
   is shown in the lane's window and held, and the lane reports `asking-operator`. A person
-  presses `a` to allow that one action or `d` to deny it. Only once-only choices are ever
-  sent; nothing is decided because nobody answered. `FACTORY_LANE_SANDBOX=off` remains the
+  presses `a` to allow that one action or `d` to deny it, both in lowercase (Caps Lock
+  off). Only once-only choices are ever sent; nothing is allowed because nobody answered.
+  A question still open when its own turn ends is refused (Muse, except a subagent's) or
+  cancelled (Antigravity). `FACTORY_LANE_SANDBOX=off` remains the
   one explicit selection of the provider's own permissive mode (Muse `allowAll`,
   Antigravity `--dangerously-skip-permissions`), as before.
 - **Model and effort.** Muse: `--model` is its server's own option; effort is given on
@@ -1248,9 +1319,31 @@ and they are not the same thing:
   terminal sandbox off for this session (its sandbox refuses to start the runtime's
   Python), and an allowlist of exactly the seat's harness programs under the runtime's
   Python (`dispatcher.py`, `run_record.py`, `inbox_wake.py`, `git_read.py`),
-  `dash_status.py`, `tmux_lane_message.sh`, `status.sh`, `ls`, and Kindex: its reads (typed
+  `escalate.py post --root RUN`, `escalate.py post --help`, `tmux_lane_message.sh`, `status.sh`,
+  `ls`, and Kindex: its reads (typed
   `kin search`, `kin show` and `kin context` too), its session tags, and saving what the seat
-  learned. Changing or removing what is already there asks. Antigravity
+  learned. Changing or removing what is already there asks. For an alarm to run unasked,
+  put `--root` first after `post`, followed by this run's folder. Quote paths with spaces.
+  Another folder, another option first, `answer`, `resolve` and `heartbeat` ask for a person.
+  A repeated `--root` stops the command before it records or sends anything.
+  Of `dash_status.py`, either seat
+  may run `show --root` with this run's folder and `--help`, and the Validator `update` for this
+  run, which prints a report's arguments and writes nothing. `record`, which writes the report's
+  row, still asks. The Kindex connection is the one
+  named `kindex`, or those the operator names in `~/.config/factory/config.toml`:
+
+  ```toml
+  [antigravity]
+  kindex = ["kindex-home"]
+  ```
+
+  A name counts only when the operator's own Antigravity lists
+  (`~/.gemini/config/mcp_config.json`, `~/.gemini/antigravity-cli/mcp_config.json`) define it.
+  The repository's `.agents/plugins/` can't add one, and takes one away by defining it
+  differently. Then, or when a list or plugin folder can't be read, its calls ask and the
+  start says why. With `FACTORY_LANE_SANDBOX=off` Antigravity is told to skip its questions,
+  these included, and the seat gets no `--mode`, because one started with both still asked.
+  Antigravity
   rules are literal command prefixes with no wildcard, and each part of a compound command
   is checked separately; git on the run's repositories is read through `git_read.py`, which
   runs only `log`, `show`, `diff`, `status`, `rev-parse`, `merge-base`, `ls-files` and
@@ -1439,6 +1532,12 @@ own Kindex and none of the operator's MCP servers, connectors or session memory:
 and Codex lanes start without them. Codex has no one switch for that, so the launch lists what
 it would load, turns each off, and lists again. An author whose Codex gives no such list, or
 still shows one on, is not started (exit 70), and the refusal says what to run.
+When a Codex feature, server or sign-in check fails, the refusal gives the command and exit
+code. It gives the first `config.toml` line and column that appear before any quote or
+backtick in the message. Only when no such position appears can the refusal include
+a setting name from the end of the message.
+Run the command yourself to see the full error. Settings values stay out of the refusal and
+run logs.
 `beside-operator` (Cursor, Muse and Antigravity lanes) means the client has no such
 option: the operator's servers load beside the lane's Kindex. Cursor's hook refuses every call
 to one; Muse and Antigravity refuse only the calls they ask permission for, so there the rest
@@ -1517,6 +1616,38 @@ The resident Orchestrator reads all retained activity using
 `harness/dispatcher.py --run RUN --root RUN_ROOT --observe`, retaining returned cursors
 for the next read. Output, exits and messages are evidence; silence is not proof of a
 stall. Oversight addresses concrete findings without automatic backlog suspensions.
+
+In both commands below, use the Factory's own interpreter for `python`,
+either `"$FACTORY_PYTHON"` or `.venv/bin/python` in the Factory checkout.
+
+To file a status report, first append the activity you observed. For example, before
+the Validator dispatches the Tester, run
+
+```sh
+python harness/orchestrator_channel.py append --root RUN_ROOT --kind pre_dispatch \
+  --source validator --detail "About to launch the Tester."
+```
+
+Set `through_cursor` in your assessment to the number printed by `append`. Set
+`observed_harness_status` to the run's state, then file the assessment with
+
+```sh
+python harness/orchestrator_channel.py report --root RUN_ROOT --input assessment.json
+```
+
+A new run is open until any entry named `lifecycle-terminal.json` appears directly
+in the run folder. Even a broken link or a pending teardown counts as closed.
+The terminal entry overrides any retained status, including `no`. Without that
+entry, older records keep their `open`, `closed` or `no` status.
+
+The channel requires a readable, regular `harness.json` file containing a JSON object.
+It refuses symbolic links and invalid status values. Without a status field, the
+record must have a supported schema version and a `run_id` matching the resolved run folder name.
+From inside the run folder, use `--root .`.
+An unusable record, a state mismatch, a cursor that names no activity, or an invalid
+assessment causes exit 70 with a reason on standard error and no report or block.
+On success the channel prints the report and saves it in `orchestrator/reports.jsonl`.
+A `block` also puts the summary in `lanes/validator.blocking`.
 
 ## Candidate checks and completion
 
@@ -1898,6 +2029,9 @@ Claude Code does, and the default is Codex. So on the keeper's account set `agen
 agent that lacks either, the keeper claims nothing new, and builds that are going go on. It says so
 once, in a `start-refused` event with `validator-unsupported` and the agent's name. Work starts at
 the next pass after the setting in the file is right.
+A distribution that wraps the driver can refuse the same way: its `check()` raises
+`StartBlocked("setup-refused")`. It has to be `check()`, which the keeper calls before it claims a
+task. `start()` runs when the task is already claimed.
 
 Unattended startup of each fresh clone depends on the operator's existing
 seat-trust setting (`FACTORY_SEAT_TRUST`) for the configured agents. The keeper

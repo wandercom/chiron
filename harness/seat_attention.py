@@ -38,18 +38,22 @@ PATTERNS: dict[str, re.Pattern[str]] = {
     # A folder-trust dialog: Claude Code's and Codex's first-launch prompt for a workdir,
     # Claude Code's question for an added directory it has not worked in (known by its option
     # row, since the question itself wraps), and Antigravity's "Do you trust the contents of
-    # this project?" (both seen 2026-11-17 at a run's start).
+    # this project?" (both seen 2026-11-17 at a run's start). Codex 0.180 asks "Trust this
+    # folder?" and is known by its option row (seen 2027-01-01).
     "folder_trust": re.compile(
         r"Do you trust the (?:files|contents) (?:in|of) this (?:folder|directory|project)|"
         r"Yes, I trust this folder|allow Codex to work in this folder|"
-        r"^[\s\u276f\u203a>]*Yes, add it\s*$"
+        r"^[\s\u276f\u203a>]*Yes, add it\s*$|"
+        r"^[\s\u276f\u203a>]*(?:\d+[.)]\s*)?Trust and continue\s*$"
     ),
     # Codex's review of new or changed hooks (seen 2026-12 on a sandboxed Coder lane, prop-788:
     # "Hooks need review – 3 hooks are new or changed"): until answered the lane reports nothing.
     "hook_trust": re.compile(
         r"Hooks need review|hooks? (?:is|are) new or changed|Trust all and continue"),
-    # A fresh Claude Code may show this after the user selected bypass permissions.
-    "bypass_permissions": re.compile(r"running in Bypass Permissions mode"),
+    # At 80 columns the heading can scroll out of view. Both options must still be present.
+    "bypass_permissions": re.compile(
+        r"^[\s\u276f>]*(?:\d+[.)]\s*)?(No, exit|Yes, I accept)\s*$"
+    ),
     # A host panel that takes the seat's input until it is closed: Claude Code's "Teach auto mode
     # about your environment?" held a Validator for 1 h 43 min on 2026-11-17, with its own
     # background updates queued behind it ("Background update waiting while this panel is open").
@@ -87,6 +91,16 @@ SHAPES: dict[str, tuple[re.Pattern[str], ...]] = {
 def shaped(kind: str, rows: list[str]) -> bool:
     """Whether ``rows`` show every part of ``kind``'s shape (``SHAPES``); True for a kind
     recognised by one row."""
+    if kind == "bypass_permissions":
+        previous = ""
+        for row in rows:
+            if row.strip():
+                match = PATTERNS[kind].fullmatch(row)
+                option = match[1] if match else ""
+                if previous and option and previous != option:
+                    return True
+                previous = option
+        return False
     return all(any(part.search(row) for row in rows) for part in SHAPES.get(kind, ()))
 
 
@@ -96,6 +110,38 @@ TAIL_LINES = 15
 #: block they belong to: what it asks about sits there (Cursor's approval names its command two
 #: rows above its allowlist row; Claude Code breaks a long command over several).
 CONTEXT_ROWS = 2
+
+
+# These observations leave input and the lane watchdog's normal checks running.
+NOTICE_ONLY = frozenset({"open_question"})
+
+
+def _open_question(rows: list[str]) -> tuple[int, int, str] | None:
+    """Anchor the queue to the bottom input box so quoted output cannot trigger a notice.
+
+    Only 80 columns have been observed. Match equal rules across widths and keep just
+    the count as identity, independent of the count suffix and surrounding activity.
+    """
+    for footer in (1, 2):
+        end = len(rows) - footer - 1
+        if end < 5 or not re.fullmatch("─{3,}", rows[end].rstrip()):
+            continue
+        for height in (1, 2, 3):
+            rule = end - height - 1
+            if (rule < 3 or rows[rule].rstrip() != rows[end].rstrip()
+                    or not re.match(r"^›(?: |$)", rows[rule + 1])
+                    or not re.fullmatch(r"    \S.{0,19} to answer", rows[rule - 1].rstrip())):
+                continue
+            count = re.fullmatch(
+                r"  (\? (?:1 question|(?:[2-9]|[1-9][0-9]+) questions))(?: · .*)?",
+                rows[rule - 2].rstrip())
+            if count:
+                for start in range(rule - 3, -1, -1):
+                    if rows[start].rstrip() == "• Queued follow-up inputs":
+                        return start, rule, count[1]
+                    if not rows[start].strip() or not rows[start][0].isspace():
+                        break
+    return None
 
 
 def dialog_rows(tail: str) -> dict[str, list[str]]:
@@ -112,6 +158,11 @@ def dialog_rows(tail: str) -> dict[str, list[str]]:
         lines.pop()  # capture-pane keeps a fresh pane's empty rows below the text
     window = lines[-TAIL_LINES:]
     shown: dict[str, list[str]] = {}
+    question = _open_question(window)
+    if question:
+        start, rule, count = question
+        shown["open_question"] = [count]
+        # Keep the original reach for other matches, but omit the queue from their context.
     for kind, pattern in PATTERNS.items():
         matches = [index for index, line in enumerate(window) if pattern.search(line)]
         if not matches or not shaped(kind, window):
@@ -125,5 +176,7 @@ def dialog_rows(tail: str) -> dict[str, list[str]]:
             while top > 0 and window[top - 1].strip():
                 top -= 1
                 taken.add(top)
+        if question:
+            taken.difference_update(range(start, rule))
         shown[kind] = [window[index].rstrip() for index in sorted(taken) if window[index].strip()]
     return shown

@@ -158,13 +158,13 @@ PYTEST_ARGS ?=
 test: check-python ## run the pytest suite
 	env -u TYPESAFE_API_KEY -u JMC_JEV_API_KEY $(PY) -m pytest $(PYTEST_ARGS) tests/
 
-test-isolation: check-python ## prove enforced Coder/Tester separation and refactor scratch isolation on macOS
+test-isolation: check-python ## prove enforced Coder/Tester separation, refactor scratch and sampler isolation on macOS
 	@$(PY) -c 'import platform, sys; sys.exit(0 if platform.system() == "Darwin" else 1)' || \
 		(echo "enforced isolation proof requires macOS Seatbelt" >&2; exit 1)
 	@test -x /usr/bin/sandbox-exec || (echo "macOS Seatbelt executable is unavailable" >&2; exit 1)
 	$(PY) -m pytest -m isolation_integration \
 		tests/test_isolated_build_loop.py tests/test_refactor_scratch_verification.py \
-		tests/test_commit_validator_separation.py
+		tests/test_commit_validator_separation.py tests/test_sampler_boundary.py
 
 tessera: ## fetch and build the pinned Tessera into .tools/ (needs git and cargo)
 	@[ -d "$(TESSERA_DIR)/.git" ] || git clone --quiet "https://github.com/$(TESSERA_REPOSITORY).git" "$(TESSERA_DIR)"
@@ -185,7 +185,7 @@ test-tessera: check-python ## run every real-Tessera integration and denial proo
 			tests/test_promotion_delegation.py
 
 lint: check-python ## ruff over core/runtime/scripts/tests and executable Python harness controls
-	$(PY) -m ruff check factory_core factory_runtime scripts tests \
+	$(PY) -m ruff check factory_core factory_runtime sampler scripts tests \
 		harness/host_capacity.py harness/capacity_*.py \
 		harness/dash_admission.py harness/dash_client.py harness/dash_policy.py \
 		harness/agent_exec.py harness/agreement_contract.py harness/agreement_probe.py harness/run_report.py \
@@ -207,7 +207,7 @@ lint: check-python ## ruff over core/runtime/scripts/tests and executable Python
 		harness/lane_guidance.py harness/lane_kin.py
 
 typecheck: check-python ## mypy over core/runtime/scripts and executable Python harness controls
-	$(PY) -m mypy factory_core factory_runtime scripts \
+	$(PY) -m mypy factory_core factory_runtime sampler scripts \
 		harness/dash_admission.py harness/dash_client.py harness/dash_policy.py \
 		harness/agent_exec.py harness/agreement_contract.py harness/agreement_probe.py harness/run_report.py \
 		harness/boundary_register.py harness/work_contract.py harness/claude_custody.py harness/author_custody.py \

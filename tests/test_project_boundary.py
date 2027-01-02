@@ -9,6 +9,8 @@ from __future__ import annotations
 import importlib
 import json
 import os
+import re
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -31,6 +33,14 @@ def _protocol_host() -> Any:
     with pytest.MonkeyPatch.context() as patch:
         patch.syspath_prepend(str(REPO / "harness"))
         return importlib.import_module("harness.protocol_host")
+
+
+@pytest.fixture
+def host_siblings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The host imports its siblings by bare name when a request arrives. As a program it always
+    finds them beside itself, so they stay importable for the whole of a test that uses it."""
+
+    monkeypatch.syspath_prepend(str(REPO / "harness"))
 
 
 @pytest.fixture
@@ -286,6 +296,7 @@ def test_every_hooked_client_gets_the_boundary_before_its_tools(world: dict[str,
     assert "SessionStart" in settings["hooks"]  # the lifecycle hooks are kept
 
 
+@pytest.mark.usefixtures("host_siblings")
 def test_a_hosted_sessions_outside_request_is_declined_without_a_question(
         world: dict[str, Path]) -> None:
     """Muse and Antigravity ask through their session protocol; an author's request for
@@ -436,6 +447,75 @@ def test_a_refusal_on_record_holds_no_sign_in_query_or_request_text(
         assert private not in spooled and private not in refused
 
 
+@pytest.mark.parametrize("tool, request_input, place", [
+    ("Bash", {"command": "curl 'example.invalid/data?token=xyz789'"}, "example.invalid/data"),
+    ("Bash", {"command": "wget 'example.invalid?token=xyz789'"}, "example.invalid"),
+    ("Bash", {"command": "curl 'example.invalid/data#xyz789'"}, "example.invalid/data"),
+    ("Bash", {"command": "curl me:xyz789@example.invalid/data"}, "example.invalid/data"),
+    ("Bash", {"command": "scp me:xyz789@example.invalid:/data ."}, "example.invalid:/data"),
+    ("Bash", {"command": "curl ftps://me:xyz789@example.invalid/data"},
+     "ftps://example.invalid/data"),
+    ("WebFetch", {"url": "example.invalid/data?token=xyz789"}, "example.invalid/data"),
+    ("Bash", {"command": "curl '//me:xyz789@example.invalid/data?token=xyz789'"},
+     "//example.invalid/data"),
+    ("Bash", {"command": "curl example.invalid/@scope/data"}, "example.invalid/@scope/data"),
+    ("Bash", {"command": "curl --url '//me:xyz789@example.invalid/data'"},
+     "//example.invalid/data"),
+    ("Bash", {"command": "curl --url='//me:xyz789@example.invalid/data'"},
+     "//example.invalid/data"),
+    ("Bash", {"command": "git clone git@example.invalid:owner/repo"}, "example.invalid:owner/repo"),
+    ("Bash", {"command": "ssh build-box"}, "build-box"),
+    ("WebFetch", {"url": "https://me:xy@z789@[2001:db8::1]:8443/data;key=xyz789?a=b"},
+     "https://[2001:db8::1]:8443/data"),
+    ("WebFetch", {"url": "https://example.invalid/data?mail=xyz789@example.invalid"},
+     "https://example.invalid/data"),
+])
+def test_an_address_without_a_known_scheme_is_named_by_its_place_alone(
+        world: dict[str, Path], tool: str, request_input: dict[str, str], place: str) -> None:
+    decision = decide(_boundary(world), tool, request_input)
+    assert decision.named() == f"network {place}"
+    assert "xyz789" not in decision.refusal()
+
+
+@pytest.mark.parametrize("address", [
+    "https://me:" + "xyz789" * 2000 + "@example.invalid/data",
+    "https://me:" + "xyz789" * 2000,
+    "https://me:xyz789?part@example.invalid/data",
+    "https://me:789?xyz789@example.invalid/data",
+    "https://me:xyz789/part@example.invalid/data",
+    "https://me:789/xyz789@example.invalid/data",
+    "https://me:xyz789\\@example.invalid/data",
+    "https://me:xyz 789@example.invalid/data",
+    "https:///me:xyz789@example.invalid/data",
+    "https:/me:xyz789@example.invalid/data",
+    "https//me:xyz789@example.invalid/data",
+    "https://example.invalid/https://me:xyz789@example.invalid/data",
+    "https://example.invalid/https%3A%2F%2Fme%3Axyz789%40example.invalid",
+    "me:xyz789",
+    "me:xyz789@data@1/part",
+    "me@example.invalid:data@xyz789/part",
+])
+@pytest.mark.parametrize("tool", ["WebFetch", "Bash"])
+def test_no_part_of_a_long_or_broken_address_sign_in_reaches_the_reply_or_the_recorded_need(
+        world: dict[str, Path], tool: str, address: str) -> None:
+    request_input = ({"url": address} if tool == "WebFetch"
+                     else {"command": f"curl {shlex.quote(address)}"})
+    refused = _hook(world, "claude", "coder", {
+        "hook_event_name": "PreToolUse", "tool_name": tool, "cwd": str(world["project"]),
+        "tool_input": request_input}).stdout
+    lane_needs.ingest(world["run"], world["tmp"] / "spool.jsonl", lane="coder")
+    recorded = "".join(path.read_text() for path in world["run"].rglob("*") if path.is_file())
+    assert "reaching outside the project (network " in recorded
+    for text in (refused, recorded):
+        assert not re.search("xyz|me:", text)
+
+
+def test_a_socket_in_the_project_is_a_path_however_its_slashes_are_written(
+        world: dict[str, Path]) -> None:
+    command = f"nc -U /{world['project']}/app.sock"
+    assert decide(_boundary(world), "Bash", {"command": command}).allowed
+
+
 def test_a_spool_is_read_only_as_this_lanes_bounded_regular_file(world: dict[str, Path]) -> None:
     root, spool = world["run"], world["tmp"] / "spool.jsonl"
     row = {"id": "1", "lane": "tester", "tool": "Bash", "text": "Bash reaching outside",
@@ -498,6 +578,7 @@ def _decided(sent: list[dict[str, Any]]) -> list[str]:
     return [row["choiceId"] for row in sent if row.get("method") == "approval/decide"]
 
 
+@pytest.mark.usefixtures("host_siblings")
 def test_a_muse_request_is_judged_by_its_arguments_as_text_or_as_an_object(
         world: dict[str, Path]) -> None:
     outside = {"command": f"cat {world['outside'] / 'secret.txt'}"}
@@ -513,6 +594,7 @@ def test_a_muse_request_is_judged_by_its_arguments_as_text_or_as_an_object(
     assert _decided(sent) == [] and host.asking is not None
 
 
+@pytest.mark.usefixtures("host_siblings")
 def test_an_outside_request_is_never_left_allowable_when_no_once_only_no_is_offered(
         world: dict[str, Path]) -> None:
     raw = json.dumps({"command": f"cat {world['outside'] / 'secret.txt'}"})
@@ -538,6 +620,7 @@ def test_an_outside_request_is_never_left_allowable_when_no_once_only_no_is_offe
     {"kind": "move", "locations": [{"path": "{other}/notes.txt"}]},
     {"kind": "fetch", "rawInput": {"url": "https://example.invalid"}},
 ])
+@pytest.mark.usefixtures("host_siblings")
 def test_an_antigravity_request_is_judged_as_the_kind_of_tool_it_is(
         world: dict[str, Path], call: dict[str, Any]) -> None:
     text = json.dumps(call).replace("{other}", str(world["other"] / "work"))
@@ -549,6 +632,7 @@ def test_an_antigravity_request_is_judged_as_the_kind_of_tool_it_is(
 
 
 @pytest.mark.parametrize("raw", [{"CommandLine": "ls"}, {}])
+@pytest.mark.usefixtures("host_siblings")
 def test_an_antigravity_read_of_another_run_is_still_the_operators_question(
         world: dict[str, Path], raw: dict[str, Any]) -> None:
     host, sent, _ = _host(world)

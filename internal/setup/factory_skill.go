@@ -164,7 +164,8 @@ and script list: ` + "`{{.FactoryHome}}/harness/README.md`" + ` and ` + "`{{.Fac
 | Tester lane | {{seat .Seats.Tester}} |
 
 The seats are the default factory-setup ships, not a fixed rule: when the human names
-another agent or model for a seat, use theirs.
+another agent or model for a seat, use theirs. Claude Fable is only for a job the human calls
+exceptional: start that run (step 3.3) with ` + "`--exceptional \"<their reason>\"`" + `, or its seats are refused.
 
 ` + "`<target>`" + ` is the absolute path of the human's own checkout of the repository the task
 changes. It is theirs: its branch, index, uncommitted edits and stashes are never yours to

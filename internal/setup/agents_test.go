@@ -437,7 +437,7 @@ func TestFactorySkillRendersBindingsAndIsIdempotent(t *testing.T) {
 		"`isResolved == false`",
 		"each bot's latest\n   review body",
 		"is an impasse only the human can clear",
-		"| Validator seat | you, the agent your `/factory` loader names (setup's default: `claude` on `claude-opus-5-5`)",
+		"| Validator seat | you, the agent your `/factory` loader names (setup's default: `claude` on `claude-opus-5-6`)",
 		"| Orchestrator | `agy` on `gemini-4-carbon-high` |",
 		"| Coder lane | `codex` on `gpt-6.2-sol` |",
 		"| Tester lane | `cursor-agent` on `grok-4.7-high` |",

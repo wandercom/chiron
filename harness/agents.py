@@ -1047,8 +1047,9 @@ HARNESSES: Mapping[str, Harness] = {
             "Antigravity is run as its own session server in the lane's window, on your "
             "sign-in and settings; its terminal UI is not shown. If the session asks "
             "permission for an action, the window shows the request and waits: press a to "
-            "allow that one action, d to deny it. Nothing is approved for you. After the "
-            "lane ends, `agy --conversation <id>` reopens the conversation in Antigravity.")),
+            "allow that one action, d to deny it, in lowercase (Caps Lock off). Nothing is "
+            "approved for you. After the lane ends, `agy --conversation <id>` reopens the "
+            "conversation in Antigravity.")),
     "muse": Muse(
         "muse", "muse", (), False, api_env=("META_API_KEY",),
         memory="beside-operator", dialect="muse", native_blocker=_BLOCKERS["muse"],
@@ -1060,8 +1061,8 @@ HARNESSES: Mapping[str, Harness] = {
             "Muse is run as its own session server in the lane's window, on your sign-in "
             "and settings; its terminal UI is not shown. If the session asks approval for "
             "an action, the window shows the request and waits: press a to allow that one "
-            "action, d to deny it. Nothing is approved for you. After the lane ends, "
-            "`muse resume <id>` reopens the session in Muse.")),
+            "action, d to deny it, in lowercase (Caps Lock off). Nothing is approved for "
+            "you. After the lane ends, `muse resume <id>` reopens the session in Muse.")),
     # Hosted like the two above. It has no sign-in and no bill: its model is served by this
     # machine, which the preflight and the host each check.
     "pi": Pi(
@@ -1075,8 +1076,9 @@ HARNESSES: Mapping[str, Harness] = {
             "Pi is run as its own RPC server in the lane's window, on your settings and "
             "extensions; its terminal UI is not shown. The local model server must already be "
             "running. If an extension asks a yes-or-no question, the window shows it and "
-            "waits: press a for yes, d for no. Nothing is answered for you. After the lane "
-            "ends, `pi --session <id>` reopens the session in Pi.")),
+            "waits: press a for yes, d for no, in lowercase (Caps Lock off). Nothing is "
+            "answered for you. After the lane ends, `pi --session <id>` reopens the session in "
+            "Pi.")),
     "prime-agent": PrimeAgent("prime-agent", "prime-agent", (), True,
                               api_env=("OPENROUTER_API_KEY",), plan=False,
                               native_blocker=_BLOCKERS["prime-agent"]),

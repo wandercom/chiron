@@ -41,6 +41,9 @@ def turn(text):
     if mode == "asks":
         emit(type="extension_ui_request", id="ask-1", method="confirm", title="Go on?")
         return
+    if mode == "asks-and-goes-on":
+        emit(type="extension_ui_request", id="ask-1", method="confirm", title="Go on?")
+        emit(type="extension_ui_request", id="ask-2", method="input", title="And what?")
     while (folder / "hold").exists(): time.sleep(.02)
     if (folder / "model-after-turn").exists(): model["id"] = "swapped"
     if mode == "model-error":
@@ -85,7 +88,7 @@ for line in sys.stdin:
         source = "prompt" if mode == "named-by-a-prompt" else "extension"
         emit(id=identifier, type="response", command=kind, success=True, data={"commands": [
             {"name": name, "source": source} for name in loaded if mode != "not-loaded"]})
-    elif kind == "extension_ui_response":
+    elif kind == "extension_ui_response" and mode == "asks":
         emit(type="agent_settled", aborted=False)
     elif kind == "prompt":
         if mode == "rejected":
@@ -209,7 +212,9 @@ def pi(tmp_path, monkeypatch, served):
         def taken(self, name):
             """The host has acknowledged the message into its queue."""
 
-            return self.delivery(name).get("queue_target") == self.state()["session_id"]
+            held = self.delivery(name)
+            return held.get("queue_target") == self.state()["session_id"] and \
+                held.get("state") != "unknown"  # the target is kept on a failure too
 
         def plan(self, text):
             return dialogue.plan_message(
@@ -289,6 +294,7 @@ def test_a_later_message_is_refused_once_the_model_has_changed(pi):
     pi.send(message)
     until(lambda: pi.delivery(message).get("state") == "unknown", child, pi.log)
     assert len(pi.prompts()) == 1
+    assert pi.delivery(message)["queue_target"] == SID and not pi.taken(message)
 
 
 def test_a_turn_that_never_echoed_its_message_does_not_hold_the_next_one(pi):
@@ -400,6 +406,43 @@ def test_an_extension_question_waits_for_a_person(pi):
     assert not any(r.get("frame", {}).get("type") == "extension_ui_response" for r in pi.rows())
 
 
+def test_questions_left_open_when_pi_settles_are_cancelled_and_the_lane_told(pi):
+    (pi.folder / "mode").write_text("asks-and-goes-on")
+    (pi.folder / "hold").touch()
+    child = pi.start()
+    until(lambda: pi.state().get("phase") == "asking-operator", child, pi.log)
+    (pi.folder / "hold").unlink()
+    until(lambda: pi.delivery().get("response_stop"), child, pi.log)
+    assert pi.state()["phase"] == "stop-reported", "nothing is open, so the lane is not asking"
+    said = [r["frame"] for r in pi.rows()
+            if r.get("frame", {}).get("type") == "extension_ui_response"]
+    assert [(each["id"], each.get("cancelled"), "confirmed" in each) for each in said] == [
+        ("ask-1", True, False), ("ask-2", True, False)]
+
+
+@pytest.mark.parametrize(("method", "key", "sent"), [
+    ("confirm", "a", {"confirmed": True}), ("confirm", "d", {"confirmed": False}),
+    ("input", "a", None), ("input", "d", {"cancelled": True})])
+def test_a_key_answers_one_extension_question_and_shows_the_next(method, key, sent):
+    host = object.__new__(protocol_host.Host)
+    written, shown = [], []
+    host.protocol, host.session, host.asking, host.flight = "pi-rpc", SID, None, None
+    host.args = type("Args", (), {"author_boundary": None})()
+    host.write, host.say = written.append, shown.append
+    host.report, host.read_keys = lambda *a, **k: None, lambda: ""
+    for name in ("ask-1", "ask-2"):
+        host.take_pi({"type": "extension_ui_request", "id": name, "method": method,
+                      "title": name})
+    assert host.asking["id"] == "ask-1" and not written
+    assert host.decide(key) is (sent is not None)
+    if sent is None:
+        assert host.asking["id"] == "ask-1" and not written
+        assert "lowercase d" in shown[-1]
+    else:
+        assert written == [{"type": "extension_ui_response", "id": "ask-1", **sent}]
+        assert host.asking["id"] == "ask-2", "the other question was not lost"
+
+
 @pytest.mark.parametrize("variable", ["FACTORY_REQUIRE_SIGNET", "FACTORY_REQUIRE_AUTHOR_CUSTODY",
                                       "FACTORY_REQUIRE_BOUNDARY"])
 def test_a_required_guard_or_boundary_refuses_before_pi_runs(pi, variable):
@@ -505,6 +548,21 @@ def test_a_call_outside_the_project_is_refused_and_recorded_as_a_need(boundary, 
     said = boundary(tool, filled)
     assert said["block"] is True and "outside your project" in said["reason"]
     assert json.loads(boundary.spool.read_text())["lane"] == "coder"
+
+
+def test_the_folder_a_pi_command_runs_in_is_judged_too(tmp_path):
+    """Red when a command that names no path may run in a folder outside the project."""
+
+    import project_boundary
+
+    (tmp_path / "project").mkdir()
+    held = project_boundary.boundary_from(str(tmp_path / "project"), readable=(), closed=(),
+                                          lane_servers=())
+    for folder, allowed in ((tmp_path / "project", True), (tmp_path, False)):
+        tool, given, cwd = project_boundary.request_from(
+            "pi", {"tool_name": "bash", "tool_input": {"command": "ls"}, "cwd": str(folder)})
+        assert project_boundary.decide(held, tool, given, cwd=cwd,
+                                       home="/nowhere").allowed is allowed
 
 
 def test_a_link_deep_in_the_project_is_judged_where_pi_opens_it(boundary):

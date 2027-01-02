@@ -125,6 +125,7 @@ import argparse
 import datetime
 import decimal
 import hashlib
+import importlib
 import json
 import os
 import pathlib
@@ -137,6 +138,9 @@ import sys
 import time
 from collections.abc import Callable, Mapping
 from typing import Any
+
+seat_attention = (importlib.import_module("harness.seat_attention") if __package__
+                  else importlib.import_module("seat_attention"))
 
 
 class LaneWatchError(RuntimeError):
@@ -895,16 +899,34 @@ class LaneWatch:
             raise LaneWatchError(f"{self.journal} holds no single active launch to watch")
         return active[0]
 
-    def _pending_question(self, role: str) -> bool:
+    def _pending_question(self, role: str, state: dict[str, Any]) -> bool:
+        """Whether the lane has a question pending; each one not yet told is posted to the
+        Validator's input path (a typed session's question is seen by no pane watcher)."""
         harness = str(pathlib.Path(__file__).resolve().parent)
         if harness not in sys.path:
             sys.path.insert(0, harness)
         try:
-            from lane_dialogue import pending_questions
+            from lane_dialogue import pending_questions, question_notice
 
-            return bool(pending_questions(self.root, role))
+            pending = pending_questions(self.root, role)
         except Exception:  # noqa: BLE001 - an unreadable journal must not disarm the watch
             return False
+        told = state.setdefault("questions_told", [])
+        fresh = [question_notice(row) for row in pending]
+        validator_input = self._input()
+        posted = False
+        try:
+            for notice_id, text in fresh:
+                if notice_id not in told:
+                    validator_input.post(self.root, notice_id, "worker-question", "host", text,
+                                         wait_s=validator_input.run_record.SUPERVISOR_WAIT_S)
+                    told.append(notice_id)
+                    posted = True
+        except (OSError, ValueError):
+            pass  # a locked record: posted at the next check, told once by its id
+        if posted:
+            self._deliver_notices()
+        return bool(pending)
 
     def _scan_output(self, launch: Mapping[str, Any], state: dict[str, Any]) -> bool | None:
         log = pathlib.Path(str(launch.get("lane_log", "")))
@@ -1029,6 +1051,25 @@ class LaneWatch:
             told.append(entry["key"])
             del told[:-_TOLD_CAP]
 
+    def _tell_open_question(self, launch: Mapping[str, Any], state: dict[str, Any]) -> None:
+        """Confirm the count twice, independently of any prompt holding the lane."""
+        dialog = state.get("dialog") or {}
+        digest = dialog.get("digest") if "open_question" in dialog.get("kinds", []) else None
+        if not digest and state.get("evidence", {}).get("pane") is None:
+            state["question_seen"] = None
+            return
+        previous = state.get("question_digest")
+        if previous != digest:
+            state.get("seats_told", {}).pop(f"open_question:{previous}", None)
+            state.update(question_digest=digest, question_told=False)
+        seen, state["question_seen"] = state.get("question_seen"), digest
+        if digest and seen == digest and not state.get("question_told"):
+            lane = launch.get("lane") or self.slot
+            state["question_told"] = self._tell_seats(
+                state, f"open_question:{digest}",
+                f"The {lane} lane (slot {self.slot}) has a question open (open_question). "
+                "The agent may still be working. Nothing here answers it.")
+
     def _tell_dialog(self, launch: Mapping[str, Any], state: dict[str, Any]) -> None:
         """Tell both seats, without waiting out the stall window, when a live pane shows a held
         dialog: a lane at its agent's own dialog does nothing. Only once the same dialog digest
@@ -1037,6 +1078,7 @@ class LaneWatch:
         a failed write is retried at the next check; a live read showing no held dialog clears
         both, so the same dialog shown again later is told again. An unreadable read decides
         nothing."""
+        self._tell_open_question(launch, state)
         dialog = state.get("dialog")
         kinds = [kind for kind in (dialog.get("kinds") or []) if kind in HELD_DIALOGS] \
             if isinstance(dialog, dict) else []
@@ -1613,20 +1655,15 @@ class LaneWatch:
     @staticmethod
     def _dialog(screen: str, width: int | None = None) -> dict[str, Any] | None:
         """The host dialog a live pane shows: a usage limit (an approval above it is stale), or
-        the held dialogs; None for neither."""
-        harness = str(pathlib.Path(__file__).resolve().parent)
-        if harness not in sys.path:
-            sys.path.insert(0, harness)
-        from seat_attention import PATTERNS, TAIL_LINES, dialog_rows, shaped
-
-        rows = dialog_rows(screen)
+        held dialogs, or an open question when the input box is available."""
+        rows = seat_attention.dialog_rows(screen)
         # A held dialog is at the bottom of the pane: words like it in output further up are not.
         lines = screen.splitlines()
         while lines and not lines[-1].strip():
             lines.pop()  # as dialog_rows reads it: a fresh pane's empty rows are not text
         tail = [index for index, line in enumerate(lines) if line.strip()][-DIALOG_BOTTOM_ROWS:]
         bottom = [lines[index] for index in tail]
-        first = max(0, len(lines) - TAIL_LINES)
+        first = max(0, len(lines) - seat_attention.TAIL_LINES)
         # The pane's width as tmux reports it; unknown, tmux's default for a pane created
         # without one, or wider if the capture holds a longer row.
         width = width or max([DEFAULT_PANE_WIDTH, *(len(line.rstrip()) for line in lines)])
@@ -1635,15 +1672,21 @@ class LaneWatch:
             kinds = ["usage_limit"]
         else:
             for kind in HELD_DIALOGS:
-                pattern = PATTERNS[kind]
+                pattern = seat_attention.PATTERNS[kind]
                 if kind in rows and any(pattern.search(line) for line in bottom):
                     kinds.append(kind)
-                elif shaped(kind, lines[first:]) and (
+                elif seat_attention.shaped(kind, lines[first:]) and (
                         span := _wrapped_match(lines, tail, first, width, pattern)) is not None:
                     rows[kind] = span
                     kinds.append(kind)
-        digest = hashlib.sha256(json.dumps([rows[kind] for kind in kinds]).encode()).hexdigest()
-        return {"kinds": kinds, "digest": digest[:16]} if kinds else None
+
+        # A prompt replaces the input box and hides any queued question.
+        if not kinds and "open_question" in rows:
+            kinds.append("open_question")
+        if not kinds:
+            return None
+        data = json.dumps([rows[kind] for kind in kinds]).encode()
+        return {"kinds": kinds, "digest": hashlib.sha256(data).hexdigest()[:16]}
 
     def _wait(self, state: Mapping[str, Any], native: Mapping[str, Any],
               pending: bool, on_record: bool = False) -> tuple[str, str] | None:
@@ -1656,10 +1699,12 @@ class LaneWatch:
                                    "one at the run. It goes on when a seat hands its role on, "
                                    "with approved paid use or when the limit resets")
         if isinstance(dialog, dict):
-            kinds = ", ".join(dialog.get("kinds") or [])
-            return (f"dialog:{kinds}:{dialog.get('digest')}",
-                    f"its pane shows a host dialog ({kinds}) that nothing here answers; read its "
-                    "window")
+            names = dialog.get("kinds") or []
+            kinds = ", ".join(kind for kind in names if kind not in seat_attention.NOTICE_ONLY)
+            if kinds:
+                return (f"dialog:{kinds}:{dialog.get('digest')}",
+                        f"its pane shows a host dialog ({kinds}) that nothing here answers; "
+                        "read its window")
         phase = native.get("phase")
         # ``on_record``: an unreadable session record, briefly, after a turn end on record.
         if (phase in SESSION_WAITS or on_record) and self._session(native) != "dead":
@@ -2170,7 +2215,7 @@ class LaneWatch:
             if commit["sha"] not in known:
                 state["commits"].append(commit)
                 known.add(commit["sha"])
-        pending = self._pending_question(str(launch.get("lane") or launch.get("role", "")))
+        pending = self._pending_question(str(launch.get("lane") or launch.get("role", "")), state)
         if pending:
             state["hold_ts"] = current
         claimed = self._scan_output(launch, state)

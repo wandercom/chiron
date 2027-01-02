@@ -14,7 +14,8 @@ that finished sat idle because nothing recorded that they had ended
   preflight  check one agent's sign-in non-interactively: stdin closed, bounded time, run under
              the exact scrubbed environment the lane gets. Exit 0 when signed in; exit 77 with
              the exact remediation command when it is not, or when the check itself waits for
-             input (that is the login screen the lane would have sat on).
+             input (that is the login screen the lane would have sat on); exit 69 when the
+             program itself exits 69: it is not available here, whatever its sign-in.
   codex-model  the model selection of the operator's own ``$CODEX_HOME/config.toml`` when no
              model was named: the model, then one ``key=value`` override per field. A lane
              loads that whole configuration itself; this is read so the launch record names
@@ -108,6 +109,10 @@ class PreflightRefused(RuntimeError):
     def __init__(self, message: str, remediation: str) -> None:
         super().__init__(message)
         self.remediation = remediation
+
+
+class AgentUnavailable(PreflightRefused):
+    """The program on PATH says it is not available here. Nothing is known of its sign-in."""
 
 
 @dataclass(frozen=True)
@@ -455,11 +460,12 @@ def _status(argv: Sequence[str], *, timeout: float, runner: Runner, remediation:
     if cwd is not None:
         extra["cwd"] = str(cwd)
     try:
-        return runner(
+        result = runner(
             list(argv),
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            errors="surrogateescape",  # so that what it printed can't hide its exit code
             timeout=timeout,
             check=False,
             **extra,
@@ -475,6 +481,20 @@ def _status(argv: Sequence[str], *, timeout: float, runner: Runner, remediation:
             f"the {label} CLI could not be run ({error})",
             f"install {argv[0]} and put it on PATH",
         ) from None
+    if result.returncode == os.EX_UNAVAILABLE:
+        # A packaged run stands a program that only says this in for each agent it was not set
+        # up with. Read as an answer about the sign-in, it sent a signed-in operator to log in.
+        # Its words are for the terminal (tmux_lane.sh records only the refusal), and scrubbed.
+        said = dash_status.scrub(result.stderr.strip() or result.stdout.strip())
+        raise AgentUnavailable(
+            f"the {label} CLI ended with {result.returncode}" + (f": {said}" if said else ""),
+            "make that agent available to the run, or choose another for this lane; "
+            "this is not about its account",
+        )
+    for printed in (result.stdout, result.stderr):
+        # Any other answer is read, a model list among them: one that isn't UTF-8 is refused.
+        (printed or "").encode("utf-8", "surrogateescape").decode("utf-8")
+    return result
 
 
 
@@ -628,23 +648,24 @@ def preflight(
             timeout=timeout, runner=runner, remediation=remediation, label="Codex",
         )
         if result.returncode != 0:
-            # What it printed goes into the run's record: one line, without anything secret.
+            import author_config
+
+            # Preserve the sign-in classification, but never record the diagnostic itself.
             said = [dash_status.scrub(line[:1000]) for line in
                     (result.stdout + result.stderr).strip().splitlines()[:20]]
+            command = f"`{chosen.executable} login status`"
+            failure = f"{command} ended with {result.returncode}"
+            where = author_config.codex_location(result.stderr or result.stdout)
+            inspect = f"run {command} yourself to see the full error"
             if "not logged in" not in " ".join(said).lower():
-                # A wrapper in front of Codex that refuses it, or a Codex that cannot start,
-                # says nothing about the sign-in: a new one would not help.
                 raise PreflightRefused(
-                    f"`{chosen.executable} login status` ended with {result.returncode} without "
-                    f"saying whether Codex is signed in for CODEX_HOME={home}"
-                    + (f" ({said[0][:200]})" if said else ""),
-                    f"do what that message says, or run `{chosen.executable} login status` "
-                    "yourself to see it",
+                    f"{failure} without saying whether Codex is signed in "
+                    f"for CODEX_HOME={home}{where}",
+                    inspect,
                 )
             raise PreflightRefused(
-                f"Codex is not signed in for CODEX_HOME={home}"
-                + (f" ({said[0][:120]})" if said else ""),
-                remediation,
+                f"Codex is not signed in for CODEX_HOME={home}. {failure}{where}",
+                f"{remediation}. To see why, {inspect}",
             )
         if billing == "plan" and agents.codex_bills_key(result.stdout + result.stderr):
             raise PreflightRefused(
@@ -1264,7 +1285,11 @@ def run_lane(
                     if grok is not None:
                         grok, held = held, {}
                         child_env.update(author_config.grok_environment(child_env))
-                        grok_build.prove(launcher.path, child_env)
+                        untried = grok_build.prove(launcher.path, child_env)
+                        if untried:
+                            _append(log, ("lane-agent: this cursor-agent offers tools the trial "
+                                          "does not know, so they were not tried: "
+                                          f"{', '.join(untried)}\n").encode())
                     # Its own Kindex's guidance comes after the boundary at every event.
                     pre_tool = lane_guidance.merged(
                         held, lane_guidance.entries(dialect, guidance) if guidance else {})
@@ -2195,7 +2220,7 @@ def main(argv: list[str] | None = None) -> int:
     except PreflightRefused as refused:
         print(f"lane-agent: {refused}", file=sys.stderr)
         print(f"lane-agent: remediation: {refused.remediation}", file=sys.stderr)
-        return REFUSED
+        return os.EX_UNAVAILABLE if isinstance(refused, AgentUnavailable) else REFUSED
     except (OSError, ValueError, UnicodeDecodeError, KeyError, TypeError) as error:
         print(f"lane-agent: {error}", file=sys.stderr)
         return 70

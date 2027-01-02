@@ -464,6 +464,16 @@ def load_union(artifacts: pathlib.Path) -> UnionResult:
     )
 
 
+def _quote_field(value: str) -> str:
+    """Escape the line breaks that str.splitlines() recognizes but JSON leaves literal."""
+    return (
+        json.dumps(value, ensure_ascii=False)
+        .replace("\u0085", r"\u0085")
+        .replace("\u2028", r"\u2028")
+        .replace("\u2029", r"\u2029")
+    )
+
+
 def render_section(result: UnionResult) -> str:
     lines = [
         BEGIN,
@@ -482,23 +492,21 @@ def render_section(result: UnionResult) -> str:
         lines.extend(
             [
                 f"- [{checked}] `{observation.observation_id}` — {ruling['disposition']}",
-                f"  - Scope: {json.dumps(observation.scope, ensure_ascii=False)}",
-                f"  - Question: {json.dumps(observation.question, ensure_ascii=False)}",
+                f"  - Scope: {_quote_field(observation.scope)}",
+                f"  - Question: {_quote_field(observation.question)}",
                 "  - Evidence: "
                 f"`{observation.source_kind}/{observation.source_id}"
                 f"@{observation.start}:{observation.end}`; "
                 f"extractors={len(observation.extractors)}",
-                f"  - Ruling: {json.dumps(ruling['ruling'], ensure_ascii=False)}",
+                f"  - Ruling: {_quote_field(ruling['ruling'])}",
             ]
         )
         if ruling["status"] == "closed":
-            lines.append(
-                f"  - Authority basis: {json.dumps(ruling['authority_basis'], ensure_ascii=False)}"
-            )
+            lines.append(f"  - Authority basis: {_quote_field(ruling['authority_basis'])}")
         else:
             lines.append(
-                f"  - Open work: owner={json.dumps(ruling['owner'], ensure_ascii=False)}; "
-                f"next={json.dumps(ruling['next_action'], ensure_ascii=False)}"
+                f"  - Open work: owner={_quote_field(ruling['owner'])}; "
+                f"next={_quote_field(ruling['next_action'])}"
             )
     lines.extend(["", END, ""])
     return "\n".join(lines)
