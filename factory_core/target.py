@@ -120,7 +120,7 @@ def _validate_adapter_names(adapters: dict[str, Any]) -> None:
             raise TargetManifestError(
                 f"unknown adapter seam {kind!r}; the core owns exactly {ADAPTER_KINDS}"
             )
-        if not isinstance(name, str) or not _ADAPTER_NAME.match(name):
+        if not isinstance(name, str) or not _ADAPTER_NAME.fullmatch(name):
             raise TargetManifestError(
                 f"adapter selection {kind}={name!r} is not a registered adapter name "
                 "(must match ^[a-z][a-z0-9_]*$) — a target may only *select* a named seam, "
