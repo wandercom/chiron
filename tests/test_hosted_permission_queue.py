@@ -3,6 +3,7 @@
 Expected values come from rules R1-R11 of the agy-questions contract, revision 7, K1-K3 of the
 hosted-keys contract, revision 4, M1-M3 of the hosted-ignored contract, revision 3, and K1-K9 of
 the hosted-lines contract, revision 5, cited here as L1-L9; never from a run of the host.
+T1-T8 are R1-R8 of "When a Muse turn ends, refuse the questions it left open" (chiron-498-muse).
 The wire tests run the real wrapper and host in a pseudo-terminal, with the synthetic provider of
 test_hosted_transport_contract.py; no model is called. The direct tests hand provider frames to
 the host object as test_project_boundary.py does, so that arrival order is exact.
@@ -43,7 +44,8 @@ def _settle() -> None:
 
 def _permission(agent: str, name: str, *, session: str = "s-1", turn: str = "turn-1",
                 tool: str = "bash", command: str | None = None,
-                offered: tuple[str, ...] = CHOICES, step: int = 0) -> dict[str, Any]:
+                offered: tuple[str, ...] = CHOICES, step: int = 0,
+                subagent: bool = False) -> dict[str, Any]:
     """One request, carrying `name` as its identity and in what a person is shown."""
 
     command = command or f"echo {name}"
@@ -62,6 +64,7 @@ def _permission(agent: str, name: str, *, session: str = "s-1", turn: str = "tur
         "currentRequirementId": {"approvalId": name, "sourceIndex": step},
         "rawArgs": json.dumps({"command": command}), "subject": {"kind": "command"},
         "turnId": turn, "itemId": f"item-{name}", "toolCallId": f"call-{name}",
+        **({"subagentOrigin": {"sessionId": "s-child"}} if subagent else {}),
         "availableChoices": [{"choiceId": c, "label": c, "decision": terms[c][0],
                               "scope": terms[c][1]} for c in offered]}}
 
@@ -238,14 +241,21 @@ def window(hosted, request):  # noqa: F811
     def first_state() -> str | None:
         return lane.state().get("deliveries", {}).get("initial", {}).get("state")
 
+    def journal() -> list[dict[str, Any]]:
+        [path] = lane.root.rglob("coder-native-events.jsonl")
+        text = path.read_text()
+        return [json.loads(row) for row in text[:text.rfind("\n") + 1].splitlines()]
+
     def asked_rows(*, notices: bool) -> list[dict[str, Any]]:
         """The journal's rows that name an open question: its notices, or all the others."""
 
-        [journal] = lane.root.rglob("coder-native-events.jsonl")
-        text = journal.read_text()
-        rows = [json.loads(row) for row in text[:text.rfind("\n") + 1].splitlines()]
-        return [row for row in rows if row.get("notification_type") == "permission_prompt"
+        return [row for row in journal() if row.get("notification_type") == "permission_prompt"
                 and ("Notification" in row.values()) == notices]
+
+    def wait_stopped() -> None:
+        """Until the lane has reported the end of its turn."""
+
+        wait(lambda: any("Stop" in row.values() for row in journal()))
 
     def feed_receipt() -> None:
         """What tells the lane that the session has its first message."""
@@ -329,7 +339,7 @@ def window(hosted, request):  # noqa: F811
             received=received, hold_decisions=hold_decisions,
             refuse_last_decision=refuse_last_decision, first_state=first_state,
             feed_receipt=feed_receipt, text=text, streamed=streamed, turn_end=turn_end,
-            asked_rows=asked_rows)
+            asked_rows=asked_rows, wait_stopped=wait_stopped)
     finally:
         if child.poll() is None:
             child.terminate()
@@ -528,9 +538,9 @@ def test_a_double_press_that_sets_a_question_aside_does_not_refuse_the_next(wind
     assert window.answers(*names) == [("second-question", "yes")]
 
 
-@pytest.mark.parametrize("hosted", ["agy"], indirect=True)
 def test_questions_left_from_an_ended_turn_are_cancelled_and_dropped(window) -> None:
-    """R7. Red when the shown or the waiting question gets no outcome, a selected one or two, or
+    """R7, T1, T4. Red when the shown or the waiting question gets no refusal, an approval or two
+    answers; when the report of the turn's end names one, or the next message is not taken; or
     when one left over is shown, or takes the key, in a later turn."""
 
     left = ("first-question", "second-question")
@@ -538,6 +548,8 @@ def test_questions_left_from_an_ended_turn_are_cancelled_and_dropped(window) -> 
     window.feed(*(window.ask(name) for name in left))
     window.wait_shown("first-question")
     window.end_turn()
+    window.wait_stopped()
+    assert window.asked_rows(notices=False) == []  # the turn's end names no open question
     window.wait(lambda: len(window.answers(*names)) >= 2)
     message = window.lane.plan("the next turn")
 
@@ -552,7 +564,8 @@ def test_questions_left_from_an_ended_turn_are_cancelled_and_dropped(window) -> 
     window.press(b"a")
     window.wait(lambda: ("later-question", "yes") in window.answers(*names))
     *cancelled, last = window.answers(*names)
-    assert sorted(cancelled) == [(name, "cancelled") for name in left]
+    refusal = "cancelled" if window.agent == "agy" else "no"
+    assert sorted(cancelled) == [(name, refusal) for name in left]
     assert last == ("later-question", "yes")
 
 
@@ -764,7 +777,8 @@ def test_questions_left_open_by_an_ended_turn_keep_the_lane_asking_until_the_las
     not say that a question is open, or a question is reported again for it."""
 
     names = ("first-question", "second-question")
-    window.feed(*(window.ask(name) for name in names))
+    # A subagent's: the turn's end refuses its own questions (T1, T2).
+    window.feed(*(window.ask(name, subagent=True) for name in names))
     window.wait_asked("first-question")
     window.end_turn()
     window.wait(lambda: len(window.asked_rows(notices=False)) == 1)  # the turn's end
@@ -874,6 +888,79 @@ def test_a_key_meant_for_the_old_step_does_not_answer_the_new_one(window) -> Non
     assert window.answers("first-question") == [("first-question", "no")]
 
 
+@MUSE
+def test_a_key_pressed_after_the_turns_end_answers_neither_its_question_nor_the_next(
+        window) -> None:
+    """T2, T3. Red when `a` still approves a question whose turn is over, when that key answers
+    the subagent's question which then comes up, or when that one can no longer be answered."""
+
+    names = ("first-question", "second-question")
+    window.feed(window.ask("first-question"))
+    window.wait_shown("first-question")
+    typed = time.monotonic()
+    window.feed(window.turn_end(), window.ask("second-question", subagent=True))
+    window.wait_stopped()
+    window.press(b"a")
+    # The question was dropped after `typed`, so this bounds the key's distance from above.
+    assert time.monotonic() - typed < LOCKED, "machine too slow to type within half a second"
+    window.wait_shown("second-question")  # at the latest once the first one is closed
+    _settle()
+    assert window.answers(*names) == [("first-question", "no")]
+    window.press(b"d")
+    window.wait(lambda: len(window.answers(*names)) == 2)
+    assert window.answers(*names) == [("first-question", "no"), ("second-question", "no")]
+
+
+@MUSE
+def test_a_decision_muse_did_not_accept_is_not_asked_again_once_its_turn_has_ended(
+        window) -> None:
+    """T1, T5. Red when the question is shown again, or is left without a refusal."""
+
+    window.hold_decisions()
+    window.feed(window.ask("first-question"))
+    window.wait_shown("first-question")
+    window.press(b"a")
+    window.wait(lambda: window.answers("first-question"))
+    window.end_turn()
+    window.wait_stopped()
+    assert window.answers("first-question") == [("first-question", "yes")]  # already answered
+    window.refuse_last_decision(-32603)
+    asked = b"[asking the operator]"
+    window.wait(lambda: len(window.answers("first-question")) > 1 or window.pane.count(asked) > 1)
+    assert window.pane.count(asked) == 1
+    assert window.answers("first-question") == [("first-question", "yes"),
+                                                ("first-question", "no")]
+
+
+@pytest.mark.parametrize("pieces, last", [
+    (("\x1b", "[0m"), "the agent's own words"),
+    (("\x1b[", "0m"), "the agent's own words"),
+    (("\x1b[1", ";31", "m"), "the agent's own words"),
+    (("\x1b[", "0mand more"), "and more"),
+], ids=["after-escape", "after-bracket", "in-three", "text-after-it"])
+def test_a_style_sequence_cut_between_two_chunks_adds_no_rows(
+        window, pieces: tuple[str, ...], last: str) -> None:
+    """T8. Red when a part of the sequence is taken for text, so that more than one blank row
+    stands above the lane's line; when text right after it is not; or when a part is held back,
+    changed or moved on its way to the window."""
+
+    first, *rest = ("the agent's own words\n\n" + pieces[0], *pieces[1:])
+    start, sent = len(window.pane), ""
+    for piece in (first, *rest):
+        if window.agent == "agy":
+            window.feed(window.text(piece))
+        else:
+            begun, delta, _ = window.streamed(piece, "cut")
+            window.feed(*([delta] if sent else [begun, delta]))
+        sent += piece
+        # Each part must be in the window before the next is sent.
+        window.wait(lambda sent=sent: bytes(window.pane[start:]).replace(b"\r\n", b"\n")
+                    .endswith(sent.encode()))
+    window.feed(window.turn_end())
+    window.wait(lambda: _blank_rows(window.pane[start:], last) is not None)
+    assert _blank_rows(window.pane[start:], last) == 1
+
+
 # --- Directly: exact arrival order, and what a person is shown ---------------------------------
 
 
@@ -890,12 +977,15 @@ class _Direct:
         self.host, self.sent, _ = _host(world)
         self.shown: list[str] = []
         self.notices: list[tuple[str, dict[str, Any]]] = []
+        self.stops: list[dict[str, Any]] = []
         self.host.say = self.shown.append
 
         def report(event: str, **fields: Any) -> None:
             # Only what reports a question: the close of the last one is a notice too (L9).
             if event == "Notification" and "permission_prompt" in json.dumps(fields):
                 self.notices.append((event, fields))
+            if event == "Stop":
+                self.stops.append(fields)
 
         self.host.report = report
 
@@ -919,6 +1009,13 @@ class _Direct:
 
     def ask(self, name: str, **request: Any) -> None:
         self.take(_permission(self.agent, name, **request))
+
+    def end_turn(self) -> None:
+        """Muse's turn-1, the turn of every question that names no other, runs and ends."""
+
+        self.host.turns["turn-1"] = {"text": "a message", "observed": True, "turn": "turn-1"}
+        self.take({"jsonrpc": "2.0", "method": "turn/completed", "params": {
+            "sessionId": "s-1", "turnId": "turn-1", "terminal": "completed"}})
 
 
 AGENTS = pytest.mark.parametrize("agent", ["agy", "muse"])
@@ -1142,3 +1239,102 @@ def test_a_question_muse_settles_itself_is_removed_wherever_it_waits(
     assert _answers(lane.sent, *names) == [("one", "yes"), ("four", "yes")]
     resolved("four")
     assert lane.host.asking is None
+
+
+OWN: dict[str, Any] = {}
+CHILD = {"subagent": True}
+OTHER = {"turn": "turn-2"}
+
+
+@pytest.mark.parametrize("asked, still_open", [
+    ({"one": OWN, "two": OWN}, ()),
+    ({"one": OWN, "two": CHILD, "three": OWN, "four": OTHER}, ("two", "four")),
+    ({"one": CHILD, "two": OWN, "three": OTHER}, ("one", "three")),
+    ({"one": {"offered": ("never", "always", "yes", "abort")}}, ()),
+], ids=["all-its-own", "its-own-shown", "a-subagents-shown", "abort-is-the-only-once"])
+def test_a_turns_end_refuses_its_own_questions_and_leaves_the_others_open(
+        world: dict[str, Path], asked: dict[str, dict[str, Any]],  # noqa: F811
+        still_open: tuple[str, ...]) -> None:
+    """T1-T4. Red when a question of the ended turn, shown or waiting, gets no refusal, two, or a
+    lasting one, or can still be approved; when a subagent's or another turn's is refused, lost,
+    out of order or not shown; or when the turn's end names an open question and none is, or
+    does not and one is."""
+
+    lane = _Direct(world, "muse")
+    for name, request in asked.items():
+        lane.ask(name, **request)
+    lane.end_turn()
+    refused = [(name, "abort" if "offered" in request else "no")
+               for name, request in asked.items() if name not in still_open]
+    assert sorted(_answers(lane.sent, *asked)) == sorted(refused)
+    [stop] = lane.stops
+    assert ("permission_prompt" in stop.values()) == bool(still_open)
+    for name in still_open:
+        assert name in lane.question()
+        lane.press("a")
+    lane.press("a")  # nothing is left for it to answer
+    assert _answers(lane.sent, *asked)[len(refused):] == [(name, "yes") for name in still_open]
+
+
+@pytest.mark.parametrize("before, late, answered, steps", [
+    (None, OWN, ["no"], [0]),
+    ("a", {"step": 1}, ["yes", "no"], [0, 1]),
+    (None, CHILD, [], []),
+], ids=["a-new-one", "the-next-step", "a-subagents"])
+def test_a_question_that_arrives_after_its_turn_has_ended_is_refused_and_never_shown(
+        world: dict[str, Path], before: str | None, late: dict[str, Any],  # noqa: F811
+        answered: list[str], steps: list[int]) -> None:
+    """T5, T2. Red when such a question or step is shown or left without a refusal of its own, or
+    when a subagent's late question is refused instead of shown."""
+
+    lane = _Direct(world, "muse")
+    if before:
+        lane.ask("one")
+        lane.press(before)
+    lane.end_turn()
+    shown = len(lane.notices)
+    lane.ask("one", **late)
+    assert len(lane.notices) - shown == (late is CHILD)
+    assert _answers(lane.sent, "one") == [("one", choice) for choice in answered]
+    assert _steps(lane.sent) == steps
+
+
+@pytest.mark.parametrize("late", [False, True], ids=["open-at-the-end", "arrives-after-it"])
+def test_a_question_of_an_ended_turn_with_no_once_only_refusal_is_dropped_and_said(
+        world: dict[str, Path], late: bool) -> None:  # noqa: F811
+    """T6. Red when it is answered, with a lasting refusal too, or stays open; or when the window
+    says no more of it than of a question that was refused."""
+
+    def said_of(*offered: str) -> tuple[_Direct, set[str]]:
+        lane = _Direct(world, "muse")
+        if late:
+            lane.end_turn()
+        before = len(lane.shown)
+        lane.ask("one", offered=offered)
+        if not late:
+            before = len(lane.shown)
+            lane.end_turn()
+        return lane, {row for row in "\n".join(lane.shown[before:]).splitlines() if row.strip()}
+
+    _, usual = said_of(*CHOICES)
+    lane, said = said_of("yes", "never")
+    assert said - usual, said
+    lane.press("a")
+    assert _answers(lane.sent, "one") == []
+
+
+def test_a_turns_end_is_reported_though_muses_server_is_gone(
+        world: dict[str, Path]) -> None:  # noqa: F811
+    """T7. Red when a refusal that cannot be written keeps the turn's end from being reported.
+    The pipe is the double: it fails as one whose reader has gone does."""
+
+    lane = _Direct(world, "muse")
+    lane.ask("one")
+    lane.ask("two")
+
+    def gone(*_: Any) -> None:
+        raise BrokenPipeError
+
+    lane.host.write = lane.host.request = gone
+    lane.end_turn()
+    assert len(lane.stops) == 1
