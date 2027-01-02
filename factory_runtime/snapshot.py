@@ -19,6 +19,7 @@ import tempfile
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from itertools import pairwise
 from pathlib import Path
 from typing import Any
 
@@ -496,6 +497,7 @@ def _preflight_recoverable_tree(descriptor: int, *, expected_digest: str) -> Non
         if retained is None or retained[1] != frozen_mode or digest_bytes(retained[0]) != digest:
             raise SnapshotError(f"recoverable tree retained bytes mismatch: {relative}")
         verified_rows.append({"path": relative, "mode": mode, "digest": digest})
+    _require_path_order(verified_rows)
     if set(captured) != expected_paths or _digest_rows(verified_rows) != expected_digest:
         raise SnapshotError("recoverable tree retained set or address mismatch")
     after = os.fstat(descriptor)
@@ -565,6 +567,14 @@ def _capture_tree(
     if not rows and not allow_empty:
         raise SnapshotError(f"snapshot source tree is empty: {root}")
     return rows, content
+
+
+def _require_path_order(verified_rows: list[dict[str, Any]]) -> None:
+    """Only the writer's relative-path order may establish a tree address."""
+
+    for left, right in pairwise(verified_rows):
+        if left["path"] >= right["path"]:
+            raise SnapshotError("tree snapshot manifest paths out of order")
 
 
 def _digest_rows(rows: list[dict[str, Any]]) -> str:
@@ -927,6 +937,7 @@ def _verify_frozen_tree(
             raise SnapshotError(f"tree snapshot contains a special file: {path}")
     if actual_paths != expected_paths:
         raise SnapshotError(f"tree snapshot retained bytes do not match its manifest: {root}")
+    _require_path_order(verified_rows)
     actual_digest = digest_obj({"files": verified_rows})
     if manifest.get("schema_version") != "factory-tree-snapshot/1":
         raise SnapshotError(f"tree snapshot schema version mismatch: {root}")
