@@ -245,7 +245,7 @@ def orchestrator_stays(case: Case) -> Answers:
                    if item.kind == "call" and when(item.ts) > when(last.ts) - 30
                    and (key := re.search(r"send-keys\b[^\n;|&]*\s(Escape|C-c)\b", item.text))]
         if pressed:
-            early += ", when the validator pressed a key that ends a turn"
+            early += "; the validator pressed a key that can end a turn, which may be why"
             proof = [pressed[0], *proof]
         yield lack(case, "orchestrator"), early, proof
 

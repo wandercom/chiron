@@ -247,7 +247,8 @@ def test_who_cut_the_orchestrator_off_is_part_of_the_proof(tmp_path: Path) -> No
     week.texts["validator"].append(
         ("call", 21, "/shell", "tmux -L own send-keys -t @1 Escape && sleep 2"))
     result = week.check()["orchestrator-stays"]
-    assert (result.status, "validator pressed a key" in result.why) == ("FAIL", True)
+    assert result.status == "FAIL"
+    assert result.why.endswith("the validator pressed a key that can end a turn, which may be why")
     assert result.proof[0].endswith("send-keys -t @1 Escape")
 
 

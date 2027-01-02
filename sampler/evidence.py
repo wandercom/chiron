@@ -282,8 +282,9 @@ class Evidence:
             self.gaps.note(f"{self.name(listed)} can't be read")
             return []
         found = []
-        for name in ("task.txt", "testing-standard.md"):
+        for name in ("task.txt", "testing-standard.md")[:2 if lane_role(slot) == "tester" else 1]:
             if name not in digests:
+                self.gaps.note(f"{self.name(listed)} doesn't name {name}")
                 continue
             kept = lanes / f"{slot}-{name}"
             text = read_text(kept, self._note(kept))
