@@ -240,8 +240,14 @@ def orchestrator_stays(case: Case) -> Answers:
     elif when(last.ts) >= end:
         yield PASS, "it was still there when the work was accepted", proof
     else:
-        yield (lack(case, "orchestrator"),
-               f"it stopped {(end - when(last.ts)) / 60:.0f} minutes before the end", proof)
+        early = f"it stopped {(end - when(last.ts)) / 60:.0f} minutes before the end"
+        pressed = [f"validator {item.ref}: {key[0]}" for item in case.run.items("validator") or []
+                   if item.kind == "call" and when(item.ts) > when(last.ts) - 30
+                   and (key := re.search(r"send-keys\b[^\n;|&]*\s(Escape|C-c)\b", item.text))]
+        if pressed:
+            early += "; the validator pressed a key that can end a turn, which may be why"
+            proof = [pressed[0], *proof]
+        yield lack(case, "orchestrator"), early, proof
 
 
 @rule("orchestrator-stops", "The orchestrator can stop the validator when it has to")

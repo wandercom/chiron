@@ -31,6 +31,9 @@ ROLES = SEATS + AUTHORS
 #: The names Kindex's hooks give the programs that can hold a seat.
 HOOK_AGENTS = ("codex", "claude", "antigravity", "cursor")
 MAX_FILE = 256 * 1024 * 1024
+#: The run's own part of the file with the testing standard (``harness/testing_standard.py``).
+STRATEGY = re.compile(r"(?ms)^<<<[^\n]* testing-strategy digest=\S+>>>\n(?P<text>.*?)"
+                      r"^<<<END [^\n]* testing-strategy ")
 UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
 
 
@@ -248,17 +251,50 @@ class Evidence:
     # --- what reached an author ----------------------------------------------------------
 
     def briefs(self, role: str) -> list[tuple[str, str]]:
-        """Each opening prompt an author was given."""
-        lanes, paths = self.root / "tmux-lanes", []
+        """Each opening prompt an author was given, with the files it says to read first."""
+        lanes = self.root / "tmux-lanes"
+        paths: list[tuple[Path, str]] = []
         for row, _ in self.launches[role]:
             slot = str(row.get("slot") or role)
             kept = [lanes / slot / "initial-prompt.txt", Path(str(row.get("prompt_path") or ""))]
             path = next((path for path in kept if path.is_absolute() and path.is_file()), None)
             if path is None:
                 self.gaps.note(f"the brief of {slot} is missing")
-            elif path not in paths:
-                paths.append(path)
-        return [(read_text(path, self._note(path)), self.name(path)) for path in paths]
+            elif path not in [path for path, _ in paths]:
+                paths.append((path, slot))
+        return [("\n\n".join([read_text(path, self._note(path)), *self._read_first(slot)]),
+                 self.name(path)) for path, slot in paths]
+
+    def _read_first(self, slot: str) -> list[str]:
+        """What the Validator put in the files a prompt names: the task, and a testing strategy.
+
+        The launcher keeps its own copy of each and the digest the author was told to check. The
+        Factory's standard and the commit trailers are the same for every run, so they stay out."""
+        lanes = self.root / "tmux-lanes"
+        listed = lanes / f"{slot}-brief.json"
+        if not listed.is_file():
+            self.gaps.note(f"{self.name(listed)} is missing")
+            return []
+        try:
+            named = json.loads(read_text(listed, self._note(listed)))
+            digests = {Path(row["path"]).name: row["sha256"] for row in named}
+        except (ValueError, TypeError, KeyError):
+            self.gaps.note(f"{self.name(listed)} can't be read")
+            return []
+        found = []
+        for name in ("task.txt", "testing-standard.md")[:2 if lane_role(slot) == "tester" else 1]:
+            if name not in digests:
+                self.gaps.note(f"{self.name(listed)} doesn't name {name}")
+                continue
+            kept = lanes / f"{slot}-{name}"
+            text = read_text(kept, self._note(kept))
+            if "sha256:" + hashlib.sha256(text.encode()).hexdigest() != digests[name]:
+                self.gaps.note(f"{self.name(kept)} isn't what {slot} was given")
+            elif name == "task.txt":
+                found.append(text)
+            else:
+                found += [part["text"] for part in STRATEGY.finditer(text)]
+        return found
 
     def told(self, role: str) -> list[tuple[str, str]]:
         """Opening prompts plus every later message, from anyone, to this author."""
@@ -595,6 +631,8 @@ def _codex(payload: dict[str, Any], ts: str, ref: str, called: dict[str, str]) -
     if kind in ("function_call_output", "custom_tool_call_output"):
         name = called.get(str(payload.get("call_id")), "")
         return [Item("output", name, flat(payload.get("output")), ts, ref)]
+    if kind == "item_completed":
+        return _codex_done(payload.get("item"), ts, ref, called)
     if kind == "mcp_tool_call_end":
         call = payload.get("invocation") or {}
         name = f"mcp__{call.get('server')}__{call.get('tool')}"
@@ -604,6 +642,20 @@ def _codex(payload: dict[str, Any], ts: str, ref: str, called: dict[str, str]) -
         said = payload.get("role") == "assistant"
         return [Item("said" if said else "context", str(payload.get("role")),
                      flat(payload.get("content")), ts, ref)]
+    return []
+
+
+def _codex_done(item: object, ts: str, ref: str, called: dict[str, str]) -> list[Item]:
+    """What Codex ran from a script of its own (``exec``), where the call itself shows only the
+    script. A call made without one is there under its own id already."""
+    if not isinstance(item, dict) or str(item.get("id")) in called:
+        return []
+    if item.get("type") == "CommandExecution":
+        return [Item("call", "shell", flat(item.get("command")), ts, ref)]
+    if item.get("type") == "McpToolCall":
+        name = f"mcp__{item.get('server')}__{item.get('tool')}"
+        return [Item("call", name, flat(json.dumps(item.get("arguments"))), ts, ref),
+                Item("output", name, flat(item.get("result")), ts, ref)]
     return []
 
 

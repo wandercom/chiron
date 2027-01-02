@@ -75,6 +75,22 @@ def not_text(name: str) -> Callable[[Week], None]:
     return lose
 
 
+def a_brief_is_not_what_was_handed_over(week: Week) -> None:
+    (week.root / "tmux-lanes/coder-task.txt").write_text("Something else.")
+
+
+def unlisted(role: str, name: str) -> Callable[[Week], None]:
+    """Its copy is still there, but the list of what the author was to read no longer names it."""
+    def lose(week: Week) -> None:
+        listed = week.root / f"tmux-lanes/{role}-brief.json"
+        rows = json.loads(listed.read_text())
+        kept = [row for row in rows if not row["path"].endswith(f"/{name}")]
+        assert len(kept) == len(rows) - 1
+        listed.write_text(json.dumps(kept))
+    lose.__name__ = f"unlisted {role} {name}"
+    return lose
+
+
 GAPS: list[tuple[Callable[[Week], None], set[str]]] = [
     (a_second_session_of_the_coder_is_gone,
      {"authors-apart", "kindex-used", "kindex-own-copy", "kindex-no-neighbour"}),
@@ -92,6 +108,11 @@ GAPS: list[tuple[Callable[[Week], None], set[str]]] = [
     (without("tmux-lanes/coder-launch.jsonl"), {"four-roles", "authors-apart", "kindex-used"}),
     (without("tmux-lanes/coder-thread-id"), {"kindex-used"}),
     (without("tmux-lanes/coder/initial-prompt.txt"), {"validator-not-too-much"}),
+    (without("tmux-lanes/coder-brief.json"), {"validator-not-too-much", "validator-enough"}),
+    (a_brief_is_not_what_was_handed_over, {"validator-not-too-much", "validator-enough"}),
+    (unlisted("coder", "task.txt"), {"validator-not-too-much", "validator-enough"}),
+    (unlisted("tester", "task.txt"), {"validator-not-too-much", "validator-enough"}),
+    (unlisted("tester", "testing-standard.md"), {"validator-not-too-much", "validator-enough"}),
     (without("harness.json"), {"orchestrator-stays", "efficient"}),
     (without("inputs"), {"authors-apart"}),
     (without("orchestrator-lane.log"), {"four-roles"}),

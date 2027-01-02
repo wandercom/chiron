@@ -246,13 +246,16 @@ def running(text: str) -> int:
 @launches
 def test_a_week_told_to_end_leaves_no_agent_running(tmp_path: Path) -> None:
     week = subprocess.Popen([sys.executable, "-m", "sampler.weekly", "run", "--home",
-                             str(tmp_path / "weeks")], cwd=FACTORY)
+                             str(tmp_path / "weeks")], cwd=FACTORY, stdout=subprocess.PIPE,
+                            text=True)
     deadline = time.monotonic() + 60
     while running(str(tmp_path)) < 4 and time.monotonic() < deadline:
         time.sleep(0.2)
     assert running(str(tmp_path)) >= 4, "the drill's seats never started"
     week.terminate()
-    assert week.wait(90) == 128 + signal.SIGTERM
+    said, _ = week.communicate(timeout=90)
+    assert week.returncode == 128 + signal.SIGTERM
+    assert f"check --week {next((tmp_path / 'weeks').iterdir())}" in said
     assert running(str(tmp_path)) == 0
 
 

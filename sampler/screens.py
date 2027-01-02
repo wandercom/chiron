@@ -84,7 +84,7 @@ class Screens:
             window = self.windows.get(name)
             if window and window.kinds and now - window.asked >= STILL_SECONDS:
                 return True
-        working = [window for name, window in self.windows.items() if name not in SEATS[1:]]
+        working = [window for name, window in self.windows.items() if name != "orchestrator"]
         return bool(working) and all(now - window.since >= STILL_SECONDS for window in working)
 
 

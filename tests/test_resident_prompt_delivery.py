@@ -46,6 +46,9 @@ def test_agy_seat_settings_allow_only_the_seat_harness_and_kindex(tmp_path):
     # A field run stopped at these two, with nobody at the pane.
     assert f"command(/py {tools / 'dash_status.py'})" in allow
     assert "command(kin search)" in allow
+    # So did one that raised an alarm. What a person answers or is told stays theirs to change.
+    assert [rule for rule in allow if "escalate.py" in rule] == [
+        f"command({name} {tools / 'escalate.py'} post)" for name in ("/py", "python3", "python")]
     assert settings["enableTerminalSandbox"] is False
     # Git is read only through git_read.py: no rule names git itself, so `git -C X push`,
     # `commit` or `config` cannot match (Antigravity rules are literal prefixes, no wildcard).

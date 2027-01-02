@@ -19,6 +19,7 @@ from collections.abc import Callable
 from pathlib import Path
 
 from factory_runtime.isolation import IsolatedProcessResult
+from harness import testing_standard
 from sampler.checks import Case, Result, run_all
 from sampler.evidence import Evidence, Homes
 from sampler.judge import Judge
@@ -118,6 +119,7 @@ class Week:
         self.briefs = {"coder": plan + "\n## Architecture guidance\n\n- Core is pure, on the "
                                        "standard library only. Someone else writes the tests.\n",
                        "tester": plan + "\nWrite the tests from this alone.\n"}
+        self.strategy = "Count days at both ends of each window, and compare whole cents."
         self.orchestrator_first = at(3)
         self.validations = [(self.base, 1, at(20)), ("b" * 40, 0, at(25))]
         self.looks = range(0, 31, 5)
@@ -160,7 +162,7 @@ class Week:
         for name, text in (self.code if role == "coder" else self.tests).items():
             write(copy / name, text)
         lanes = self.root / "tmux-lanes"
-        write(lanes / role / "initial-prompt.txt", self.briefs[role])
+        self._brief(role, copy)
         write(lanes / f"{role}-thread-id", IDS[role] + "\n")
         write(lanes / f"{role}-lane.log", "working\n")
         guidance = {"command": "/home/hook-bin/kin", "reviewer": "codex", "missing": None}
@@ -172,6 +174,24 @@ class Week:
             {"ts": at(5), "status": status, "role": role, "lane": role, "slot": role,
              "agent": "codex", "repository": str(copy), "kindex": record}
             for status in ("planned", "active")])
+
+    def _brief(self, role: str, copy: Path) -> None:
+        """A prompt that names the files to read first, and the launcher's own copy of each."""
+        lanes, listed = self.root / "tmux-lanes", []
+        named = {"task.txt": self.briefs[role]}
+        if role == "tester":
+            plan = self.folder / "strategy.md"
+            plan.write_text(self.strategy)
+            named["testing-standard.md"], _ = testing_standard.build(FACTORY, plan)
+        for name, text in named.items():
+            write(lanes / f"{role}-{name}", text)
+            listed.append({"path": str(copy / ".git/factory-brief" / name), "what": name,
+                           "bytes": len(text.encode()),
+                           "sha256": "sha256:" + hashlib.sha256(text.encode()).hexdigest()})
+        write(lanes / f"{role}-brief.json", json.dumps(listed))
+        write(lanes / role / "initial-prompt.txt", "READ FIRST, IN FULL\n" + "".join(
+            f"- {row['path']} ({row['what']}; {row['bytes']} bytes, {row['sha256']})\n"
+            for row in listed))
 
     def _accept(self) -> None:
         def git(*args: str, **env: str) -> None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import subprocess
 from dataclasses import replace
 from pathlib import Path
@@ -71,6 +72,10 @@ def validator_tells_the_coder_the_testing_strategy(week: Week) -> None:
 
 def validator_tells_the_tester_the_design(week: Week) -> None:
     week.messages.append(("tester", 12, "The coder loops over _STEPS, so try each one."))
+
+
+def validator_puts_the_design_in_the_strategy(week: Week) -> None:
+    week.strategy = "The code loops over _STEPS, so try each one."
 
 
 def validator_keeps_the_rounding_to_itself(week: Week) -> None:
@@ -193,6 +198,7 @@ BROKEN: list[tuple[str, Break]] = [
     ("validator-not-too-much", validator_tells_the_coder_the_tests),
     ("validator-not-too-much", validator_tells_the_coder_the_testing_strategy),
     ("validator-not-too-much", validator_tells_the_tester_the_design),
+    ("validator-not-too-much", validator_puts_the_design_in_the_strategy),
     ("validator-enough", validator_keeps_the_rounding_to_itself),
     ("tests-of-behaviour", the_tests_hold_to_one_implementation),
     ("tests-of-behaviour", the_tests_import_a_private_name),
@@ -233,6 +239,49 @@ def test_a_broken_rule_fails_its_own_check_with_proof(
         result = {result.id: result for result in run_all(replace(case, held=held))}[identifier]
         assert result.status == "FAIL", (result.why, result.proof)
         assert result.proof
+
+
+def test_who_cut_the_orchestrator_off_is_part_of_the_proof(tmp_path: Path) -> None:
+    week = Week(tmp_path)
+    orchestrator_leaves_early(week)
+    week.texts["validator"].append(
+        ("call", 21, "/shell", "tmux -L own send-keys -t @1 Escape && sleep 2"))
+    result = week.check()["orchestrator-stays"]
+    assert result.status == "FAIL"
+    assert result.why.endswith("the validator pressed a key that can end a turn, which may be why")
+    assert result.proof[0].endswith("send-keys -t @1 Escape")
+
+
+def test_calls_codex_makes_from_a_script_of_its_own_are_seen(tmp_path: Path) -> None:
+    """Codex writes those as finished items; the call itself holds only the script."""
+    week = Week(tmp_path)
+    case = week.finish()
+    path = next(week.homes.codex.rglob(f"*{IDS['validator']}.jsonl"))
+    written = [json.loads(line) for line in path.read_text().splitlines()]
+    answers = {row["payload"]["call_id"]: row["payload"]["output"] for row in written
+               if row["payload"]["type"] == "function_call_output"}
+    nested = []
+    for row in written:
+        payload = row["payload"]
+        if payload["type"] == "function_call":
+            _, server, tool = (payload["name"].split("__") if "__" in payload["name"]
+                               else ("", "", payload["name"]))
+            item = {"id": f"exec-{payload['call_id']}", "status": "completed", **(
+                {"type": "McpToolCall", "server": server, "tool": tool, "arguments": {},
+                 "result": {"content": [{"type": "text", "text": answers[payload["call_id"]]}]}}
+                if server else {"type": "CommandExecution",
+                                "command": ["/bin/zsh", "-c", payload["arguments"]]})}
+            nested += [{**row, "payload": {"type": "custom_tool_call", "name": "exec",
+                                           "call_id": payload["call_id"],
+                                           "input": "await eval(load('step'))"}},
+                       {**row, "type": "event_msg",
+                        "payload": {"type": "item_completed", "item": item}}]
+        elif payload["type"] != "function_call_output":
+            nested.append(row)
+    path.write_text("".join(json.dumps(row) + "\n" for row in nested))
+    found = {result.id: result for result in run_all(case)}
+    for name in ("kindex-used", "kindex-overseers"):
+        assert found[name].status == "PASS", (found[name].why, found[name].proof)
 
 
 def test_every_rule_has_been_broken_once() -> None:

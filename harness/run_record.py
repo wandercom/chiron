@@ -862,6 +862,10 @@ def agy_seat_settings(repository: str, root: Path, tools: Path, python: str,
         allow += ([f"command(bash {path})", f"command({path})"] if script.endswith(".sh")
                   else [f"command({python} {path})", f"command(python3 {path})",
                         f"command(python {path})"])
+    # Raising an alarm must not itself wait for a person. Only ``post``: ``answer`` records the
+    # person's own word, and ``resolve`` closes what they were told.
+    allow += [f"command({name} {tools / 'escalate.py'} post)"
+              for name in (python, "python3", "python")]
     return json.dumps({"trustedWorkspaces": [repository, str(root)],
                        "allowNonWorkspaceAccess": True, "enableTerminalSandbox": False,
                        "permissions": {"allow": allow}})

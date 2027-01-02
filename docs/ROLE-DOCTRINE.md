@@ -66,7 +66,7 @@ At existing check-ins and in the final report, apply [Keep the work and evidence
 
 Normal work needs a task and repository. It does not need a pattern catalog, phase ratification, a human-signed receipt, an external resume checkpoint, an agreement register, or another review of unchanged evidence. Do not reconstruct those prerequisites in prompts or documents.
 
-Coordination messages belong in durable inboxes or typed native agent channels. Never type status prose into tmux panes. A successful file append means queued, not acknowledged. Check the Orchestrator inbox and author journals during progress checks. Optional `FACTORY_LOG` defaults to `/dev/null`; task decisions and handoffs remain on disk.
+Coordination messages belong in durable inboxes or typed native agent channels. Never type status prose into tmux panes, and press no key in the Orchestrator's window: a question it shows there is for the person it asks, and Escape ends its turn, after which an Antigravity Orchestrator reads nothing more until a person writes to it. If it waits there, put that in your status and carry on with what does not need it. A successful file append means queued, not acknowledged. Check the Orchestrator inbox and author journals during progress checks. Optional `FACTORY_LOG` defaults to `/dev/null`; task decisions and handoffs remain on disk.
 
 For `tmux_lane_message.sh`, exit 75 means busy and not delivered; exit 77 means refused and not delivered. Diagnose the cause and correct it before retrying; never report a refused message as received. If you need a user answer outside an interactive conversation they can see, route the concrete question to the initiating conversation or an authorized communication channel, not an unseen in-window question dialog.
 
