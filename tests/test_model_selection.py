@@ -67,7 +67,8 @@ def test_claude_runs_on_factory_s_model_unless_one_is_named(tmp_path):
     ("claude", "fable", False, True), ("claude", "best", False, True),
     ("claude", "default", False, True), ("claude", "opusplan", False, True),
     ("claude", "", False, True),
-    ("claude", "arn:aws:bedrock:us-east-1:1:application-inference-profile/x", False, True),
+    # A provider's or gateway's own id is one model, and Factory keeps no list of those.
+    ("claude", "private/model", True, False), ("claude", "glm-5.3", True, False),
     ("codex", "gpt-6.2-sol", True, False), ("agy", "", True, False),
     ("claude-ollama", "glm-5.3:cloud", True, False)])
 def test_a_claude_name_that_settles_no_one_model_needs_the_reason_too(

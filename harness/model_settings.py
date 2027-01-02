@@ -108,14 +108,10 @@ def settled_model(agent: str, model: str) -> str:
 
 
 def settled(agent: str, model: str) -> bool:
-    """Whether the name alone says which model runs. A Claude name does once it has a family and
-    a version. A short one (``opus``, ``best``, ``default``) is whatever Claude Code's settings
-    make of it at each start, so the same words can start another model the next time."""
-    if agent != "claude":
-        return True
-    named = re.sub(r"\[[^]]*\]$", "", model.lower())  # [1m] says how much it reads, not which.
-    family = re.search(r"(?<![a-z])(opus|sonnet|haiku|fable)(?![a-z])", named)
-    return bool(family and re.search(r"\d", named))
+    """Whether the name is one model's own. Claude Code's short names (``opus``, ``best``,
+    ``sonnet[1m]``), which are single words, and no name at all are whatever its settings make of
+    them at each start, so the same words can start another model the next time."""
+    return agent != "claude" or not re.fullmatch(r"[a-z]*(\[[^]]*\])?", model.lower())
 
 
 def needs_reason(agent: str, model: str) -> str:

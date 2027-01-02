@@ -121,8 +121,9 @@ The job queue gives no reason, so its jobs never start on Fable. A run created b
 goes on with what it already started, and starts nothing new on Fable. Name a Claude model in full,
 as in `claude-opus-5-6`: what `opus`, `best` or `default` starts is up to your Claude Code settings
 at that moment, so such a name needs the reason too, also when a seat restarts. A lane from before
-this rule that named no model restarts on `claude-opus-5-6`. With no model named,
-Cursor and Antigravity use the one chosen in their own settings.
+this rule that named no model restarts on `claude-opus-5-6`. Two things Factory can't see: with no
+model named, Cursor and Antigravity use the one chosen in their own settings, and a provider's own
+id that doesn't say Fable is taken for the ordinary model you chose it as.
 
 Changing the agent explicitly drops a different agent's model/effort defaults unless those are also assigned. Resuming a conversation preserves its recorded selection.
 

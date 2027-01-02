@@ -98,7 +98,7 @@ def test_ended_claude_author_followup_resumes_native_identity(native_case, tmp_p
             "--agent",
             "claude",
             "--model",
-            "claude-sonnet-5-6",
+            "assigned-fixture",
             "--effort",
             "high",
         ],
