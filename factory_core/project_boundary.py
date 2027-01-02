@@ -298,6 +298,9 @@ _GIT_CHANGES = frozenset({
 })
 _ASSIGNMENT = re.compile(r"^[A-Za-z_]\w*=")
 _OPERATOR = re.compile(r"^[;&|()\n]+$")
+#: Commands that move the shell to another folder, and the options of theirs that name none.
+_MOVES = frozenset({"cd", "chdir", "pushd", "popd"})
+_MOVE_OPTION = re.compile(r"--|-[A-Za-z@]+")
 
 
 def _without_input(script: str) -> str:
@@ -322,15 +325,17 @@ def _shell_commands(command: object) -> list[list[str]]:
         return [words]
     if not isinstance(command, str):
         return []
-    lexer = shlex.shlex(_without_input(command).replace("\\\n", " "), posix=True,
-                        punctuation_chars=";&|()<>\n")
+    script = _without_input(command).replace("\\\n", " ")
+    lexer = shlex.shlex(script, posix=True, punctuation_chars=";&|()<>\n")
     lexer.whitespace = " \t\r"
     lexer.whitespace_split = True
     lexer.commenters = ""
     try:
         words = list(lexer)
     except ValueError:
-        return [line.split() for line in command.splitlines()]
+        # An unmatched quote: split at the operators, but not inside `2>&1`, `&>` or `>|`.
+        return [part.strip("() \t").split() for part in
+                re.split(r"[;\n]|(?<!>)\||(?<![<>])&(?!>)", script)]
     commands: list[list[str]] = [[]]
     comment = False
     for word in words:
@@ -349,10 +354,14 @@ def _reaches_out(word: str) -> bool:
                 or word.startswith("../") or "/../" in word or word.endswith("/.."))
 
 
-def _from(moved: str, word: str) -> str:
-    """``word`` as a path, from where a `cd` earlier in the command line went."""
+def _from(moved: str, word: str) -> list[str]:
+    """What ``word`` can name from where a `cd` earlier in the command line went: ``moved`` read
+    by where its links lead, and by name."""
 
-    return word if word.startswith("/") or _HOME_WORD.match(word) else moved + word
+    if not moved or word.startswith("/") or _HOME_WORD.match(word):
+        return [word]
+    named = posixpath.normpath(moved).rstrip("/") + "/"
+    return list(dict.fromkeys((moved + word, named + word)))
 
 
 def _command_start(words: Sequence[str]) -> int:
@@ -434,6 +443,7 @@ def _shell_targets(command: object, at: str = "") -> Iterator[Access]:
 
     # Where that, or a `cd` in the same command line, went, for the relative paths after it.
     moved = at.rstrip("/") + "/" if at else ""
+    before, left = moved, list[str]()  # where `cd -` goes back to, and `popd`
     for words in _shell_commands(command):
         start = _command_start(words)
         name = posixpath.basename(words[start]) if start < len(words) else ""
@@ -451,10 +461,16 @@ def _shell_targets(command: object, at: str = "") -> Iterator[Access]:
             if word.startswith("<<"):
                 redirected = word.strip("<-") == ""
                 continue  # the word that ends a here-document, or the input itself
-            target = redirect.group(1) or (words[index + 1] if index + 1 < len(words) else "")
-            redirected = not redirect.group(1)
+            following = words[index + 1] if index + 1 < len(words) else ""
+            target = redirect.group(1) or following
+            # The number of a stream is no folder: the 2 and the 1 of `cd 2>&1`.
+            redirected = not redirect.group(1) or target == "&" and (
+                following.isdigit() or following == "-")
+            if name in _MOVES and arguments and arguments[-1].isdigit():
+                arguments.pop()
             if target and not target.startswith("&"):  # "&" names another open stream
-                yield Access("write" if ">" in word else "use", _from(moved, target))
+                yield from (Access("write" if ">" in word else "use", path)
+                            for path in _from(moved, target))
         hosts = list(_hosts(name, arguments)) if name in _CONNECTS else []
         yield from (Access("network", host) for host in hosts)
         if name in _PRINTS and not any("`" in word for word in arguments):
@@ -483,9 +499,25 @@ def _shell_targets(command: object, at: str = "") -> Iterator[Access]:
                         yield Access("network", part)
                 elif _reaches_out(part) or not word.startswith("-") and (
                         kind == "write" or index >= 0 and name in _READS):
-                    yield Access(kind, _from(moved, part))
-        if name in ("cd", "pushd") and arguments:
-            moved = _from(moved, arguments[-1]).rstrip("/") + "/"
+                    yield from (Access(kind, path) for path in _from(moved, part))
+        if name not in _MOVES or {"-v", "-V"} & set(words[:start]):  # `command -v cd` only asks
+            continue
+        folder = next((word for word in arguments if not _MOVE_OPTION.fullmatch(word)), "#")
+        if re.fullmatch(r"[-+]\d+", folder) or name in ("pushd", "popd") and "-n" in arguments or (
+                name == "pushd" and folder.startswith("#")):
+            yield Access("use", "the shell's folder stack", "Name the folder to go to instead")
+        elif name != "popd" or left:
+            if name == "popd":
+                path = left.pop()
+            elif folder == "-":
+                path = before
+            else:  # with no folder, or only a comment after it, it goes home
+                folder = "~" if folder.startswith("#") else folder.strip("\"'") or "."
+                path = _from(moved, folder)[0]
+                yield from (Access("use", place) for place in (path, posixpath.normpath(path)))
+            if name == "pushd":
+                left.append(moved)
+            before, moved = moved, path and path.rstrip("/") + "/"
 
 
 def _patch_targets(value: object) -> Iterator[Access]:
@@ -610,7 +642,7 @@ def decide(boundary: Boundary, tool_name: str, tool_input: Mapping[str, object],
                 continue
         outside.append(Access(access.kind, path))
         reasons.append(f"{path} is outside {project}")
-    return Decision(not outside, tuple(outside), tool_name, tuple(reasons))
+    return Decision(not outside, tuple(dict.fromkeys(outside)), tool_name, tuple(reasons))
 
 
 def boundary_from(project: str, *, readable: Iterable[str] = (), closed: Iterable[str] = (),

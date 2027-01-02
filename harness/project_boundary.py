@@ -116,8 +116,12 @@ def request_from(dialect: str, payload: Mapping[str, Any]) -> tuple[str, dict[st
     if not isinstance(name, str) or not isinstance(parameters, dict):
         raise ValueError("the hook payload names no tool request")
     if dialect == "grok" and name in GROK_SHELLS or dialect == "codex" and name == "Bash":
-        # The folder it settled on is only in the payload: judge it as the command's.
-        return "Bash", {**parameters, "cwd": cwd} if cwd else parameters, cwd
+        # The folder it settled on is only in the payload: judge it as the command's, first, and
+        # beside it any the input names.
+        judged = {"cwd": cwd, **parameters} if cwd else parameters
+        if cwd and "cwd" in parameters:
+            judged |= {"cwd": cwd, "workdir": [parameters["cwd"], parameters.get("workdir")]}
+        return "Bash", judged, cwd
     if dialect == "grok":
         if name == GROK_MCP:
             name = str(parameters.get("tool_name") or "")
