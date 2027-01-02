@@ -392,11 +392,11 @@ _MOVE_OPTION = re.compile(r"-[A-Za-z@]+")
 #: a here-document.
 _PIECE = re.compile(
     r"""(?<![^ \t\n;&|()])(?P<drop>(?:\\\n)*(?:\#[^\n]*|[0-9]+(?=[<>])))"""
-    r"""|\\.(?:[#0-9]|\\\n)*|\$'(?:\\.|[^'\\])*'|'[^']*'|\(\([^()\n]*\)\)|<<<"""
-    r"""|<<(?P<tabs>-?)[ \t]*(?P<mark>(?:\\.|'[^'\n]*'|"[^"\n]*"|[^\s;&|()<>'"\\])+)"""
+    r"""|\\.(?:[#0-9]|\\\n)*|\$\$|\$'(?:\\.|[^'\\])*'|'[^']*'|\(\([^()\n]*\)\)|<<<"""
+    r"""|<<(?P<tabs>-?)[ \t]*(?P<mark>(?:\\.|'[^'\n]*'|"(?:\\.|[^"\\\n])*"|[^\s;&|()<>'"\\])+)"""
     r"""|.""", re.DOTALL)
 #: One piece of double-quoted text, where only ``$(`` starts command text again.
-_QUOTED_PIECE = re.compile(r"\\.|\$\(|.", re.DOTALL)
+_QUOTED_PIECE = re.compile(r"\\.|\$\(\([^()\n]*\)\)|\$\(|.", re.DOTALL)
 
 
 def _without_input(script: str) -> str:
@@ -432,6 +432,8 @@ def _without_input(script: str) -> str:
             since = at
             bodies.append((re.escape("".join(shlex.split(piece["mark"]))),
                            r"\t*" if piece["tabs"] else "", shell))
+        if not quoted and text.startswith("$'"):  # the lexer knows no \\' inside single quotes
+            text = shlex.quote(re.sub(r"\\(['\"\\])", r"\1", text[2:-1]))
         kept.append(text)
         if text == "\n" and not quoted:
             for word, tabs, runs in bodies:

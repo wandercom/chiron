@@ -224,6 +224,28 @@ def test_here_document_mark_in_comment_or_quotes_starts_none(place, command, all
         assert OUTSIDE in decision.refusal()
 
 
+# Quote reading. Falsifier: a `$'...'` or `$$` quote is closed at the wrong
+# mark, or a here-document delimiter is taken from the wrong quote, so an
+# outside path is hidden or an inside print is refused. bash reads the outside
+# file in the three refused lines, prints the printf line, and writes the two
+# here-document bodies inside.
+@pytest.mark.parametrize("command, allowed", [
+    ("echo $'x\\'y'; echo \\#\ncat ../outside/notes.txt && echo it\\'s\n# don't", False),
+    ("cat $'../outside/notes.txt'", False),
+    ("echo $$'a\\'; cat ../outside/notes.txt # '", False),
+    ("printf '%s\\n' $'Don\\'t run this; cd ..; git status'", True),
+    ('cat > f <<"END\\"MARK"\nit\'s ../outside/notes.txt\nEND"MARK', True),
+    ("echo \"$((1 << 8))\" && cat > f <<'EOF'\ncd ..\nEOF", True),
+])
+def test_quotes_are_read_as_bash_reads_them(place, command, allowed):
+    decision = judge(place, command)
+    if allowed:
+        assert decision.allowed, decision.refusal()
+    else:
+        assert not decision.allowed
+        assert OUTSIDE in decision.refusal()
+
+
 # A4. Falsifier: the Arabic digit is taken for a stream number, so the file word
 # is lost and a link of that name that leads outside is not judged. bash and zsh
 # read that link as the file `cat` names and write it to `x`.
