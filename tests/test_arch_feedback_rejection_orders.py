@@ -1,7 +1,8 @@
-"""Regression for U-chiron-2850-1, docs/ARCH-FEEDBACK.md, Reading the report.
+"""Regression tests for rejection evidence in docs/ARCH-FEEDBACK.md, Reading the report.
 
 A caller may annotate one rejection without changing any other projection
-or reissuing any receipt.
+or reissuing any receipt. The CLI follow-up requires one complete report
+on success, a diagnostic with status 2 on refusal and no writes in either case.
 """
 
 import json
@@ -16,7 +17,16 @@ from pathlib import Path
 import pytest
 
 from factory_core.arch_feedback import evaluate
-from tests.test_independent_arch_feedback import case, event, inspect, label, pin, sha
+from tests.test_independent_arch_feedback import (
+    case,
+    event,
+    inspect,
+    label,
+    pin,
+    pred_key,
+    run,
+    sha,
+)
 from tests.test_independent_arch_feedback_amend03 import variant
 from tests.test_independent_arch_feedback_amend04 import bounded_fixture
 
@@ -165,9 +175,15 @@ def _mixed_report():
         "known_legitimate": 0,
         "incomplete": 0,
     }
+    observations = {label(o): o for o in fixture["observations"]}
     assert [row["label_key"] for row in report["rows"]] == sorted(expected)
     for row in report["rows"]:
         evidence, route = expected[row["label_key"]]
+        # A valid receipt can still bind the wrong observation to a collision.
+        observation = observations[row["label_key"]]
+        assert row["run_digest"] == run(observation)
+        assert row["prediction_key"] == pred_key(observation["prediction"])
+        assert row["prediction_digest"] == sha(observation["prediction"])
         assert row["rejected_dependencies"] == _ordered(evidence)
         assert (row["route"], row["reason"]) == route
         voted = row["label_key"] == vote["label_key"]
@@ -271,53 +287,88 @@ def _check_annotations(report, expected):
             assert record["reason"] == f"edit-{owner}-{index}"
 
 
-def _cli(tmp_path, payload, *, repeat=False):
+def _directory_entries(directory):
+    # Replacing case.json can preserve its name, bytes and even its mtime.
+    return {entry.name: entry.lstat().st_ino for entry in directory.iterdir()}
+
+
+def _run_cli(tmp_path, payload, *, repeat=False):
     path = tmp_path / "case.json"
     path.write_bytes(payload)
-    before = path.stat()
-    args = ["--fixture", path.name]
-    if repeat:
-        args.append(f"--fixture={path.name}")
+    # Make a same-byte rewrite visible even on a filesystem with coarse timestamps.
+    os.utime(path, (1, 1))
+    original_mtime = path.stat().st_mtime_ns
+    args = ["--fixture", path.name] * (2 if repeat else 1)
+
+    # Exercise a colon even in ordinary checkouts. A path list would split this name.
+    source = tmp_path / "source:tree"
+    source.symlink_to(Path(__file__).resolve().parents[1], target_is_directory=True)
+    entries = _directory_entries(tmp_path)
     result = subprocess.run(
-        [sys.executable, "-B", "-s", "-P", "-m", "factory_runtime.cli", "arch-feedback", *args],
+        [
+            sys.executable,
+            "-I",
+            "-B",
+            "-c",
+            "import runpy, sys\n"
+            "sys.path.insert(0, sys.argv.pop(1))\n"
+            "runpy.run_module('factory_runtime.cli', run_name='__main__', alter_sys=True)",
+            source,
+            "arch-feedback",
+            *args,
+        ],
         cwd=tmp_path,
-        env={
-            "PATH": os.defpath,
-            "HOME": str(tmp_path),
-            "PYTHONPATH": str(Path(__file__).resolve().parents[1]),
-        },
+        env={"PATH": os.defpath, "HOME": str(tmp_path)},
         capture_output=True,
         timeout=5,
         check=False,
     )
-    assert list(tmp_path.iterdir()) == [path]
-    assert path.stat().st_mtime_ns == before.st_mtime_ns
+    assert _directory_entries(tmp_path) == entries
     assert path.read_bytes() == payload
+    assert path.stat().st_mtime_ns == original_mtime
     return result
 
 
-def test_cli_json_keeps_collision_rows_independent(tmp_path):
-    """The CLI must emit one matching report with independently editable evidence."""
+def _report_object(pairs):
+    # A later copy of a receipt or evidence field must not hide a conflicting value.
+    record = {}
+    for name, value in pairs:
+        assert name not in record, f"duplicate report member {name!r}"
+        record[name] = value
+    return record
+
+
+def test_cli_matches_complete_rejection_report_without_writing(tmp_path):
+    """A missing collision variant or changed receipt must fail CLI agreement."""
+    # Check the evidence against the input events even if both interfaces omit it.
     fixture, expected = _mixed_report()
-    result = _cli(tmp_path, json.dumps(fixture).encode())
+    result = _run_cli(tmp_path, json.dumps(fixture).encode())
     assert result.returncode == 0, result.stderr
     assert result.stderr == b""
-    report = json.loads(result.stdout)
+    report = json.loads(result.stdout, object_pairs_hook=_report_object)
     assert report == expected
-    collision = next(q for q in report["quarantine"] if q["event_id"] == "one")
-    collision["reason"] = "wash-07"
-    assert report["rows"] == expected["rows"]
-    assert all(_verifies(row) for row in report["rows"])
+    # Python equates False with 0, but the receipt also binds the JSON types.
+    assert _verifies(report, "receipt_digest")
 
 
-@pytest.mark.parametrize("fault", ["invalid", "malformed", "repeated"])
-def test_cli_refuses_bad_fixture_without_a_report(tmp_path, fault):
-    """A bad fixture or repeated option must fail at the CLI boundary with exit 2."""
-    fixture = _bot_case()
-    if fault == "invalid":
+@pytest.mark.parametrize("fault", ["malformed-json", "v1", "unknown-mode", "repeated-fixture"])
+def test_cli_refusals_exit_two_without_writing(tmp_path, fault):
+    """A missing command, generic nonzero exit or rewritten fixture is not a valid refusal."""
+    # Start with the successful CLI input so only the selected fault can cause refusal.
+    fixture, *_ = _mixed_case()
+    if fault == "v1":
         fixture["mode"] = "arch-feedback-fixture-v1"
-    payload = b'{"mode":' if fault == "malformed" else json.dumps(fixture).encode()
-    result = _cli(tmp_path, payload, repeat=fault == "repeated")
-    assert result.returncode == 2
+    elif fault == "unknown-mode":
+        fixture["mode"] = "unsupported"
+    payload = json.dumps(fixture).encode()
+    if fault == "malformed-json":
+        payload = payload[:-1]
+
+    result = _run_cli(tmp_path, payload, repeat=fault == "repeated-fixture")
+    assert result.returncode == 2, result.stderr
     assert result.stdout == b""
-    assert result.stderr.strip() and b"Traceback" not in result.stderr
+    diagnostic = result.stderr.strip().lower()
+    assert diagnostic
+    assert b"traceback" not in diagnostic
+    # The command parser can also exit 2 without ever reaching the fixture.
+    assert b"invalid choice: 'arch-feedback'" not in diagnostic
