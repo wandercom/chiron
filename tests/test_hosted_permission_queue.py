@@ -1,8 +1,8 @@
 """Every permission request a hosted agent makes gets its own answer.
 
 Expected values come from rules R1-R11 of the agy-questions contract, revision 7, K1-K3 of the
-hosted-keys contract, revision 4, M1-M3 of the hosted-ignored contract, revision 3, and K1-K5 of
-the hosted-lines contract, revision 3, cited here as L1-L5; never from a run of the host.
+hosted-keys contract, revision 4, M1-M3 of the hosted-ignored contract, revision 3, and K1-K9 of
+the hosted-lines contract, revision 5, cited here as L1-L9; never from a run of the host.
 The wire tests run the real wrapper and host in a pseudo-terminal, with the synthetic provider of
 test_hosted_transport_contract.py; no model is called. The direct tests hand provider frames to
 the host object as test_project_boundary.py does, so that arrival order is exact.
@@ -238,6 +238,15 @@ def window(hosted, request):  # noqa: F811
     def first_state() -> str | None:
         return lane.state().get("deliveries", {}).get("initial", {}).get("state")
 
+    def asked_rows(*, notices: bool) -> list[dict[str, Any]]:
+        """The journal's rows that name an open question: its notices, or all the others."""
+
+        [journal] = lane.root.rglob("coder-native-events.jsonl")
+        text = journal.read_text()
+        rows = [json.loads(row) for row in text[:text.rfind("\n") + 1].splitlines()]
+        return [row for row in rows if row.get("notification_type") == "permission_prompt"
+                and ("Notification" in row.values()) == notices]
+
     def feed_receipt() -> None:
         """What tells the lane that the session has its first message."""
 
@@ -255,7 +264,7 @@ def window(hosted, request):  # noqa: F811
                  **turn, "status": "accepted", "disposition": "started", "startedNewTurn": True}},
              {"jsonrpc": "2.0", "method": "turn/started", "params": turn})
 
-    def text(said: str) -> dict[str, Any]:
+    def text(said: str, item: str = "said") -> dict[str, Any]:
         """The agent's own words, as its session reports them."""
 
         prompt = prompts()[-1]
@@ -266,8 +275,21 @@ def window(hosted, request):  # noqa: F811
                                                  "content": {"type": "text", "text": said}}}}
         return {"jsonrpc": "2.0", "method": "item/completed", "params": {
             "sessionId": session, "turnId": turn, "item": {
-                "itemId": f"{turn}-said", "kind": "agentMessage", "turnId": turn, "revision": 1,
+                "itemId": item, "kind": "agentMessage", "turnId": turn, "revision": 1,
                 "status": "completed", "recordedAt": "2026-11-14T09:00:00Z", "text": said}}}
+
+    def streamed(said: str, item: str) -> list[dict[str, Any]]:
+        """One of Muse's messages, shown piece by piece and then reported whole."""
+
+        prompt = prompts()[-1]
+        where = {"sessionId": prompt["params"]["sessionId"], "turnId": f"turn-{prompt['id']}"}
+        return [
+            {"jsonrpc": "2.0", "method": "item/started", "params": {**where, "item": {
+                "itemId": item, "kind": "agentMessage", "turnId": where["turnId"], "revision": 1,
+                "status": "inProgress", "recordedAt": "2026-11-14T09:00:00Z"}}},
+            {"jsonrpc": "2.0", "method": "item/delta", "params": {
+                **where, "itemId": item, "field": "text", "delta": said}},
+            text(said, item)]
 
     def turn_end() -> dict[str, Any]:
         prompt = prompts()[-1]
@@ -306,7 +328,8 @@ def window(hosted, request):  # noqa: F811
             ask=ask, text_from=text_from, wait_asked=wait_asked, end_turn=end_turn, pane=pane,
             received=received, hold_decisions=hold_decisions,
             refuse_last_decision=refuse_last_decision, first_state=first_state,
-            feed_receipt=feed_receipt, text=text, turn_end=turn_end)
+            feed_receipt=feed_receipt, text=text, streamed=streamed, turn_end=turn_end,
+            asked_rows=asked_rows)
     finally:
         if child.poll() is None:
             child.terminate()
@@ -629,12 +652,14 @@ def test_a_request_made_while_no_turn_runs_is_cancelled_and_said(window) -> None
     assert b"[asking the operator]" not in window.pane[before:]
 
 
-@pytest.mark.parametrize("end", ["", "\n", "\n\n"], ids=["no-newline", "newline", "blank-row"])
+@pytest.mark.parametrize("end", ["", "\n", "\n\n", "\n\n\x1b[0m"],
+                         ids=["no-newline", "newline", "blank-row", "blank-row-then-style"])
 @pytest.mark.parametrize("line", ["question", "turn-end"])
 def test_one_blank_row_separates_the_agents_text_from_the_lanes_next_line(
         window, line: str, end: str) -> None:
-    """L2, L3. Red when the lane's line follows the agent's text with no blank row, or when the
-    separation is added to a newline or a blank row the agent wrote itself."""
+    """L2, L3, L8. Red when the lane's line follows the agent's text with no blank row, or when the
+    separation is added to a newline or a blank row the agent wrote itself, or when a style
+    sequence after that row is taken for text."""
 
     said = "the agent's own words"
     start = len(window.pane)
@@ -658,11 +683,16 @@ def test_one_blank_row_separates_a_reply_to_a_key_from_the_question_above_it(win
 
 
 @pytest.mark.parametrize("window", ["hold-receipt"], indirect=True)
-def test_a_receipt_that_comes_while_a_question_is_open_leaves_the_lane_asking(window) -> None:
-    """L1. Red when the receipt of the message takes the lane out of asking-operator, so that a new
-    message is accepted over an open question; when the receipt is lost; or when the lane stays
-    busy after the question is answered and the turn has ended."""
+@pytest.mark.parametrize("hosted, close", [
+    ("agy", "answered"), ("muse", "answered"), ("muse", "settled")], indirect=["hosted"])
+def test_a_receipt_that_comes_while_a_question_is_open_leaves_the_lane_asking(
+        window, close: str) -> None:
+    """L1, L6, L9. Red when the receipt takes the lane out of asking-operator, so that a new message
+    is accepted over an open question; when the receipt is lost, or its own journal row does not
+    say that a question is open; when the question is reported twice; or when the lane stays busy
+    after the question has closed, with the turn still running and nothing more reported."""
 
+    window.hold_decisions()  # Muse says nothing of the answer: sending it closes the question
     window.feed(window.ask("first-question"))
     window.wait_shown("first-question")
     window.wait(lambda: window.lane.state().get("phase") == "asking-operator")
@@ -675,13 +705,43 @@ def test_a_receipt_that_comes_while_a_question_is_open_leaves_the_lane_asking(wi
     state = window.lane.state()
     assert (state["phase"], state["asking"]) == ("asking-operator", asking)
     assert len(window.prompts()) == 1
-    window.press(b"d")
-    window.wait(lambda: window.answers("first-question"))
-    window.end_turn()  # the session's next report, not the answer, changes the phase
+    if close == "answered":
+        window.press(b"d")
+        window.wait(lambda: window.answers("first-question"))
+    else:
+        window.feed({"jsonrpc": "2.0", "method": "approval/resolved", "params": {
+            "sessionId": window.prompts()[0]["params"]["sessionId"],
+            "approvalId": "first-question"}})
+    window.wait(lambda: window.lane.state()["phase"] == "prompt-observed")
     window.wait(lambda: window.lane.send(message)["state"] != "busy")
+    # The close has been read by now, so every row written before it is in the journal.
+    [receipt] = window.asked_rows(notices=False)
+    assert "UserPromptSubmit" in receipt.values()
+    assert len(window.asked_rows(notices=True)) == 1
 
 
 MUSE = pytest.mark.parametrize("hosted", ["muse"], indirect=True)
+
+
+@MUSE
+@pytest.mark.parametrize("end", ["", "\n", "\n\n"], ids=["no-newline", "newline", "blank-row"])
+@pytest.mark.parametrize("first, second", [
+    ("whole", "streamed"), ("streamed", "streamed"), ("whole", "whole")])
+def test_one_blank_row_separates_two_messages_of_muses(
+        window, first: str, second: str, end: str) -> None:
+    """L7. Red when the second message continues the first one's row or stands right below it, when
+    a blank row is added to one the agent wrote, or when a streamed first message is shown again
+    once it is complete."""
+
+    def frames(how: str, said: str, item: str) -> list[dict[str, Any]]:
+        return window.streamed(said, item) if how == "streamed" else [window.text(said, item)]
+
+    one, two = "the first message", "the second message"
+    start = len(window.pane)
+    window.feed(*frames(first, one + end, "I1"), *frames(second, two, "I2"))
+    window.wait(lambda: two.encode() in window.pane[start:])
+    _, _, after = _screen(window.pane[start:]).partition(one)
+    assert after.startswith(f"\n\n{two}"), after
 
 
 def _answer_in_turn(window, names: tuple[str, ...],
@@ -694,6 +754,29 @@ def _answer_in_turn(window, names: tuple[str, ...],
         before = len(window.answers(*names))
         window.press(key)
         window.wait(lambda before=before: len(window.answers(*names)) > before)
+
+
+@MUSE
+def test_questions_left_open_by_an_ended_turn_keep_the_lane_asking_until_the_last_is_answered(
+        window) -> None:
+    """L1, L6, L9. Red when the turn's end, or the first answer, lets a message in over an open
+    question; when the last answer leaves the lane busy; or when the row for the turn's end does
+    not say that a question is open, or a question is reported again for it."""
+
+    names = ("first-question", "second-question")
+    window.feed(*(window.ask(name) for name in names))
+    window.wait_asked("first-question")
+    window.end_turn()
+    window.wait(lambda: len(window.asked_rows(notices=False)) == 1)  # the turn's end
+    _answer_in_turn(window, names, ("first-question", b"a"))
+    window.wait_asked("second-question")
+    message = window.lane.plan("sent after the turn ended")
+    assert window.lane.send(message)["state"] == "busy"
+    assert window.lane.state()["phase"] == "asking-operator"
+    _answer_in_turn(window, names, ("second-question", b"d"))
+    window.wait(lambda: window.lane.state()["phase"] == "stop-reported")
+    window.wait(lambda: window.lane.send(message)["state"] != "busy")
+    assert len(window.asked_rows(notices=True)) == len(names)
 
 
 @MUSE
@@ -808,7 +891,13 @@ class _Direct:
         self.shown: list[str] = []
         self.notices: list[tuple[str, dict[str, Any]]] = []
         self.host.say = self.shown.append
-        self.host.report = lambda event, **fields: self.notices.append((event, fields))
+
+        def report(event: str, **fields: Any) -> None:
+            # Only what reports a question: the close of the last one is a notice too (L9).
+            if event == "Notification" and "permission_prompt" in json.dumps(fields):
+                self.notices.append((event, fields))
+
+        self.host.report = report
 
     def take(self, frame: dict[str, Any]) -> None:
         take = self.host.take_acp if self.agent == "agy" else self.host.take_msp
