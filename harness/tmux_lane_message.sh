@@ -911,7 +911,8 @@ from model_settings import settled_model
 record = json.load(open(sys.argv[1], encoding="utf-8"))
 if record.get("schema_version") != "factory-lane-turn/1" or record.get("agent") != sys.argv[2]:
     raise SystemExit("lane-message: the turn record does not match this lane")
-# A lane that named no model goes on with Factory's: what Claude Code would pick can have changed.
+# A lane that named no model goes on with the one Factory names: what Claude Code would pick can have changed.
+# No apostrophe in here: the bash macOS ships counts them inside <( ).
 fields = [settled_model(sys.argv[2], record.get("model", "")), record.get("effort", ""), record.get("billing", ""),
           record.get("env_file", ""), record.get("executable", ""), *record.get("extra", [])]
 if any(not isinstance(field, str) or "\0" in field for field in fields):
