@@ -382,6 +382,10 @@ _GIT_CHANGES = frozenset({
     "restore", "revert", "rm", "sparse-checkout", "stash", "submodule", "switch",
     "update-index", "update-ref", "worktree",
 })
+#: A word that is plainly a sed script: an address with `d` or `p`, or one `s` that only edits.
+_SED_SCRIPT = re.compile(
+    r"(?!,|.*/\.\./)(?:(?:(?:^|,)(?:/(?:\\.|[^/\\\n])+/|[0-9]+|\$)){0,2}[dp]"
+    r"|s([/|,#:@!%])(?:(?:\\.|(?!\1)[^\\\n])*\1){2}[gpiImM0-9]*)")
 _MESSAGE_OPTION = re.compile(r"-[A-Za-z]*m|--message")
 _ASSIGNMENT = re.compile(r"^[A-Za-z_]\w*=")
 _OPERATOR = re.compile(r"^[;&|()\n]+$")
@@ -635,9 +639,10 @@ def _shell_targets(command: object, at: str) -> Iterator[Access]:
                      for word, after in zip(words, words[1:], strict=False))
         messages = _messages(arguments) if name == "git" and not hidden else set()
         suffix = arguments.index("") if name in ("sed", "gsed") and "" in arguments else 0
-        if suffix and not hidden and arguments[suffix - 1] == "-i" and all(
+        named = [word for word in arguments[suffix:] if word[:1] not in ("", "-")]
+        if suffix and not hidden and arguments[suffix - 1] == "-i" and len(named) > 1 and all(
                 re.fullmatch("-i|-[Enr]+", word) for word in arguments if word[:1] == "-") and (
-                sum(word[:1] not in ("", "-") for word in arguments[suffix:]) > 1):
+                _SED_SCRIPT.fullmatch(named[0])):  # GNU sed would take a path there as a file
             del arguments[suffix]  # the backup suffix of macOS; a pattern and a file follow
         changed = _changed(name, arguments)
         pattern: int | None = None
