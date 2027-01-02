@@ -462,7 +462,7 @@ def _status(argv: Sequence[str], *, timeout: float, runner: Runner, remediation:
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
-            errors="replace",  # what it says is shown, or searched for known words
+            errors="surrogateescape",  # so that what it printed can't hide its exit code
             timeout=timeout,
             check=False,
             **extra,
@@ -488,6 +488,9 @@ def _status(argv: Sequence[str], *, timeout: float, runner: Runner, remediation:
             "make that agent available to the run, or choose another for this lane; "
             "this is not about its account",
         )
+    for printed in (result.stdout, result.stderr):
+        # Any other answer is read, a model list among them: one that isn't UTF-8 is refused.
+        (printed or "").encode("utf-8", "surrogateescape").decode("utf-8")
     return result
 
 
