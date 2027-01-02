@@ -49,6 +49,35 @@ def test_paired_worksheets(first: int | str, second: int | str) -> None:
     assert [gate.evaluate(row).to_dict() for row in (b, a)] == expected[::-1]
 
 
+@pytest.mark.parametrize(
+    ("selectors", "expected"),
+    [
+        pytest.param({"style": "plain", "kind": 0}, (5, 2), id="integer-zero"),
+        pytest.param({"style": "plain", "kind": " 0\t"}, (5, 2), id="text-zero"),
+        pytest.param({"style": "plain", "kind": -0.0}, (8, 3), id="negative-zero"),
+        pytest.param({"style": " PLAIN ", "kind": 0.0}, (4, 1), id="later-field"),
+        pytest.param({"kind": 0.0}, (6, 2), id="base"),
+    ],
+)
+def test_spec_for_distinguishes_equal_numbers_by_spelling(
+    selectors: dict[str, object], expected: tuple[int, int]
+) -> None:
+    """Done 1. Numeric equality or worksheet key order would select the wrong thresholds."""
+    # 0, -0.0 and 0.0 compare equal in Python. Only the first two spellings have a rule.
+    requirement = SubstanceRequirement(
+        "fold",
+        "wing",
+        spec=SubstanceSpec(min_chars=6, min_tokens=2),
+        conditional_specs=(
+            ConditionalSpec("kind", " 0 ", SubstanceSpec(min_chars=5, min_tokens=2)),
+            ConditionalSpec("kind", "-0.0", SubstanceSpec(min_chars=8, min_tokens=3)),
+            ConditionalSpec("style", "Plain", SubstanceSpec(min_chars=4, min_tokens=1)),
+        ),
+    )
+    selected = requirement.spec_for(selectors)
+    assert (selected.min_chars, selected.min_tokens) == expected
+
+
 @pytest.mark.parametrize("value", [10**4300, _LARGE_DECIMAL], ids=["integer", "text"])
 @pytest.mark.parametrize(
     ("label", "expected"),
@@ -91,6 +120,13 @@ def test_oversized_integer_selector(
             f"1/{_LARGE_NEIGHBOR}",
             id="large-denominator",
         ),
+        # Doubling both parts preserves the number but changes the selector text.
+        pytest.param(
+            Fraction(1, 10**4300),
+            f"1/{_LARGE_DECIMAL}",
+            "2/2" + "0" * 4300,
+            id="unreduced-label",
+        ),
         # Cancel the common factor of two. The remaining denominator has only
         # factors of two and five, so the numerator ending in seven is coprime.
         pytest.param(
@@ -110,8 +146,10 @@ def test_oversized_integer_selector(
 def test_fraction_selector_matches_exactly(value: Fraction, label: str, near_miss: str) -> None:
     """Round 3. Rounding, losing a sign or appending /1 would select the wrong threshold."""
     limit = sys.get_int_max_str_digits()
+    near_miss_condition = ConditionalSpec("kind", near_miss, SubstanceSpec(min_tokens=4))
+    fallback_gate = _worksheet_gate(near_miss_condition)
     conditions = (
-        ConditionalSpec("kind", near_miss, SubstanceSpec(min_tokens=4)),
+        near_miss_condition,
         ConditionalSpec("kind", f" {label}\t", SubstanceSpec(min_tokens=3)),
     )
     gate = ComprehensivenessGate.from_requirements(
@@ -122,11 +160,15 @@ def test_fraction_selector_matches_exactly(value: Fraction, label: str, near_mis
             for field, minimum in (("wing", 2), ("tail", 4))
         ]
     )
-    # The base rejects only tail. The near miss rejects both. Only the exact
-    # match raises the wing minimum and lowers the tail minimum to three.
+    # Without an exact match the default accepts both descriptions. On the custom
+    # gate the base rejects only tail, a false match rejects both, and the exact
+    # three-token minimum rejects only wing.
     expected = {"verdict": "needs_info", "gaps": [{"rule_id": "wing", "detail": ""}]}
     for kind in (label, value):
         row = {"kind": kind, "wing": "Fold wing", "tail": "Lock the tab"}
+        fallback = fallback_gate.evaluate(row.copy()).to_dict()
+        assert sys.get_int_max_str_digits() == limit
+        assert fallback == {"verdict": "comprehensive", "gaps": []}, type(kind).__name__
         actual = gate.evaluate(row).to_dict()
         assert sys.get_int_max_str_digits() == limit
         assert actual == expected, type(kind).__name__
@@ -222,7 +264,19 @@ def test_unmatched_and_boolean_selectors_use_base_spec(selector: dict[str, objec
     }
 
 
-@pytest.mark.parametrize("description", [123456, 2.5, Fraction(3, 4), True, ["Fold", "wing"], None])
+@pytest.mark.parametrize(
+    "description",
+    [
+        123456,
+        2.5,
+        Fraction(3, 4),
+        pytest.param(10**4300, id="large-integer"),
+        pytest.param(Fraction(1, 10**4300), id="large-denominator"),
+        True,
+        ["Fold", "wing"],
+        None,
+    ],
+)
 def test_non_string_descriptions_are_rejected(description: object) -> None:
     """Done 1. Stringifying the whole submission could turn invalid descriptions into words."""
     gate = _worksheet_gate(ConditionalSpec("kind", "0", SubstanceSpec(min_chars=1, min_tokens=1)))
