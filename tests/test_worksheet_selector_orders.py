@@ -1,6 +1,8 @@
 """U-chiron-3761-1 regression. Only a worksheet's selector chooses its thresholds."""
 
 import sys
+from decimal import Decimal
+from fractions import Fraction
 from random import Random
 
 import pytest
@@ -14,6 +16,7 @@ from factory_core.comprehensiveness import (
 
 # Round 3. Spell out the digits so the oracle never needs Python's limited str(10**4300).
 _LARGE_DECIMAL = "1" + "0" * 4300
+_LARGE_NEIGHBOR = "1" + "0" * 4299 + "1"
 _LARGE_NEGATIVE = "-1" + "0" * 4299 + "7"
 
 
@@ -51,9 +54,7 @@ def test_paired_worksheets(first: int | str, second: int | str) -> None:
     ("label", "expected"),
     [
         pytest.param("0", {"verdict": "comprehensive", "gaps": []}, id="short"),
-        pytest.param(
-            "1" + "0" * 4299 + "1", {"verdict": "comprehensive", "gaps": []}, id="last-digit"
-        ),
+        pytest.param(_LARGE_NEIGHBOR, {"verdict": "comprehensive", "gaps": []}, id="last-digit"),
         pytest.param(
             _LARGE_DECIMAL,
             {"verdict": "needs_info", "gaps": [{"rule_id": "wing", "detail": ""}]},
@@ -74,6 +75,64 @@ def test_oversized_integer_selector(
 
 
 @pytest.mark.parametrize(
+    ("value", "label", "near_miss"),
+    [
+        pytest.param(Fraction(0, 7), "0", "0/1", id="zero"),
+        pytest.param(Fraction(6, 8), "3/4", "0.75", id="reduced"),
+        pytest.param(
+            Fraction(10**4300, 3),
+            f"{_LARGE_DECIMAL}/3",
+            f"{_LARGE_NEIGHBOR}/3",
+            id="large-numerator",
+        ),
+        pytest.param(
+            Fraction(1, 10**4300),
+            f"1/{_LARGE_DECIMAL}",
+            f"1/{_LARGE_NEIGHBOR}",
+            id="large-denominator",
+        ),
+        # Cancel the common factor of two. The remaining denominator has only
+        # factors of two and five, so the numerator ending in seven is coprime.
+        pytest.param(
+            Fraction(-2 * (10**4300 + 7), 2 * 10**4300),
+            f"{_LARGE_NEGATIVE}/{_LARGE_DECIMAL}",
+            f"{_LARGE_NEGATIVE[1:]}/{_LARGE_DECIMAL}",
+            id="large-negative-reduced",
+        ),
+        pytest.param(
+            Fraction(2 * 10**4300, 2),
+            _LARGE_DECIMAL,
+            f"{_LARGE_DECIMAL}/1",
+            id="large-whole",
+        ),
+    ],
+)
+def test_fraction_selector_matches_exactly(value: Fraction, label: str, near_miss: str) -> None:
+    """Round 3. Rounding, losing a sign or appending /1 would select the wrong threshold."""
+    limit = sys.get_int_max_str_digits()
+    conditions = (
+        ConditionalSpec("kind", near_miss, SubstanceSpec(min_tokens=4)),
+        ConditionalSpec("kind", f" {label}\t", SubstanceSpec(min_tokens=3)),
+    )
+    gate = ComprehensivenessGate.from_requirements(
+        [
+            SubstanceRequirement(
+                field, field, spec=SubstanceSpec(min_tokens=minimum), conditional_specs=conditions
+            )
+            for field, minimum in (("wing", 2), ("tail", 4))
+        ]
+    )
+    # The base rejects only tail. The near miss rejects both. Only the exact
+    # match raises the wing minimum and lowers the tail minimum to three.
+    expected = {"verdict": "needs_info", "gaps": [{"rule_id": "wing", "detail": ""}]}
+    for kind in (label, value):
+        row = {"kind": kind, "wing": "Fold wing", "tail": "Lock the tab"}
+        actual = gate.evaluate(row).to_dict()
+        assert sys.get_int_max_str_digits() == limit
+        assert actual == expected, type(kind).__name__
+
+
+@pytest.mark.parametrize(
     ("label", "kind"),
     [
         ("0", 0),
@@ -88,6 +147,9 @@ def test_oversized_integer_selector(
         ("2.5", "\t2.5 "),
         ("1E+20", 1e20),
         ("1E+20", " 1e+20 "),
+        # Decimal keeps the trailing zero and writes an uppercase E before case folding.
+        ("1.20e+8", Decimal("1.20E+8")),
+        ("1.20e+8", " 1.20E+8 "),
         # Beyond the digit limit, retain both the sign and the final nonzero digit.
         pytest.param(_LARGE_NEGATIVE, -(10**4300 + 7), id="large-negative"),
         pytest.param(_LARGE_NEGATIVE, _LARGE_NEGATIVE, id="large-negative-text"),
@@ -96,7 +158,9 @@ def test_oversized_integer_selector(
     ],
     ids=repr,
 )
-def test_first_normalized_match_and_reversed_gap_order(label: str, kind: int | float | str) -> None:
+def test_first_normalized_match_and_reversed_gap_order(
+    label: str, kind: int | float | Decimal | str
+) -> None:
     """Done 1–2. Taking the weakest or strongest match moves the three-token boundary."""
     conditions = (
         ConditionalSpec("category", f" {label} ", SubstanceSpec(min_tokens=3)),
@@ -122,11 +186,21 @@ def test_first_normalized_match_and_reversed_gap_order(label: str, kind: int | f
 
 @pytest.mark.parametrize(
     "selector",
-    [{}, {"kind": 8}, {"kind": "02"}, {"kind": 2.0}, {"kind": True}, {"kind": False}],
-    ids=["missing", "unlisted", "leading-zero", "decimal", "true", "false"],
+    [
+        pytest.param({}, id="missing"),
+        pytest.param({"kind": 8}, id="unlisted"),
+        pytest.param({"kind": "02"}, id="leading-zero"),
+        pytest.param({"kind": 2.0}, id="decimal"),
+        pytest.param({"kind": True}, id="true"),
+        pytest.param({"kind": False}, id="false"),
+        pytest.param({"kind": 10**4300}, id="large-integer"),
+        pytest.param({"kind": Fraction(10**4300, 3)}, id="large-numerator"),
+        pytest.param({"kind": Fraction(1, 10**4300)}, id="large-denominator"),
+    ],
 )
 def test_unmatched_and_boolean_selectors_use_base_spec(selector: dict[str, object]) -> None:
-    """Done 1. Parsing numbers or converting booleans to text would require three tokens."""
+    """Done 1 and round 3. Unmatched numbers and booleans must still enforce two tokens."""
+    limit = sys.get_int_max_str_digits()
     conditions = tuple(
         ConditionalSpec("kind", label, SubstanceSpec(min_tokens=3))
         for label in ("0", "1", "2", "true", "false")
@@ -140,13 +214,15 @@ def test_unmatched_and_boolean_selectors_use_base_spec(selector: dict[str, objec
         ]
     )
     row = {**selector, "wing": "Fold", "tail": "Lock tab"}
-    assert gate.evaluate(row).to_dict() == {
+    actual = gate.evaluate(row).to_dict()
+    assert sys.get_int_max_str_digits() == limit
+    assert actual == {
         "verdict": "needs_info",
         "gaps": [{"rule_id": "wing", "detail": ""}],
     }
 
 
-@pytest.mark.parametrize("description", [123456, 2.5, True, ["Fold", "wing"], None])
+@pytest.mark.parametrize("description", [123456, 2.5, Fraction(3, 4), True, ["Fold", "wing"], None])
 def test_non_string_descriptions_are_rejected(description: object) -> None:
     """Done 1. Stringifying the whole submission could turn invalid descriptions into words."""
     gate = _worksheet_gate(ConditionalSpec("kind", "0", SubstanceSpec(min_chars=1, min_tokens=1)))
@@ -171,7 +247,9 @@ def test_worksheet_orders(seed: int) -> None:
     # Check all 25 rows twice, even if an early mismatch would hide the reverse replay.
     mismatches = []
     for action, (row, expected) in enumerate(worksheets + worksheets[::-1], start=1):
+        original = row.copy()
         actual = gate.evaluate(row).to_dict()
+        assert row == original, f"{seed=} {action=} changed the caller's worksheet"
         if actual != expected:
             mismatches.append(f"{action=} {row=} {expected=} {actual=}")
     assert not mismatches, f"{seed=} {len(mismatches)} mismatches, first {mismatches[0]}"
