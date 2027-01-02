@@ -25,8 +25,9 @@ public API is still pre-1.0.
   a file inside the project. The lane's log names each offered tool the trial does not know. For
   every author, the project boundary now refuses to delete a file outside the project or to save a
   fetched resource there, and judges a path written as a `file://` address, and a file attached for
-  a sub-agent, by the file it names. It also judges the folder that every `cd`, `chdir` and `pushd`
-  goes to, so a bare `cd` and a link that leads outside are refused, and follows `cd -` and `popd`.
+  a sub-agent, by the file it names. It also judges the folder that a `cd`, `chdir`, `pushd` or
+  `popd` written plainly in a command goes to, so a bare `cd` and a link that leads outside are
+  refused. It does not find every possible move, such as one hidden in a variable or a script.
   For Grok Build and Codex lanes it judges the folder a command runs in. For Grok Build lanes it
   refuses to read the resources of a server that is not the lane's: that last rule knows only Grok
   Build's tool names. See

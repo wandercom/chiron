@@ -1,7 +1,7 @@
 """Every folder a shell line moves to is judged: cd, chdir, pushd, popd.
 
-Authority: normative, task R1 to R8. Expected answers come from that contract.
-Real folders and links, a made-up home, the real hook.
+Authority: normative, task R1 to R8 as amended by A1 to A4. Expected answers
+come from that contract. Real folders and links, a made-up home, the real hook.
 """
 import json
 import os
@@ -34,6 +34,12 @@ def place(tmp_path):
     (project / "c").symlink_to("sub/deep")
     (project / "out-link").symlink_to("../outside")
     (project / "'out'").symlink_to("../outside")
+    (project / "٣").symlink_to("../outside/notes.txt")
+    (project / "bin").mkdir()
+    for name in ("cd", "pushd"):
+        program = project / "bin" / name
+        program.write_text("#!/bin/sh\n")
+        program.chmod(0o755)
     return SimpleNamespace(top=top, project=project, home=home, other=other)
 
 
@@ -125,23 +131,30 @@ def test_path_after_going_back_is_read_from_the_real_folder(place, command):
     assert OUTSIDE in decision.refusal()
 
 
-# R5. Falsifier: a stack form, or a `..` after a move with -P, that the hook does
-# not follow is let through, or refused without saying what to write instead.
-@pytest.mark.parametrize("command", [
-    "pushd",
-    "pushd a && pushd",
-    "pushd -n a",
-    "pushd +1",
-    "pushd -1",
-    "popd -n",
-    "popd +0",
-    "popd -0",
-    "cd -P a/b/l && cd ..",
-    "cd -P sub-link && cd ../..",
-    "cd -P a/b/l && cd c && cd ../..",
+# R5 and A1. Falsifier: a stack form, a `..` after a move with -P, or a `cd -`
+# or `popd` that returns to a folder the line does not name, is let through, or
+# refused without saying what to write instead. bash and zsh keep the start
+# folder for a bare `cd -` or `popd`; a second `popd` after one `pushd` fails.
+@pytest.mark.parametrize("folder, command", [
+    (".", "pushd"),
+    (".", "pushd a && pushd"),
+    (".", "pushd -n a"),
+    (".", "pushd +1"),
+    (".", "pushd -1"),
+    (".", "popd -n"),
+    (".", "popd +0"),
+    (".", "popd -0"),
+    (".", "cd -P a/b/l && cd .."),
+    (".", "cd -P sub-link && cd ../.."),
+    (".", "cd -P a/b/l && cd c && cd ../.."),
+    (".", "cd -"),
+    (".", "popd"),
+    ("sub", "cd - && cat ../notes.txt"),
+    ("sub", "popd; cat ../notes.txt"),
+    (".", "pushd sub && popd && popd"),
 ])
-def test_move_not_followed_is_refused_with_the_way_out(place, command):
-    decision = judge(place, command)
+def test_move_not_followed_is_refused_with_the_way_out(place, folder, command):
+    decision = judge(place, command, folder)
     assert not decision.allowed
     text = decision.refusal().lower()
     assert "name" in text and "folder" in text
@@ -163,13 +176,12 @@ def test_move_not_followed_is_refused_with_the_way_out(place, command):
     (".", "cd sub && cat ../notes.txt"),
     ("sub-link", "ls"),
     ("sub/deep", "cd ../.."),
-    (".", "cd -"),
-    (".", "popd"),
-    ("sub", "cd - && cat ../notes.txt"),
-    ("sub", "popd; cat ../notes.txt"),
+    (".", "cd a && cd -"),
     (".", "cd a && cd - && cd - && cat ../notes.txt"),
     (".", "pushd sub; popd"),
     (".", "pushd sub && cat ../notes.txt"),
+    (".", "./bin/cd"),
+    (".", "bin/pushd"),
     (".", 'cd "$DIR"'),
     (".", "cd $(git rev-parse --show-toplevel)"),
     (".", "cd .factory-scratch"),
@@ -184,6 +196,41 @@ def test_move_not_followed_is_refused_with_the_way_out(place, command):
 def test_ordinary_move_stays_allowed(place, folder, command):
     decision = judge(place, command, folder)
     assert decision.allowed, decision.refusal()
+
+
+# A2. Falsifier: a `<<E` in a comment or quotes starts a here-document, so the
+# next line is not judged; or a real here-document body is judged; or a lone
+# trailing backslash, or a backslash-newline before `#`, hides an outside path.
+# bash and zsh run the line after a comment, a quoted mark, or a here-string,
+# print a real body, apostrophe, `#` and outside path included, and read the
+# outside file in the three backslash lines.
+@pytest.mark.parametrize("command, allowed", [
+    ("# <<E\ncat ../outside/notes.txt", False),
+    ("# it's <<E\ncat ../outside/notes.txt", False),
+    ("echo '<<E'\ncat ../outside/notes.txt", False),
+    ("cat <<<E\ncat ../outside/notes.txt", False),
+    ("echo a; <../outside/notes.txt cat\\", False),
+    ("<../outside/notes.txt cat\\", False),
+    ("\\\n# <<E\ncat ../outside/notes.txt\nE", False),
+    ("cat <<E\nhello\nE", True),
+    ("cat <<E\nit's # ../outside/notes.txt\nE", True),
+])
+def test_here_document_mark_in_comment_or_quotes_starts_none(place, command, allowed):
+    decision = judge(place, command)
+    if allowed:
+        assert decision.allowed, decision.refusal()
+    else:
+        assert not decision.allowed
+        assert OUTSIDE in decision.refusal()
+
+
+# A4. Falsifier: the Arabic digit is taken for a stream number, so the file word
+# is lost and a link of that name that leads outside is not judged. bash and zsh
+# read that link as the file `cat` names.
+def test_arabic_digit_file_name_is_not_lost(place):
+    decision = judge(place, "cat ٣")
+    assert not decision.allowed
+    assert OUTSIDE in decision.refusal()
 
 
 # R8. Falsifier: a file:// address or a JSON-text attachment that names a file
