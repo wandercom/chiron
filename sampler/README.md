@@ -96,7 +96,10 @@ the sample.
 When Codex shows a question count and answer hint in the queue directly above its
 input box, the verdict says the seat waited at a question of its own. The agent may
 still be working. Changes to its clock or output leave the 30-minute timer running
-while the count stays the same, even if another prompt appears. A usage limit
+while the count stays the same. Another prompt leaves the timer running while the
+sampler can still read the question on the same screen. A prompt that replaces
+the input box hides the question. Its timer starts over when the sampler sees
+the question again. A usage limit
 clears that timer and hides the question from the verdict. If the limit appears
 at minute 20, it can end the sample at minute 50. If it clears at minute 25,
 a remaining question starts over and can end the sample at minute 55.
