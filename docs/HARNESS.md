@@ -89,6 +89,20 @@ that the agent itself is blocked. Possible indications are unverified inbox noti
 new Dash blocked events. The observer never answers a prompt or changes the agent's
 permission settings; a person may inspect the actual seat if needed.
 
+Codex can keep working while a question of its own is open. The keeper names the
+coordinator showing it. The observer sends the Validator one
+`FACTORY_SEAT_DIALOG_POSSIBLE` for the Orchestrator, and the lane watchdog tells both
+coordinators which author lane and slot show it. These inbox notices name
+`open_question` after two consecutive checks show the same question count in the
+queued follow-up block with the answer hint directly above the input box. Ordinary
+queued messages alone do not qualify. A changed count or a question seen gone and
+then back starts a new notice. Nothing answers the question. Lane delivery, stall
+checks and caps continue as usual.
+
+Only the 80-column layout with one question has been observed. Factory does not
+recognize the opened panel where a person picks an answer, or a queue with a
+different heading or extra rows between the answer hint and the input box.
+
 The launcher reports a run started only after each seat has registered its process. A
 seat that stops or never registers fails the start: the launcher closes the run's tmux
 session, keeps the task record, and queues the seat's last wrapper line for the Validator

@@ -83,6 +83,11 @@ It names the question or the usage limit in the verdict. A role kept out that wa
 because no Factory rule broke. Claude Code's bypass warning needs both option rows,
 `No, exit` and `Yes, I accept`, together in either order with only blank rows between them.
 
+When Codex shows a question count and answer hint in the queue directly above its
+input box, the verdict says the seat waited at a question of its own. The agent may
+still be working. Changes to its clock or output leave the 30-minute timer running
+while the count stays the same. The sampler never opens or answers the question.
+
 So the machine's owner settles those questions beforehand, as for any run without a person: with
 `FACTORY_SEAT_TRUST=1`, which marks the made-up repository trusted in the agent's own settings, and
 `FACTORY_LANE_SANDBOX=off`, which lets agents work without asking and without a sandbox. The sampler

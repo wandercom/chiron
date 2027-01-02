@@ -29,6 +29,7 @@ WORDS = {
     "hook_trust": "a question whether to trust its hooks",
     "bypass_permissions": "a warning about working without permission questions",
     "host_panel": "a panel of its own program",
+    "open_question": "a question of its own",
     "usage_limit": "its plan's usage limit",
 }
 
@@ -40,6 +41,8 @@ class Window:
     asks: list[str] = field(default_factory=list)  # the rows of the question it stands at
     kinds: list[str] = field(default_factory=list)
     asked: float = 0.0  # when it came to that question
+    own: list[str] = field(default_factory=list)
+    own_since: float = 0.0
 
 
 @dataclass
@@ -55,6 +58,9 @@ class Screens:
     def seen(self, name: str, text: str, now: float) -> None:
         text = "\n".join(line.rstrip() for line in text.splitlines()).strip("\n")
         shown: dict[str, list[str]] = seat_attention.dialog_rows(text)
+        # A prompt appearing over a standing question must reset neither timer.
+        kinds = list(shown)
+        own = shown.pop("open_question", [])
         rows = [row for found in shown.values() for row in found]
         before = self.windows.get(name)
         if before is None or before.text != text:
@@ -65,8 +71,9 @@ class Screens:
         same = before is not None and before.text == text
         standing = before is not None and bool(rows) and before.asks == rows
         self.windows[name] = Window(
-            text, before.since if before and same else now, rows, list(shown),
-            before.asked if before and standing else now)
+            text, before.since if before and same else now, rows, kinds,
+            before.asked if before and standing else now, own,
+            before.own_since if before and own and before.own == own else now)
 
     def waiting(self) -> str:
         """Which coordinator stands at a question or a limit, in words, or nothing."""
@@ -82,7 +89,8 @@ class Screens:
         under_way = any(self.root.glob("tmux-lanes/*-launch.jsonl"))
         for name in SEATS[:1] if under_way else SEATS:
             window = self.windows.get(name)
-            if window and window.kinds and now - window.asked >= STILL_SECONDS:
+            if window and ((window.asks and now - window.asked >= STILL_SECONDS)
+                           or (window.own and now - window.own_since >= STILL_SECONDS)):
                 return True
         working = [window for name, window in self.windows.items() if name != "orchestrator"]
         return bool(working) and all(now - window.since >= STILL_SECONDS for window in working)

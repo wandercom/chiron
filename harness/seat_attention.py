@@ -112,6 +112,38 @@ TAIL_LINES = 15
 CONTEXT_ROWS = 2
 
 
+# These observations leave input and the lane watchdog's normal checks running.
+NOTICE_ONLY = frozenset({"open_question"})
+
+
+def _open_question(rows: list[str]) -> tuple[int, int, str] | None:
+    """Anchor the queue to the bottom input box so quoted output cannot trigger a notice.
+
+    Only 80 columns have been observed. Match equal rules across widths and keep just
+    the count as identity, independent of the count suffix and surrounding activity.
+    """
+    for footer in (1, 2):
+        end = len(rows) - footer - 1
+        if end < 5 or not re.fullmatch("─{3,}", rows[end].rstrip()):
+            continue
+        for height in (1, 2, 3):
+            rule = end - height - 1
+            if (rule < 3 or rows[rule].rstrip() != rows[end].rstrip()
+                    or not re.match(r"^›(?: |$)", rows[rule + 1])
+                    or not re.fullmatch(r"    \S.{0,19} to answer", rows[rule - 1].rstrip())):
+                continue
+            count = re.fullmatch(
+                r"  (\? (?:1 question|(?:[2-9]|[1-9][0-9]+) questions))(?: · .*)?",
+                rows[rule - 2].rstrip())
+            if count:
+                for start in range(rule - 3, -1, -1):
+                    if rows[start].rstrip() == "• Queued follow-up inputs":
+                        return start, rule, count[1]
+                    if not rows[start].strip() or not rows[start][0].isspace():
+                        break
+    return None
+
+
 def dialog_rows(tail: str) -> dict[str, list[str]]:
     """Each known dialog kind the pane shows now, with the rows that show it, in screen order:
     every row of the pane's last ``TAIL_LINES`` rows of text that matches the kind; up to
@@ -126,6 +158,11 @@ def dialog_rows(tail: str) -> dict[str, list[str]]:
         lines.pop()  # capture-pane keeps a fresh pane's empty rows below the text
     window = lines[-TAIL_LINES:]
     shown: dict[str, list[str]] = {}
+    question = _open_question(window)
+    if question:
+        start, rule, count = question
+        shown["open_question"] = [count]
+        # Keep the original reach for other matches, but omit the queue from their context.
     for kind, pattern in PATTERNS.items():
         matches = [index for index, line in enumerate(window) if pattern.search(line)]
         if not matches or not shaped(kind, window):
@@ -139,5 +176,7 @@ def dialog_rows(tail: str) -> dict[str, list[str]]:
             while top > 0 and window[top - 1].strip():
                 top -= 1
                 taken.add(top)
+        if question:
+            taken.difference_update(range(start, rule))
         shown[kind] = [window[index].rstrip() for index in sorted(taken) if window[index].strip()]
     return shown
