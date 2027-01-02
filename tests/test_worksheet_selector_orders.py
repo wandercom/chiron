@@ -1,5 +1,6 @@
 """U-chiron-3761-1 regression. Only a worksheet's selector chooses its thresholds."""
 
+import sys
 from random import Random
 
 import pytest
@@ -10,6 +11,10 @@ from factory_core.comprehensiveness import (
     SubstanceRequirement,
     SubstanceSpec,
 )
+
+# Round 3. Spell out the digits so the oracle never needs Python's limited str(10**4300).
+_LARGE_DECIMAL = "1" + "0" * 4300
+_LARGE_NEGATIVE = "-1" + "0" * 4299 + "7"
 
 
 def _worksheet_gate(*conditions: ConditionalSpec) -> ComprehensivenessGate:
@@ -41,6 +46,33 @@ def test_paired_worksheets(first: int | str, second: int | str) -> None:
     assert [gate.evaluate(row).to_dict() for row in (b, a)] == expected[::-1]
 
 
+@pytest.mark.parametrize("value", [10**4300, _LARGE_DECIMAL], ids=["integer", "text"])
+@pytest.mark.parametrize(
+    ("label", "expected"),
+    [
+        pytest.param("0", {"verdict": "comprehensive", "gaps": []}, id="short"),
+        pytest.param(
+            "1" + "0" * 4299 + "1", {"verdict": "comprehensive", "gaps": []}, id="last-digit"
+        ),
+        pytest.param(
+            _LARGE_DECIMAL,
+            {"verdict": "needs_info", "gaps": [{"rule_id": "wing", "detail": ""}]},
+            id="exact",
+        ),
+    ],
+)
+def test_oversized_integer_selector(
+    value: int | str, label: str, expected: dict[str, object]
+) -> None:
+    """A 4,301-digit selector must not raise, lose precision or change Python's digit limit."""
+    limit = sys.get_int_max_str_digits()
+    gate = _worksheet_gate(ConditionalSpec("token_budget", label, SubstanceSpec(min_tokens=3)))
+    row = {"token_budget": value, "wing": "Fold wing", "tail": "Lock the tab"}
+    actual = gate.evaluate(row).to_dict()
+    assert sys.get_int_max_str_digits() == limit
+    assert actual == expected
+
+
 @pytest.mark.parametrize(
     ("label", "kind"),
     [
@@ -48,10 +80,17 @@ def test_paired_worksheets(first: int | str, second: int | str) -> None:
         ("0", "0"),
         ("0.0", 0.0),
         ("0.0", " 0.0 "),
+        ("-0.0", -0.0),
+        ("-0.0", " -0.0 "),
         ("-7", -7),
         ("-7", "-7"),
         ("2.5", 2.5),
         ("2.5", "\t2.5 "),
+        ("1E+20", 1e20),
+        ("1E+20", " 1e+20 "),
+        # Beyond the digit limit, retain both the sign and the final nonzero digit.
+        pytest.param(_LARGE_NEGATIVE, -(10**4300 + 7), id="large-negative"),
+        pytest.param(_LARGE_NEGATIVE, _LARGE_NEGATIVE, id="large-negative-text"),
         ("groß", " GROSS\t"),
         ("GROSS", " groß "),
     ],
