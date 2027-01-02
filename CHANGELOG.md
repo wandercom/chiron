@@ -13,7 +13,9 @@ public API is still pre-1.0.
   or pauses lane delivery.
 - A weekly sampler (`sampler/`) takes one made-up ticket through a fresh copy of the Factory and
   says from the run's own logs which of its rules held, with the lines that show it. See
-  [The sampler](sampler/README.md).
+  [The sampler](sampler/README.md). The checks for leaks through the Validator and Kindex
+  now skip text copied from the shared checkout and give the judge that background to
+  recognise restatements.
 - A `cursor-agent` lane starts when Grok Build answers under that name. Its first prompt no longer
   waits for ever, and it does not read the operator's shell profile. A Coder or Tester starts on
   it only after it has shown, in a trial before the lane, that it obeys the project boundary on
@@ -187,7 +189,10 @@ public API is still pre-1.0.
 
 - A question in a hosted lane takes only a lowercase `a` or `d`, and every hint says so.
 - A hosted lane says, at most once per question, that typed text was ignored because it is not `a` or
-  `d` alone. A blank row keeps this and its other replies to a key out of an agent's `FACTORY_` line.
+  `d` alone. A blank row above every line the Factory writes there, and between two messages of
+  Muse's, keeps what follows an agent's `FACTORY_` line out of it.
+- A hosted lane counts as asking exactly while a question is open, and takes messages again after.
+- When a Muse turn ends, the questions it left open are refused, so the lane takes messages again.
 - An Antigravity coordinator seat reads the run's report status (`dash_status.py show` on its
   own run, and `--help`) without waiting for a person, and as Validator prepares a report's
   arguments (`update`, which writes nothing). Recording a report (`record`) asks.

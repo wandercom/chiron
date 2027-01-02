@@ -136,6 +136,17 @@ the code or the tests are made, whether a disagreement was settled by a reason, 
 briefs hold the same plan. Each request mixes in texts whose answers are known. A judge that gets
 one of those wrong, or quotes words that aren't there, is not believed.
 
+For `validator-not-too-much` and `kindex-no-neighbour`, checkout text means the ticket and
+the files both authors start with, including `.kin`, the architecture, working instructions,
+README, project settings and docs. It excludes the source under `refunds/`, old tests under
+`tests/` and anything an author adds during the run, even in the docs or Kindex.
+
+The sampler skips whole lines copied from checkout, including excerpts and lines wrapped
+differently. It also skips numbered Kindex headings for the original entries. If a line adds
+anything, the judge sees the whole line. The judge gets checkout text as separate background
+and decides whether a restatement in other words gives away anything new. Repeating a shared
+rule alone is fine. Adding how the coder implemented it or how the tester checked it is a leak.
+
 `tests/test_sampler_checks.py` breaks every rule on purpose, one at a time, and expects its check to
 fail. A new check needs its own way of being broken there. `tests/test_sampler_gaps.py` takes records
 away instead, and expects no check to pass or fail on what is left.

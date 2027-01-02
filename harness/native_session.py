@@ -67,6 +67,8 @@ ASKING = ("permission_prompt", "elicitation_dialog", "elicitation_url_dialog", "
 #: The one report that the session is waiting for input: Claude Code sends it about a minute
 #: after it finished responding, if nothing was typed since.
 WAITING = "idle_prompt"
+#: A hosted session's word, from its host, that no question is open any more.
+CLOSED = "question_closed"
 PASTE_START, PASTE_END = b"\x1b[200~", b"\x1b[201~"
 #: A lane message's id, where one names a file or a launch argument's record.
 MESSAGE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,79}")
@@ -1125,6 +1127,10 @@ def record_hook(journal: pathlib.Path, payload: Mapping[str, object],
         # A hosted session's turn ends with the provider's own terminal word (Muse's
         # completed, failed or cancelled; Antigravity's stop reason), kept as given.
         row["status"] = payload["status"]
+    if (dialect == "hosted" and event in ("UserPromptSubmit", "Stop")
+            and payload.get("notification_type") in ASKING):
+        # The host knows that a question is still open as it reports this.
+        row["notification_type"] = payload["notification_type"]
     if dialect == "agy" and event == "UserPromptSubmit":
         # One user message is reported once per model call. The number is kept so a reader
         # can tell the calls apart; the driver counts a repeated message once.
@@ -1166,7 +1172,8 @@ def record_hook(journal: pathlib.Path, payload: Mapping[str, object],
             row["last_assistant_message"] = str(payload["last_assistant_message"])[:MESSAGE_LIMIT]
     if event == "Notification":
         kind = payload.get("notification_type")
-        if kind != WAITING and kind not in ASKING:
+        if (kind != WAITING and kind not in ASKING
+                and not (dialect == "hosted" and kind == CLOSED)):
             return  # no other notification says anything about the session's input
         row["notification_type"] = kind
     if event == "SessionEnd" and isinstance(payload.get("reason"), str):
