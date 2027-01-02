@@ -119,7 +119,7 @@ def test_start_has_only_assigned_residents_and_private_socket(tmp_path, reposito
     runs = tmp_path / "runs"
     root = run_record.create(runs, "task", repository, b"Do a task")
     monkeypatch.setenv("FACTORY_VALIDATOR_AGENT", "claude")
-    monkeypatch.setenv("FACTORY_VALIDATOR_MODEL", "private/model")
+    monkeypatch.setenv("FACTORY_VALIDATOR_MODEL", "claude-opus-4-1")
     monkeypatch.setenv("FACTORY_ORCHESTRATOR_AGENT", "codex")
     monkeypatch.setenv("FACTORY_TESTER_MODEL", "assigned/tester")
     monkeypatch.setenv("OPENAI_API_KEY", "test-value-must-not-be-inherited")
@@ -145,7 +145,7 @@ def test_start_has_only_assigned_residents_and_private_socket(tmp_path, reposito
     assert all(call[:3] == ["/stub/agent", "-L", doc["tmux_socket"]] for call in calls)
     seats = [call for call in launches if call[call.index("-n") + 1] != "inbox-wake"]
     words = seat_words(seats[0][-1])
-    assert "private/model" in words and any("assigned/tester" in word for word in words)
+    assert "claude-opus-4-1" in words and any("assigned/tester" in word for word in words)
     # Neither the tmux command nor a seat's launcher carries an API key.
     assert all("OPENAI_API_KEY" not in call[-1] for call in launches)
     assert all("OPENAI_API_KEY" not in " ".join(seat_words(call[-1])) for call in seats)

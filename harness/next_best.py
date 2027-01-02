@@ -278,7 +278,7 @@ def _ready(root: Path, role: str, choice: Choice, env: Mapping[str, str]) -> boo
             lambda: run_policy.facts(run=root.name, repository=run_policy._repository(root),
                                      role=role, environ=env, **choice),
             rules=lambda: run_policy.held_to(root, env))
-        run_policy.require_reason(root, choice["agent"], choice["model"], env)
+        run_policy.require_reason(root, choice["agent"], choice["model"])
     except (SystemExit, OSError, ValueError):
         return False  # a CLI that cannot hold this role, or one the run's rules refuse
     return True

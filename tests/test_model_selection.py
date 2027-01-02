@@ -56,37 +56,24 @@ def test_claude_runs_on_factory_s_model_unless_one_is_named(tmp_path):
     assert model_settings.resolve("tester", environ=env)["model"] == "opus"
 
 
-@pytest.mark.parametrize("agent, model, needed", [
-    ("claude", "fable", True), ("claude", "claude-fable-5-2", True),
-    ("claude", "us.anthropic.Claude-Fable-5-2[1m]", True), ("cursor-agent", "fable-5-high", True),
-    ("claude", "claude-opus-5-6", False), ("claude", "opus[1m]", False),
-    # A name that leaves the model to somebody else is no proof of an ordinary one.
-    ("claude", "best", True), ("claude", "default", True), ("claude", "opusplan", True),
-    ("claude", "arn:aws:bedrock:us-east-1:1:application-inference-profile/x", True),
-    ("codex", "gpt-6.2-sol", False), ("agy", "", False), ("claude-ollama", "glm-5.3:cloud", False)])
-def test_a_model_kept_for_exceptional_jobs_is_known_by_any_spelling(
-        tmp_path, agent, model, needed):
-    assert bool(model_settings.needs_reason(agent, model, {"HOME": str(tmp_path)})) is needed
-
-
-def test_a_short_claude_name_is_the_model_it_stands_for(tmp_path):
-    """The operator's settings and environment can point ``opus`` at Fable."""
-    profile = tmp_path / "profile"
-    profile.mkdir()
-    settings = profile / "settings.json"
-    env = {"HOME": str(tmp_path), "CLAUDE_CONFIG_DIR": str(profile)}
-    for content, needed in (
-            ({"env": {"ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-fable-5-2"}}, True),
-            ({"env": {"ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-opus-5-5"}}, False),
-            ({"env": {"ANTHROPIC_DEFAULT_SONNET_MODEL": "claude-fable-5-2"}}, False)):
-        settings.write_text(json.dumps(content))
-        assert bool(model_settings.needs_reason("claude", "opus", env)) is needed
-        assert not model_settings.needs_reason("claude", "claude-opus-5-6", env)
-    settings.write_text("{")
-    assert "cannot be read" in model_settings.needs_reason("claude", "opus", env)
-    settings.unlink()
-    assert "claude-fable-5-2" in model_settings.needs_reason(
-        "claude", "opus", {**env, "ANTHROPIC_DEFAULT_OPUS_MODEL": "claude-fable-5-2"})
+@pytest.mark.parametrize("agent, model, settled, needed", [
+    ("claude", "claude-opus-5-6", True, False), ("claude", "claude-sonnet-5-6[1m]", True, False),
+    ("claude", "us.anthropic.claude-opus-5-6-v1:0", True, False),
+    ("claude", "claude-fable-5-2", True, True),
+    ("claude", "us.anthropic.Claude-Fable-5-2[1m]", True, True),
+    ("cursor-agent", "fable-5-high", True, True),
+    # Claude Code's settings say what these are at each start, so they name no one model.
+    ("claude", "opus", False, True), ("claude", "sonnet[1m]", False, True),
+    ("claude", "fable", False, True), ("claude", "best", False, True),
+    ("claude", "default", False, True), ("claude", "opusplan", False, True),
+    ("claude", "", False, True),
+    ("claude", "arn:aws:bedrock:us-east-1:1:application-inference-profile/x", False, True),
+    ("codex", "gpt-6.2-sol", True, False), ("agy", "", True, False),
+    ("claude-ollama", "glm-5.3:cloud", True, False)])
+def test_a_claude_name_that_settles_no_one_model_needs_the_reason_too(
+        agent, model, settled, needed):
+    assert model_settings.settled(agent, model) is settled
+    assert bool(model_settings.needs_reason(agent, model)) is needed
 
 
 @pytest.mark.parametrize(

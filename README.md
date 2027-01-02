@@ -118,9 +118,10 @@ factory run my-task task.md --repo /path/to/repo --exceptional "why it needs thi
 
 The reason permits the model and does not choose it: name it for the seat that needs it, as above.
 The job queue gives no reason, so its jobs never start on Fable. A run created before this rule
-goes on with what it already started, and starts nothing new on Fable. Factory goes by the model a
-name stands for: `opus` is refused where your Claude Code settings point it at Fable, and so is a
-Claude name that does not say which model it is, such as `best` or `default`. With no model named,
+goes on with what it already started, and starts nothing new on Fable. Name a Claude model in full,
+as in `claude-opus-5-6`: what `opus`, `best` or `default` starts is up to your Claude Code settings
+at that moment, so such a name needs the reason too, also when a seat restarts. A lane from before
+this rule that named no model restarts on `claude-opus-5-6`. With no model named,
 Cursor and Antigravity use the one chosen in their own settings.
 
 Changing the agent explicitly drops a different agent's model/effort defaults unless those are also assigned. Resuming a conversation preserves its recorded selection.

@@ -462,10 +462,11 @@ def test_a_choice_this_machine_cannot_start_is_passed_over(tmp_path):
 
 
 @pytest.mark.parametrize("reason, models", [
-    (None, [model_settings.CLAUDE_MODEL]), ("a proof", ["fable", model_settings.CLAUDE_MODEL])])
+    (None, [model_settings.CLAUDE_MODEL]),
+    ("a proof", ["claude-fable-5-2", model_settings.CLAUDE_MODEL])])
 def test_a_model_for_exceptional_jobs_takes_over_only_where_the_run_has_a_reason(
         tmp_path, reason, models):
-    env = {**configure(tmp_path, "[[next_best]]\nagent = 'claude'\nmodel = 'fable'\n"
+    env = {**configure(tmp_path, "[[next_best]]\nagent = 'claude'\nmodel = 'claude-fable-5-2'\n"
                                  "[[next_best]]\nagent = 'claude'\n"),
            "PATH": programs(tmp_path, "claude")}
     (tmp_path / "harness.json").write_text(json.dumps(

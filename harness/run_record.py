@@ -1604,8 +1604,7 @@ def _coordinator_policy(root: Path, doc: dict, role: str, chosen: dict[str, str]
         resume=resume,
         rules=lambda: policy.held_to(root),
     )
-    if not resume:
-        policy.require_reason(root, chosen["agent"], chosen["model"])
+    policy.require_reason(root, chosen["agent"], chosen["model"], restart=resume)
     return decision
 
 
