@@ -91,7 +91,8 @@ def check(value: object) -> dict[str, Any]:
     cursor = value["through_cursor"]
     if not isinstance(cursor, int) or isinstance(cursor, bool) or cursor < 0:
         raise DebriefError("through_cursor must be a non-negative activity cursor")
-    if value["trigger"] not in TRIGGERS:
+    trigger = value["trigger"]
+    if not isinstance(trigger, str) or trigger not in TRIGGERS:
         raise DebriefError("trigger must be slice-boundary, interval, or human-request")
     try:
         _bounded_text(value["summary"], field="summary")

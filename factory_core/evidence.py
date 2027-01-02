@@ -44,7 +44,7 @@ class EvidenceIntegrity:
 
         if not self.verify() or self.body is None:
             return False
-        return all(self.body.get(key) == value for key, value in expected.items())
+        return all(key in self.body and self.body[key] == value for key, value in expected.items())
 
     def to_dict(self) -> dict[str, Any]:
         """Return the wire representation used in manifests."""

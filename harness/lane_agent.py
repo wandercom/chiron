@@ -14,11 +14,13 @@ that finished sat idle because nothing recorded that they had ended
   preflight  check one agent's sign-in non-interactively: stdin closed, bounded time, run under
              the exact scrubbed environment the lane gets. Exit 0 when signed in; exit 77 with
              the exact remediation command when it is not, or when the check itself waits for
-             input (that is the login screen the lane would have sat on).
+             input (that is the login screen the lane would have sat on); exit 69 when the
+             program itself exits 69: it is not available here, whatever its sign-in.
   codex-model  the model selection of the operator's own ``$CODEX_HOME/config.toml`` when no
              model was named: the model, then one ``key=value`` override per field. A lane
              loads that whole configuration itself; this is read so the launch record names
              the model the lane ran and a resume runs the same.
+  host-path  the command search path inherited by native lanes and their hooks.
   environment  the lane's dependency-cache variables and runtime directories, validated, as
              NUL-terminated fields for tmux_lane.sh and tmux_lane_message.sh: the Codex shell
              policy that sets them, the lane PATH, the launch record, the prompt notice and
@@ -78,6 +80,7 @@ if __name__ == "__main__":
 
 import agents  # noqa: E402  (harness/agents.py, the harness registry)
 import agy_billing  # noqa: E402
+import dash_status  # noqa: E402
 import machine_invocation  # noqa: E402
 import model_settings  # noqa: E402
 import validator_boundary  # noqa: E402
@@ -105,6 +108,10 @@ class PreflightRefused(RuntimeError):
     def __init__(self, message: str, remediation: str) -> None:
         super().__init__(message)
         self.remediation = remediation
+
+
+class AgentUnavailable(PreflightRefused):
+    """The program on PATH says it is not available here. Nothing is known of its sign-in."""
 
 
 @dataclass(frozen=True)
@@ -450,11 +457,12 @@ def _status(argv: Sequence[str], *, timeout: float, runner: Runner, remediation:
     if cwd is not None:
         extra["cwd"] = str(cwd)
     try:
-        return runner(
+        result = runner(
             list(argv),
             stdin=subprocess.DEVNULL,
             capture_output=True,
             text=True,
+            errors="surrogateescape",  # so that what it printed can't hide its exit code
             timeout=timeout,
             check=False,
             **extra,
@@ -470,7 +478,24 @@ def _status(argv: Sequence[str], *, timeout: float, runner: Runner, remediation:
             f"the {label} CLI could not be run ({error})",
             f"install {argv[0]} and put it on PATH",
         ) from None
+    if result.returncode == os.EX_UNAVAILABLE:
+        # A packaged run stands a program that only says this in for each agent it was not set
+        # up with. Read as an answer about the sign-in, it sent a signed-in operator to log in.
+        # Its words are for the terminal (tmux_lane.sh records only the refusal), and scrubbed.
+        said = dash_status.scrub(result.stderr.strip() or result.stdout.strip())
+        raise AgentUnavailable(
+            f"the {label} CLI ended with {result.returncode}" + (f": {said}" if said else ""),
+            "make that agent available to the run, or choose another for this lane; "
+            "this is not about its account",
+        )
+    for printed in (result.stdout, result.stderr):
+        # Any other answer is read, a model list among them: one that isn't UTF-8 is refused.
+        (printed or "").encode("utf-8", "surrogateescape").decode("utf-8")
+    return result
 
+
+
+GROK_CATALOG_ROW = re.compile(r"\s+[-*] (\S+)(?: \(default\))?")
 
 
 def native_catalog_ids(name: str, result: subprocess.CompletedProcess[str]) -> set[str]:
@@ -478,8 +503,11 @@ def native_catalog_ids(name: str, result: subprocess.CompletedProcess[str]) -> s
         return {line.split("\t", 1)[0].strip() for line in result.stdout.splitlines()
                 if "\t" in line}
     if name == "cursor-agent":
-        return {line.split(" - ", 1)[0].strip() for line in result.stdout.splitlines()
-                if " - " in line}
+        # Cursor lists `<id> - <name>`; Grok Build under that name lists `  - <id>`.
+        listed = (GROK_CATALOG_ROW.fullmatch(line) or line.split(" - ", 1)
+                  for line in result.stdout.splitlines())
+        return {row[1] if isinstance(row, re.Match) else row[0].strip() for row in listed
+                if isinstance(row, re.Match) or len(row) == 2}
     raise ValueError(f"no native catalog parser for {name}")
 
 
@@ -617,13 +645,26 @@ def preflight(
             timeout=timeout, runner=runner, remediation=remediation, label="Codex",
         )
         if result.returncode != 0:
-            said = (result.stdout + result.stderr).strip().splitlines()
+            import author_config
+
+            # Preserve the sign-in classification, but never record the diagnostic itself.
+            said = [dash_status.scrub(line[:1000]) for line in
+                    (result.stdout + result.stderr).strip().splitlines()[:20]]
+            command = f"`{chosen.executable} login status`"
+            failure = f"{command} ended with {result.returncode}"
+            where = author_config.codex_location(result.stderr or result.stdout)
+            inspect = f"run {command} yourself to see the full error"
+            if "not logged in" not in " ".join(said).lower():
+                raise PreflightRefused(
+                    f"{failure} without saying whether Codex is signed in "
+                    f"for CODEX_HOME={home}{where}",
+                    inspect,
+                )
             raise PreflightRefused(
-                f"Codex is not signed in for CODEX_HOME={home}"
-                + (f" ({said[0][:120]})" if said else ""),
-                remediation,
+                f"Codex is not signed in for CODEX_HOME={home}. {failure}{where}",
+                f"{remediation}. To see why, {inspect}",
             )
-        if billing == "plan" and "api key" in (result.stdout + result.stderr).lower():
+        if billing == "plan" and agents.codex_bills_key(result.stdout + result.stderr):
             raise PreflightRefused(
                 f"Codex is signed in with an API key for CODEX_HOME={home}, not the ChatGPT plan",
                 f"CODEX_HOME={quoted} codex login --device-auth   (or launch the lane --metered)",
@@ -640,6 +681,18 @@ def preflight(
         except json.JSONDecodeError:
             document = None
         if not isinstance(document, dict) or result.returncode != 0:
+            import grok_build
+
+            if grok_build.identify(chosen.executable, environ) == "grok":
+                # Grok Build has no such report: its model list says whether it is signed in.
+                listed = probe_native_catalog(name, chosen.executable, environ=environ, cwd=cwd,
+                                              timeout=timeout, runner=runner)
+                if listed.returncode or "not authenticated" in listed.stdout + listed.stderr:
+                    raise PreflightRefused("cursor-agent is Grok Build and is not signed in",
+                                           "cursor-agent login (once, as this user)")
+                if model:
+                    require_catalog_model(name, model, listed)
+                return "grok-build-models"
             raise PreflightRefused(
                 "cursor-agent status did not report a readable sign-in state", remediation
             )
@@ -673,12 +726,6 @@ def preflight(
             # is refused there with its fix, and never answered for from another PATH.
             launcher = None
         program = launcher.path if launcher is not None else chosen.executable
-        if launcher is not None and launcher.via in {"login-shell", "login-shell-executable"}:
-            # The operator's own function decides the account and configuration the session
-            # runs with. Asking a bare `claude` about its sign-in would answer for a different
-            # start than the one about to happen, and could refuse a launcher that works. The
-            # session shows its own sign-in state; until it reports started it is "starting".
-            return f"claude-launcher:{launcher.name}:sign-in-not-checked"
         remediation = "claude auth login   (once, as this user, with the Claude subscription)"
         # In the environment the lane will run in, not whatever this process inherited:
         # another PATH or profile could answer for a different program or account.
@@ -691,8 +738,7 @@ def preflight(
             document = None
         if not isinstance(document, dict) or document.get("loggedIn") is not True:
             raise PreflightRefused("Claude Code is not signed in", remediation)
-        on_key = document.get("authMethod") in ("api_key", None) or document.get("apiKeySource")
-        if billing == "plan" and on_key:
+        if billing == "plan" and agents.claude_bills_key(document):
             raise PreflightRefused(
                 f"Claude Code would bill an API key ({document.get('apiKeySource')}), "
                 "not the plan",
@@ -1144,7 +1190,63 @@ def run_lane(
                 raise ValueError(f"{argv[0]} is not on PATH")
             else:
                 # claude-ollama talks only to the loopback server its own variables name.
-                launcher = native_session.Launcher(argv[0], "executable", path=found)
+                launcher = native_session.Launcher(argv[0], found)
+            # A Coder or Tester is held to its own project in every provider: the same
+            # decision, given to each as its own pre-tool hook or permission answer
+            # (harness/project_boundary.py). Its scratch folder is already in the project
+            # (tmux_lane.sh), kept out of commits.
+            import author_config
+            import lane_guidance
+            import project_boundary
+
+            dialect = chosen.dialect if chosen is not None else "claude"
+            guidance = os.environ.get(lane_guidance.ENV, "")
+            lane_role = slot.split(".", 1)[0]
+            author_bound = None
+            pre_tool = None
+            grok: dict[str, list[dict[str, Any]]] | None = None
+            if dialect == "cursor":
+                # Grok Build answers as `cursor-agent` once it is installed over Cursor's CLI.
+                # What either needs here wins over the operator's own environment.
+                import grok_build
+
+                for variable in grok_build.OVERRIDES:
+                    child_env.pop(variable, None)
+                child_env.update(grok_build.ENVIRONMENT)
+                program = grok_build.identify(launcher.path, child_env)
+                if not program and project_boundary.is_author(lane_role):
+                    raise grok_build.NotProven(
+                        "`cursor-agent --version` names neither Cursor's CLI nor Grok Build, "
+                        "and what would hold it to its project is unknown")
+                if program == "grok":
+                    grok = {}
+                    child_env["SHELL"] = grok_build.stand_in_shell(
+                        native_dir or log.parent, child_env)
+            if project_boundary.is_author(lane_role):
+                bound = project_boundary.lane_boundary(
+                    pathlib.Path.cwd(), run_root, child_env,
+                    lane_servers=author_config.lane_servers(dialect))
+                spool = (native_dir or log.parent) / f"{slot}-needs-spool.jsonl"
+                author_bound = {"role": lane_role, "project": bound.project,
+                                "readable": list(bound.readable), "closed": list(bound.closed),
+                                "servers": list(bound.lane_servers),
+                                "spool": str(spool)}
+                if dialect in ("claude", "codex", "cursor"):
+                    asks = "grok" if grok is not None else dialect
+                    held = project_boundary.entries(asks, project_boundary.hook_command(
+                        sys.executable, dialect=asks, role=lane_role, boundary=bound,
+                        spool=spool))
+                    if grok is not None:
+                        grok, held = held, {}
+                        child_env.update(author_config.grok_environment(child_env))
+                        untried = grok_build.prove(launcher.path, child_env)
+                        if untried:
+                            _append(log, ("lane-agent: this cursor-agent offers tools the trial "
+                                          "does not know, so they were not tried: "
+                                          f"{', '.join(untried)}\n").encode())
+                    # Its own Kindex's guidance comes after the boundary at every event.
+                    pre_tool = lane_guidance.merged(
+                        held, lane_guidance.entries(dialect, guidance) if guidance else {})
             if chosen is not None and chosen.dialect in ("muse", "agy"):
                 # Muse and Antigravity are hosted through their own session servers
                 # (protocol_host): no terminal UI is driven and nothing is written into the
@@ -1168,7 +1270,9 @@ def run_lane(
                     control=sorted({log.parent.resolve(), exits.parent.resolve(),
                                     session_file.parent.resolve(),
                                     (run_root / "tmux-lanes").resolve()})
-                    if boundary_record is not None and session_file is not None else ())
+                    if boundary_record is not None and session_file is not None else (),
+                    author_boundary=author_bound,
+                    guidance=guidance if author_bound else "")
             elif chosen is not None and chosen.dialect == "codex":
                 # Codex runs lane hooks from its workspace, takes its first message as its
                 # launch argument and later ones through its own queue command.
@@ -1179,7 +1283,7 @@ def run_lane(
                     argv[1:], executable=launcher.path, directory=native_dir or log.parent,
                     slot=slot, workspace=pathlib.Path.cwd(),
                     prompt=argv_prompt(prompt, pathlib.Path.cwd()), python=sys.executable,
-                    message_id=launch_message_id)
+                    message_id=launch_message_id, pre_tool=pre_tool)
             elif chosen is not None and chosen.dialect == "cursor":
                 # Cursor reads lane hooks and the lane's Kindex only from its workspace.
                 # A restart of an ended session carries the message that restarts it, as its
@@ -1188,12 +1292,32 @@ def run_lane(
                 native_plan = native_session.cursor_plan(
                     argv[1:], executable=launcher.path, directory=native_dir or log.parent,
                     slot=slot, workspace=pathlib.Path.cwd(), python=sys.executable,
+                    pre_tool=pre_tool, grok=grok,
                     **(dict(prompt=argv_prompt(prompt, pathlib.Path.cwd()),
                             message_id=launch_message_id) if launch_message_id else {}))
+                if author_bound and grok is not None:
+                    grok_build.require_hooks(launcher.path, pathlib.Path.cwd(), child_env, grok)
             else:
                 native_plan = native_session.plan(
                     argv[1:], launcher=launcher, directory=native_dir or log.parent,
-                    slot=slot, name=f"{run_root.name}-{slot}", python=sys.executable)
+                    slot=slot, name=f"{run_root.name}-{slot}", python=sys.executable,
+                    pre_tool=pre_tool,
+                    confine=author_config.claude_settings(pathlib.Path.cwd(), child_env)
+                    if author_bound and dialect == "claude" else None)
+            if author_bound and dialect == "codex":
+                # An author gets its lane's server alone; the operator's stay configured for
+                # their own sessions. A Codex that cannot be shown to leave them out is not started.
+                def within(asked: list[str]) -> list[str]:
+                    # As the lane itself will run: behind its boundary where it has one.
+                    bounded = validator_boundary.model_command(
+                        asked, boundary_record, boundary_role, pathlib.Path.cwd())
+                    return trusted_start.isolated(bounded) if bounded is not asked else asked
+
+                options = author_config.codex_arguments(
+                    launcher.path, pathlib.Path.cwd(), child_env, within=within)
+                at = 2 if native_plan.resumed else 1
+                native_plan = dataclasses.replace(native_plan, argv=(
+                    *native_plan.argv[:at], *options, *native_plan.argv[at:]))
             # The seat's own folder, and for Codex the lane's own report hooks, are trusted in
             # the agent's own configuration, so the seat does not wait at a trust question.
             import seat_trust
@@ -1262,12 +1386,14 @@ def run_lane(
                     pass
             # A guard or custody required of a hosted session is a refusal of the start as
             # such (77), not a start that could not be made (127).
+            import author_config
             import protocol_host
 
-            # A boundary that was handed over and cannot be relied on is a start that
-            # must not be made (70).
+            # A boundary that was handed over and cannot be relied on, or an author that
+            # could have the operator's own memory, is a start that must not be made (70).
             refused = (77 if isinstance(error, protocol_host.GuardRequired)
-                       else 70 if isinstance(error, protocol_host.BoundaryUnusable) else 127)
+                       else 70 if isinstance(error, (protocol_host.BoundaryUnusable,
+                                                     author_config.NotConfined)) else 127)
             _append(log, f"lane-agent: could not start {argv[0]}: {error}\n".encode())
             marker = f"__LANE_EXIT__ {slot} rc={refused}\n"
             _append(log, marker.encode())
@@ -1786,7 +1912,7 @@ def run_lane(
 CORE_SHELL_POLICY = 'shell_environment_policy={inherit="core",ignore_default_excludes=false}'
 RESERVED_ENV = frozenset({"HOME", "USER", "PATH", "TMPDIR", "TERM", "SHELL", "LANG", "CODEX_HOME",
                           "FACTORY_RUNS_DIR", "HARNESS_RUN_ROOT", "KINDEX_REVIEW_WORKER",
-                          PROVIDER_ENV})
+                          "KIN_PROJECT_PATH", "FACTORY_LANE_KINDEX_HOOKS", PROVIDER_ENV})
 
 
 @dataclass(frozen=True)
@@ -1908,6 +2034,8 @@ def main(argv: list[str] | None = None) -> int:
     check.add_argument("--boundary-role", choices=("coder", "tester"), default="")
     check.add_argument("--cwd", type=pathlib.Path, default=None)
     check.add_argument("--control", action="append", default=[], type=pathlib.Path)
+    host_path = commands.add_parser("host-path")
+    host_path.add_argument("--path", required=True)
     environment = commands.add_parser("environment")
     environment.add_argument("--path", required=True)
     environment.add_argument("--cache-env", action="append", default=[])
@@ -1973,6 +2101,9 @@ def main(argv: list[str] | None = None) -> int:
             _nul(agy_model_selection(arguments.operator_home) if arguments.operator_home is not None
                  else validate_agy_model(arguments.model))
             return 0
+        if arguments.command == "host-path":
+            _nul(trusted_start.native_host_path(arguments.path))
+            return 0
         if arguments.command == "environment":
             cache_env, runtime_dirs = arguments.cache_env, arguments.runtime_dir
             if arguments.record:
@@ -2030,7 +2161,7 @@ def main(argv: list[str] | None = None) -> int:
     except PreflightRefused as refused:
         print(f"lane-agent: {refused}", file=sys.stderr)
         print(f"lane-agent: remediation: {refused.remediation}", file=sys.stderr)
-        return REFUSED
+        return os.EX_UNAVAILABLE if isinstance(refused, AgentUnavailable) else REFUSED
     except (OSError, ValueError, UnicodeDecodeError, KeyError, TypeError) as error:
         print(f"lane-agent: {error}", file=sys.stderr)
         return 70

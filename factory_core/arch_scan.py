@@ -31,16 +31,21 @@ class Edge(NamedTuple):
 
 
 def _resolve(path: str, spec: str, regular: set[str]) -> str | None:
-    if not spec.startswith(("./", "../")):
+    current_directory = spec in (".", "./")
+    if not current_directory and not spec.startswith(("./", "../")):
         return "package:" + spec
     p = posixpath.normpath(posixpath.join(posixpath.dirname(path), spec))
     if p == ".." or p.startswith("../"):
         return None
-    stem, ext = posixpath.splitext(p)
-    swaps = {".js": (".ts", ".tsx"), ".jsx": (".ts", ".tsx"), ".mjs": (".mts",), ".cjs": (".cts",)}
-    candidates = [p, *(stem + s for s in swaps.get(ext, ()))]
-    if p != ".":
-        candidates.extend(p + s for s in (*SUFFIXES, ".d.ts"))
+    candidates: list[str] = []
+    if not current_directory:
+        stem, ext = posixpath.splitext(p)
+        swaps = {
+            ".js": (".ts", ".tsx"), ".jsx": (".ts", ".tsx"), ".mjs": (".mts",), ".cjs": (".cts",)
+        }
+        candidates = [p, *(stem + s for s in swaps.get(ext, ()))]
+        if p != ".":
+            candidates.extend(p + s for s in (*SUFFIXES, ".d.ts"))
     candidates.extend(posixpath.join(p, s) for s in ("index.ts", "index.tsx"))
     for name in candidates:
         if posixpath.normpath(name) in regular:
@@ -101,7 +106,13 @@ def scan(
                     if forbids(rule, target):
                         key = Identity(rule["id"], path, target, kind)
                         groups[key].append(
-                            dict(commit=commit, tree=tree, blob=oid, span=span, specifier=spec)
+                            dict(
+                                commit=commit,
+                                tree=tree,
+                                blob=oid,
+                                span=span.copy(),
+                                specifier=spec,
+                            )
                         )
     partial.sort(key=lambda item: item["path"])
     report = dict(

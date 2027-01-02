@@ -164,7 +164,8 @@ and script list: ` + "`{{.FactoryHome}}/harness/README.md`" + ` and ` + "`{{.Fac
 | Tester lane | {{seat .Seats.Tester}} |
 
 The seats are the default factory-setup ships, not a fixed rule: when the human names
-another agent or model for a seat, use theirs.
+another agent or model for a seat, use theirs. Claude Fable is only for a job the human calls
+exceptional: start that run (step 3.3) with ` + "`--exceptional \"<their reason>\"`" + `, or its seats are refused.
 
 ` + "`<target>`" + ` is the absolute path of the human's own checkout of the repository the task
 changes. It is theirs: its branch, index, uncommitted edits and stashes are never yours to
@@ -353,19 +354,19 @@ func factoryLoaderPath(o Options, id AgentID) string {
 		c, _, _ := claudePaths(o)
 		return filepath.Join(c, "factory.md")
 	case AgentCodex:
-		s, _, _ := codexPaths(o)
+		s, _ := codexPaths(o)
 		return filepath.Join(s, "factory", "SKILL.md")
 	case AgentOpenCode:
-		c, _, _ := opencodePaths(o)
+		c, _ := opencodePaths(o)
 		return filepath.Join(c, "factory.md")
 	case AgentPrime:
-		p, _, _ := piLayout(primeRoot(o), primeMCPFile)
+		p, _ := piLayout(o, primeRoot(o), primeMCPFile)
 		return filepath.Join(p, "factory.md")
 	case AgentPi:
-		p, _, _ := piLayout(piRoot(o), piMCPFile)
+		p, _ := piLayout(o, piRoot(o), piMCPFile)
 		return filepath.Join(p, "factory.md")
 	case AgentAntigravity:
-		s, _, _ := antigravityPaths(o)
+		s, _ := antigravityPaths(o)
 		return filepath.Join(s, "factory", "SKILL.md")
 	}
 	return ""

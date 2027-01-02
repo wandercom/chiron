@@ -16,7 +16,7 @@ from copy import deepcopy
 from typing import Any
 
 from factory_core.arch_diff import compare
-from factory_core.arch_policy import matches, parse_policy
+from factory_core.arch_policy import forbids, matches, parse_policy
 from factory_core.arch_scan import CONFIG, SUFFIXES, Edge, Identity, scan
 
 _MAX_DECLARATION = 65_536
@@ -169,6 +169,8 @@ def _compiled(compiled: dict[str, Any]) -> dict[str, Any]:
 
 
 def _role(path: str, compiled: dict[str, Any]) -> str | None:
+    if not path.endswith(SUFFIXES):
+        return None
     for layer in compiled["declaration"]["layers"]:
         if matches(path, layer["paths"]):
             return layer["id"]
@@ -302,6 +304,10 @@ def scan_layers(
     counts: Counter[str] = Counter(dict.fromkeys(_STATUSES, 0))
 
     def observe(edge: Edge) -> None:
+        # An invalid escape in a quoted import is a parse gap in scope.partial.
+        # A dynamic specifier also lacks a literal but still counts as a dependency.
+        if edge.kind == "unparseable":
+            return
         record = _observation(edge, entries, c, roles, ranks)
         row = rows[edge.source]
         row["edges"].append(record)
@@ -400,20 +406,57 @@ def _validate_coverage(
 
 
 
-def _validate_findings(s: dict[str, Any], cov: dict[str, Any]) -> None:
-    """Require each scanner occurrence to correspond to one observed forbidden edge."""
+def _expected_findings(
+    files: list[dict[str, Any]], rules: list[dict[str, Any]],
+) -> tuple[dict[Identity, Counter[bytes]], dict[Identity, set[bytes]]]:
+    """Scanner rules match paths even when the target has no scannable layer role."""
     expected: dict[Identity, Counter[bytes]] = {}
     exact_spans: dict[Identity, set[bytes]] = {}
-    file_blobs = {row["path"]: row["blob"] for row in cov["files"]}
-    for row in cov["files"]:
+    for row in files:
+        source = row["path"]
+        applicable = [rule for rule in rules if matches(source, rule["from"])]
         for edge in row["edges"]:
-            if edge["rule_id"] is None:
+            target = edge["target"]
+            if target is None:
                 continue
-            identity = Identity(edge["rule_id"], row["path"], edge["target"], edge["kind"])
-            span = _canonical(edge["span"])
-            expected.setdefault(identity, Counter())[span] += 1
-            if edge["resolution"] == _EXACT:
-                exact_spans.setdefault(identity, set()).add(span)
+            for rule in applicable:
+                if not forbids(rule, target):
+                    continue
+                identity = Identity(rule["id"], source, target, edge["kind"])
+                span = _canonical(edge["span"])
+                expected.setdefault(identity, Counter())[span] += 1
+                if edge["resolution"] == _EXACT:
+                    exact_spans.setdefault(identity, set()).add(span)
+    return expected, exact_spans
+
+
+def _occurrence_counts(
+    s: dict[str, Any], identity: Identity, blob: str,
+    occurrences: list[dict[str, Any]], exact_spans: set[bytes],
+) -> Counter[bytes]:
+    """Bind each occurrence to its revision, source blob and exact path evidence."""
+    counts: Counter[bytes] = Counter()
+    for occurrence in occurrences:
+        span = _canonical(occurrence["span"])
+        specifier = occurrence["specifier"]
+        _require(occurrence["commit"] == s["commit"] and occurrence["tree"] == s["tree"]
+                 and occurrence["blob"] == blob
+                 and isinstance(specifier, str), "contradictory scanner occurrence")
+        if span in exact_spans:
+            _require(specifier.startswith(("./", "../")) and
+                     "path:" + posixpath.normpath(posixpath.join(
+                         posixpath.dirname(identity.source_path), specifier
+                     )) == identity.target, "contradictory exact scanner specifier")
+        counts[span] += 1
+    return counts
+
+
+def _validate_findings(
+    s: dict[str, Any], cov: dict[str, Any], rules: list[dict[str, Any]],
+) -> None:
+    """Require each scanner occurrence to correspond to one observed forbidden edge."""
+    expected, exact_spans = _expected_findings(cov["files"], rules)
+    file_blobs = {row["path"]: row["blob"] for row in cov["files"]}
     observed: dict[Identity, Counter[bytes]] = {}
     for group in s["findings"]:
         identity = Identity(**group["identity"])
@@ -421,20 +464,10 @@ def _validate_findings(s: dict[str, Any], cov: dict[str, Any]) -> None:
         _require(identity in expected and identity not in observed
                  and isinstance(occurrences, list) and bool(occurrences),
                  "contradictory scanner finding group")
-        counts: Counter[bytes] = Counter()
-        for occurrence in occurrences:
-            span = _canonical(occurrence["span"])
-            specifier = occurrence["specifier"]
-            _require(occurrence["commit"] == s["commit"] and occurrence["tree"] == s["tree"]
-                     and occurrence["blob"] == file_blobs[identity.source_path]
-                     and isinstance(specifier, str), "contradictory scanner occurrence")
-            if span in exact_spans.get(identity, set()):
-                _require(specifier.startswith(("./", "../")) and
-                         "path:" + posixpath.normpath(posixpath.join(
-                             posixpath.dirname(identity.source_path), specifier
-                         )) == identity.target, "contradictory exact scanner specifier")
-            counts[span] += 1
-        observed[identity] = counts
+        observed[identity] = _occurrence_counts(
+            s, identity, file_blobs[identity.source_path], occurrences,
+            exact_spans.get(identity, set()),
+        )
     _require(observed == expected, "contradictory scanner findings and observed edges")
 
 
@@ -469,7 +502,7 @@ def _validate_snapshot(
             _require(edge["source_layer"] == row["layer"], "source evidence mismatch")
     _require(seen == {p for p in inventory if p.endswith(SUFFIXES)}, "incomplete layer evidence")
     _validate_coverage(s, cov, inventory, compiled)
-    _validate_findings(s, cov)
+    _validate_findings(s, cov, compiled["policy"]["rules"])
     return s, cov
 
 
@@ -582,7 +615,11 @@ def _compare_layers(
                 len(predecessors) == len(departed) == len(new_paths.get(oid, [])) == 1
             )
             if unique_relocation and _role(departed[0], c) != _role(path, hc):
-                classification = "scope_transition"
+                # Moving the importer cannot establish an unsupported target's layer.
+                target_path = identity["target"].removeprefix("path:")
+                classification = (
+                    "scope_transition" if _role(target_path, hc) is not None else "candidate_only"
+                )
             elif departed and not unique_relocation:
                 classification = "candidate_only"
             elif _exact_occurrences(h, cc, identity) and not any(

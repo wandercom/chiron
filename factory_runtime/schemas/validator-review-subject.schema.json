@@ -151,7 +151,30 @@
         {"$ref": "#/$defs/digest"}
       ]
     },
+    "content_name": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
     "content_entry": {
+      "$ref": "#/$defs/content_entry_fields",
+      "properties": {
+        "name": {"$ref": "#/$defs/content_name"}
+      }
+    },
+    "test_change_source": {
+      "$ref": "#/$defs/content_entry_fields",
+      "properties": {
+        "name": {
+          "anyOf": [
+            {"$ref": "#/$defs/content_name"},
+            {
+              "enum": [
+                "test-change-authorization:human-receipt",
+                "test-change-authorization:validator-receipt"
+              ]
+            }
+          ]
+        }
+      }
+    },
+    "content_entry_fields": {
       "type": "object",
       "additionalProperties": false,
       "required": [
@@ -162,7 +185,7 @@
         "content_utf8"
       ],
       "properties": {
-        "name": {"type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$"},
+        "name": {"type": "string"},
         "declared_digest": {"$ref": "#/$defs/digest"},
         "content_digest": {"$ref": "#/$defs/digest"},
         "content_base64": {"type": "string", "maxLength": 2097152},
@@ -377,7 +400,7 @@
         "test_change_sources": {
           "type": "array",
           "maxItems": 8,
-          "items": {"$ref": "#/$defs/content_entry"}
+          "items": {"$ref": "#/$defs/test_change_source"}
         },
         "review_instruction_contract": {
           "type": "object",

@@ -131,9 +131,10 @@ def mirror(
     passes: Iterable[int] | None = None,
 ) -> None:
     rows = list(transcript.new_rows())
-    for row in rows[-backlog_rows:]:
-        for line in render(row):
-            print(line, file=stdout)
+    if backlog_rows != 0:
+        for row in rows[-backlog_rows:]:
+            for line in render(row):
+                print(line, file=stdout)
     stdout.flush()
     open_input = True
     for _ in passes if passes is not None else iter(int, 1):

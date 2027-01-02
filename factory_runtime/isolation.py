@@ -158,6 +158,7 @@ class MacOSSandbox:
                     cwd=working_directory,
                     env=lane_environment,
                     check=False,
+                    stdin=subprocess.DEVNULL,
                     capture_output=True,
                     text=True,
                     timeout=self.timeout_seconds,

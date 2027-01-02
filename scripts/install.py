@@ -28,6 +28,7 @@ import shutil
 import stat
 import subprocess
 import sys
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -228,21 +229,87 @@ def _loader_checks(layout: Layout) -> list[Check]:
     return checks
 
 
-def _kindex_check(path_env: str) -> Check:
-    """Coder and Tester lanes refuse to launch without kindex-lite >= 0.48.0 (lane_kindex.py)."""
+def _kindex_version(output: str) -> tuple[int, ...] | None:
+    """Require an identifiable version that agrees with lane_kindex._version."""
+    versions = re.findall(r"(\d+)\.(\d+)\.(\d+)", output)
+    if len(versions) != 1:
+        return None
+    number = re.escape(".".join(versions[0]))
+    banner = r"(?:kin|kindex),?[ \t]+(?:version:?[ \t]+)?v?"
+    if not (re.fullmatch("v?" + number, output.strip())
+            or re.search(r"^" + banner + number + r"\b", output.strip(), re.I | re.M)):
+        return None
+    return tuple(map(int, versions[0]))
 
+
+Probe = Callable[[str, str, int], bytes]
+
+
+def _probe(executable: str, option: str, timeout: int) -> bytes:
+    return subprocess.run([executable, option], stdin=subprocess.DEVNULL,
+                          stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                          check=True, timeout=timeout).stdout
+
+
+def _server_path(lite: str) -> Path:
+    server = Path(lite)
+    if not stat.S_ISREG(server.stat().st_mode) or not os.access(server, os.X_OK):
+        raise ValueError(f"{lite} not executable")
+    return server.resolve(strict=True)
+
+
+def _require_kindex(output: bytes) -> str:
+    version = _kindex_version(output.decode("utf-8"))
+    if version is None:
+        raise ValueError("Kindex version is ambiguous or unreadable")
+    number = ".".join(map(str, version))
+    if version < (0, 48, 0):
+        raise ValueError(f"Kindex {number} is older than 0.48.0")
+    return number
+
+
+def _kindex_check(
+    path_env: str, timeout: int, probe: Probe, env: Mapping[str, str],
+) -> Check:
     fix = "pip install 'kindex[mcp,kinbase]>=0.48.1' (reinstall if kindex-lite is missing)"
-    lite = shutil.which("kindex-lite", path=path_env)
+    override = env.get("FACTORY_KINDEX_LITE_BIN")
+    lite = override or shutil.which("kindex-lite", path=path_env)
+    if override:
+        fix += " or correct or unset FACTORY_KINDEX_LITE_BIN"
     if lite is None:
-        return Check("warn", "kindex", "kindex-lite not found; Coder and Tester lanes refuse to "
-                     f"launch without it. Fix: {fix}")
-    kin = Path(lite).resolve().parent / "kin"
-    done = subprocess.run([str(kin), "--version"], capture_output=True, text=True, check=False)
-    match = re.search(r"(\d+)\.(\d+)\.(\d+)", done.stdout)
-    if done.returncode != 0 or match is None or tuple(map(int, match.groups())) < (0, 48, 0):
-        return Check("warn", "kindex", f"Kindex beside {lite} is older than 0.48.0 or unreadable; "
-                     f"lanes will refuse to launch. Fix: {fix}")
-    return Check("ok", "kindex", f"kindex-lite {match.group(0)} at {lite}")
+        return Check("fail", "kindex", "kindex-lite not found; Coder and Tester lanes refuse to "
+                     "launch without it. Install Kindex.", fix)
+    try:
+        server = _server_path(lite)
+        number = _require_kindex(probe(str(server.parent / "kin"), "--version", timeout))
+        # A working sibling CLI does not guarantee the server's interpreter exists.
+        probe(str(server), "--help", timeout)
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        return Check("fail", "kindex", f"cannot verify {lite}: {exc}. "
+                     "Reinstall Kindex or set FACTORY_KINDEX_LITE_BIN.", fix)
+    return Check("ok", "kindex", f"kindex-lite {number} at {lite}")
+
+
+def _require_tmux(output: bytes) -> None:
+    if not re.fullmatch(rb"tmux (?:next-)?[0-9]+\.[0-9]+[a-zA-Z0-9_-]*", output.strip()):
+        raise ValueError("expected a tmux version from -V")
+
+
+def _tmux_check(
+    path_env: str, timeout: int, probe: Probe, env: Mapping[str, str],
+) -> Check:
+    fix = "install tmux and unset FACTORY_TMUX, or set it to the tmux executable"
+    executable = env.get("FACTORY_TMUX") or "tmux"
+    found = shutil.which(executable, path=path_env)
+    if found is None:
+        return Check("fail", "tmux", f"{executable} not found or not executable. "
+                     "Install tmux or set FACTORY_TMUX.", fix)
+    try:
+        _require_tmux(probe(found, "-V", timeout))
+    except (OSError, subprocess.SubprocessError, ValueError) as exc:
+        return Check("fail", "tmux", f"cannot verify {found}: {exc}. "
+                     "Install tmux or set FACTORY_TMUX.", fix)
+    return Check("ok", "tmux", found)
 
 
 def _timeout_check(path_env: str) -> Check:
@@ -255,11 +322,37 @@ def _timeout_check(path_env: str) -> Check:
     return Check("ok", "timeout", found)
 
 
-def doctor(layout: Layout, path_env: str) -> list[Check]:
+# Poll-based subprocess waits must fit a signed 32-bit millisecond count.
+_MAX_TIMEOUT_SECONDS = (2**31 - 1) // 1000
+
+
+def _probe_timeout(raw: str) -> int:
+    seconds = int(raw)
+    if not 1 <= seconds <= _MAX_TIMEOUT_SECONDS:
+        raise ValueError("invalid probe timeout")
+    return seconds
+
+
+def _lane_checks(path_env: str, probe: Probe, env: Mapping[str, str]) -> list[Check]:
+    try:
+        timeout = _probe_timeout(env.get("FACTORY_DOCTOR_TIMEOUT_SECONDS", "10"))
+    except ValueError:
+        return [Check("fail", "doctor", "invalid probe timeout",
+                      "unset FACTORY_DOCTOR_TIMEOUT_SECONDS or set it to an integer "
+                      f"from 1 to {_MAX_TIMEOUT_SECONDS}")]
+    return [
+        _kindex_check(path_env, timeout, probe, env),
+        _tmux_check(path_env, timeout, probe, env),
+    ]
+
+
+def doctor(
+    layout: Layout, path_env: str, *, probe: Probe = _probe, env: Mapping[str, str] = os.environ,
+) -> list[Check]:
     checks = [_python_check(layout)]
     checks += _launcher_check(layout, path_env)
     checks += _loader_checks(layout)
-    checks.append(_kindex_check(path_env))
+    checks += _lane_checks(path_env, probe, env)
     checks.append(_timeout_check(path_env))
     if shutil.which("claude", path=path_env) is None:
         checks.append(Check("warn", "claude", "Claude Code CLI not found; the /commands need it "

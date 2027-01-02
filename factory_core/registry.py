@@ -24,6 +24,8 @@ lets the purity guard stay green.
 from __future__ import annotations
 
 from collections.abc import Callable
+from inspect import getmembers
+from itertools import chain
 from typing import Any
 
 from factory_core.adapters import (
@@ -64,10 +66,66 @@ Adapter = RepoAdapter | KnowledgeAdapter | ComplianceAdapter | IdpAdapter | Arti
 Provider = Callable[[Any], Adapter]
 
 
+# Keep each lookup visible to the wiring audit. The protocol selects the required methods,
+# but only a fresh read on the instance sees overrides and binds descriptors as a caller would.
+_METHOD_READERS: dict[Callable[..., object], Callable[[Any], object]] = {
+    RepoAdapter.clone: lambda repo: repo.clone,
+    RepoAdapter.read_file: lambda repo: repo.read_file,
+    RepoAdapter.list_files: lambda repo: repo.list_files,
+    RepoAdapter.provider_operations: lambda repo: repo.provider_operations,
+    RepoAdapter.caller_edges: lambda repo: repo.caller_edges,
+    RepoAdapter.create_branch: lambda repo: repo.create_branch,
+    RepoAdapter.open_pull_request: lambda repo: repo.open_pull_request,
+    KnowledgeAdapter.read_working_agreement: lambda knowledge: knowledge.read_working_agreement,
+    KnowledgeAdapter.read_knowledge: lambda knowledge: knowledge.read_knowledge,
+    KnowledgeAdapter.write_affinity: lambda knowledge: knowledge.write_affinity,
+    KnowledgeAdapter.inventory_rows: lambda knowledge: knowledge.inventory_rows,
+    ComplianceAdapter.invariants: lambda compliance: compliance.invariants,
+    ComplianceAdapter.impact_preview: lambda compliance: compliance.impact_preview,
+    IdpAdapter.authenticate: lambda idp: idp.authenticate,
+    IdpAdapter.claims_to_capabilities: lambda idp: idp.claims_to_capabilities,
+    ArtifactSink.put: lambda sink: sink.put,
+    ArtifactSink.get: lambda sink: sink.get,
+}
+
+
 class AdapterResolutionError(ValueError):
     """Raised when an adapter cannot be resolved to a conforming instance. Always fail-closed:
     an unknown seam kind, an unregistered name, or an instance that does not satisfy the seam
     Protocol is refused rather than returned partially trusted."""
+
+
+def _validate_adapter(instance: object, protocol: type, *, kind: str, name: str) -> None:
+    """A runtime protocol check can miss shadowed methods and properties that fail on access."""
+    mismatch = f"adapter {name!r} for seam {kind!r} does not satisfy {protocol.__name__}"
+    # Even the protocol check can dereference a proxy whose target has expired.
+    try:
+        matches_protocol = isinstance(instance, protocol)
+    except Exception as exc:
+        raise AdapterResolutionError(f"{mismatch}: cannot inspect the returned instance") from exc
+    if not matches_protocol:
+        raise AdapterResolutionError(
+            f"{mismatch}: the provider returned an object missing one or more of the seam's methods"
+        )
+
+    readers = []
+    for method, declaration in getmembers(protocol, callable):
+        if method.startswith("_"):
+            continue
+        read = _METHOD_READERS.get(declaration)
+        if read is None:
+            raise AdapterResolutionError(f"{mismatch}: no validator for method {method!r}")
+        readers.append((method, read))
+
+    # Binding a lazy method can switch the backend of a method checked earlier.
+    # Check each binding as it initializes, then read them all again on the live instance.
+    for method, read in chain(readers, readers):
+        try:
+            member = read(instance)
+        except Exception as exc:
+            raise AdapterResolutionError(f"{mismatch}: cannot access method {method!r}") from exc
+        if not callable(member):
+            raise AdapterResolutionError(f"{mismatch}: method {method!r} is not callable")
 
 
 class AdapterRegistry:
@@ -94,9 +152,9 @@ class AdapterRegistry:
     def resolve(self, kind: str, name: str, config: Any = None) -> Adapter:
         """Resolve seam ``kind`` selected by ``name`` to a live, seam-conforming instance.
 
-        Calls the registered provider with ``config`` (per-target data) and verifies the result
-        structurally satisfies ``KIND_TO_PROTOCOL[kind]``. Fail-closed on unknown kind,
-        unregistered name, or non-conforming instance."""
+        Calls the registered provider with ``config`` (per-target data) and checks that the
+        result satisfies ``KIND_TO_PROTOCOL[kind]`` and its public methods are callable.
+        Fail-closed on unknown kind, unregistered name, or non-conforming instance."""
         if kind not in KIND_TO_PROTOCOL:
             raise AdapterResolutionError(
                 f"unknown adapter seam {kind!r}; the core owns exactly {tuple(ADAPTER_KINDS)}"
@@ -110,13 +168,7 @@ class AdapterRegistry:
             ) from None
 
         instance = provider(config)
-
-        protocol = KIND_TO_PROTOCOL[kind]
-        if not isinstance(instance, protocol):
-            raise AdapterResolutionError(
-                f"adapter {name!r} for seam {kind!r} does not satisfy {protocol.__name__}: the "
-                "provider returned an object missing one or more of the seam's methods"
-            )
+        _validate_adapter(instance, KIND_TO_PROTOCOL[kind], kind=kind, name=name)
         return instance
 
     def resolve_for(self, manifest: TargetManifest, config: Any = None) -> dict[str, Adapter]:

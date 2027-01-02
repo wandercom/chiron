@@ -51,6 +51,9 @@ def _stub(directory: Path, name: str, body: str) -> None:
 def _codex_stub(directory: Path, *, signed_in: bool) -> None:
     _stub(directory, "codex", (
         'if [ "${1:-}" = "--version" ]; then echo "codex-cli 0.162.0-test"; exit 0; fi\n'
+        # What its operator configured: nothing, so there is nothing to keep from an author.
+        'case "$*" in *"features list") echo "apps stable false"; exit 0;;\n'
+        '  *"mcp list --json") echo "[]"; exit 0;; esac\n'
         'if [ "${1:-}" = login ] && [ "${2:-}" = status ]; then '
         + ('echo "Logged in using ChatGPT"; exit 0; fi\n' if signed_in
            else 'echo "Not logged in"; exit 1; fi\n')
@@ -560,7 +563,8 @@ def test_signed_out_codex_is_refused_with_the_exact_fix_before_anything_starts(
     refused = lanes.lane("coder")
     assert refused.returncode == 77, refused.stdout + refused.stderr
     assert "AUTH:" in refused.stderr and "cannot start non-interactively" in refused.stderr
-    assert "Not logged in" in refused.stderr
+    assert "Codex is not signed in" in refused.stderr and "codex login status" in refused.stderr
+    assert "Not logged in" not in refused.stderr, "Codex's own words can hold a setting's value"
     assert "remediation: CODEX_HOME=" in refused.stderr
     assert "codex login --device-auth" in refused.stderr
     assert lanes.windows("coder") == [] and lanes.windows("watch-coder") == []
@@ -655,6 +659,45 @@ def test_signed_out_cursor_agent_is_refused(tmp_path: Path) -> None:
     assert "cursor-agent is not signed in" in refused.stderr
     assert "remediation: cursor-agent login" in refused.stderr
     assert lanes.windows("tester") == []
+
+
+def test_an_agent_this_run_cannot_start_is_not_reported_as_signed_out(tmp_path: Path) -> None:
+    # Field run: a packaged run puts a stand-in that exits 69 (EX_UNAVAILABLE) on PATH for each
+    # agent it was not set up with. A Tester moved to signed-in Codex was told to sign in.
+    lanes = Lanes(tmp_path)
+    _stub(lanes.stub, "codex",
+          "cat >&2 <<'SAID'\ncodex was not set up for this run.\nAdd it to new ones.\n"
+          "api_key=hunter2hunter2\nSAID\nprintf '\\377' >&2  # not UTF-8\nexit 69\n")
+    refused = lanes.lane("tester", "--agent", "codex")
+    assert refused.returncode == 69, refused.stdout + refused.stderr
+    assert "codex was not set up for this run. Add it to new ones." in refused.stderr
+    assert "signed in" not in refused.stderr and "AUTH:" not in refused.stderr
+    assert "codex login" not in refused.stderr
+    assert lanes.windows("tester") == []
+    assert "hunter2" not in refused.stderr
+    # The run keeps the refusal, not the program's words: they could hold anything.
+    [row] = lanes.refusals()
+    assert row["exit_code"] == 69
+    assert str(row["detail"]).endswith("cannot start: unavailable in this run")
+    kept = "".join(path.read_text(errors="replace") for path in lanes.root.rglob("*")
+                   if path.is_file())
+    assert "not set up" not in kept and "hunter2" not in kept
+
+
+@pytest.mark.parametrize("name", ["codex", "codex-interactive", "claude", "cursor-agent", "agy",
+                                  "muse", "claude-ollama", "prime-agent"])
+def test_no_agents_sign_in_check_mistakes_an_unavailable_program_for_a_sign_in(
+    tmp_path: Path, name: str,
+) -> None:
+    def unavailable(argv: list[str], **_: object) -> subprocess.CompletedProcess[str]:
+        return subprocess.CompletedProcess(argv, 69, "", "not set up for this run\n")
+
+    with pytest.raises(lane_agent.PreflightRefused, match="not set up for this run") as refused:
+        lane_agent.preflight(name, environ={"HOME": str(tmp_path), "PATH": str(tmp_path)},
+                             billing="metered" if name == "prime-agent" else "plan",
+                             runner=unavailable)
+    assert "signed in" not in str(refused.value) and "sign-in state" not in str(refused.value)
+    assert "login" not in refused.value.remediation
 
 
 def test_an_auth_check_that_waits_for_input_is_a_login_screen() -> None:
@@ -1724,6 +1767,10 @@ def test_a_lanes_commands_get_the_cache_and_runtime_on_launch_and_resume(tmp_pat
     reaches `deno`: the variable must be in the shell policy, on launch and on every resume."""
 
     lanes = Lanes(tmp_path / "run")
+    custom = tmp_path / "my tools"
+    custom.mkdir()
+    supplied_path = os.pathsep.join((str(lanes.stub), str(custom), "/bin", "/usr/bin", "/bin"))
+    lanes.env["PATH"] = supplied_path
     store = _read_only_dir(tmp_path / "dep-cache" / "deno-dir")
     runtime = _read_only_dir(tmp_path / "deno-2.7.14" / "bin")
     launched = lanes.lane("coder", "--cache-env", f"DENO_DIR={store}",
@@ -1734,7 +1781,14 @@ def test_a_lanes_commands_get_the_cache_and_runtime_on_launch_and_resume(tmp_pat
     expected = ('shell_environment_policy={inherit="core",ignore_default_excludes=false,'
                 f'set={{DENO_DIR="{store}"}}}}')
     assert _policy(call) == expected
-    assert f"PATH={runtime}{os.pathsep}" in call
+    expected_path = os.pathsep.join((supplied_path, "/usr/sbin", "/sbin"))
+    [launch_path] = [token.removeprefix("PATH=") for token in shlex.split(call)
+                     if token.startswith("PATH=")]
+    # The lane's own `kin` comes first, then the selected runtime, then the operator's PATH.
+    own = lanes.root.resolve() / "tmux-lanes" / "coder-kindex-home" / "bin"
+    assert launch_path.startswith(os.pathsep.join((str(own), str(runtime), "")))
+    assert launch_path.endswith(f"{os.pathsep}{expected_path}")
+    assert {path.name for path in own.iterdir()} == {"kin"}
     assert "allow_login_shell=false" in call  # never the operator's login shell (booking#199)
     row = read_chain(lanes.root / "tmux-lanes" / "coder-launch.jsonl")[-1]
     assert row["lane_env"] == {"cache_env": {"DENO_DIR": str(store)},
@@ -1757,8 +1811,19 @@ def test_a_lanes_commands_get_the_cache_and_runtime_on_launch_and_resume(tmp_pat
     respawn = next(line for line in lanes.tmux_log.read_text().splitlines()
                    if "respawn-pane" in line)
     assert _policy(respawn) == expected
-    assert f"PATH={runtime}{os.pathsep}" in respawn
+    assert f"PATH={launch_path}" in shlex.split(respawn)
     assert "allow_login_shell=false" in respawn
+
+
+@pytest.mark.parametrize("invalid_path", [":/usr/bin", "/usr/bin:", "/bin:tools"])
+def test_native_host_path_refuses_working_directory_search(invalid_path: str) -> None:
+    result = subprocess.run(
+        [sys.executable, str(HARNESS / "lane_agent.py"), "host-path", f"--path={invalid_path}"],
+        capture_output=True,
+    )
+    assert result.returncode != 0
+    assert not result.stdout
+    assert b"PATH entries must be nonempty absolute directories" in result.stderr
 
 
 def test_a_writable_or_reserved_lane_environment_is_refused(tmp_path: Path) -> None:

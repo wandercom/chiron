@@ -2,6 +2,8 @@ from __future__ import annotations
 
 import copy
 import json
+import os
+import shlex
 import sys
 
 import pytest
@@ -17,11 +19,11 @@ from harness.codex_lane_session import SessionError, run_turn
 OVERRIDE = 'hooks.PreToolUse=[{hooks=[{type="command",command="/host/guard",timeout=25}]}]'
 
 
-def listing(cwd):
+def listing(cwd, *, timeout=25):
     return {"result": {"data": [{"cwd": str(cwd), "errors": [], "hooks": [{
         "eventName": "preToolUse", "command": "/host/guard", "enabled": True,
         "source": "sessionFlags", "trustStatus": "trusted", "matcher": None,
-        "timeoutSec": 25, "currentHash": "sha256:" + "a" * 64}]}]}}
+        "timeoutSec": timeout, "currentHash": "sha256:" + "a" * 64}]}]}}
 
 
 @pytest.mark.parametrize(("field", "value"), [
@@ -78,8 +80,15 @@ def test_disabled_and_ambiguous_overrides_cannot_evade_admission():
 
 
 def fake_codex(tmp_path, monkeypatch, *, trust="untrusted", behavior="normal"):
-    executable = tmp_path / "codex"
-    executable.write_text(f"#!{sys.executable}\n" + '''
+    tools = tmp_path / "fake tools:local"
+    tools.mkdir()
+    python = tools / "python"
+    python.symlink_to(sys.executable)
+    inspector = tools / "inspector.py"
+    executable = tools / "codex"
+    launcher = shlex.join([str(python), "-I", "-S", str(inspector)])
+    executable.write_text(f'#!/bin/sh\nexec {launcher} "$@"\n')
+    inspector.write_text('''
 import json, os, pathlib, sys, time
 with open(os.environ["INVOCATIONS"], "a") as log:
     log.write(json.dumps(sys.argv[1:])+"\\n")
@@ -88,6 +97,10 @@ if "app-server" not in sys.argv:
     sys.stdin.read()
     print(json.dumps({"type":"thread.started", "thread_id":"12345678-1234-4234-8234-123456789abc"}))
     raise SystemExit(0)
+if "ENV_REPORT" in os.environ:
+    observed = {k: v for k, v in os.environ.items()
+                if k == "PATH" or k.startswith(("FACTORY_", "OTHER_"))}
+    pathlib.Path(os.environ["ENV_REPORT"]).write_text(json.dumps(observed))
 for line in sys.stdin:
     value=json.loads(line)
     with open(os.environ["METHODS"],"a") as log: log.write(value["method"]+"\\n")
@@ -108,7 +121,10 @@ for line in sys.stdin:
     executable.chmod(0o700)
     response = listing(tmp_path)
     response["result"]["data"][0]["hooks"][0]["trustStatus"] = trust
-    for key, value in {"MODEL_MARKER": str(tmp_path / "model-started"),
+    for key in list(os.environ):
+        monkeypatch.delenv(key)
+    for key, value in {"PATH": os.defpath,
+                       "MODEL_MARKER": str(tmp_path / "model-started"),
                        "METHODS": str(tmp_path / "methods"),
                        "INVOCATIONS": str(tmp_path / "invocations"),
                        "HOOK_BEHAVIOR": behavior, "HOOK_LISTING": json.dumps(response)}.items():

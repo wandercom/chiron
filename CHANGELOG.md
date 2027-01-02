@@ -7,6 +7,89 @@ public API is still pre-1.0.
 
 ### Added
 
+- Factory recognizes a Codex question in the queue above the input box. The keeper names
+  the seat, the Validator hears about the Orchestrator, and both coordinators hear about
+  author lanes. The weekly sampler names the question in its verdict. Nothing answers it
+  or pauses lane delivery.
+- A weekly sampler (`sampler/`) takes one made-up ticket through a fresh copy of the Factory and
+  says from the run's own logs which of its rules held, with the lines that show it. See
+  [The sampler](sampler/README.md). The checks for leaks through the Validator and Kindex
+  now skip text copied from the shared checkout and give the judge that background to
+  recognise restatements.
+- A `cursor-agent` lane starts when Grok Build answers under that name. Its first prompt no longer
+  waits for ever, and it does not read the operator's shell profile. A Coder or Tester starts on
+  it only after it has shown, in a trial before the lane, that it obeys the project boundary on
+  that machine, and never on a `cursor-agent` that says it is neither Cursor's CLI nor Grok Build.
+  See [`cursor-agent` may be Grok Build](docs/HARNESS.md#cursor-agent-may-be-grok-build). An
+  `agent` entry in `FACTORY_AGENT_BIN` is left alone instead of stopping the run, and a Codex
+  wrapper that refuses without reporting a sign-in state leaves that state unknown.
+- The trial before a Grok Build lane asks with the tools the program offers, whichever names they
+  have, and never looks at its version. It knows the names of 1.0.122 and 2.0.31. It now also tries
+  delete, notebook edit, server calls, server resources, scripts, a `file://` address, a file
+  attached for a sub-agent and a command run in another folder. A script must be able to overwrite
+  a file inside the project. The lane's log names each offered tool the trial does not know. For
+  every author, the project boundary now refuses to delete a file outside the project or to save a
+  fetched resource there, and judges a path written as a `file://` address, and a file attached for
+  a sub-agent, by the file it names. It also judges the folder that a `cd`, `chdir`, `pushd` or
+  `popd` written plainly in a command goes to, so a bare `cd` and a link that leads outside are
+  refused. It does not find every possible move, such as one hidden in a variable or a script.
+  For Grok Build and Codex lanes it judges the folder a command runs in; this needs Codex 0.166 or
+  later, since older ones do not report that folder. For Grok Build lanes it
+  refuses to read the resources of a server that is not the lane's: that last rule knows only Grok
+  Build's tool names. See
+  [`cursor-agent` may be Grok Build](docs/HARNESS.md#cursor-agent-may-be-grok-build).
+- The Coder and the Tester each start from the `.kin` at their checkout and change it in their
+  own copy, with Kindex's background guidance on. Neither sees the other's records or advice
+  while they work. The Validator can withhold a record or a file of it from either
+  (`role_inputs.py --exclude-record`, `--exclude`). `harness/lane_kin.py combine` brings both
+  together for the Validator, and takes nothing it withheld as removed. A reviewer on
+  the operator's plan gives the guidance, never one that bills an API key; `FACTORY_LANE_GUIDANCE` names one or turns it `off`. See
+  [A lane's own Kindex](docs/HARNESS.md#a-lanes-own-kindex).
+- An Antigravity coordinator saves to the operator's Kindex, reads company knowledge through it
+  and types `kin search` without asking a person each time.
+- An Antigravity coordinator uses the operator's Kindex without asking under another name too,
+  like `kindex-home`, once the operator names it in `[antigravity] kindex`; before, it waited at a
+  permission question with nobody there to answer. A name that Antigravity doesn't list, or whose
+  entries disagree, asks, and the start says why. A seat started with `FACTORY_LANE_SANDBOX=off`
+  no longer gets a mode that asks.
+- When a model uses up its plan, the next best one can take its role over so the work goes on,
+  even if it already holds another role. Both coordinators are told that a seat looks used up, and
+  one of them hands it on with `factory hand-on RUN --slot SLOT`; a screen or log never ends a
+  seat by itself. `[[next_best]]` in the operator's configuration names who may take over;
+  without it the run's own other models are used, and `next_best = []` keeps the old waiting.
+  `[overage] approved` names the models whose paid use past a plan is approved for a run: they
+  keep their role past a limit or a spend cap, and the estimate is told. Explicit wall caps and
+  the caps of a qualification probe still hold. See [When a model is used up](docs/NEXT-BEST.md).
+- The Coder and the Tester work in the project itself, on every model. A request of theirs for
+  anything outside the run's own repository working tree gets a plain no and the run carries
+  on; it is never an approval question and never ends the run. Reading other runs' work stays
+  allowed. Scratch goes in `.factory-scratch/`, kept out of commits. The refusal becomes a
+  need for the Validator (so does a `FACTORY_NEED:` ask); the Orchestrator diagnoses it first,
+  starting from the view that it was misunderstood or imagined, and the Validator does it or
+  declines it (`harness/lane_needs.py`, `tmux_lane_message.sh ... need`). Enforced by one
+  decision (`factory_core/project_boundary.py`) given to Claude Code, Codex and Cursor lanes as
+  a pre-tool hook and to Muse and Antigravity lanes through their permission requests. See
+  [The project boundary and the ask channel](docs/SOFTWARE-FACTORY.md#the-project-boundary-and-the-ask-channel).
+- `[run_rules]` in the operator's configuration holds runs to rules they keep elsewhere: which
+  models may start, for which project, person, run or machine, and who may use Fast mode.
+  Factory asks a rules engine (`signet-eval judge`) before each new start, and records the
+  version and digest it was judged by. A refusal names its rule and the way on; a session that
+  already started is never refused a restart. With rules in place Fast is off unless a rule
+  allows it. Without the section nothing changes. See [Run rules](docs/RUN-RULES.md).
+- Grok runs through `cursor-agent` again, and setup's default Tester is `grok-4.7-high` on
+  it, so a plain setup no longer needs `--tester`. Every other hosted model family still
+  runs only on its own vendor's CLI, and the `grok` agent is still refused.
+- `factory report --runs DIR` prints one line of JSON per pass that says what a repository's runs
+  show: what happened, who asks, each lane's commits and paths, and the latest test result. Each
+  line is a whole message with its ID, its sender's version and its time. Other tools read this
+  instead of opening run folders. See [Telling other tools](docs/HARNESS.md#telling-other-tools).
+- The four roles write and challenge the contract themselves. `docs/standards/CONTRACTS.md`
+  (K-rules) says what a contract states, how large it should be and who may change it.
+  `harness/work_contract.py check` names the gaps in a contract file, and `brief --role
+  coder|tester` renders one revision for both authors, with architecture guidance for the
+  Coder only. No launch requires the file.
+- `docs/standards/REVIEW.md` has seven challenge lenses for a contract or a finished change. The
+  Orchestrator applies them to the contract before authors build on it.
 - The Validator reports run progress on one Dash task. The Orchestrator checks delivery
   from local status. Authors share progress and evidence internally through commits and
   the lane protocol. Run status retains local observations for all four seats.
@@ -28,8 +111,143 @@ public API is still pre-1.0.
   by default and requires `FACTORY_OTEL_ENDPOINT`. See [Optional telemetry](README.md#optional-telemetry)
   for the `FACTORY_OTEL_*` settings and the optional `factory-core[otel]` extra.
 
+### Removed
+
+- No run reads a shell start-up file. Claude Code's launcher is looked up as an executable:
+  `cl` when `PATH` has one, otherwise `claude`. A `cl` that is only a shell function is no
+  longer used, so Claude starts with the permissions of its own settings. To keep it, put it on
+  `PATH` as a script, name a script in `FACTORY_CLAUDE_LAUNCHER`, or set
+  `FACTORY_LANE_SANDBOX=off`. System One checks take their key only from the environment of the
+  process that makes the check, and say they are unavailable without it. A `[system_one] profile`
+  setting is still accepted and has no effect.
+- Setup no longer installs signet-eval: the `policy` component is gone, no agent gets its
+  hooks or its MCP server, and the devshell need not carry it. **A machine set up from now
+  on has no tool-call guard until you register one**; nessus takes its place, and setup does
+  not install that either. Running setup again leaves an installed signet-eval, its hooks
+  and `~/.signet` as they are, and refuses a devshell that no longer has the program while
+  a hook still runs it. The pinned devshell still contains it. `agent_policy` in the company settings is read and has no effect.
+- Setup no longer requires or registers Constrain, Pact and Transmogrifier. Running
+  `factory-setup` again removes the MCP entries it wrote for them; an entry you changed or
+  wrote yourself stays. A devshell that still ships the three commands keeps working.
+  `/build` no longer calls them: it restates the task, writes the constraints and contracts,
+  and measures the structure of the code the change touches itself.
+
+### Changed
+
+- Claude seats run on Opus 5.6: it is setup's Validator, and what Claude Code runs on in a run
+  wherever no model is named, in place of the model its user chose for their own work. Claude
+  Fable starts only in a run created with `--exceptional "why"`, and the reason stays in the
+  run's record. Short Claude names such as `opus` need that reason too: use the full name.
+  See [Choosing models](README.md#choosing-models).
+- Claude Code and Codex author lanes start without the operator's MCP servers, connectors and
+  session memory, and Claude Code without the instruction files of the home folder and the
+  folders above the project. Cursor's hook refuses calls to any server but the lane's. See
+  [Memory isolation](docs/HARNESS.md#memory-isolation-said-plainly).
+- The Tester is told to write each test for one behavior, so that a failure says which one broke.
+- The setup of the account for `factory receipts` proves the separation on a file without a secret.
+  It tried to read the real token, which would have shown it where the separation failed. Making the
+  token no longer writes over one that is there.
+- `factory-setup` installs the devshell of 2026-12-30, with Kindex 0.56.0 and the Kinbase that asks
+  Kindex for its notes instead of opening its database, and without the Constrain, Pact and
+  Transmogrifier commands. That devshell has no Intel Mac build, so setup stops on an Intel Mac
+  before moving its checkout and says what to run instead. Kindex and Kinbase from an earlier
+  `--components kindex` give way to that devshell unless they are at its pins.
+- `factory-setup` clones the Factory of 2026-12-30 instead of the one of 2026-11-16. Its roles write
+  and challenge the contract themselves.
+- `factory receipts` also needs the names of the steps that run the tests, because a job is green
+  when it skipped them. **`jobs` maps each job to its steps now**, such as
+  `{"unit": ["Run the tests"]}`, and a list of jobs is refused. A step that was skipped, failed or
+  isn't there holds the build with `step-not-passed`. The receipt says which run, attempt and job
+  page it rests on.
+- `/build` reviews with the code passes and challenge lenses in `docs/standards/REVIEW.md`. It no
+  longer calls the `advocate` command.
+- `factory receipts` validates a build only if it can show that it runs on another account than the
+  keeper, with a token that only it can read. It needs `name`, `builders` and, for an `http` ledger,
+  `ledger_account` in its settings, and `--check` says whether they hold. It now also leaves builds
+  to somebody else that change existing tests or how they are tested. See
+  [Validating from GitHub's jobs](docs/CI-RECEIPTS.md).
+- `factory keeper` sends its Synedrion token to an `http` ledger on the same machine only while the
+  account in `ledger_account` holds the port, as `factory receipts` already did. **Add
+  `ledger_account` to the keeper's settings if their address starts with `http://`.** Without it
+  every keeper command refuses to load them. Requests to the ledger no longer go through a proxy.
+
+- `factory keeper` builds every task from its repository's remote. A task that is no prepared
+  request starts at the newest commit of the remote's default branch, fetched for that start,
+  instead of at whatever the checkout on the machine held. A task that waited for a merge now has
+  that merge without anyone pausing the keeper and pulling. **A checkout needs an `origin` that the
+  keeper's account can fetch from**: without one its tasks are held with `no-remote`, and without
+  an answer with `remote-unreachable`. Commits that nobody pushed are no longer in a build. The
+  `start` event names the `base` of every run.
+
 ### Fixed
 
+- The Orchestrator can file status reports on new runs. The channel now checks the run's
+  lifecycle record, and the weekly drill files its block at the cursor printed by `append`.
+
+- A question in a hosted lane takes only a lowercase `a` or `d`, and every hint says so.
+- A hosted lane says, at most once per question, that typed text was ignored because it is not `a` or
+  `d` alone. A blank row above every line the Factory writes there, and between two messages of
+  Muse's, keeps what follows an agent's `FACTORY_` line out of it.
+- A hosted lane counts as asking exactly while a question is open, and takes messages again after.
+- When a Muse turn ends, the questions it left open are refused, so the lane takes messages again.
+- An Antigravity coordinator seat reads the run's report status (`dash_status.py show` on its
+  own run, and `--help`) without waiting for a person, and as Validator prepares a report's
+  arguments (`update`, which writes nothing). Recording a report (`record`) asks.
+- A lane's sign-in check tells an unavailable agent, such as one the run was not set up with, from
+  a signed-out one. The launch is refused with exit 69 and shows the program's own message,
+  which the run's records leave out. It was reported as not signed in, with instructions to log in.
+- A hosted Muse or Antigravity lane keeps every open permission request and asks them one at a time.
+- A Codex Coder or Tester starts on a machine where a Codex plugin brings MCP servers. Turning such
+  a server off without naming its kind made Codex 0.180 refuse its whole configuration, so the
+  author's first launch ended. Failed Codex probes now report the command, exit code and at most
+  a setting name or file position. Run the command to see the full error.
+- Antigravity seats can run `escalate.py post --root RUN` unasked with `--root` first and their
+  own run folder, or request `post --help`. Paths with spaces are quoted. Duplicate roots fail.
+  The Validator's prompt tells it to press no key in the Orchestrator's window, where Escape ends a
+  turn for good.
+- The sampler reads the files an author's prompt points to, and the calls Codex makes from a script
+  of its own. It blamed the Validator for facts the task file held and for Kindex calls it did make.
+  Findings cite the file containing the words. Only Escape or C-c sent to the Orchestrator's
+  window from 30 seconds before through 120 seconds after its last act is a possible cause.
+  Other times and unverified targets go unmentioned. A stopped run prints a shell command
+  preserving the week and judge.
+- The seat and lane readers require both adjacent bypass options, in either order, even when
+  the heading has scrolled away.
+- The Factory recognises the folder-trust question Codex 0.180 asks ("Trust this folder?"), so a
+  seat that stands at it is reported again.
+- A refused request for a web address without a scheme (`user:password@host/path?token=...`) no
+  longer leaves its sign-in, query or fragment in the refusal and the recorded need. An address is
+  cleaned whole before it is cut to length, and one whose parts cannot be told apart is not shown.
+- A keeper whose machine setup refuses every start says `setup-refused` once and claims nothing,
+  instead of asking for a sign-in.
+- `factory keeper` no longer leaves a run in `working` when its Validator opened the draft and went
+  idle without closing the run. It reminds that Validator of the stop command, so the run reaches
+  `review` with nobody typing anything. The first reminder waits until the Validator's turn and its
+  own background work are over, and a pull request that is not proven to be the run's own is no
+  reason to send it.
+- `factory resume RUN --seat orchestrator` works from the `factory` command. Only
+  `harness/run_record.py` took `--seat`.
+- When an Orchestrator ends or a run's session is gone, the restart command that the Validator is
+  given reaches the Factory that holds the run. It always said `factory`, which on a machine that
+  `factory-setup` prepared is the devshell's, and that one can't read a run a checkout started.
+- `/build` and the Validator's prompt call Factory's own Python. They called `python`, which a Mac
+  doesn't have by default.
+- `factory receipts` works with Python and a copy of Factory alone, as its setup says. It passed
+  `--check` and then ended at its first question to GitHub, for want of the `jsonschema` package.
+- A copy of Factory that another account owns, such as one that root installed, knows its own
+  commit again. `factory version` said `revision unknown` there, and each run's `factory_version`
+  had no revision, so nobody could tell which Factory built a pull request.
+- Connecting Kinbase no longer writes into Kinbase's private store. `factory-setup` used to
+  open that database and insert a clock; it now asks Kinbase whether it has one, which it does
+  once it has verified a signed snapshot. A Kinbase without one stops the step with what to do.
+  A dry run does not ask, and a Kinbase that does not answer is no longer called too old.
+- `factory cleanup --compact` removes a disposable validation copy whose `.kin/` and
+  `.factory/` files match the validated commit. It refused every copy of a target that
+  tracks either folder. State a check added or changed there is still retained, and the
+  refusal names the path (#255).
+- `factory keeper` looks whether the configured Validator can be woken and resumed before it claims
+  a task. With one that can't, it claimed the next task and gave it back on every pass. Now it
+  claims nothing and says `validator-unsupported` once, with the agent's name.
 - Codex lanes now report their turns, so the watchdog no longer stops a lane that finished
   its turn and waits at its prompt as hung. Codex skipped the lane's report hooks unless
   someone trusted them with `/hooks` or `FACTORY_SEAT_TRUST=1`; each Codex lane is now

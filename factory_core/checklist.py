@@ -63,6 +63,12 @@ class ChecklistItemResult:
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> ChecklistItemResult:
+        """Read the observed boolean without coercing other values into passing evidence."""
+
+        passed = raw.get("passed")
+        if not isinstance(passed, bool):
+            raise ValueError("checklist item 'passed' must be a boolean")
+
         recorded_at_raw = raw.get("recorded_at", 0)
         try:
             recorded_at = int(recorded_at_raw)
@@ -71,7 +77,7 @@ class ChecklistItemResult:
         evidence_raw = raw.get("evidence")
         return cls(
             id=str(raw.get("id", "")),
-            passed=bool(raw.get("passed", False)),
+            passed=passed,
             detail=str(raw.get("detail", "")),
             recorded_at=recorded_at,
             evidence=EvidenceIntegrity.from_dict(
@@ -124,22 +130,25 @@ def verify_checklist(
     resulting manifest. Unknown result ids are reported but do not satisfy a required item.
     """
 
-    required_list = tuple(
-        normalize_checklist_id(item_id)
-        for item_id in required_item_ids
-        if normalize_checklist_id(item_id)
-    )
-    required = tuple(dict.fromkeys(required_list))
     integrity: list[str] = []
     gaps: list[str] = []
     failures: list[str] = []
     reports: list[str] = []
     satisfied: list[str] = []
 
+    required_list: list[str] = []
+    for raw_id in required_item_ids:
+        item_id = normalize_checklist_id(raw_id)
+        if not item_id:
+            integrity.append("checklist-required-item-id-missing")
+            continue
+        required_list.append(item_id)
+
+    required = tuple(dict.fromkeys(required_list))
     if len(required_list) != len(required):
         integrity.append("checklist-required-item-duplicate")
 
-    indexed: dict[str, ChecklistItemResult] = {}
+    indexed: dict[str, list[ChecklistItemResult]] = {}
     for captured_result in results:
         item_id = normalize_checklist_id(captured_result.id)
         if not item_id:
@@ -147,37 +156,39 @@ def verify_checklist(
             continue
         if item_id in indexed:
             integrity.append(f"checklist-item-duplicate:{item_id}")
-            continue
-        indexed[item_id] = captured_result
+        indexed.setdefault(item_id, []).append(captured_result)
         if item_id not in required:
             reports.append(f"checklist-item-outside-definition:{item_id}")
 
     for item_id in required:
-        result_record = indexed.get(item_id)
-        if result_record is None:
+        observations = indexed.get(item_id)
+        if not observations:
             gaps.append(f"checklist-item-missing:{item_id}")
             continue
 
-        item_has_gap = False
-        item_has_integrity_issue = False
-        if result_record.recorded_at <= 0:
-            gaps.append(f"checklist-item-recorded-at-missing:{item_id}")
-            item_has_gap = True
+        # A duplicate blocks satisfaction but each observation can reveal a defect.
+        item_satisfied = len(observations) == 1
+        for result_record in observations:
+            if result_record.recorded_at <= 0:
+                gaps.append(f"checklist-item-recorded-at-missing:{item_id}")
+                item_satisfied = False
 
-        evidence = result_record.evidence
-        if evidence is None or not evidence.present:
-            gaps.append(f"checklist-item-evidence-missing:{item_id}")
-            item_has_gap = True
-        elif not evidence.verify():
-            integrity.append(f"checklist-item-evidence-digest-mismatch:{item_id}")
-            item_has_integrity_issue = True
-        elif not evidence.verifies_binding(result_record.authority_body(subject_digest)):
-            integrity.append(f"checklist-item-evidence-subject-mismatch:{item_id}")
-            item_has_integrity_issue = True
+            evidence = result_record.evidence
+            if evidence is None or not evidence.present:
+                gaps.append(f"checklist-item-evidence-missing:{item_id}")
+                item_satisfied = False
+            elif not evidence.verify():
+                integrity.append(f"checklist-item-evidence-digest-mismatch:{item_id}")
+                item_satisfied = False
+            elif not evidence.verifies_binding(result_record.authority_body(subject_digest)):
+                integrity.append(f"checklist-item-evidence-subject-mismatch:{item_id}")
+                item_satisfied = False
 
-        if not result_record.passed:
-            failures.append(f"checklist-item-failed:{item_id}")
-        elif not item_has_gap and not item_has_integrity_issue:
+            if not result_record.passed:
+                failures.append(f"checklist-item-failed:{item_id}")
+                item_satisfied = False
+
+        if item_satisfied:
             satisfied.append(item_id)
 
     return ChecklistReport(

@@ -9,6 +9,7 @@ import sys
 import time
 import uuid
 from dataclasses import dataclass
+from fractions import Fraction
 
 
 def generation(value: str) -> str:
@@ -73,7 +74,8 @@ class Pressure:
                 or not all(map(finite, (self.load1, self.started, self.sampled, now, max_age)))
                 or self.load1 < 0 or max_age <= 0
                 or not 0 <= self.started <= self.sampled <= now
-                or now - self.started > max_age):
+                # Float subtraction can round a stale age down to the limit.
+                or Fraction(now) - Fraction(self.started) > Fraction(max_age)):
             raise ValueError("invalid, stale, future or slow pressure observation")
         return self.load1 / self.cpus
 

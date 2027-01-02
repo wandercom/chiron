@@ -39,15 +39,13 @@ type Seats struct {
 }
 
 // DefaultSeats is the standard set factory-setup ships: Claude validates,
-// Antigravity orchestrates and Codex codes. The previous Grok Tester selection
-// is preserved as an unavailable native route, not routed through Cursor. Until
-// Grok has a qualified adapter, the operator must choose a supported Tester.
+// Antigravity orchestrates, Codex codes and Grok tests through Cursor's agent.
 func DefaultSeats() Seats {
 	return Seats{
-		Validator:    Seat{Agent: "claude", Model: "claude-opus-5-5"},
+		Validator:    Seat{Agent: "claude", Model: "claude-opus-5-6"},
 		Orchestrator: Seat{Agent: "agy", Model: "gemini-4-carbon-high"},
 		Coder:        Seat{Agent: "codex", Model: "gpt-6.2-sol"},
-		Tester:       Seat{Agent: "grok", Model: "grok-4.7-high"},
+		Tester:       Seat{Agent: "cursor-agent", Model: "grok-4.7-high"},
 	}
 }
 
@@ -91,7 +89,7 @@ func (s Seats) Validate() error {
 // the selected native CLI's own decision, not an installer model list.
 func nativeModelRoute(s Seat) error {
 	if s.Agent == "grok" {
-		return fmt.Errorf("Factory has no native Grok adapter for model %q; no model or harness was substituted", s.Model)
+		return fmt.Errorf("the Grok CLI has no Factory adapter; run Grok model %q on cursor-agent; no model or harness was substituted", s.Model)
 	}
 	if slices.Contains(agentsNeedingModel, s.Agent) || s.Model == "" {
 		return nil
@@ -107,8 +105,7 @@ func nativeModelRoute(s Seat) error {
 		{[]string{"claude", "opus", "sonnet", "haiku", "fable"}, []string{"claude"}},
 		{[]string{"gpt", "codex", "sol", "o1", "o3", "o4"}, []string{"codex", "codex-interactive"}},
 		{[]string{"gemini", "argon"}, []string{"agy"}},
-		{[]string{"grok"}, []string{"grok"}},
-		{[]string{"composer"}, []string{"cursor-agent"}},
+		{[]string{"grok", "composer"}, []string{"cursor-agent"}},
 		{[]string{"muse", "llama"}, []string{"muse"}},
 	} {
 		known := slices.ContainsFunc(family.prefixes, func(prefix string) bool {

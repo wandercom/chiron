@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from factory_runtime import cli
 from harness import run_record
 
 _RUN = subprocess.run  # tests below replace subprocess.run; reading a launcher is not a seat
@@ -181,8 +182,8 @@ def test_agy_coordinator_is_manual_native_without_print_or_permission_bypass(lau
 
 
 def test_agy_seat_python3_is_the_factory_interpreter(launch, monkeypatch):
-    # Its allow rules accept `python3 <script>`, so `python3` on its PATH must be this one,
-    # not an older system Python; other seats keep their PATH as it was.
+    # Both seats preserve the operator's command order and append missing system tools.
+    # AGY's rules accept `python3 <script>`, so it also puts Factory's interpreter first.
     _, _, binary, capture, _, execute = launch
     agy = binary / "agy"
     agy.write_text(agy.read_text().replace(
@@ -190,11 +191,12 @@ def test_agy_seat_python3_is_the_factory_interpreter(launch, monkeypatch):
         "import json, os, sys\n"
         "if '--help' in sys.argv:\n    print('--settings --mode')\n    sys.exit(0)\n",
     ))
-    monkeypatch.setenv("FACTORY_SYSTEM_ONE_PROFILE", "0")
     calls = capture()
     env = execute(calls, "orchestrator")["env"]
-    assert env["PATH"].split(os.pathsep)[0] == str(Path(sys.executable).parent)
-    assert execute(calls, "validator")["env"]["PATH"] == os.environ["PATH"]
+    operator_path = os.environ["PATH"].split(os.pathsep)
+    expected_path = [*operator_path, "/usr/sbin", "/sbin"]
+    assert env["PATH"].split(os.pathsep) == [str(Path(sys.executable).parent), *expected_path]
+    assert execute(calls, "validator")["env"]["PATH"].split(os.pathsep) == expected_path
 
 
 def test_agy_orchestrator_observes_another_review_until_inbox_polling_stops(launch, monkeypatch):
@@ -207,7 +209,6 @@ def test_agy_orchestrator_observes_another_review_until_inbox_polling_stops(laun
         "import json, os, sys\n"
         "if '--help' in sys.argv:\n    print('--settings --mode')\n    sys.exit(0)\n",
     ))
-    monkeypatch.setenv("FACTORY_SYSTEM_ONE_PROFILE", "0")
     calls = capture()
     prompt = execute(calls, "orchestrator")["argv"][-1]
     instructions = prompt.split("Continuously read all lane activity using ", 1)[1]
@@ -713,6 +714,74 @@ def test_a_restarted_claude_orchestrator_gets_its_inbox_wake_back_once(launch, m
         assert [c[c.index("-n") + 1] for c in calls if "new-window" in c] == opened
 
 
+@pytest.fixture
+def watchers(monkeypatch):
+    """The real watcher of each start, ended with the test: the tmux here cannot answer it."""
+    started, spawn = [], subprocess.Popen
+
+    def popen(argv, **kwargs):
+        process = spawn(argv, **kwargs)
+        if "harness.run_lifecycle" in argv:
+            started.append(process)
+        return process
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    yield started
+    for process in started:
+        process.kill()
+        process.wait()
+
+
+@pytest.mark.parametrize("ends", ["before", "between"])
+def test_no_seat_starts_once_the_keepers_claim_is_ending(launch, monkeypatch, watchers, ends):
+    """The checks before a launch can take minutes, and another machine may then own the
+    task. The claim is looked at again right before each seat."""
+    from harness import keeper_prepare
+
+    root = launch[0]
+    calls = _seats(monkeypatch)
+    keeper_prepare.set_stop_at(root, time.time() + 600 if ends == "between" else 0)
+    fixture = subprocess.run
+
+    def slow(argv, **kwargs):
+        if "new-session" in argv:
+            keeper_prepare.set_stop_at(root, 0)
+        return fixture(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", slow)
+    with pytest.raises(ValueError, match="claim on this run is ending"):
+        run_record.start(root.parent, "task")
+    opened = [c for c in calls if "new-session" in c or "new-window" in c]
+    assert len(opened) == (ends == "between")
+    assert any("kill-session" in c for c in calls) == (ends == "between")
+
+
+@pytest.mark.parametrize("fails", ["at once", "after a seat"])
+def test_a_keepers_run_opens_no_seat_without_its_watcher(launch, monkeypatch, watchers, fails):
+    """Whatever happens to the keeper, something outside it has to be able to stop the run."""
+    from harness import keeper_prepare, run_lifecycle
+
+    root = launch[0]
+    calls = _seats(monkeypatch)
+    keeper_prepare.set_stop_at(root, time.time() + 600)
+    if fails == "at once":
+        monkeypatch.setattr(run_lifecycle, "GUARD_READY_SECONDS", 0)
+    fixture = subprocess.run
+
+    def seat(argv, **kwargs):
+        if "new-session" in argv:
+            watchers[0].kill()
+            watchers[0].wait()
+        return fixture(argv, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", seat)
+    with pytest.raises(ValueError, match="the run's watcher"):
+        run_record.start(root.parent, "task")
+    opened = [c for c in calls if "new-session" in c or "new-window" in c]
+    assert len(watchers) == 1 and len(opened) == (fails == "after a seat")
+    assert any("kill-session" in c for c in calls) == (fails == "after a seat")
+
+
 def test_a_resumed_run_wakes_its_seats_despite_an_earlier_completion_stop(launch, monkeypatch):
     # chiron#196: a stop left by an earlier seat kept a resumed run's Validator from being woken.
     from harness import inbox_wake
@@ -883,6 +952,38 @@ def test_a_restarted_orchestrator_that_fails_closes_only_its_window(launch, monk
     assert notice.endswith("--seat orchestrator")
 
 
+def test_a_notice_names_the_factory_that_holds_the_run(tmp_path, monkeypatch):
+    """The `factory` on PATH can be another installation, which cannot read this run."""
+    runs = tmp_path / "with space"
+    root = runs / "task"
+    root.mkdir(parents=True)
+    monkeypatch.delenv("FACTORY_ATTACH_VIA_CLI", raising=False)
+    command = run_record.operator_command("resume", "task", runs, "--seat", "orchestrator")
+    # No `factory` anywhere on PATH, and the command still reaches this checkout's launcher.
+    ran = _RUN(["/bin/sh", "-c", command], capture_output=True, text=True, cwd=tmp_path,
+               env={"PATH": "/usr/bin:/bin", "HOME": str(tmp_path)})
+    assert ran.returncode != 0 and "unrecognized" not in ran.stderr
+    assert str(root) in ran.stderr, ran.stderr
+    monkeypatch.setenv("FACTORY_ATTACH_VIA_CLI", "1")
+    assert shlex.split(run_record.operator_command("resume", "task", runs)) == [
+        "factory", "resume", "task", "--runs", str(runs)]
+
+
+@pytest.mark.parametrize("seat", [[], ["--seat", "orchestrator"]])
+def test_factory_resume_passes_the_seat_to_restart(tmp_path, monkeypatch, seat):
+    """The host's notices tell the Validator to run `factory resume RUN --seat orchestrator`."""
+    class Started(Exception):
+        pass
+
+    def execv(program, argv):
+        raise Started(argv[2:])
+
+    monkeypatch.setattr(cli.os, "execv", execv)
+    with pytest.raises(Started) as started:
+        cli.main(["resume", "task", "--runs", str(tmp_path), *seat])
+    assert started.value.args[0] == ["resume", "--runs", str(tmp_path), "--run", "task", *seat]
+
+
 def test_a_long_operator_path_still_starts_every_seat(launch, monkeypatch):
     # tmux refuses a command over ~16 KB ("command too long"); prop-1369 had an 11 KB PATH.
     root, _, _, capture, invocation, _ = launch
@@ -894,7 +995,16 @@ def test_a_long_operator_path_still_starts_every_seat(launch, monkeypatch):
     for role in ("validator", "orchestrator"):
         call, environment, _ = invocation(calls, role)
         assert len(call[-1].encode()) < 4096
-        assert environment["PATH"].endswith(long_path.split(":", 1)[1])
+        # Preserve every operator directory in order; only missing fixed system
+        # directories may follow it under the native PATH contract.
+        supplied = long_path.split(os.pathsep)
+        launched = environment["PATH"].split(os.pathsep)
+        operator_start = launched.index(supplied[0])
+        assert launched[operator_start:operator_start + len(supplied)] == supplied
+        assert launched[operator_start + len(supplied):] == [
+            system_dir for system_dir in ("/usr/bin", "/bin", "/usr/sbin", "/sbin")
+            if system_dir not in supplied
+        ]
         launcher = next((root / role).glob("launch-*.sh"))
         assert "gh-secret-value" not in launcher.read_text()
         assert ("GH_TOKEN" in environment) == (role == "validator")

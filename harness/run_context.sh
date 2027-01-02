@@ -120,3 +120,12 @@ factory_seat_env() {
   done
   printf ' CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION=false'
 }
+
+# Codex's settings for what the run rules say of Fast, as run_policy.codex_arguments gives
+# them to a coordinator. Without run rules the operator's own setting stands.
+factory_policy_codex_args() {
+  case "$1" in
+    off) printf '%s' '-c features.fast_mode=false -c service_tier=default -c features.ultrafast_mode=false' ;;
+    on) printf '%s' '-c features.fast_mode=true -c service_tier=fast -c features.ultrafast_mode=false' ;;
+  esac
+}

@@ -6,7 +6,9 @@ metered lane start reserves its ceiling in ``budget-reservations.jsonl`` before 
 ``tmux_lane.sh`` reserves a metered round's spend cap. Historical runtime callers may
 also reserve explicit ceilings; ordinary plan subscriptions do not require one. The ledger
 is a hash chain. A start whose ceiling takes total reservations past the objective budget
-is refused. A run with no objective budget cannot start a metered lane.
+is refused, unless the operator approved overage for the model (``[overage] approved``): then
+the start is recorded as ``over_budget`` and goes on, for as long as the approval stands. A run
+with no objective budget cannot start a metered lane.
 
   reserve   print ``sha256:<row hash>`` of the reservation (an exact replay of an existing
             reservation id returns the existing row); exit non-zero with the reason otherwise.
@@ -67,6 +69,7 @@ def reserve(
     generation: int,
     reservation_id: str,
     recovery: bool = False,
+    overage: bool = False,
 ) -> str:
     budget_microusd = objective_budget_microusd(metadata_path)
     if requested <= 0:
@@ -116,10 +119,14 @@ def reserve(
                 or prior.get("reserved_max_cost_microusd") != requested
             ):
                 raise BudgetRefused("budget reservation id was replayed with different scope")
+            if prior.get("over_budget") and not overage:
+                raise BudgetRefused("the reservation exceeds the objective budget and its "
+                                    "overage approval is gone")
             return "sha256:" + str(prior["hash"])
         if recovery:
             raise BudgetRefused("orphan recovery has no prior objective budget reservation")
-        if reserved + requested > budget_microusd:
+        over = reserved + requested > budget_microusd
+        if over and not overage:
             raise BudgetRefused("runner reservations exceed the objective budget")
         body: dict[str, object] = {
             "schema_version": SCHEMA,
@@ -132,9 +139,13 @@ def reserve(
             "objective_budget_microusd": budget_microusd,
             "prev_hash": previous,
         }
+        if over:
+            body["over_budget"] = True
         body["hash"] = hashlib.sha256(_canonical(body)).hexdigest()
+        size = os.fstat(fd).st_size
+        separator = "\n" if size and os.pread(fd, 1, size - 1) != b"\n" else ""
         stream.seek(0, os.SEEK_END)
-        stream.write(_canonical(body).decode() + "\n")
+        stream.write(separator + _canonical(body).decode() + "\n")
         stream.flush()
         os.fsync(stream.fileno())
     directory_fd = os.open(ledger_path.parent, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
@@ -157,6 +168,7 @@ def main(argv: list[str] | None = None) -> int:
     command.add_argument("--generation", type=int, required=True)
     command.add_argument("--reservation-id", required=True)
     command.add_argument("--recovery", choices=("0", "1"), default="0")
+    command.add_argument("--overage", choices=("approved", "off"), default="off")
     arguments = parser.parse_args(argv)
     try:
         print(
@@ -169,6 +181,7 @@ def main(argv: list[str] | None = None) -> int:
                 generation=arguments.generation,
                 reservation_id=arguments.reservation_id,
                 recovery=arguments.recovery == "1",
+                overage=arguments.overage == "approved",
             )
         )
         return 0

@@ -68,7 +68,10 @@ class _Scan:
     comparison_ids: dict[tuple[str, int, int], str | None] = field(default_factory=dict)
 
     def inspect(
-        self, path: str, owner: str | None, rules: dict[tuple[str, str], Row],
+        self,
+        path: str,
+        owner: str | None,
+        rules: dict[tuple[str, str], Row],
         authority: MutationPolicy,
     ) -> None:
         entry = self.snapshot.describe(path)
@@ -224,7 +227,7 @@ def _possible_moves(base: _Scan, head: _Scan) -> set[str]:
 
 
 def _comparison_identity(scan: _Scan, occurrence: Row) -> str | None:
-    """Ignore trivia for move detection only; evidence remains an exact byte witness."""
+    """Ignore formatting only for move detection, preserving exact byte witnesses."""
     proof = occurrence["call"]
     span = proof["span"]
     start, end = span["start_byte"], span["end_byte"]
@@ -233,25 +236,42 @@ def _comparison_identity(scan: _Scan, occurrence: Row) -> str | None:
         return scan.comparison_ids[anchor]
     data = scan.snapshot.contents[proof["blob"]][start:end]
     try:
-        tokens = []
+        tokens: list[bytes] = []
         for raw, _ in code_tokens(data, tsx=proof["path"].endswith(".tsx")):
             if raw in (b"`", b"jsx-element"):
                 return proof["span_sha256"]  # This lexer omits inert template and JSX text.
-            tokens.append(raw.hex())
+            if not scan.nested:
+                # Flat strings are unescaped. Only identifier keys can also be bare,
+                # so keep delimiters on values to distinguish "1" from 1.
+                if raw.startswith(b"'"):
+                    raw = b'"' + raw[1:-1] + b'"'
+                elif raw == b":" and tokens[-1].startswith(b'"'):
+                    tokens[-1] = tokens[-1][1:-1]
+                # A trailing comma adds no argument or object field in the flat grammar.
+                elif raw in (b")", b"}") and tokens[-1:] == [b","]:
+                    tokens.pop()
+            tokens.append(raw)
     except (ValueError, RecursionError):
         return proof["span_sha256"]
-    return digest_obj(tokens)
+    return digest_obj([token.hex() for token in tokens])
 
 
 def _identity_delta(
-    delta: Counter[str], base: _Scan, old: list[Row], head: _Scan, new: list[Row],
+    delta: Counter[str],
+    base: _Scan,
+    old: list[Row],
+    head: _Scan,
+    new: list[Row],
+    *,
+    compliant: set[str],
 ) -> tuple[bool, bool]:
     """Cancel byte-identical calls first; a remaining unverifiable identity is a gap."""
     old_ids = Counter(c["call"]["span_sha256"] for c in old)
     new_ids = Counter(c["call"]["span_sha256"] for c in new)
     uncertain = False
     for scan, calls, changed, sign in (
-        (base, old, old_ids - new_ids, -1), (head, new, new_ids - old_ids, 1),
+        (base, old, old_ids - new_ids, -1),
+        (head, new, new_ids - old_ids, 1),
     ):
         for call in calls:
             key = call["call"]["span_sha256"]
@@ -262,16 +282,25 @@ def _identity_delta(
                 uncertain = True
             else:
                 delta[identity] += sign * n
+                if not call["violation"]:
+                    compliant.add(identity)
     return old_ids != new_ids, uncertain
 
 
 def _shifts(
-    pairs: dict[Caller, tuple[Row, Row]], base: _Scan, head: _Scan, *, http: bool,
+    pairs: dict[Caller, tuple[Row, Row]],
+    base: _Scan,
+    head: _Scan,
+    *,
+    http: bool,
+    rule_kind: str,
 ) -> set[Caller]:
     """Withhold comparisons when opposing deltas could reflect a move between callers."""
     changes: dict[str, dict[Caller, int]] = {}
     changed_callers: set[Caller] = set()
     uncertain_callers: set[Caller] = set()
+    compliant: set[str] = set()
+    atomic_increases: set[Caller] = set()
     for caller, (before, after) in pairs.items():
         paired = before["count"] is not None and after["count"] is not None
         if not paired and not http:
@@ -283,21 +312,24 @@ def _shifts(
             if head.nested:
                 delta["total"] = len(new) - len(old)
                 delta["non-violations"] = delta["total"] - delta["violations"]
-        if head.nested:
-            # An unpaired caller contributes observed identities, not a made-up count
-            # for the missing side. It can still exchange a call with a paired one.
-            changed, uncertain = _identity_delta(delta, base, old, head, new)
-            if changed:
-                changed_callers.add(caller)
-            if uncertain:
-                uncertain_callers.add(caller)
+            elif rule_kind == "required-atomic-argument" and delta["violations"] > 0:
+                atomic_increases.add(caller)
+        # Equal counts can hide exchanges, even between two compliant calls.
+        # Unpaired HTTP callers still contribute their observed call identities.
+        changed, uncertain = _identity_delta(delta, base, old, head, new, compliant=compliant)
+        if changed:
+            changed_callers.add(caller)
+        if uncertain:
+            uncertain_callers.add(caller)
         for key, change in delta.items():
             if change:
                 changes.setdefault(key, {})[caller] = change
     shifted = changed_callers if uncertain_callers else set()
-    for deltas in changes.values():
+    for key, deltas in changes.items():
         if min(deltas.values()) < 0 < max(deltas.values()):
-            shifted.update(deltas)
+            # A compliant atomic call stays compliant across paths. Its move cannot
+            # explain a separate increase, but still affects the other caller.
+            shifted.update(deltas.keys() - atomic_increases if key in compliant else deltas)
     return shifted
 
 
@@ -340,12 +372,13 @@ def mutations(scope: ReviewScope, authority: MutationPolicy) -> Row:
             key: (base.side((rule_id, *key), http=http), head.side((rule_id, *key), http=http))
             for key in sorted(callers)
         }
-        shifted = _shifts(pairs, base, head, http=http)
+        shifted = _shifts(pairs, base, head, http=http, rule_kind=rule["kind"])
         # A disappearing or newly introduced declaration can exchange calls with an
         # existing caller. Its null count must never shield the other end of a move.
         unpaired = http and any(
             side["reason"] in ("scope-ambiguous", "missing-comparison-source")
-            for pair in pairs.values() for side in pair
+            for pair in pairs.values()
+            for side in pair
         )
         for (path, function), (before, after) in pairs.items():
             reason = None
@@ -408,10 +441,20 @@ def mutations(scope: ReviewScope, authority: MutationPolicy) -> Row:
         coverage.update(
             evidence_kind="declared-owner-http",
             not_verified=[
-                "cross-module-resolution", "runtime-resolution", "client-object-identity",
-                "configured-host", "fetch", "transforms", "transmitted-body", "execution",
-                "runtime-authority", "transitive-semantics", "atomicity", "transactions",
-                "sql", "storage",
+                "cross-module-resolution",
+                "runtime-resolution",
+                "client-object-identity",
+                "configured-host",
+                "fetch",
+                "transforms",
+                "transmitted-body",
+                "execution",
+                "runtime-authority",
+                "transitive-semantics",
+                "atomicity",
+                "transactions",
+                "sql",
+                "storage",
             ],
         )
     return dict(

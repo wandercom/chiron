@@ -40,6 +40,7 @@ from jev_screen import ScreenError, screen_pending  # noqa: E402
 from lane_dialogue import (  # noqa: E402 - adjacent harness module
     LaneDialogueError,
     pending_questions,
+    question_notice,
     record_question,
 )
 from legacy_abandonment import (  # noqa: E402 - load the adjacent harness module
@@ -78,10 +79,16 @@ SEAT_ATTENTION_PATTERNS: dict[str, re.Pattern[str]] = {
     # A folder-trust dialog: Claude Code's and Codex's first-launch prompt for a workdir.
     "folder_trust": re.compile(
         r"Do you trust the (?:files|contents) (?:in|of) this (?:folder|directory)|"
-        r"Yes, I trust this folder|allow Codex to work in this folder"
+        r"Yes, I trust this folder|allow Codex to work in this folder|"
+        r"(?m:^[\s\u203a>]*(?:\d+[.)]\s*)?Trust and continue\s*$)"
     ),
-    # A fresh Claude Code may show this after the user selected bypass permissions.
-    "bypass_permissions": re.compile(r"running in Bypass Permissions mode"),
+    # A fresh Claude Code may show this after the user selected bypass permissions. At 80 columns
+    # its heading is 16 rows up, out of reach of the rows read, so its option row names it too (a
+    # Validator stood there for 74 min, unseen, on 2027-01-01).
+    "bypass_permissions": re.compile(
+        r"running in Bypass Permissions mode|"
+        r"^[\s\u276f>]*(?:\d+[.)]\s*)?Yes, I accept\s*$"
+    ),
     # A provider usage or quota limit: the seat looks alive and does nothing until it resets.
     # Anchored on each provider's own dialog line, never on words ordinary output also uses
     # ("rate limit reached", "resets in 5 m"): Claude Code and Codex print "You've hit your usage
@@ -471,16 +478,14 @@ class Dispatcher:
                         f"{question['question_id']} from {window}: {question['text']}",
                         wake=True,
                     )
-                    self.notify_validator(
-                        f"FACTORY_QUESTION_PENDING {question['question_id']} from {window}: "
-                        "answer it through lane_dialogue"
-                    )
+                    self.notify_validator("worker-question", *question_notice(question))
             for line in fresh.splitlines()[-25:]:
                 key = f"{window}:done:{hashlib.sha256(line.encode()).hexdigest()[:12]}"
                 if LANE_DONE_RE.search(line) and key not in self.notified:
                     self.notified.add(key)
                     self.event("lane_done", f"{window}: {line.strip()[:200]}", wake=True)
                     self.notify_validator(
+                        "lane-status", f"lane-done:{key.replace(':done:', ':')}",
                         f"FACTORY_LANE_DONE {window}: the lane reported DONE; evaluate it"
                     )
 
@@ -584,13 +589,14 @@ class Dispatcher:
         """Platform permission prompts belong to the operator, not a screen scraper."""
         return False
 
-    def notify_validator(self, notice: str) -> None:
-        """Retain notices even if the agent has exited; never type prose into its pane."""
-        from run_record import message
+    def notify_validator(self, kind: str, notice_id: str, notice: str) -> None:
+        """Through the Validator's input path (validator_input): recorded as owed even if the
+        agent has exited, told once by id, retried until delivered; never typed into its pane."""
+        import validator_input
         try:
-            message(self.root, "validator", "dispatcher", notice,
-                    log=os.environ.get("FACTORY_LOG", os.devnull))
-        except (OSError, ValueError) as error:
+            validator_input.notify(self.root, notice_id, kind, "dispatcher", notice,
+                                   wait_s=validator_input.run_record.SUPERVISOR_WAIT_S)
+        except (OSError, ValueError, validator_input.AttentionGateError) as error:
             self.event("validator_notice_failed", str(error)[:300], wake=False)
 
     def record_pane_delta(self, window: str, tail: str) -> None:
@@ -1015,6 +1021,9 @@ def observe(root: pathlib.Path, previous: dict, inbox: str | None = None) -> dic
                       *(root / "tmux-lanes").glob("*-exits.jsonl"),
                       *(root / "tmux-lanes").glob("*-launch.jsonl"),
                       root / "validator" / "inbox.jsonl", root / "orchestrator" / "inbox.jsonl",
+                      # Coder and Tester needs (harness/lane_needs.py): the Orchestrator
+                      # diagnoses each one before the Validator answers it.
+                      root / "needs" / "journal.jsonl",
                       *(root / "provenance").glob("*.json")]
     entries, cursors = [], dict(previous)
     for path in sorted(set(candidates)):

@@ -40,6 +40,7 @@ from run_guidance import (  # noqa: E402
 from run_guidance import (  # noqa: E402
     assessment_state as guidance_assessment_state,
 )
+from run_record import SCHEMAS  # noqa: E402
 
 
 class OrchestratorChannelError(RuntimeError):
@@ -226,6 +227,15 @@ def progress_review_every(harness: Mapping[str, Any]) -> int | None:
     return every
 
 
+def _check_activity_cursor(row: Mapping[str, object], expected_cursor: int) -> None:
+    # JSON true and 1.0 both compare equal to 1 in Python.
+    cursor = row.get("cursor")
+    if not isinstance(cursor, int) or isinstance(cursor, bool):
+        raise OrchestratorChannelError("activity journal cursor must be an integer")
+    if cursor != expected_cursor:
+        raise OrchestratorChannelError("activity journal cursor is not contiguous")
+
+
 def progress_review_due(
     activity_rows: Sequence[Mapping[str, object]],
     report_rows: Sequence[Mapping[str, object]],
@@ -245,22 +255,25 @@ def progress_review_due(
         assessment = row.get("assessment")
         if not isinstance(assessment, dict):
             continue
-        cursor = int(assessment.get("through_cursor") or 0)
-        if cursor >= through:
+        cursor = assessment.get("through_cursor")
+        if not isinstance(cursor, int) or isinstance(cursor, bool):
+            continue
+        if cursor < 1 or cursor > len(activity_rows) or cursor >= through:
             continue
         previous = max(previous, cursor)
         if assessment.get("progress_review") is not None:
             reviewed = max(reviewed, cursor)
     ticks = 0
-    for row in activity_rows:
-        position = row.get("cursor")
-        if not isinstance(position, int) or position > through:
+    crossed_boundary = False
+    for position, row in enumerate(activity_rows, start=1):
+        _check_activity_cursor(row, position)
+        if position > through:
             continue
         if position > previous and row.get("kind") in _PROGRESS_BOUNDARY_KINDS:
-            return True
+            crossed_boundary = True
         if position > reviewed and row.get("kind") == "cadence":
             ticks += 1
-    return ticks >= every
+    return crossed_boundary or ticks >= every
 
 
 def progress_review_due_now(root: pathlib.Path, through: int) -> bool | None:
@@ -493,8 +506,7 @@ def _validate_activity_rows(rows: Sequence[Mapping[str, object]]) -> int:
     for row in rows:
         if set(row) != expected or row.get("schema_version") != _ACTIVITY_SCHEMA:
             raise OrchestratorChannelError("activity journal has a malformed row")
-        if row.get("cursor") != expected_cursor:
-            raise OrchestratorChannelError("activity journal cursor is not contiguous")
+        _check_activity_cursor(row, expected_cursor)
         if row.get("kind") not in _ACTIVITY_KINDS or not _activity_source(row.get("source")):
             raise OrchestratorChannelError("activity journal has an invalid kind or source")
         detail = _bounded_text(row.get("detail"), field="activity detail", maximum=8192)
@@ -586,14 +598,30 @@ def _read_harness(root: pathlib.Path) -> dict[str, Any]:
         with os.fdopen(descriptor, encoding="utf-8") as stream:
             descriptor = -1
             document = json.load(stream)
-    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+    except (ValueError, RecursionError) as exc:
         raise OrchestratorChannelError("harness state is not valid UTF-8 JSON") from exc
     finally:
         if descriptor >= 0:
             os.close(descriptor)
-    if not isinstance(document, dict) or document.get("status") not in _HARNESS_STATES:
-        raise OrchestratorChannelError("harness status is missing or invalid")
+    if not isinstance(document, dict):
+        raise OrchestratorChannelError("harness.json must contain a run record")
+    if "status" in document:
+        status = document["status"]
+        if not isinstance(status, str) or status not in _HARNESS_STATES:
+            raise OrchestratorChannelError("harness status is invalid")
+    elif (
+        document.get("schema_version") not in SCHEMAS
+        or document.get("run_id") != root.resolve().name
+    ):
+        raise OrchestratorChannelError("unsupported harness schema or mismatched run_id")
     return document
+
+
+def _harness_state(root: pathlib.Path, harness: Mapping[str, Any]) -> str:
+    """A terminal entry overrides every valid retained status, even during teardown."""
+    if os.path.lexists(root / "lifecycle-terminal.json"):
+        return "closed"
+    return str(harness.get("status", "open"))
 
 
 def _guidance_expected(root: pathlib.Path, harness: Mapping[str, Any]) -> dict[str, Any] | None:
@@ -970,7 +998,7 @@ def record_assessment(root: pathlib.Path, value: object) -> dict[str, Any]:
         assessment = _validate_assessment(
             value,
             highwater=highwater,
-            current_harness_state=str(harness["status"]),
+            current_harness_state=_harness_state(root, harness),
             pending_lane_questions=pending,
             guidance_expected=_guidance_expected(root, harness),
         )

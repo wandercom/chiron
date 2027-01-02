@@ -16,6 +16,7 @@ import sys
 import time
 import unicodedata
 from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -29,6 +30,10 @@ REASONS = ("not-configured", "failed", "not-attempted")
 SUMMARY_LIMIT = 280
 LEDGER_LOCK_TIMEOUT = 0.5
 _INSTANCE = re.compile(r"[0-9a-f]{48}")
+
+# A replacement wrapper starts fresh even if the previous one lost its exit
+# write. This context only filters native hooks. Status always replays the ledger.
+_active_validators = ContextVar[frozenset[Path]]("active_validators", default=frozenset())
 
 
 class LedgerBusy(OSError):
@@ -138,6 +143,7 @@ def instruction(run: str, seat: str, *, binding: dict | None = None,
             "--not-delivered not-configured or --not-delivered failed and carry on. "
             "Do not replay uncertain writes. The controller's claim proves no delivery."
         ) + boundaries
+    # An older run keeps the words it was started with: its saved prompt is compared on resume.
     update_target = "--root RUN_DIRECTORY" if instance is not None else "--run RUN"
     return (
         "Use your own already-configured Dash MCP connector for the run's one official "
@@ -335,7 +341,13 @@ def _ledger(directory, seat, *, write=False):
 
 
 def _append(stream, row):
-    stream.write((json.dumps(row) + "\n").encode())
+    """Keep a readable final record separate even if its newline is missing."""
+    separator = b""
+    if stream.seek(0, os.SEEK_END):
+        stream.seek(-1, os.SEEK_END)
+        if stream.read(1) != b"\n":
+            separator = b"\n"
+    stream.write(separator + (json.dumps(row) + "\n").encode())
     return row
 
 
@@ -435,7 +447,7 @@ def _recover_orphans(origin_stream, validator_stream, run, seat, occurrence, las
     return occurrence, last
 
 
-def _append_observation(root, run, seat, row, *, dedupe):
+def _append_observation(root, run, seat, row, *, dedupe_against: tuple[str, ...]):
     directory = Path(root) / "dash-status"
     with _ledger(directory, seat, write=True) as stream:
         last = None
@@ -443,7 +455,8 @@ def _append_observation(root, run, seat, row, *, dedupe):
         for line in stream:
             prior = _parse(line, run, seat)
             if prior["source"] == "observed":
-                last = prior["state"]
+                if prior["state"] in dedupe_against:
+                    last = prior["state"]
                 occurrence += 1
         if seat != "validator" and row["state"] in _CROSS_SEAT_DUE:
             row["event_id"] = os.urandom(16).hex()
@@ -454,7 +467,7 @@ def _append_observation(root, run, seat, row, *, dedupe):
                     occurrence, last = _recover_orphans(
                         stream, ordering, run, seat, occurrence, last
                     )
-                    if dedupe and last == row["state"]:
+                    if dedupe_against and last == row["state"]:
                         return None
                     if row["state"] in _CROSS_SEAT_DUE:
                         _mark_cross_seat_due(ordering, run, seat, row, occurrence + 1)
@@ -462,7 +475,7 @@ def _append_observation(root, run, seat, row, *, dedupe):
                 # The origin observation is independent of the ordering ledger.
                 # Do not turn a broken or busy Validator ledger into a lost exit.
                 row["ordering_unavailable"] = True
-        if dedupe and last == row["state"]:
+        if dedupe_against and last == row["state"]:
             return None
         return _append(stream, row)
 
@@ -472,18 +485,26 @@ def record(root, seat, state, summary="", *, delivered, reason=None, source="age
     row = _row(run, seat, state, summary, delivered, reason, source,
                datetime.now(UTC).isoformat())
     if source == "observed":
-        saved = _append_observation(root, run, seat, row, dedupe=False)
+        saved = _append_observation(root, run, seat, row, dedupe_against=())
         assert saved is not None
         return saved
     with _ledger(Path(root) / "dash-status", seat, write=True) as stream:
+        # A receipt must remain readable through show, even after an interrupted write.
+        for line in stream:
+            _parse(line, run, seat)
         return _append(stream, row)
 
 
 def observe(root, seat, state) -> dict | None:
+    return _observe(root, seat, state, dedupe_against=STATES)
+
+
+def _observe(root, seat, state, *, dedupe_against: tuple[str, ...]) -> dict | None:
     run = _run(root)
     row = _row(run, seat, state, "", False, "not-attempted", "observed",
                datetime.now(UTC).isoformat())
-    return _append_observation(root, run, seat, row, dedupe=True)
+    return _append_observation(root, run, seat, row, dedupe_against=dedupe_against)
+
 
 def status(root) -> dict:
     run = _run(root)
@@ -497,6 +518,7 @@ def status(root) -> dict:
                           last_agent=None, last_observed=None)
         due = False
         last_due = None
+        completion_active = False
         observed_count = 0
         try:
             with _ledger(Path(root) / "dash-status", seat) as stream:
@@ -504,6 +526,8 @@ def status(root) -> dict:
                     row = _parse(line, run, seat)
                     item["rows"] = count
                     source = row["source"]
+                    completion_active = _completion_covers_exits(row, completion_active)
+                    covered_exit = row["state"] == "ended" and completion_active
                     if source == "due":
                         event_id = row.get("event_id")
                         identifier = (row["origin_seat"], event_id if event_id is not None
@@ -511,9 +535,7 @@ def status(root) -> dict:
                         if identifier in due_ids:
                             raise ValueError("duplicate reporting due marker")
                         due_ids[identifier] = (row["state"], row["occurrence"], row["ts"])
-                        # A genuine completed report already covers normal
-                        # subsequent lane exits, not a later blocker.
-                        if row["state"] != "ended" or not _delivered_completion(item):
+                        if not covered_exit:
                             last_due = row
                             due = True
                         continue
@@ -539,8 +561,7 @@ def status(root) -> dict:
                             matching_start = (row["state"] == "started"
                                               and last_agent.get("state") == "started"
                                               and last_agent.get("delivered") is True)
-                            if not matching_start and (row["state"] != "ended"
-                                                       or not _delivered_completion(item)):
+                            if not matching_start and not covered_exit:
                                 if not (due and last_due is not None
                                         and last_due["state"] != "started"
                                         and row["state"] == "started"):
@@ -571,19 +592,37 @@ def status(root) -> dict:
     return result
 
 
-def _delivered_completion(item):
-    last = item["last_agent"] or {}
-    return last.get("state") == "completed" and last.get("delivered") is True
+def _completion_covers_exits(row: dict, previously_covered: bool) -> bool:
+    """A reopened session can exit before its startup receipt arrives."""
+    if row["source"] == "agent":
+        return row["state"] == "completed" and row["delivered"] is True
+    return previously_covered and row["state"] != "started"
 
 
 def host_event(root, slot, note, state):
     """Keep failures visible in the seat log without changing native event handling."""
     seat = re.split(r"[.-]", slot, maxsplit=1)[0]
     try:
-        observe(root, seat, state)
+        if seat == "validator" and state in ("started", "ended"):
+            _observe_validator_session(Path(root), state)
+        else:
+            observe(root, seat, state)
     except (OSError, ValueError, KeyError, TypeError, RecursionError, OverflowError):
         report = dict(type="dash-status-write-failed", seat=seat, error="local ledger unavailable")
         note((json.dumps(report) + "\n").encode())
+
+
+def _observe_validator_session(root: Path, state: str) -> None:
+    active = _active_validators.get()
+    if state == "ended":
+        # SessionEnd closes the session even if its ledger write fails.
+        _active_validators.set(active - {root})
+        observe(root, "validator", state)
+        return
+    # Compaction can repeat SessionStart after a blocker in the same wrapper.
+    dedupe_against = ("started", "ended") if root in active else ()
+    _observe(root, "validator", state, dedupe_against=dedupe_against)
+    _active_validators.set(active | {root})
 
 
 def _command_record(args):
@@ -602,17 +641,28 @@ class _Parser(argparse.ArgumentParser):
         raise ValueError(message)
 
 
+class _Once(argparse.Action):
+    """An Antigravity seat may run `show --root <its run>` unasked, and its Validator `update`
+    too. Those rules are prefixes: a second --root or --run after one would name another run."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        given = vars(namespace)
+        if given[self.dest] is not None:
+            raise argparse.ArgumentError(self, "given more than once")
+        given[self.dest] = values
+
+
 def main() -> int:
     parser = _Parser()
     commands = parser.add_subparsers(dest="command", required=True)
     for name in ("instruction", "creation", "update", "task-id", "record", "show"):
         sub = commands.add_parser(name, allow_abbrev=False)
         if name in ("record", "show"):
-            sub.add_argument("--root", required=True)
+            sub.add_argument("--root", required=True, action=_Once)
         else:
             target = sub.add_mutually_exclusive_group(required=True)
-            target.add_argument("--run")
-            target.add_argument("--root")
+            target.add_argument("--run", action=_Once)
+            target.add_argument("--root", action=_Once)
             sub.add_argument("--seat", required=True)
         if name == "update":
             sub.add_argument("--expected-version", type=int)

@@ -62,12 +62,13 @@ def report(args: argparse.Namespace) -> dict[str, Any]:
         snapshots["base"], snapshots["head"], inventories, base,
         head_compiled=head if policy_only else None, policy_only=policy_only,
     )
+    config = CONFIG.copy()
     return dict(
         schema="factory-arch-layer-scan/1",
         requested=dict(base=args.base, head=args.head),
         scanner=dict(
-            name="arch-layer-scan", version="1", config=CONFIG,
-            config_sha256=digest_obj(CONFIG).removeprefix("sha256:"),
+            name="arch-layer-scan", version="1", config=config,
+            config_sha256=digest_obj(config).removeprefix("sha256:"),
         ),
         **result,
     )

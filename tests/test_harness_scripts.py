@@ -874,6 +874,29 @@ def test_relay_file_sends_one_line_pointer_with_the_exact_bytes_digest(tmp_path:
     assert f"sha256={digest}" in pointer and "Line two" not in pointer
 
 
+def test_relay_file_answer_is_one_escalation_response_through_the_input_path(
+    tmp_path: Path,
+) -> None:
+    """Follow-up to #125: the human's answer to an escalation reaches the Validator as an
+    escalation-response notice from them, told once however often it is relayed."""
+    env = {"HARNESS_DIR": str(tmp_path / ".harness"), "INJECT_FROM": "founder",
+           "PATH": os.environ.get("PATH", "/usr/bin:/bin")}
+    relay = ["bash", str(HARNESS / "relay_file.sh"), "testrun"]
+
+    def run(to: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run([*relay, to, "--answer", "core-1-sigstop"], input="Keep it.\n",
+                              cwd=tmp_path, capture_output=True, text=True, env=env, check=False)
+
+    for _ in range(2):
+        r = run("validator")
+        assert r.returncode == 0, r.stdout + r.stderr
+    [row] = read_chain(tmp_path / ".harness/runs/testrun/validator/inbox.jsonl")
+    assert row["sender"] == "founder"
+    assert row["text"].startswith("FACTORY_ESCALATION_RESPONSE (from founder) Answer to "
+                                  "core-1-sigstop: FACTORY_RELAY file=")
+    assert run("coder").returncode == 64
+
+
 def test_relay_file_applies_the_content_guards_to_the_file_bytes(tmp_path: Path) -> None:
     """The coder oracle-leak guard judges what the file says, not only the pointer line."""
     leak = tmp_path / "leak.txt"
@@ -1698,6 +1721,8 @@ def test_factory_starts_a_git_target_without_catalog_or_operational_abi(tmp_path
     repo = projection_fixture(tmp_path)
     root = tmp_path / ".factory/runs/runx"
     env, tmux_log = factory_ignition_env(tmp_path, root)
+    supplied_path = os.pathsep.join((str(tmp_path / "factory-bin"), "/bin", "/usr/bin"))
+    env["PATH"] = supplied_path
     r = run(
         ["bash", str(HARNESS / "factory.sh"), "runx", "some task", "--repo", str(repo)],
         tmp_path,
@@ -1710,6 +1735,7 @@ def test_factory_starts_a_git_target_without_catalog_or_operational_abi(tmp_path
     commands = tmux_log.read_text()
     assert "new-session" in commands and "new-window" in commands
     orchestrator = orchestrator_tmux_line(tmux_log)
+    assert f":{supplied_path}:/usr/sbin:/sbin " in orchestrator
     assert "--terminal" in orchestrator
     assert "--print" not in orchestrator and "--input-format" not in orchestrator
     assert str(root / "TASK.md") in orchestrator
@@ -1961,7 +1987,7 @@ def test_tmux_codex_lane_owns_local_git_and_drops_legacy_sandbox_flag(
     assert "--sandbox" not in coder_call
     # Kindex scoped to this lane's own copy of the private projection, never the operator's graph.
     lane_home = root / "tmux-lanes" / "coder-kindex-home"
-    assert "mcp_servers.kindex=" in coder_call and "kindex-lite" in coder_call
+    assert "mcp_servers.lane-kindex=" in coder_call and "kindex-lite" in coder_call
     assert str(lane_home.resolve()) in coder_call and str(lane.resolve()) in coder_call
     rows = read_chain(root / "tmux-lanes" / "coder-launch.jsonl")
     assert [row["status"] for row in rows] == ["planned", "active"]
@@ -2522,8 +2548,9 @@ def test_dispatcher_wakes_the_validator_once_per_lane_question_and_done(
     notices = read_chain(root / "validator/inbox.jsonl")
     assert len(notices) == 2
     question_id = read_chain(root / "dialogue/journal.jsonl")[0]["question_id"]
-    assert notices[0]["text"].startswith(f"FACTORY_QUESTION_PENDING {question_id} from tester")
-    assert notices[1]["text"].startswith("FACTORY_LANE_DONE tester")
+    assert notices[0]["text"].startswith("FACTORY_WORKER_QUESTION (from dispatcher) "
+                                         f"FACTORY_QUESTION_PENDING {question_id} from tester")
+    assert "FACTORY_LANE_DONE tester" in notices[1]["text"]
     assert all(row["sender"] == "dispatcher" for row in notices)
 
 
@@ -2568,9 +2595,9 @@ def test_dispatcher_watches_a_parallel_lane_instance_named_by_its_launch_journal
     assert sent == [], "parallel-lane notices must not invoke terminal delivery"
     notices = read_chain(root / "validator/inbox.jsonl")
     assert [row["text"].split(" ")[0] for row in notices] == [
-        "FACTORY_QUESTION_PENDING", "FACTORY_LANE_DONE"]
+        "FACTORY_WORKER_QUESTION", "FACTORY_LANE_STATUS"]
     assert "from tester-b" in notices[0]["text"]
-    assert notices[1]["text"].startswith("FACTORY_LANE_DONE tester-b")
+    assert "FACTORY_LANE_DONE tester-b" in notices[1]["text"]
 
 
 def test_dispatcher_does_not_treat_a_blocked_status_line_as_a_question(
@@ -4301,6 +4328,27 @@ def test_the_dispatcher_joins_wrapped_pane_rows_before_matching(
     assert argv[:2] == ["tmux", "capture-pane"] and "J" in argv[2]
 
 
+# As Claude Code 2.1.352 drew it on a seat's 80 columns (seen 2027-01-01).
+CLAUDE_BYPASS_AT_80_COLUMNS = """\
+  WARNING: Claude Code running in Bypass Permissions mode
+
+  In Bypass Permissions mode, Claude Code will not ask for your approval
+  before running potentially dangerous commands.
+  This mode should only be used in a sandboxed container/VM that has
+  restricted internet access and can easily be restored if damaged.
+
+  By proceeding, you accept all responsibility for actions taken while running
+  in Bypass Permissions mode.
+
+  https://code.claude.com/docs/en/security
+
+  ❯ No, exit
+    Yes, I accept
+
+  enter to confirm · esc to cancel
+"""
+
+
 @pytest.mark.parametrize(
     ("window", "dialog", "kind"),
     [
@@ -4315,12 +4363,17 @@ def test_the_dispatcher_joins_wrapped_pane_rows_before_matching(
         ("coder", "Do you trust the contents of this directory?\n"
                   "› 1. Yes, allow Codex to work in this folder\n",
          "folder_trust"),
+        ("validator", "Folder access\n/work/clone\nTrust this folder? Codex can read, edit, and "
+                      "run files here.\n› 1. Trust and continue\n"
+                      "  2. Back to Agent Command Center\n",
+         "folder_trust"),
         ("validator", "Quick safety check: Is this a project you trust?\n"
                       " ❯ No, exit\n Yes, I trust this folder\n",
          "folder_trust"),
         ("validator", "WARNING: Claude Code running in Bypass Permissions mode\n"
                       " ❯ 1. No, exit\n 2. Yes, I accept\n",
          "bypass_permissions"),
+        ("validator", CLAUDE_BYPASS_AT_80_COLUMNS, "bypass_permissions"),
     ],
 )
 def test_the_harness_observes_permission_and_trust_without_answering(

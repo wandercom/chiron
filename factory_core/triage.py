@@ -142,6 +142,7 @@ class TriageRequest:
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> TriageRequest:
+        fix_reference_raw = raw.get("fix_reference")
         ratification_raw = raw.get("ratification")
         evaluated_raw = raw.get("evaluated_at", 0)
         try:
@@ -153,7 +154,7 @@ class TriageRequest:
             monitor_id=str(raw.get("monitor_id", "")),
             actor=str(raw.get("actor", "")),
             action=str(raw.get("action", "")),
-            fix_reference=str(raw.get("fix_reference", "")),
+            fix_reference="" if fix_reference_raw is None else str(fix_reference_raw),
             ratification=(
                 MonitorChangeRatification.from_dict(ratification_raw)
                 if isinstance(ratification_raw, Mapping)
@@ -304,10 +305,11 @@ class AlertAssessment:
 
     @classmethod
     def from_dict(cls, raw: Mapping[str, Any]) -> AlertAssessment:
+        conclusion = raw.get("actionable_conclusion")
         return cls(
             alert_id=str(raw.get("alert_id", "")),
             monitor_id=str(raw.get("monitor_id", "")),
-            actionable_conclusion=str(raw.get("actionable_conclusion", "")),
+            actionable_conclusion=conclusion if isinstance(conclusion, str) else "",
             survived_refutation=bool(raw.get("survived_refutation", False)),
             monitor_stands_down=bool(raw.get("monitor_stands_down", False)),
         )

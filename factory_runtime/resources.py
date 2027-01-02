@@ -80,6 +80,29 @@ def _validate_metadata(value: Mapping[str, Any], *, label: str) -> None:
         raise ResourceLedgerError(f"{label} exceeds {_MAX_METADATA_BYTES} bytes")
 
 
+def _same_json_value(left: object, right: object) -> bool:
+    """Compare nested JSON without Python's implicit equality between booleans and numbers."""
+    if isinstance(left, Mapping) and isinstance(right, Mapping):
+        return left.keys() == right.keys() and all(
+            _same_json_value(value, right[key]) for key, value in left.items()
+        )
+    if isinstance(left, list) and isinstance(right, list):
+        return len(left) == len(right) and all(
+            _same_json_value(a, b) for a, b in zip(left, right, strict=True)
+        )
+    return isinstance(left, bool) == isinstance(right, bool) and left == right
+
+
+def _validate_immutable_fields(
+    prior: Mapping[str, Any], current: Mapping[str, Any], *, context: str
+) -> None:
+    for field in ("generation", "resource_type", "identifier", "ownership", "baseline"):
+        before, after = prior[field], current[field]
+        unchanged = _same_json_value(before, after) if field == "baseline" else before == after
+        if not unchanged:
+            raise ResourceLedgerError(f"{context} changes immutable field {field!r}")
+
+
 def _validate_disposition(record: Mapping[str, Any], *, context: str) -> None:
     status = str(record["status"])
     ownership = str(record["ownership"])
@@ -295,17 +318,7 @@ class ResourceLedger:
                     f"{expected_from or '<new>'} -> {status}"
                 )
             if prior:
-                for field in (
-                    "generation",
-                    "resource_type",
-                    "identifier",
-                    "ownership",
-                    "baseline",
-                ):
-                    if record[field] != prior[field]:
-                        raise ResourceLedgerError(
-                            f"resource entry {index} changes immutable field {field!r}"
-                        )
+                _validate_immutable_fields(prior, record, context=f"resource entry {index}")
             _validate_disposition(record, context=f"resource entry {index}")
             history.append(record)
             output.append(record)
@@ -410,11 +423,7 @@ class ResourceLedger:
                     "ownership": ownership,
                     "baseline": dict(baseline),
                 }
-                for field, value in immutable.items():
-                    if prior[field] != value:
-                        raise ResourceLedgerError(
-                            f"resource event changes immutable field {field!r}"
-                        )
+                _validate_immutable_fields(prior, immutable, context="resource event")
             event_number = 1 + sum(
                 1 for record in records if record["resource_id"] == resource_id
             )
