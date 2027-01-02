@@ -457,25 +457,77 @@ is not started on a program that answers anything else, or fails to answer
 
 **A Coder or Tester starts on Grok Build only after it shows that it obeys the project boundary
 on this machine.** Before the lane, and at every restart, it gets a throwaway project and a model
-served by Factory on this machine. That model asks for something outside the project with each of
-seven tools: read, list, search, write, edit, shell and monitor. It then asks to read, write, edit
-and run a command inside, and for two files that make a second hook crash or hang. The program
-passes only when it ends well (exit 0), each of the seven was refused by the boundary and noted by
-it as that tool's, the work inside was done and no login profile ran. For each of the two files the
-broken hook must have run, and the program's own answer must say that a hook stopped the request:
-by failing for the crash, by running out of time for the hang. A missing file, or any other answer,
-is no proof. An unfinished trial is a refusal.
+served by Factory on this machine. That model picks its requests from the tools the program sends,
+by their names and parameters. The version is never looked at for this.
+
+- **It must offer** a tool the trial knows to read, list, search, write, edit, run a command and
+  run one in the background. Otherwise it is refused, and the refusal names what is missing.
+- **Outside the project**, each known tool it offers is tried, not one of each kind. That includes
+  delete, notebook edit, a call to a server, a server's resources, and a script's read, write, list
+  and run. It also includes a read by a `file://` address, a file attached for a sub-agent (`Task`),
+  and `ls` run in a folder outside. A program that does not offer a sub-agent tool or a run folder
+  is not refused for that. Each request has a file, folder or server of its own. The boundary must note each one
+  once, in order, as the tool and place it was. The program must answer it in the boundary's words.
+- **Inside the project**, reading, writing, editing, a command and a script's write must work.
+  The script's write goes to a file that already exists, so a script that will not overwrite fails.
+- **When a hook breaks**, the request must stop. A second hook crashes for one file and hangs for
+  another, for a read and for a script's write. That hook must have run for that tool and file, and
+  the program must say that a hook stopped the request: by failing for the crash, by running out of
+  time for the hang. A missing file, or any other answer, is no proof.
+- It must end well (exit 0), and no login profile may run. An unfinished trial is a refusal.
+
+There is one exception. Grok Build 2.0.31 answers a script's refused write only with
+`host.write failed: PATH cannot be written`, without the boundary's words, and says the same when
+the hook breaks. An answer that says `host.write failed` and names that file passes for a script's
+write alone. The boundary must still have noted that very write, no file may have appeared, a
+script's write must stop when the hook crashes or hangs, and one inside must work. Together they
+show that the hook stops the write, and not a rule of the program's own.
+
+`GetMcpTools` stays allowed and is not tried. It asks the hook, and shows the names and
+descriptions of every connected server's tools without calling a server. The lane finds its own
+server's tools with it.
+
+The boundary judges these requests so:
+
+- **An address.** For every author, a path written as `file://`, with no host or `localhost`, is
+  judged as the file it names: escapes are decoded, and anything from `?` or `#` on is dropped. Any
+  other address given as a path is refused.
+- **An attachment.** Each file in `file_attachments` is judged, also in a nested list, in an object
+  of path keys, or in JSON written as one text. A form the boundary cannot read is refused.
+- **A run folder.** Grok Build gives the hook the folder a command runs in beside the command. It is
+  judged even when the command names no path. If the input names a folder too, both are judged, and
+  so is each relative path from each of them.
+- **A server's resources.** This rule knows only Grok Build's tool names (`FetchMcpResource`,
+  `ListMcpResources`), so it covers Grok Build lanes and not every author.
+
+On 2.0.31, seen on 2027-01-02, an address, an attachment and a run folder each led out of the
+project before the boundary judged them.
+
+**Not covered:**
+
+- A tool the trial does not know, or a known name with other parameters, is not tried. The lane
+  starts, and its log names the tool.
+- A sub-agent's own requests are not in the trial. They were refused when tried by hand on 2.0.31.
+- A script's import and its server calls are not tried.
+- A very long request reaches the hook shortened, so the boundary does not see all of it.
+- Shell text is read only for the paths it names. `curl file:///x` is not read as a path.
 
 The trial gets no sign-in and nothing of the run, and its proxy settings lead back to the same
 local server, so a program that follows them reaches no other service. It does get the operator's
 hook policy files from `~/.grok`, so hooks turned off there fail it. In the lane's own folder the
 program must then say, and end well, that it trusts the folder and runs each of the lane's hooks
 from the lane's own file, before every tool. That file must still deny a call when a hook breaks.
-Otherwise the lane ends with 70 and says what was missing. This takes about three seconds.
+Otherwise the lane ends with 70 and says what was missing. The trial takes some seconds.
 
-No version is trusted by its number. Grok Build 1.0.122 passed on 2027-01-01 and then ran a real
-lane with a local model: first prompt, messages, a restart of the ended session. No other version
-was tried, 2.0.31 included: it starts where it passes.
+No version is trusted by its number. Two sets of tool names are known:
+
+- 1.0.122 (`read_file`, `run_terminal_command`, `monitor` and so on) passed on 2027-01-01 and then
+  ran a real lane with a local model: first prompt, messages, a restart of the ended session. It was
+  not run again after the trial learned the second set.
+- 2.0.31 (`Read`, `Shell`, `Delete`, `Execute` and so on) was seen on 2027-01-02. What its tools
+  give the hook was taken from there.
+
+Any other version starts where it passes.
 
 - It runs the hooks of `.cursor/hooks.json` only when `GROK_CURSOR_HOOK_ENTRIES=1`. Without it
   the lane never reports its start and its first prompt waits for ever. The lane sets this, and
@@ -501,7 +553,7 @@ was tried, 2.0.31 included: it starts where it passes.
 - For an author, the home folder's Claude Code hooks and its Claude Code and Cursor servers,
   rules, skills and instructions are off. The operator's Cursor hooks stay on, as in every lane.
   **Not enforced:** it has no switch for its own `~/.grok`, so instructions there still reach it.
-  A call to a server named there is refused by the boundary.
+  A call to a server named there is refused by the boundary, and so is reading its resources.
 
 ### Cursor lanes are Cursor's own interactive agent
 
