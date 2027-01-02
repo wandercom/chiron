@@ -75,16 +75,17 @@ class Screens:
             for name, window in self.windows.items() if name in SEATS and window.kinds)
 
     def still(self, now: float) -> bool:
-        """Whether nothing has moved on any screen, or a coordinator stands at a question.
+        """Whether nothing that carries the work has moved, or a coordinator stands at a question.
 
-        The Validator can go on without the Orchestrator once it has launched an author."""
+        The Orchestrator only watches: its own loop keeps its screen moving while nobody works.
+        The Validator can go on without it once it has launched an author."""
         under_way = any(self.root.glob("tmux-lanes/*-launch.jsonl"))
         for name in SEATS[:1] if under_way else SEATS:
             window = self.windows.get(name)
             if window and window.kinds and now - window.asked >= STILL_SECONDS:
                 return True
-        return bool(self.windows) and all(
-            now - window.since >= STILL_SECONDS for window in self.windows.values())
+        working = [window for name, window in self.windows.items() if name not in SEATS[1:]]
+        return bool(working) and all(now - window.since >= STILL_SECONDS for window in working)
 
 
 def capture(root: Path) -> dict[str, str]:
