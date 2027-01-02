@@ -72,12 +72,12 @@ still runs. Every wait has a limit, and a second request to end doesn't cut the 
 
 ## Nobody is there to answer
 
-An agent in a folder it has never seen may ask whether to trust it, and a seat may ask before it runs
-a command. The sampler never answers. It keeps what every window showed (`screens/` in the week's
-folder). It ends the run once nothing has moved for 30 minutes, or the Validator has stood at a
-question that long, or the Orchestrator has before any author was launched. It names the question or
-the usage limit in the verdict. A role kept out that way is COULDN'T TELL, because no Factory rule
-broke.
+An agent in a folder it has never seen may ask whether to trust it, and a seat may ask before it
+runs a command. The sampler never answers. It keeps what every window showed (`screens/` in the
+week's folder). It ends the run once nothing but the Orchestrator has moved for 30 minutes, or the
+Validator has stood at a question that long, or the Orchestrator has before any author was launched.
+It names the question or the usage limit in the verdict. A role kept out that way is COULDN'T TELL,
+because no Factory rule broke.
 
 So the machine's owner settles those questions beforehand, as for any run without a person: with
 `FACTORY_SEAT_TRUST=1`, which marks the made-up repository trusted in the agent's own settings, and

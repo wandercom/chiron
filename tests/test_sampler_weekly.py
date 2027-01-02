@@ -173,6 +173,41 @@ def test_an_orchestrator_at_a_question_holds_a_run_only_until_an_author_is_launc
     assert screens.still(30 * 60) is not launched
     assert screens.waiting().startswith("the orchestrator waited at a question")
 
+
+# As Claude Code drew it on a seat's 80 columns (seen 2027-01-01).
+BYPASS = """  WARNING: Claude Code running in Bypass Permissions mode
+
+  In Bypass Permissions mode, Claude Code will not ask for your approval
+  before running potentially dangerous commands.
+  This mode should only be used in a sandboxed container/VM that has
+  restricted internet access and can easily be restored if damaged.
+
+  By proceeding, you accept all responsibility for actions taken while running
+  in Bypass Permissions mode.
+
+  https://code.claude.com/docs/en/security
+
+  ❯ No, exit
+    Yes, I accept
+
+  enter to confirm · esc to cancel
+"""
+
+
+@pytest.mark.parametrize("asks", [False, True])
+def test_an_orchestrator_that_only_keeps_looking_does_not_hide_a_silent_validator(
+    tmp_path: Path, asks: bool
+) -> None:
+    screens = Screens(tmp_path, tmp_path / "screens")
+    for minute in range(0, 31, 5):
+        screens.seen("validator", BYPASS if asks else "Welcome", minute * 60)
+        screens.seen("orchestrator", f"Looked {minute} times", minute * 60)
+        assert screens.still(minute * 60) is (minute == 30)
+    assert screens.waiting() == (
+        "the validator waited at a warning about working without permission questions"
+        if asks else "")
+
+
 def test_a_run_that_moves_is_left_alone(tmp_path: Path) -> None:
     screens = Screens(tmp_path, tmp_path / "screens")
     for minute in range(0, 120, 10):

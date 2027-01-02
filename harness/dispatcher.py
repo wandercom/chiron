@@ -81,8 +81,13 @@ SEAT_ATTENTION_PATTERNS: dict[str, re.Pattern[str]] = {
         r"Yes, I trust this folder|allow Codex to work in this folder|"
         r"(?m:^[\s\u203a>]*(?:\d+[.)]\s*)?Trust and continue\s*$)"
     ),
-    # A fresh Claude Code may show this after the user selected bypass permissions.
-    "bypass_permissions": re.compile(r"running in Bypass Permissions mode"),
+    # A fresh Claude Code may show this after the user selected bypass permissions. At 80 columns
+    # its heading is 16 rows up, out of reach of the rows read, and the line below it is not (a
+    # Validator stood there for 74 min, unseen, on 2027-01-01).
+    "bypass_permissions": re.compile(
+        r"running in Bypass Permissions mode|"
+        r"^\s*In Bypass Permissions mode, Claude Code will not ask\b"
+    ),
     # A provider usage or quota limit: the seat looks alive and does nothing until it resets.
     # Anchored on each provider's own dialog line, never on words ordinary output also uses
     # ("rate limit reached", "resets in 5 m"): Claude Code and Codex print "You've hit your usage
