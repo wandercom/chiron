@@ -181,6 +181,11 @@ public API is still pre-1.0.
 
 ### Fixed
 
+- `harness/git_read.py` accepts a file whose name starts with `--output` after `--`, and only listed
+  Git options before it. Shortened, unknown and misplaced options are refused with exit 64, and so
+  is `branch` without `--list` before `--`. It also turns off signature programs, lazy fetching,
+  optional locks and Git runs inside submodules. A repository's configured clean filters can still
+  run during `status`, a worktree `diff` and `ls-files -m`.
 - The Orchestrator can file status reports on new runs. The channel now checks the run's
   lifecycle record, and the weekly drill files its block at the cursor printed by `append`.
 
