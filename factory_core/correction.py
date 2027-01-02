@@ -38,6 +38,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
+from itertools import chain
 from typing import Any
 
 from factory_core.criticality import normalize_label
@@ -299,6 +300,9 @@ class CorrectionReport:
     records. ``gate_reasons`` are the outcomes the Validator rules on regardless of class:
     a suspected over-constraint, an ambiguous classification, a defect that would not reproduce,
     and a greenfield repair with no baseline to bound either control.
+
+    Each named guard has one entry in ``classifications``. An unrelated failure takes
+    precedence there, while ``gate_reasons`` retains each distinct failure for review.
     """
 
     classifications: tuple[ControlClassification, ...]
@@ -351,7 +355,7 @@ def verify_correction(record: CorrectionRecord | None) -> CorrectionReport:
     if not record.defect_id.strip():
         gaps.append("correction-defect-id-missing")
 
-    classifications, integrity = _classify_controls(record.controls)
+    classifications, other_guard_failures, integrity = _classify_controls(record.controls)
 
     if not record.baseline_available:
         # Categorically weaker than a bounded correction; it gates instead of blocking so the
@@ -370,7 +374,7 @@ def verify_correction(record: CorrectionRecord | None) -> CorrectionReport:
         if not any(item.declared_role == CONTROL_GREEN_NOW for item in classifications):
             gaps.append("positive-control-unobserved")
 
-    for item in classifications:
+    for item in chain(classifications, other_guard_failures):
         if item.disposition == CONTROL_SUSPECTED_OVER_CONSTRAINT:
             gate_reasons.append(f"suspected-over-constraint:{item.test_id}")
         elif item.disposition == CONTROL_RECOGNITION_CHECK:
@@ -394,10 +398,11 @@ def verify_correction(record: CorrectionRecord | None) -> CorrectionReport:
 
 def _classify_controls(
     controls: Sequence[ControlObservation],
-) -> tuple[list[ControlClassification], list[str]]:
-    """Keep one classification per named control without hiding unrelated guard failures."""
+) -> tuple[list[ControlClassification], list[ControlClassification], list[str]]:
+    """Keep one classification per named control and every guard failure for review."""
 
     classifications: list[ControlClassification] = []
+    other_guard_failures: list[ControlClassification] = []
     positions: dict[str, int] = {}
     integrity: list[str] = []
     for observation in controls:
@@ -410,13 +415,21 @@ def _classify_controls(
             continue
 
         integrity.append(f"control-observation-duplicate:{item.test_id}")
-        if (
-            classifications[index].declared_role == item.declared_role == CONTROL_GREEN_NOW
-            and item.disposition == CONTROL_SUSPECTED_OVER_CONSTRAINT
-        ):
-            classifications[index] = item
+        current = classifications[index]
+        if current.declared_role != CONTROL_GREEN_NOW or item.declared_role != CONTROL_GREEN_NOW:
+            continue
+        if item.disposition == CONTROL_SATISFIED or item == current:
+            continue
 
-    return classifications, integrity
+        if current.disposition == CONTROL_SATISFIED:
+            classifications[index] = item
+        elif item.disposition == CONTROL_SUSPECTED_OVER_CONSTRAINT:
+            other_guard_failures.append(current)
+            classifications[index] = item
+        else:
+            other_guard_failures.append(item)
+
+    return classifications, other_guard_failures, integrity
 
 
 def _verify_reproduction(
