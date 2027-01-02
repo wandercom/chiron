@@ -7,6 +7,10 @@ public API is still pre-1.0.
 
 ### Added
 
+- Factory recognizes a Codex question in the queue above the input box. The keeper names
+  the seat, the Validator hears about the Orchestrator, and both coordinators hear about
+  author lanes. The weekly sampler names the question in its verdict. Nothing answers it
+  or pauses lane delivery.
 - A weekly sampler (`sampler/`) takes one made-up ticket through a fresh copy of the Factory and
   says from the run's own logs which of its rules held, with the lines that show it. See
   [The sampler](sampler/README.md).

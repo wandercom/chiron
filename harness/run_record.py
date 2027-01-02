@@ -37,6 +37,8 @@ if TYPE_CHECKING:
 if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+seat_attention = importlib.import_module(
+    "harness.seat_attention" if __package__ else "seat_attention")
 dash_status = (importlib.import_module("harness.dash_status") if __package__
                else importlib.import_module("dash_status"))
 
@@ -1139,11 +1141,13 @@ def status_summary(root: Path, doc: dict[str, Any]) -> str:
             lines.append(f"  {slot:<12} lane record unreadable")
             continue
         dialog = record.get("dialog")
+        kinds = (dialog.get("kinds") or []) if isinstance(dialog, dict) else []
+        held = [kind for kind in kinds if kind not in seat_attention.NOTICE_ONLY]
         lines.append(f"  {slot:<12} lane {record.get('status')}"
                      + (f", session {phase}" if phase else "")
                      + (", done line seen" if record.get("completion_claim") else "")
-                     + (f", waiting at a dialog ({', '.join(dialog.get('kinds') or [])})"
-                        if isinstance(dialog, dict) else ""))
+                     + (f", waiting at a dialog ({', '.join(held)})" if held else "")
+                     + (", open question" if "open_question" in kinds else ""))
     validation = [row for row in doc.get("validation") or [] if isinstance(row, dict)]
     if validation:
         # Attempt directories are random ids: the latest is the one that finished last.

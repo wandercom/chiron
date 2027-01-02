@@ -38,6 +38,8 @@ from collections.abc import Callable
 
 agents = (importlib.import_module("harness.agents") if __package__
           else importlib.import_module("agents"))
+seat_attention = importlib.import_module(
+    "harness.seat_attention" if __package__ else "seat_attention")
 dash_status = (importlib.import_module("harness.dash_status") if __package__
                else importlib.import_module("dash_status"))
 
@@ -747,7 +749,8 @@ def watched_dialog(folder: pathlib.Path, slot: str,
     dialog = record.get("dialog")
     if not isinstance(dialog, dict):
         return True, None
-    kinds = [kind for kind in (dialog.get("kinds") or []) if kind != "usage_limit"]
+    kinds = [kind for kind in (dialog.get("kinds") or [])
+             if kind != "usage_limit" and kind not in seat_attention.NOTICE_ONLY]
     if not kinds:
         return True, None
     return True, {"kinds": kinds, "digest": str(dialog.get("digest") or ""), "checked": checked}
