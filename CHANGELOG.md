@@ -24,7 +24,8 @@ public API is still pre-1.0.
   offered tool it does not know. For every author, the project boundary now refuses to delete a file
   outside the project or to save a fetched resource there, and to read the resources of a server
   that is not the lane's. It also holds the pictures handed to a sub-agent to the project, and
-  refuses a file address (`file:///...`) in any field that names a path. See
+  refuses a file address (`file:///...`) in any field that names a path. The folder a Grok Build
+  or Codex command runs in is now held to the project too. See
   [`cursor-agent` may be Grok Build](docs/HARNESS.md#cursor-agent-may-be-grok-build).
 - The Coder and the Tester each start from the `.kin` at their checkout and change it in their
   own copy, with Kindex's background guidance on. Neither sees the other's records or advice

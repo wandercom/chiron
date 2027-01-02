@@ -164,8 +164,11 @@ class Decision:
 
         if self.allowed:
             return ""
+        # A request refused for its form, not its place, says what to give instead.
+        why = "".join(f"{text}. " for text in
+                      dict.fromkeys(access.refused for access in self.outside if access.refused))
         return (
-            "No. This is outside your project, so it is refused: " + self.named() + ". "
+            "No. This is outside your project, so it is refused: " + self.named() + ". " + why +
             "You work only in this repository's working tree; if it is not in the code base "
             "here, it does not exist for this task. Nobody will approve it and nothing waits "
             "on it: carry on with the task inside the project. Put scratch files under "
@@ -528,7 +531,7 @@ def _accesses(tool_name: str, tool_input: Mapping[str, object]) -> list[Access]:
         if lowered_key == _ATTACHMENTS and not isinstance(value, (list, tuple, type(None))):
             # Text is never parsed as a list here, only refused.
             found.append(Access("read", f"{key} that is not a list",
-                                f"{key} must be a list of paths"))
+                                f"The value of {key} must be a list of plain paths"))
             continue
         if lowered_key not in _PATH_KEYS:
             continue
@@ -547,7 +550,8 @@ def _path_access(kind: str, text: str) -> Access:
     """What a path field names: refused outright when it is a file address."""
 
     if _FILE_ADDRESS.match(text):
-        return Access(kind, text, "a file address is not a path: name the file by its path")
+        return Access(kind, text,
+                      "A file address is refused wherever it leads: give a plain path instead")
     return Access(kind, text)
 
 
