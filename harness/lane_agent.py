@@ -645,23 +645,24 @@ def preflight(
             timeout=timeout, runner=runner, remediation=remediation, label="Codex",
         )
         if result.returncode != 0:
-            # What it printed goes into the run's record: one line, without anything secret.
+            import author_config
+
+            # Preserve the sign-in classification, but never record the diagnostic itself.
             said = [dash_status.scrub(line[:1000]) for line in
                     (result.stdout + result.stderr).strip().splitlines()[:20]]
+            command = f"`{chosen.executable} login status`"
+            failure = f"{command} ended with {result.returncode}"
+            where = author_config.codex_location(result.stderr or result.stdout)
+            inspect = f"run {command} yourself to see the full error"
             if "not logged in" not in " ".join(said).lower():
-                # A Codex that cannot start, or a wrapper that refuses it, says nothing about
-                # the sign-in: a new one would not help. (69 is every agent's: _status.)
                 raise PreflightRefused(
-                    f"`{chosen.executable} login status` ended with {result.returncode} without "
-                    f"saying whether Codex is signed in for CODEX_HOME={home}"
-                    + (f" ({said[0][:200]})" if said else ""),
-                    f"do what that message says, or run `{chosen.executable} login status` "
-                    "yourself to see it",
+                    f"{failure} without saying whether Codex is signed in "
+                    f"for CODEX_HOME={home}{where}",
+                    inspect,
                 )
             raise PreflightRefused(
-                f"Codex is not signed in for CODEX_HOME={home}"
-                + (f" ({said[0][:120]})" if said else ""),
-                remediation,
+                f"Codex is not signed in for CODEX_HOME={home}. {failure}{where}",
+                f"{remediation}. To see why, {inspect}",
             )
         if billing == "plan" and agents.codex_bills_key(result.stdout + result.stderr):
             raise PreflightRefused(

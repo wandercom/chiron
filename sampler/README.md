@@ -70,6 +70,9 @@ its own run through the Factory's record of what belongs to it. Then it looks fo
 still name this week's folder. It doesn't end a program for its name: it says in the verdict what
 still runs. Every wait has a limit, and a second request to end doesn't cut the closing short.
 
+On SIGTERM, SIGHUP or SIGINT, the sampler prints a shell command to read the interrupted
+week. It quotes the week folder and carries over a nondefault `--judge` command as one argument.
+
 ## Nobody is there to answer
 
 An agent in a folder it has never seen may ask whether to trust it, and a seat may ask before it
@@ -77,7 +80,8 @@ runs a command. The sampler never answers. It keeps what every window showed (`s
 week's folder). It ends the run once nothing but the Orchestrator has moved for 30 minutes, or the
 Validator has stood at a question that long, or the Orchestrator has before any author was launched.
 It names the question or the usage limit in the verdict. A role kept out that way is COULDN'T TELL,
-because no Factory rule broke.
+because no Factory rule broke. Claude Code's bypass warning needs both option rows,
+`No, exit` and `Yes, I accept`, together in either order with only blank rows between them.
 
 So the machine's owner settles those questions beforehand, as for any run without a person: with
 `FACTORY_SEAT_TRUST=1`, which marks the made-up repository trusted in the agent's own settings, and
@@ -108,6 +112,19 @@ passes both on only when they are set, and sets neither.
   done, or a log that can't be read, never hides a break that another line shows.
   What was due before that stays a FAIL: an author's part once its work was tested, and everyone's
   once work was accepted.
+
+For `orchestrator-stays`, the Orchestrator's transcript and the end of work establish an
+early stop. A missing or damaged Validator transcript cannot change that verdict. The sampler
+mentions a possible cause only if the Validator sent Escape or C-c with `tmux send-keys`
+from 30 seconds before the last act through 120 seconds after it, inclusive. It omits keys
+outside that interval or aimed at a target it cannot tie to the Orchestrator's window.
+For a window or pane ID, the latest earlier listing of that ID must name the window.
+The sampler reads JSON output line by line after decoding it. A line may identify one
+window and one pane together. Two window IDs or two pane IDs leave the whole line ambiguous.
+
+Findings cite the retained prompt, task or testing strategy that contains the words.
+`plan-first` reads all three together for the first round and cites each revision where
+it appears. If none appears, it cites the opening prompt.
 
 Code settles most checks. Four questions need a reader (`judge.py`): whether a text gives away how
 the code or the tests are made, whether a disagreement was settled by a reason, and whether two

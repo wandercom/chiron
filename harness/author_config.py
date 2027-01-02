@@ -27,9 +27,9 @@ Nothing here writes the operator's configuration.
 
 from __future__ import annotations
 
-import importlib
 import json
 import pathlib
+import re
 import subprocess
 from collections.abc import Callable, Mapping
 
@@ -50,8 +50,8 @@ class NotConfined(ValueError):
     def __init__(self, what: str) -> None:
         super().__init__(
             f"{what}, so a Coder or Tester here could start with the operator's own servers, "
-            "connectors or memory. None was started. Run that command, put right what it "
-            "names, and start the lane again, or give the role to another model")
+            "connectors or memory. None was started. Run that command to see the full error, "
+            "correct it and start the lane again, or give the role to another model")
 
 
 #: For the lane's protocol, in every client.
@@ -103,6 +103,18 @@ def grok_environment(environ: Mapping[str, str]) -> dict[str, str]:
     return found
 
 
+def codex_location(message: str) -> str:
+    """Prefer the first position before any quoted value can imitate a diagnostic."""
+    prefix = re.split(r"""["'`]""", message, maxsplit=1)[0]
+    place = re.search(r"\bconfig\.toml:([0-9]+):([0-9]+):", prefix)
+    if place:
+        return f" (config.toml line {place[1]}, column {place[2]})"
+    setting = re.search(r"\bin `([^`]+)`\Z", message.rstrip())
+    if setting and setting[1].isprintable():
+        return f" (setting `{setting[1]}`)"
+    return ""
+
+
 def codex_arguments(executable: str, cwd: pathlib.Path, environ: Mapping[str, str], *,
                     within: Callable[[list[str]], list[str]] = list,
                     timeout: float = 30) -> list[str]:
@@ -125,11 +137,8 @@ def codex_arguments(executable: str, cwd: pathlib.Path, environ: Mapping[str, st
         except (OSError, subprocess.SubprocessError) as error:
             raise NotConfined(f"{said} did not run ({type(error).__name__})") from error
         if done.returncode != 0:
-            # Its own first lines name the setting it stopped at; the operator is to put it right.
-            status = (importlib.import_module("harness.dash_status") if __package__
-                      else importlib.import_module("dash_status"))
-            why = status.scrub(done.stderr[:300])
-            raise NotConfined(f"{said} ended with {done.returncode}" + (f" ({why})" if why else ""))
+            where = codex_location(done.stderr or done.stdout)
+            raise NotConfined(f"{said} ended with {done.returncode}{where}")
         return done.stdout
 
     def features(*options: str) -> dict[str, bool]:

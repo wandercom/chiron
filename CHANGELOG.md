@@ -16,8 +16,7 @@ public API is still pre-1.0.
   that machine, and never on a `cursor-agent` that says it is neither Cursor's CLI nor Grok Build.
   See [`cursor-agent` may be Grok Build](docs/HARNESS.md#cursor-agent-may-be-grok-build). An
   `agent` entry in `FACTORY_AGENT_BIN` is left alone instead of stopping the run, and a Codex
-  wrapper that refuses is reported with its own words, without anything secret in them, instead of
-  as a missing sign-in.
+  wrapper that refuses without reporting a sign-in state leaves that state unknown.
 - The Coder and the Tester each start from the `.kin` at their checkout and change it in their
   own copy, with Kindex's background guidance on. Neither sees the other's records or advice
   while they work. The Validator can withhold a record or a file of it from either
@@ -173,13 +172,20 @@ public API is still pre-1.0.
 - A hosted Muse or Antigravity lane keeps every open permission request and asks them one at a time.
 - A Codex Coder or Tester starts on a machine where a Codex plugin brings MCP servers. Turning such
   a server off without naming its kind made Codex 0.180 refuse its whole configuration, so the
-  author's first launch ended. A refusal now says what Codex wrote.
-- An Antigravity Orchestrator raises an alarm (`escalate.py post`) without asking a person first.
+  author's first launch ended. Failed Codex probes now report the command, exit code and at most
+  a setting name or file position. Run the command to see the full error.
+- Antigravity seats can run `escalate.py post --root RUN` unasked with `--root` first and their
+  own run folder, or request `post --help`. Paths with spaces are quoted. Duplicate roots fail.
   The Validator's prompt tells it to press no key in the Orchestrator's window, where Escape ends a
   turn for good.
 - The sampler reads the files an author's prompt points to, and the calls Codex makes from a script
   of its own. It blamed the Validator for facts the task file held and for Kindex calls it did make.
-  It also says who cut the Orchestrator off, and a run told to end says how to read what it left.
+  Findings cite the file containing the words. Only Escape or C-c sent to the Orchestrator's
+  window from 30 seconds before through 120 seconds after its last act is a possible cause.
+  Other times and unverified targets go unmentioned. A stopped run prints a shell command
+  preserving the week and judge.
+- The seat and lane readers require both adjacent bypass options, in either order, even when
+  the heading has scrolled away.
 - The Factory recognises the folder-trust question Codex 0.180 asks ("Trust this folder?"), so a
   seat that stands at it is reported again.
 - A refused request for a web address without a scheme (`user:password@host/path?token=...`) no

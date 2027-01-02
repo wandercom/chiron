@@ -77,8 +77,11 @@ def main(argv: list[str] | None = None) -> int:
         try:
             play(week, args.config, args.hours)
         except SystemExit:
-            print(f"The sample ticket was told to end, so nothing was checked. This reads what it "
-                  f"left: python -m sampler.weekly check --week {shlex.quote(str(week))}")
+            follow_up = ["python", "-m", "sampler.weekly", "check", "--week", str(week)]
+            if args.judge != DEFAULT:
+                follow_up.extend(["--judge", args.judge])
+            print("The sample ticket was told to end, so nothing was checked. This reads what it "
+                  f"left: {shlex.join(follow_up)}")
             raise
     verdict = judge_week(week, args.judge, previous(week))
     print(verdict["post"])
