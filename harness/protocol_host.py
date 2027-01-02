@@ -90,6 +90,8 @@ BANNED_AGY = ("-p", "--print", "--prompt", "--output-format", "--input-format",
 MUSE_SETTLED = (-32050, -32051, -32059)
 #: How long a question that took another's place is on screen before a key can answer it.
 READ_S = 0.5
+#: How long the rest of an escape sequence may take; one never finished is then forgotten.
+ESCAPE_S = 0.3
 #: What a terminal sends for a key that is not a character, or as its own reply: whole, and
 #: begun but not finished at the end of a read. Its letters are not typed ones.
 ESCAPE = re.compile(r"\x1b+(?:\[\[?[0-?]*[ -/]*[@-Z\\-~]|O[0-9;]*[@-~]"
@@ -669,8 +671,9 @@ class Host:
     waiting: tuple[dict, ...] = ()  # questions not shown yet, next first; ``asking`` is shown
     decided: Mapping[int, dict] = {}  # Muse: approval/decide request id -> its unsettled question
     unread_until = 0.0  # keys typed before this moment are thrown away; 0: none are
-    pressed = float("-inf")  # when a key last answered or set aside a question
+    gone_at = float("-inf")  # when a question was last answered, set aside, settled or dropped
     begun = ""  # the start of an escape sequence whose rest has not been read yet
+    begun_at = 0.0
 
     def __init__(self, args: argparse.Namespace, provider: list[str]) -> None:
         self.args = args
@@ -1153,6 +1156,8 @@ class Host:
         flight = self.flight
         assert flight is not None
         dropped = [q for q in (self.asking, *self.waiting) if q]
+        if dropped:
+            self.gone_at = time.monotonic()
         self.asking, self.waiting = None, ()
         for question in dropped:
             self.cancel(question["id"], "its turn ended")
@@ -1212,7 +1217,7 @@ class Host:
         self.decided = {k: q for k, q in self.decided.items() if q["id"] != identifier}
         shown = bool(self.asking and self.asking["id"] == identifier)
         if shown:
-            self.asking = None
+            self.asking, self.gone_at = None, time.monotonic()
         return shown
 
     def put_next(self, question: dict) -> None:
@@ -1225,7 +1230,7 @@ class Host:
     def ask_next(self, *, replacing: bool = False) -> None:
         """Show the next waiting question, unless one is shown and not yet answered. No key
         typed before it is shown answers it, nor, if it is ``replacing`` one that was open until
-        now or a key was just used on one, before there was time to read it."""
+        now or that went away a moment ago, before there was time to read it."""
 
         if not self.waiting or (self.asking and not self.asking.get("answered")):
             return
@@ -1237,7 +1242,7 @@ class Host:
                  "and no choice that lasts beyond this request is offered here.")
         self.throw_away(self.read_keys())
         now = time.monotonic()
-        self.unread_until = now + READ_S if replacing or now - self.pressed < READ_S else 0.0
+        self.unread_until = now + READ_S if replacing or now - self.gone_at < READ_S else 0.0
 
     def read_keys(self) -> str:
         """Each a and d typed since the last read, and nothing of an escape sequence."""
@@ -1254,12 +1259,14 @@ class Host:
                 break
             text += part
         if not text:
+            if time.monotonic() - self.begun_at > ESCAPE_S:
+                self.begun = ""
             return ""
         if self.begun.strip("\x1b") or text[0] in "[O":
             text = self.begun + text  # otherwise what was kept was the Esc key on its own
         text = ESCAPE.sub("", text)
         rest = ESCAPE_BEGUN.search(text)
-        self.begun = rest.group() if rest else ""
+        self.begun, self.begun_at = rest.group() if rest else "", time.monotonic()
         return "".join(key for key in text[:rest.start() if rest else None].lower()
                        if key in "ad")
 
@@ -1276,14 +1283,14 @@ class Host:
 
         if "error" not in frame:
             return
-        question = self.decided[frame["id"]]
+        question, before = self.decided[frame["id"]], self.gone_at
         shown = self.settle(question["id"])
         if _dict(frame["error"]).get("code") in MUSE_SETTLED:
             self.say("\n[that decision came too late: Muse settles the approval itself]")
         else:
             self.say(f"\n[the decision was not accepted, still open] {question['what']}")
             self.put_next(question)
-            shown = False  # it is the same question that comes back
+            shown, self.gone_at = False, before  # the same question comes back: none has gone
         self.ask_next(replacing=shown)
 
     def cancel(self, identifier: object, why: str) -> None:
@@ -1359,11 +1366,11 @@ class Host:
         if not self.answer(question, key):
             if key == "a" or not self.waiting:
                 return False
-            self.pressed = time.monotonic()
+            self.gone_at = time.monotonic()
             self.asking, self.waiting = None, (*self.waiting, question)
             self.ask_next(replacing=True)
             return True
-        self.pressed = time.monotonic()
+        self.gone_at = time.monotonic()
         question["answered"] = True
         if question["kind"] == "permission":
             self.asking = None  # Muse's stays until ``approval/resolved`` or the next question

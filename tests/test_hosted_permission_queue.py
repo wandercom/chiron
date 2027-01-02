@@ -1,6 +1,6 @@
 """Every permission request a hosted agent makes gets its own answer.
 
-Expected values come from rules R1-R11 of the agy-questions contract, revision 6, never from a run
+Expected values come from rules R1-R11 of the agy-questions contract, revision 7, never from a run
 of the host. The wire tests run the real wrapper and host in a pseudo-terminal, with the synthetic
 provider of test_hosted_transport_contract.py; no model is called. The direct tests hand provider
 frames to the host object as test_project_boundary.py does, so that arrival order is exact.
@@ -326,6 +326,29 @@ def test_a_double_press_does_not_answer_a_request_that_arrives_just_after(window
     assert window.answers(*names) == [("first-question", "yes"), ("second-question", "no")]
 
 
+@pytest.mark.parametrize("hosted", ["muse"], indirect=True)
+def test_a_key_meant_for_a_question_muse_settled_does_not_answer_the_next_request(window) -> None:
+    """R3b. Red when Muse settles the only open question and a key typed for it answers the
+    request that arrives straight after."""
+
+    names = ("first-question", "second-question")
+    window.feed(window.ask("first-question"))
+    window.wait_shown("first-question")
+    settled = {"sessionId": window.prompts()[-1]["params"]["sessionId"],
+               "approvalId": "first-question"}
+    typed = time.monotonic()
+    window.feed({"jsonrpc": "2.0", "method": "approval/resolved", "params": settled},
+                window.ask("second-question"))
+    window.wait_shown("second-question")
+    window.press(b"a")
+    assert time.monotonic() - typed < LOCKED, "machine too slow to type within half a second"
+    _settle()
+    assert window.answers(*names) == []
+    window.press(b"d")
+    window.wait(lambda: window.answers(*names))
+    assert window.answers(*names) == [("second-question", "no")]
+
+
 @pytest.mark.parametrize("hosted", ["agy"], indirect=True)
 @pytest.mark.parametrize("letter, key, choice", [(b"A", b"d", "no"), (b"D", b"a", "yes")])
 def test_an_arrow_key_answers_nothing(window, letter: bytes, key: bytes, choice: str) -> None:
@@ -349,12 +372,13 @@ def test_an_arrow_key_answers_nothing(window, letter: bytes, key: bytes, choice:
 
 
 @pytest.mark.parametrize("hosted", ["agy"], indirect=True)
-def test_a_lone_escape_does_not_swallow_a_later_key(window) -> None:
+@pytest.mark.parametrize("begun", [b"\x1b", b"\x1b]"], ids=["lone-escape", "alt-bracket"])
+def test_an_unfinished_escape_does_not_swallow_a_later_key(window, begun: bytes) -> None:
     """R9. Red when the lane goes on waiting for the rest of a sequence that never comes."""
 
     window.feed(window.ask("first-question"))
     window.wait_shown("first-question")
-    window.press(b"\x1b")
+    window.press(begun)
     time.sleep(1)  # "clearly later": a person's pause, and more only makes it clearer
     window.press(b"d")
     window.wait(lambda: window.answers("first-question"))
