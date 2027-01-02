@@ -181,6 +181,9 @@ public API is still pre-1.0.
 
 ### Fixed
 
+- The project boundary reads four command forms as the shell does: a here-document mark written
+  `$'EOF'` or `$"EOF"`, a shell named with quotes or a backslash, `sed -i ''`, and the text of a
+  `git commit` message.
 - The Orchestrator can file status reports on new runs. The channel now checks the run's
   lifecycle record, and the weekly drill files its block at the cursor printed by `append`.
 

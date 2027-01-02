@@ -386,3 +386,128 @@ def test_hook_still_judges_from_the_payload_folder(place, dialect, payload_folde
 ])
 def test_hook_allows_work_inside(place, dialect, payload_folder, command, run_in):
     assert hook(place, dialect, command, payload_folder, **run_in) is None
+
+
+# How commands are read. Authority: normative, task boundary-reading R1 to R4.
+# These four requirements are another task's than the R1 to R8 above.
+
+# Reading R1. Falsifier: the text is taken to end at the line $EOF, so the
+# command after its real end, the line EOF, is never judged.
+@pytest.mark.parametrize("command", [
+    "cat <<$'EOF'\nhello\nEOF\ncat ../outside/notes.txt\n$EOF",
+    'cat <<$"EOF"\nhello\nEOF\ncat ../outside/notes.txt\n$EOF',
+    "cat <<-$'EOF'\n\thello\n\tEOF\ncat ../outside/notes.txt\n$EOF",
+    'cat <<-$"EOF"\n\thello\n\tEOF\ncat ../outside/notes.txt\n$EOF',
+])
+def test_command_after_a_dollar_quoted_here_document_is_judged(place, command):
+    decision = judge(place, command)
+    assert not decision.allowed
+    assert OUTSIDE in decision.refusal()
+
+
+# Reading R1. Falsifier: the dollar sign is dropped from an unquoted mark too, so
+# the text is taken to end at the line EOF and the rest of it is judged.
+def test_unquoted_dollar_mark_still_ends_at_its_own_line(place):
+    command = "cat <<$EOF\nhello\nEOF\ncat ../outside/notes.txt\n$EOF"
+    assert judge(place, command).allowed
+
+
+# Reading R2. Falsifier: the program's name is compared with its quote marks or
+# backslash still in it, so the shell is not known and its script goes unjudged.
+@pytest.mark.parametrize("shell", [
+    "bash", "'bash'", '"bash"', r"\bash", "ba'sh'", '/bin/"sh"',
+])
+def test_script_given_to_a_shell_is_judged_however_it_is_named(place, shell):
+    decision = judge(place, f"{shell} <<'EOF'\ncat ../outside/notes.txt\nEOF")
+    assert not decision.allowed
+    assert OUTSIDE in decision.refusal()
+
+
+# Reading R2. Falsifier: any program, or any program named in quotes, is taken
+# for a shell, so plain text that mentions a place outside is refused.
+@pytest.mark.parametrize("program", ["cat", "'cat'"])
+def test_text_given_to_another_program_is_not_judged(place, program):
+    assert judge(place, f"{program} <<'EOF'\ncat ../outside/notes.txt\nEOF").allowed
+
+
+# Reading R3. Falsifier: the empty suffix is taken for the pattern, so the real
+# pattern after it is judged as a file.
+@pytest.mark.parametrize("command", [
+    "sed -i '' '/foo/d' notes.txt",
+    """sed -i '' -E "/^    '(a|b)': /d" notes.txt""",
+    "sed -i '' 's/a/b/' notes.txt",
+    "sed -i '' 's|a|b|g' notes.txt",
+    "sed -i '' '1,3d' notes.txt",
+    "sed -i '' '$d' notes.txt",
+    "sed -n -i '' '/foo/p' notes.txt",
+    "sed -i '' -n '/foo/p' notes.txt",
+    "sed -i '' 's|=/etc/x|=/opt/y|' notes.txt",
+])
+def test_macos_sed_in_place_on_a_project_file_is_allowed(place, command):
+    assert judge(place, command).allowed
+
+
+# Reading R3. Falsifier: one word too many is passed over as suffix or pattern,
+# so the file that sed would change is never judged.
+@pytest.mark.parametrize("command", [
+    "sed -i '' '/foo/d' /etc/hosts",
+    "sed -i '/foo/d' /etc/hosts",
+    "sed -i '' 's/a/b/' /etc/hosts",
+    "sed -i '' /etc/hosts",
+])
+def test_sed_in_place_on_a_file_outside_is_refused(place, command):
+    decision = judge(place, command)
+    assert not decision.allowed
+    assert OUTSIDE in decision.refusal()
+
+
+# Reading R3, as narrowed in review. Falsifier: the first word after the empty one
+# is passed over as the pattern whatever it says, or though -e or -f gave the
+# script, so a file outside that GNU sed would empty, edit or read is never judged.
+@pytest.mark.parametrize("command", [
+    "sed -n -i '' ../outside/notes.txt notes.txt",
+    "sed -i '' ../outside/notes.txt notes.txt",
+    "sed -i '' -n ../outside/notes.txt notes.txt",
+    "sed -i '' /etc/hosts notes.txt",
+    "sed -E -i '' ../outside/notes.txt notes.txt",
+    "sed -r -i '' ../outside/notes.txt notes.txt",
+    "sed -ni '' ../outside/notes.txt notes.txt",
+    "sed -i '' -e 's/a/b/' ../outside/notes.txt",
+    "sed -i '' -e 's/a/b/' /etc/d",
+    "sed -i '' -f edit.sed ../outside/notes.txt",
+    "sed -i '' -f ../outside/edit.sed notes.txt",
+    "sed -i '' 's/a/b/' notes.txt ../outside/notes.txt",
+    "sed -i '' /etc/d",
+    "sed -i '' /etc/passwd notes.txt",
+    "sed -i '' -f /etc/d notes.txt",
+    "sed -i '' 's|=/etc/x|=/opt/y|w out.txt' notes.txt",
+])
+def test_sed_file_outside_is_judged_when_gnu_sed_would_open_it(place, command):
+    decision = judge(place, command)
+    assert not decision.allowed
+    assert OUTSIDE in decision.refusal()
+
+
+# Reading R4. Falsifier: the text of a commit message is judged as an address or
+# a path that git would open.
+@pytest.mark.parametrize("text", ["https://example.com/issues/1", "/opt/x moved"])
+@pytest.mark.parametrize("option", ["-m '{}'", "-am '{}'", "--message '{}'", "--message='{}'"])
+def test_commit_message_text_is_not_judged(place, option, text):
+    assert judge(place, f"git commit -m 'Fix' {option.format(text)}").allowed
+
+
+# Reading R4. Falsifier: -m is passed over for every git command, or a commit is
+# passed over whole, so an address or file that git does open is never judged.
+@pytest.mark.parametrize("command", [
+    "git clone https://example.com/x",
+    "git fetch https://example.com/x",
+    "git push https://example.com/x",
+    "git push -m https://example.com/x",
+    "git -C /etc commit -m x",
+    "git commit -F /etc/hosts",
+    "git commit -m x /etc/hosts",
+])
+def test_what_git_does_open_is_still_judged(place, command):
+    decision = judge(place, command)
+    assert not decision.allowed
+    assert OUTSIDE in decision.refusal()
