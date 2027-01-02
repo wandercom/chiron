@@ -80,7 +80,8 @@ sample repository has an `accepted` branch and the Validator's window has shown 
 for five minutes. Even a change to the clock restarts those five minutes. Invisible cursor
 updates in `validator-lane.log` have no effect.
 
-The sampler must be able to read a nonempty window at that check. If the Validator shows a
+If the window disappears, is unreadable or empty, or its pane or process changes, the five
+minutes start again with the first readable, nonempty view. If the Validator shows a
 question, warning, panel or usage limit, the sampler keeps waiting under the rules below.
 
 ## Nobody is there to answer
