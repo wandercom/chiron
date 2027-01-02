@@ -87,7 +87,9 @@ Only the latest successful reads count. A closed or unread window drops out of t
 verdict and loses its timers. A failed pane listing makes every window unread.
 Replacing a pane or restarting its process starts fresh timers even for identical
 text. Resizing alone does not. To end for inactivity, the sampler must read the
-Validator and every listed author. A closed author no longer counts. An unread
+Validator and every listed author. If the Validator's window disappears for good,
+the sample continues until the run records its end or the sample reaches its time
+limit (`--hours`, 4 by default). A closed author no longer counts. An unread
 window cannot prevent another eligible coordinator's prompt or limit from ending
 the sample.
 

@@ -185,7 +185,6 @@ public API is still pre-1.0.
   and resets its timer. Other prompts leave the question timer running.
 - The keeper reports how many questions a coordinator has open and sends a new
   notice when the count changes in either direction.
-
 - The Orchestrator can file status reports on new runs. The channel now checks the run's
   lifecycle record, and the weekly drill files its block at the cursor printed by `append`.
 
