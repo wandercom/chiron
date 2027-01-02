@@ -44,20 +44,15 @@ var lockupShape = sync.OnceValue(func() shape { return parseShape(globePath, wor
 // Without unicode it is always the line. It is "" when nothing fits.
 func Render(width, height int, unicode bool) string {
 	s := lockupShape()
-	cols := min(maxCols, width-margin-1)
-	if height > 0 {
-		// A lockup cols wide is about cols*h/(2w) rows tall, a cell being
-		// twice as tall as it is wide; it gets half the height less a blank
-		// either side.
-		cols = min(cols, int(float64(height/2-2)*2*s.width()/s.height()))
-	}
 	var art []string
-	for ; unicode && cols >= minCols; cols-- {
-		// Rounding can add a row; the drawing that fits is the one that counts.
-		if art = lockup(s, cols); height <= 0 || 2*(len(art)+2) <= height {
+	// Rounding and trimming can give several widths the same height.
+	// Try the widest first and count both blank rows.
+	for cols := min(maxCols, width-margin-1); unicode && cols >= minCols; cols-- {
+		candidate := lockup(s, cols)
+		if height <= 0 || 2*(len(candidate)+2) <= height {
+			art = candidate
 			break
 		}
-		art = nil
 	}
 	name := "Wander " + wordmarkText
 	var lines []string
