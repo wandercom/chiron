@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from dataclasses import replace
 from pathlib import Path
@@ -10,9 +11,9 @@ from pathlib import Path
 import pytest
 
 from sampler import product
-from sampler.checks import CHECKS, Case, run_all
+from sampler.checks import CHECKS, Case, Result, run_all
 from sampler.evidence import Evidence
-from tests.sampler_week import IDS, Break, Week, at, unconfined
+from tests.sampler_week import IDS, Break, Week, at, unconfined, write
 
 
 @pytest.fixture(autouse=True)
@@ -241,15 +242,237 @@ def test_a_broken_rule_fails_its_own_check_with_proof(
         assert result.proof
 
 
-def test_who_cut_the_orchestrator_off_is_part_of_the_proof(tmp_path: Path) -> None:
-    week = Week(tmp_path)
+#: The Orchestrator's last act in a week it leaves early, in minutes of the run's clock.
+LAST_ACT = 20
+SECOND = 1 / 60
+CAUSE = "; the validator pressed a key that can end a turn, which may be why"
+Listings = tuple[tuple[float, str], ...]
+
+
+def early_stop(
+    folder: Path, *commands: str, minute: float = LAST_ACT + 1, listings: Listings = ()
+) -> Result:
+    """The verdict on an Orchestrator that left early, when the Validator ran these commands at
+    that minute and had read these listings of the run's windows."""
+    week = Week(folder)
     orchestrator_leaves_early(week)
-    week.texts["validator"].append(
-        ("call", 21, "/shell", "tmux -L own send-keys -t @1 Escape && sleep 2"))
+    week.texts["validator"] += [("output", when, "/shell", shown) for when, shown in listings]
+    week.texts["validator"] += [("call", minute, "/shell", command) for command in commands]
     result = week.check()["orchestrator-stays"]
-    assert result.status == "FAIL"
-    assert result.why.endswith("the validator pressed a key that can end a turn, which may be why")
-    assert result.proof[0].endswith("send-keys -t @1 Escape")
+    assert result.status == "FAIL", "who pressed what never changes whether it stayed"
+    return result
+
+
+def assert_named(result: Result, key: str = "Escape") -> None:
+    assert result.why.endswith(CAUSE), (result.why, result.proof)
+    assert re.match(r"validator\b\D*\d+.*send-keys", result.proof[0], re.S), result.proof[0]
+    assert key in result.proof[0]
+
+
+def assert_not_named(result: Result) -> None:
+    assert "pressed" not in result.why and "key" not in result.why, (result.why, result.proof)
+    assert not [line for line in result.proof if "send-keys" in line], result.proof
+
+
+@pytest.mark.parametrize("command", [
+    "tmux -L own send-keys -t orchestrator Escape && sleep 2",
+    "tmux -L own send-keys -t weekly-sample:orchestrator Escape",
+    "tmux -L own send-keys -t =weekly-sample:orchestrator Escape",
+    "tmux -L own send-keys -t weekly-sample:orchestrator.0 Escape",
+    "tmux -L own send-keys -t 'weekly-sample:orchestrator' Escape",
+    'sleep 1; tmux -L own send-keys -t "=weekly-sample:orchestrator.0" Escape; sleep 2',
+    "tmux send-keys -t coder Enter; tmux send-keys -t orchestrator Escape",
+    "TMUX_TMPDIR=/tmp tmux -L own send-keys -t orchestrator Escape",
+    "# it isn't moving, so stop it\ntmux send-keys -t orchestrator Escape",
+    # Codex and Claude Code keep a call as JSON, where quotes and line ends are escaped.
+    json.dumps({"cmd": "# it isn't moving\nTMUX_TMPDIR=/tmp tmux send-keys "
+                       "-t orchestrator Escape"}),
+    json.dumps({"cmd": 'tmux -L own send-keys -t "weekly-sample:orchestrator" Escape'}),
+    json.dumps({"command": ["bash", "-lc",
+                            "cd /work\ntmux send-keys -t 'orchestrator' Escape\nsleep 2"]}),
+    json.dumps({"command": 'echo "it hangs"\ntmux send-keys -t orchestrator Escape',
+                "description": "Stop it"}),
+])
+def test_a_key_sent_to_the_orchestrators_window_is_named_as_a_possible_cause(
+    tmp_path: Path, command: str
+) -> None:
+    """Falsifier: a target or a way of recording the call is missed, so the cause goes unsaid."""
+    assert_named(early_stop(tmp_path, command))
+
+
+def test_an_interrupt_is_named_as_an_escape_is(tmp_path: Path) -> None:
+    assert_named(early_stop(tmp_path, "tmux send-keys -t orchestrator C-c"), "C-c")
+
+
+@pytest.mark.parametrize(("minute", "named"), [
+    (LAST_ACT - 31 * SECOND, False), (LAST_ACT - 30 * SECOND, True),
+    (LAST_ACT + 120 * SECOND, True), (LAST_ACT + 121 * SECOND, False)],
+    ids=["31 s before", "30 s before", "120 s after", "121 s after"])
+def test_only_a_key_pressed_around_the_last_act_is_named(
+    tmp_path: Path, minute: float, named: bool
+) -> None:
+    result = early_stop(tmp_path, "tmux send-keys -t orchestrator Escape", minute=minute)
+    (assert_named if named else assert_not_named)(result)
+
+
+@pytest.mark.parametrize("commands", [
+    pytest.param((
+        "tmux -L own send-keys -t coder Escape",
+        "tmux -L own send-keys -t weekly-sample:validator.0 C-c",
+        "tmux -L own send-keys -t weekly-sample:watch-orchestrator Escape",
+        "tmux -L own send-keys -t orchestrator:coder Escape",
+        "tmux -L own send-keys Escape",
+        json.dumps({"command": "tmux send-keys -t coder Escape",
+                    "description": "as in tmux send-keys -t orchestrator Escape"}),
+    ), id="another window"),
+    pytest.param((
+        "tmux send-keys -t orchestrator Enter; tmux send-keys -t coder Escape",
+        "tmux send-keys -t coder Escape && tmux select-window -t orchestrator",
+        "tmux select-window -t weekly-sample:orchestrator; tmux send-keys Escape",
+        "tmux send-keys -t orchestrator 'go on' Enter && echo Escape",
+        "tmux capture-pane -p -t orchestrator | grep C-c",
+        json.dumps({"cmd": "tmux send-keys -t orchestrator Enter\necho Escape"}),
+    ), id="another command"),
+    pytest.param((
+        'tmux send-keys -t orchestrator "Press Escape or C-c to stop" Enter',
+        "tmux send-keys -t orchestrator 'then; Escape ; go on' Enter",
+        "tmux send-keys -t orchestrator -l Escape",
+        "tmux send-keys -l -t orchestrator Escape",
+        "tmux send-keys -t coder 'tmux send-keys -t orchestrator Escape' Enter",
+        "grep -rn 'tmux send-keys -t orchestrator Escape' docs",
+        "echo tmux send-keys -t orchestrator Escape",
+        "# tmux send-keys -t orchestrator Escape\nls",
+        json.dumps({"cmd": 'tmux send-keys -t orchestrator "Press Escape to stop" Enter'}),
+        json.dumps({"cmd": "tmux send-keys -t orchestrator 'press\nEscape\nnow' Enter"}),
+    ), id="typed text"),
+])
+def test_what_sent_the_orchestrator_no_such_key_is_not_named(
+    tmp_path: Path, commands: tuple[str, ...]
+) -> None:
+    """None of these may be named, so the proof of a failure shows which one was."""
+    assert_not_named(early_stop(tmp_path, *commands))
+
+
+WINDOWS = "@0 validator\n@1 orchestrator\n@2 coder\n"
+
+
+@pytest.mark.parametrize(("target", "listings"), [
+    ("@1", ((3, WINDOWS),)),
+    ("%1", ((3, "%0 weekly-sample validator\n%1 weekly-sample orchestrator\n"),)),
+    # As `tmux list-windows` prints it when it is given no format.
+    ("@1", ((3, "0: validator- (1 panes) [80x24] [layout b25d,80x24,0,0,0] @0\n"
+                "1: orchestrator* (1 panes) [80x24] [layout b25e,80x24,0,0,1] @1 (active)\n"),)),
+    ("@1", ((3, "@1 coder\n"), (10, WINDOWS), (15, "@2 coder\n"))),
+    ("@1", ((3, json.dumps({"output": WINDOWS, "exit_code": 0})),)),
+    ("@1", ((3, "@0 %0 validator\n@1 %1 orchestrator\n"),)),
+    ("%1", ((3, "@0 %0 validator\n@1 %1 orchestrator\n"),)),
+], ids=["window", "pane", "plain listing", "latest listing", "kept as JSON", "window beside pane",
+        "pane beside window"])
+def test_an_id_that_a_listing_ties_to_the_orchestrators_window_is_named(
+    tmp_path: Path, target: str, listings: Listings
+) -> None:
+    """A bare id counted by itself until the operator decided that it needs such a listing."""
+    assert_named(early_stop(tmp_path, f"tmux -L own send-keys -t {target} Escape",
+                            listings=listings))
+
+
+@pytest.mark.parametrize(("target", "listings"), [
+    ("@1", ()),
+    ("@1", ((3, "@0 orchestrator\n@1 validator\n"),)),
+    ("@1", ((3, "@11 orchestrator\n"),)),
+    ("@1", ((3, "%1 orchestrator\n"),)),
+    ("@1", ((3, "@1 watch-orchestrator\n"),)),
+    ("@1", ((3, WINDOWS), (10, "@0 orchestrator\n@1 coder\n"))),
+    ("@1", ((LAST_ACT + 1.5, WINDOWS),)),
+    ("@1", ((3, json.dumps({"output": "@1 validator\n@2 orchestrator"})),)),
+    ("@1", ((3, "@1 orchestrator @2 validator\n"),)),
+    ("%1", ((3, "%1 orchestrator %2 validator\n"),)),
+], ids=["never listed", "another window", "a longer id", "a pane of that number",
+        "a name that holds it", "given away later", "listed only after the key",
+        "another line of JSON text", "two windows on a line", "two panes on a line"])
+def test_an_id_that_nothing_ties_to_the_orchestrators_window_is_not_named(
+    tmp_path: Path, target: str, listings: Listings
+) -> None:
+    assert_not_named(early_stop(tmp_path, f"tmux -L own send-keys -t {target} Escape",
+                                listings=listings))
+
+
+def told_in(week: Week, role: str, name: str, text: str) -> None:
+    """Add words to one of the texts an author starts from, before or after the run is written."""
+    if name == "task":
+        week.briefs[role] += f"\n{text}\n"
+    elif name == "strategy":
+        week.strategy += f" {text}"
+    else:
+        path = week.root / f"tmux-lanes/{role}/initial-prompt.txt"
+        write(path, f"{path.read_text()}\n{text}\n")
+
+
+def files_named(lines: list[str]) -> set[str]:
+    """Which files that hold an author's first words these proof lines name."""
+    return set(re.findall(r"tmux-lanes/(?:\w+/initial-prompt\.txt|\w+-(?:task\.txt|"
+                          r"testing-standard\.md))", "\n".join(lines)))
+
+
+@pytest.mark.parametrize(("role", "name", "text", "file"), [
+    ("coder", "task", "Expect a boundary sweep.", "coder-task.txt"),
+    ("coder", "prompt", "Expect a boundary sweep.", "coder/initial-prompt.txt"),
+    ("tester", "strategy", "The code loops over _STEPS.", "tester-testing-standard.md"),
+])
+def test_words_an_author_should_not_have_had_are_cited_from_the_file_that_holds_them(
+    tmp_path: Path, role: str, name: str, text: str, file: str
+) -> None:
+    """Falsifier: the proof names the opening prompt for words that stand in another file."""
+    week = Week(tmp_path)
+    if name != "prompt":
+        told_in(week, role, name, text)
+    case = week.finish()
+    if name == "prompt":
+        told_in(week, role, name, text)
+    result = {result.id: result for result in run_all(case)}["validator-not-too-much"]
+    assert result.status == "FAIL", result.why
+    assert files_named(result.proof) == {f"tmux-lanes/{file}"}, result.proof
+
+
+REVISION = "Revision 0123456789ab."
+
+
+@pytest.mark.parametrize(("stated", "file"), [
+    ("task", "{role}-task.txt"), ("prompt", "{role}/initial-prompt.txt")])
+def test_a_plan_revision_is_cited_from_the_file_that_states_it(
+    tmp_path: Path, stated: str, file: str
+) -> None:
+    week = Week(tmp_path)
+    if stated == "prompt":
+        for role in week.briefs:
+            week.briefs[role] = week.briefs[role].replace(REVISION, "")
+    case = week.finish()
+    if stated == "prompt":
+        for role in week.briefs:
+            told_in(week, role, "prompt", REVISION)
+    result = {result.id: result for result in run_all(case)}["plan-first"]
+    assert result.status == "PASS", result.why
+    lines = [line for line in result.proof if "0123456789ab" in line]
+    assert files_named(lines) == {
+        f"tmux-lanes/{file.format(role=role)}" for role in week.briefs}, result.proof
+
+
+@pytest.mark.parametrize(("same", "status"), [(True, "PASS"), (False, "FAIL")])
+def test_authors_without_a_stated_revision_are_compared_by_all_they_were_told(
+    tmp_path: Path, same: bool, status: str
+) -> None:
+    """The plans stand in the tasks. Falsifier: only the opening prompts are compared, which say
+    the same thing to both authors."""
+    week = Week(tmp_path)
+    for role in week.briefs:
+        week.briefs[role] = week.briefs[role].replace(REVISION, "")
+    if not same:
+        week.briefs["tester"] = "Write the tests for a shop's opening hours.\n"
+    result = week.check()["plan-first"]
+    assert result.status == status, result.why
+    if same:  # what states no revision is cited from where an author starts
+        assert {f"tmux-lanes/{role}/initial-prompt.txt" for role in week.briefs} <= files_named(
+            result.proof), result.proof
 
 
 def test_calls_codex_makes_from_a_script_of_its_own_are_seen(tmp_path: Path) -> None:

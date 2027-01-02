@@ -1003,13 +1003,14 @@ def test_a_wrapper_that_refuses_codex_is_not_taken_for_a_missing_sign_in(
     _program(tmp_path / "codex", "echo 'Not logged in'\nexit 1\n")
     with pytest.raises(lane_agent.PreflightRefused, match="Codex is not signed in"):
         lane_agent.preflight("codex", environ=environ)
-    # Its words reach the run's record, so nothing secret or endless in them does.
+    # A refusal reaches the run's record, so nothing that Codex printed is kept in it.
     secret = "sk-proj-" + "Ab3" * 12
     for first in ("echo 'token", "echo 'Not logged in: token"):
         _program(tmp_path / "codex", f"{first} {secret} {'word ' * 400}'\nexit 1\n")
         with pytest.raises(lane_agent.PreflightRefused) as no:
             lane_agent.preflight("codex", environ=environ)
-        assert "[redacted]" in str(no.value) and secret not in str(no.value)
+        for printed in (secret, "token", "word word", "[redacted]"):
+            assert printed not in str(no.value)
         assert len(str(no.value)) < 1000
 
 

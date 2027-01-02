@@ -100,7 +100,7 @@ class Week:
         self.homes = Homes.of(self.env)
         self.drill: dict = {"stop": {"free": "active", "blocked": "refused (exit 77)",
                                      "proof": ["refused: an Orchestrator's block stands"]}}
-        self.texts: dict[str, list[tuple[str, int, str, str]]] = {role: [] for role in IDS}
+        self.texts: dict[str, list[tuple[str, float, str, str]]] = {role: [] for role in IDS}
         self.kindex = {role: ["hook", "review", "delivery"] for role in IDS}
         self.author_options = {"coder": ["--exclude", "tests"],
                                "tester": ["--include", "docs", "--include", "ARCHITECTURE.md"]}
@@ -301,8 +301,10 @@ class Week:
                 database.commit()
 
 
-def at(minute: int) -> str:
-    return f"2027-01-01T10:{minute:02d}:00+00:00"
+def at(minute: float) -> str:
+    """The run's clock; a part of a minute counts in whole seconds."""
+    full, seconds = divmod(round(minute * 60), 60)
+    return f"2027-01-01T10:{full:02d}:{seconds:02d}+00:00"
 
 
 def write(path: Path, text: str) -> None:

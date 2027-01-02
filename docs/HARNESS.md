@@ -431,7 +431,9 @@ reads the operator's own graph. The lane runs `kin prime` from its own instead.
   trust or hook prompt takes typed keys as its answer, so the message waits, untyped, until
   a check sees it closed. Without such a check (a coordinator seat, a stopped watchdog)
   nothing is held. Claude Code queues input it receives while working, as it does for a
-  person typing.
+  person typing. The seat and lane readers recognise Claude Code's bypass warning when
+  `No, exit` and `Yes, I accept` occupy adjacent nonblank rows in either order. Either can
+  be highlighted. The heading can scroll off a narrow pane. Neither reader answers it.
 - **Limits.** How Claude Code reports pasted text is its own business, so a report is
   matched by the typed mark, and `text_match` says whether the reported text was also
   byte-identical (`exact`), carried only the mark (`token`), or was the message without
@@ -1245,10 +1247,14 @@ and they are not the same thing:
   terminal sandbox off for this session (its sandbox refuses to start the runtime's
   Python), and an allowlist of exactly the seat's harness programs under the runtime's
   Python (`dispatcher.py`, `run_record.py`, `inbox_wake.py`, `git_read.py`),
-  `escalate.py post` (never its answers), `tmux_lane_message.sh`, `status.sh`,
+  `escalate.py post --root RUN`, `escalate.py post --help`, `tmux_lane_message.sh`, `status.sh`,
   `ls`, and Kindex: its reads (typed
   `kin search`, `kin show` and `kin context` too), its session tags, and saving what the seat
-  learned. Changing or removing what is already there asks. Of `dash_status.py`, either seat
+  learned. Changing or removing what is already there asks. For an alarm to run unasked,
+  put `--root` first after `post`, followed by this run's folder. Quote paths with spaces.
+  Another folder, another option first, `answer`, `resolve` and `heartbeat` ask for a person.
+  A repeated `--root` stops the command before it records or sends anything.
+  Of `dash_status.py`, either seat
   may run `show --root` with this run's folder and `--help`, and the Validator `update` for this
   run, which prints a report's arguments and writes nothing. `record`, which writes the report's
   row, still asks. The Kindex connection is the one
@@ -1454,6 +1460,12 @@ own Kindex and none of the operator's MCP servers, connectors or session memory:
 and Codex lanes start without them. Codex has no one switch for that, so the launch lists what
 it would load, turns each off, and lists again. An author whose Codex gives no such list, or
 still shows one on, is not started (exit 70), and the refusal says what to run.
+When a Codex feature, server or sign-in check fails, the refusal gives the command and exit
+code. It gives the first `config.toml` line and column that appear before any quote or
+backtick in the message. Only when no such position appears can the refusal include
+a setting name from the end of the message.
+Run the command yourself to see the full error. Settings values stay out of the refusal and
+run logs.
 `beside-operator` (Cursor, Muse and Antigravity lanes) means the client has no such
 option: the operator's servers load beside the lane's Kindex. Cursor's hook refuses every call
 to one; Muse and Antigravity refuse only the calls they ask permission for, so there the rest

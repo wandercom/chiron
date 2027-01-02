@@ -458,11 +458,22 @@ def heartbeat(
     return {"recorded": True, **delivery}
 
 
+class _Once(argparse.Action):
+    """A later root must never override the run authorised by the command prefix."""
+
+    def __call__(self, parser, namespace, values, option_string=None):
+        given = vars(namespace)
+        if given[self.dest] is not None:
+            raise argparse.ArgumentError(self, "given more than once")
+        given[self.dest] = values
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n", 1)[0])
     sub = parser.add_subparsers(dest="command", required=True)
     post = sub.add_parser("post", help="send one status, decision or critical item")
-    post.add_argument("--root", required=True, type=pathlib.Path)
+    post.add_argument("--root", required=True, type=pathlib.Path, action=_Once,
+                      help="put --root first after post for a seat to run it unasked")
     post.add_argument("--level", required=True, choices=LEVELS)
     post.add_argument("--key", required=True)
     post.add_argument("--summary", required=True)

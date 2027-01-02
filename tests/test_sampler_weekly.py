@@ -208,6 +208,34 @@ def test_an_orchestrator_that_only_keeps_looking_does_not_hide_a_silent_validato
         if asks else "")
 
 
+YES_HIGHLIGHTED = BYPASS.replace("❯ No, exit\n    Yes", "  No, exit\n  ❯ Yes")
+QUOTED = """The lane would show this warning:
+  WARNING: Claude Code running in Bypass Permissions mode
+  By proceeding, you accept all responsibility for actions taken while running
+  in Bypass Permissions mode.
+  Yes, I accept
+I did not choose that row.
+"""
+
+
+@pytest.mark.parametrize(("screen", "asks"), [
+    (BYPASS, True), (YES_HIGHLIGHTED, True), (QUOTED, False)],
+    ids=["no highlighted", "yes highlighted", "quoted"])
+def test_a_validator_holds_a_working_run_only_at_the_real_warning(
+    tmp_path: Path, screen: str, asks: bool
+) -> None:
+    """Falsifier: a Validator that quotes the warning while the coder works ends the run."""
+    assert YES_HIGHLIGHTED != BYPASS
+    screens = Screens(tmp_path, tmp_path / "screens")
+    for minute in range(0, 31, 5):
+        screens.seen("validator", screen, minute * 60)
+        screens.seen("coder", f"Working ({minute}m)", minute * 60)
+        assert screens.still(minute * 60) is (asks and minute == 30)
+    assert screens.waiting() == (
+        "the validator waited at a warning about working without permission questions"
+        if asks else "")
+
+
 def test_a_run_that_moves_is_left_alone(tmp_path: Path) -> None:
     screens = Screens(tmp_path, tmp_path / "screens")
     for minute in range(0, 120, 10):

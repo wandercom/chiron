@@ -859,12 +859,13 @@ def agy_seat_settings(repository: str, root: Path, tools: Path, python: str, rol
     allow = [f"mcp({server}/{tool})" for server in kindex for tool in AGY_SEAT_KINDEX_TOOLS]
     allow.append("command(ls)")
     allow += [f"command(kin {name})" for name in AGY_SEAT_KINDEX_COMMANDS]
+    native = shlex.quote(python)
     for script in AGY_SEAT_SCRIPTS:
-        path = tools / script
+        path = shlex.quote(str(tools / script))
         # The model sometimes writes `python3 <script>` instead of the full interpreter path,
         # and the rules are literal prefixes; the script path is still exact either way.
         allow += ([f"command(bash {path})", f"command({path})"] if script.endswith(".sh")
-                  else [f"command({python} {path})", f"command(python3 {path})",
+                  else [f"command({native} {path})", f"command(python3 {path})",
                         f"command(python {path})"])
     # dash_status.py is allowed by command, not as a program. Either seat reads this run's report
     # status, and the Validator, whose instructions have it report, also prepares its arguments:
@@ -872,17 +873,19 @@ def agy_seat_settings(repository: str, root: Path, tools: Path, python: str, rol
     # folder: dash_status.instruction). `record` writes the report's row, and asks. What
     # follows an allowed prefix can neither make these write nor point them at another run.
     # Antigravity matches word by word, so a path with a space is quoted as a shell command has to.
-    native, status, run = (shlex.quote(str(path))
-                           for path in (python, tools / "dash_status.py", root))
+    status = shlex.quote(str(tools / "dash_status.py"))
+    run = shlex.quote(str(root))
     reads = [f"show --root {run}", "--help"]
     if role == "validator":
-        reads += [f"update --root {run}", f"update --run {root.name}"]
+        reads += [f"update --root {run}", f"update --run {shlex.quote(root.name)}"]
     allow += [f"command({name} {status} {read})" for read in reads
               for name in (native, "python3", "python")]
     # Raising an alarm must not itself wait for a person. Only ``post``: ``answer`` records the
     # person's own word, and ``resolve`` closes what they were told.
-    allow += [f"command({name} {tools / 'escalate.py'} post)"
-              for name in (python, "python3", "python")]
+    alarm = shlex.quote(str(tools / "escalate.py"))
+    allow += [f"command({name} {alarm} post {option})"
+              for option in (f"--root {run}", "--help")
+              for name in (native, "python3", "python")]
     return json.dumps({"trustedWorkspaces": [repository, str(root)],
                        "allowNonWorkspaceAccess": True, "enableTerminalSandbox": False,
                        "permissions": {"allow": allow}})

@@ -54,8 +54,11 @@ def test_agy_seat_settings_allow_only_the_seat_harness_and_kindex(tmp_path):
     assert f"command(/py {tools / 'dash_status.py'})" not in allow
     assert "command(kin search)" in allow
     # So did one that raised an alarm. What a person answers or is told stays theirs to change.
-    assert [rule for rule in allow if "escalate.py" in rule] == [
-        f"command({name} {tools / 'escalate.py'} post)" for name in ("/py", "python3", "python")]
+    # Only this run's own folder, which the rule can hold only directly after `post`.
+    alarms = [rule for rule in _words(allow) if str(tools / "escalate.py") in rule]
+    assert sorted(alarms) == sorted(
+        (name, str(tools / "escalate.py"), "post", *last) for name in ("/py", "python3", "python")
+        for last in (("--root", str(tmp_path / "run")), ("--help",)))
     assert settings["enableTerminalSandbox"] is False
     # Git is read only through git_read.py: no rule names git itself, so `git -C X push`,
     # `commit` or `config` cannot match (Antigravity rules are literal prefixes, no wildcard).
@@ -72,14 +75,19 @@ def test_agy_seat_settings_allow_only_the_seat_harness_and_kindex(tmp_path):
         for rule in allow)
 
 
+def _words(allow):
+    """Each allowed command as the words a shell would read."""
+    return [tuple(shlex.split(rule[len("command("):-1])) for rule in allow
+            if rule.startswith("command(")]
+
+
 def _asks(allow, command):
     """Whether Antigravity asks a person, by its published permission rules
     (https://antigravity.google/docs/cli/permissions): a rule matches a command's first words,
     word by word, quoted words included; each part of a pipeline or chain has to match; and
     command substitution needs an exact match. This models those rules; it does not run
     Antigravity."""
-    rules = [shlex.split(rule[len("command("):-1]) for rule in allow
-             if rule.startswith("command(")]
+    rules = [list(rule) for rule in _words(allow)]
     if re.search(r"\$\(|`|<\(", command):
         return True
     words = shlex.shlex(command.replace("\n", ";"), posix=True, punctuation_chars=True)
@@ -149,6 +157,67 @@ def test_an_agy_seats_status_read_is_allowed_for_paths_with_a_space(tmp_path):
         assert _asks(allow, f"{status} show --root {quote}{tmp_path}/my runs/r2{quote}")
         assert _asks(allow, f"{status} show --root {quote}{tmp_path}/my{quote}")
         assert _asks(allow, f"{status} record --root {quote}{run}{quote} --seat validator")
+
+
+@pytest.mark.parametrize("role", ["orchestrator", "validator"])
+def test_an_agy_seat_raises_an_alarm_unasked_for_its_own_run_only(tmp_path, role):
+    """Falsifier: a seat writes into another run's record with nobody asked."""
+    from harness.run_record import agy_seat_settings
+
+    tools, run = tmp_path / "tools", tmp_path / "runs" / "r1"
+    allow = json.loads(agy_seat_settings("/repo", run, tools, "/py", role))["permissions"]["allow"]
+    alarm = f"{tools}/escalate.py"
+    what = "--level critical --key owner --summary 'Who owns this?' --question"
+    for python in ("/py", "python3", "python"):
+        assert not _asks(allow, f"{python} {alarm} post --root {run} {what}")
+        assert not _asks(allow, f"{python} {alarm} post --help")
+    for command in (
+        f"/py {alarm} post --root {tmp_path}/runs/r2 {what}",
+        f"/py {alarm} post --root {run}-other {what}",
+        f"/py {alarm} post --root {run}/../r2 {what}",
+        f"/py {alarm} post {what} --root {run}",
+        f"/py {alarm} post {what}",
+        f"/py {alarm} post",
+        f"/py {alarm}",
+        f"/py {alarm} answer --root {run} --key owner --answer yes --source chat",
+        f"/py {alarm} resolve --root {run} --key owner",
+        f"/py {alarm} heartbeat --root {run} --interval 600",
+        f"/other/py {alarm} post --root {run} {what}",
+        f"/py {tmp_path}/elsewhere/escalate.py post --root {run} {what}",
+        f"/py {alarm} post --root {run} {what} && /py {alarm} resolve --root {run} --key owner",
+    ):
+        assert _asks(allow, command), command
+
+
+@pytest.mark.parametrize("role", ["orchestrator", "validator"])
+@pytest.mark.parametrize("changed", [
+    {"/plain/py": "/the runtime/py"}, {"/plain/tools": "/the factory/tools"},
+    {"/plain/run": "/my runs/run"},
+    {"/plain/py": "/one's own/py", "/plain/tools": "/the factory/tools",
+     "/plain/run": "/my runs/run"},
+], ids=["interpreter", "tools", "run", "all, one with a quote"])
+def test_every_agy_seat_rule_is_the_same_rule_for_paths_a_shell_would_split(role, changed):
+    """Only the folders above change: a rule may also name the run by its folder's own name.
+    A path's spelling changes neither what runs unasked nor what asks. Falsifier: a rule left
+    unquoted, which matches nothing, or matches the first part of a path."""
+    from harness.run_record import agy_seat_settings
+
+    def rules(python, tools, run):
+        settings = agy_seat_settings("/repo", Path(run), Path(tools), python, role)
+        return json.loads(settings)["permissions"]["allow"]
+
+    def moved(word):
+        for plain, other in changed.items():
+            if word == plain or word.startswith(f"{plain}/"):
+                return other + word[len(plain):]
+        return word
+
+    plain = ["/plain/py", "/plain/tools", "/plain/run"]
+    expected = {tuple(map(moved, rule)) for rule in _words(rules(*plain))}
+    allow = rules(*map(moved, plain))
+    assert set(_words(allow)) == expected
+    for rule in expected:
+        assert not _asks(allow, shlex.join(rule)), rule
 
 
 @pytest.mark.parametrize("instance", [None, "a" * 48])

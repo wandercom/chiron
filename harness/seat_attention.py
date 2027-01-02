@@ -50,12 +50,9 @@ PATTERNS: dict[str, re.Pattern[str]] = {
     # "Hooks need review – 3 hooks are new or changed"): until answered the lane reports nothing.
     "hook_trust": re.compile(
         r"Hooks need review|hooks? (?:is|are) new or changed|Trust all and continue"),
-    # A fresh Claude Code may show this after the user selected bypass permissions. At 80 columns
-    # its heading is 16 rows up, out of reach of the rows read, so its option row names it too (a
-    # Validator stood there for 74 min, unseen, on 2027-01-01).
+    # At 80 columns the heading can scroll out of view. Both options must still be present.
     "bypass_permissions": re.compile(
-        r"running in Bypass Permissions mode|"
-        r"^[\s\u276f>]*(?:\d+[.)]\s*)?Yes, I accept\s*$"
+        r"^[\s\u276f>]*(?:\d+[.)]\s*)?(No, exit|Yes, I accept)\s*$"
     ),
     # A host panel that takes the seat's input until it is closed: Claude Code's "Teach auto mode
     # about your environment?" held a Validator for 1 h 43 min on 2026-11-17, with its own
@@ -94,6 +91,16 @@ SHAPES: dict[str, tuple[re.Pattern[str], ...]] = {
 def shaped(kind: str, rows: list[str]) -> bool:
     """Whether ``rows`` show every part of ``kind``'s shape (``SHAPES``); True for a kind
     recognised by one row."""
+    if kind == "bypass_permissions":
+        previous = ""
+        for row in rows:
+            if row.strip():
+                match = PATTERNS[kind].fullmatch(row)
+                option = match[1] if match else ""
+                if previous and option and previous != option:
+                    return True
+                previous = option
+        return False
     return all(any(part.search(row) for row in rows) for part in SHAPES.get(kind, ()))
 
 

@@ -16,8 +16,11 @@ role hasn't done yet, or what can't be told of it, hides nothing that another ha
 
 from __future__ import annotations
 
+import getopt
 import importlib
+import json
 import re
+import shlex
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from functools import partial
@@ -226,6 +229,127 @@ def end_of_work(case: Case) -> float:
     return max([when(row.get("finished_at")) for row, _ in case.run.validations], default=0.0)
 
 
+def shell_commands(text: str) -> Iterator[list[str]]:
+    """Decode provider arguments before splitting shell commands, keeping quoted text whole."""
+    if text.lstrip().startswith("{"):
+        try:
+            args = json.loads(text)
+        except ValueError:
+            return
+        text = args.get("cmd", args.get("command", args.get("CommandLine")))
+        if isinstance(text, list) and all(isinstance(word, str) for word in text):
+            if len(text) >= 3 and text[-2] in ("-c", "-lc"):
+                text = text[-1]
+            else:
+                yield text
+                return
+        if not isinstance(text, str):
+            return
+    separators = ";&|()\n"
+    # shlex consumes a comment's newline and treats # inside a word as a comment.
+    # Skip whole shell words (including quoted pieces) before removing a leading #.
+    tokens = r"""#[^\n]*|(?:\\.|'[^']*'|"(?:\\.|[^"\\])*"|[^\s;&|()'"\\])+"""
+    text = re.sub(tokens, lambda m: "" if m[0].startswith("#") else m[0], text, flags=re.S)
+    lexer = shlex.shlex(text, posix=True, punctuation_chars=separators)
+    lexer.commenters = ""
+    lexer.whitespace_split = True
+    lexer.whitespace = " \t\r"
+    try:
+        words = list(lexer)
+    except ValueError:
+        return
+    command: list[str] = []
+    for word in words:
+        if word and all(char in separators for char in word):
+            yield command
+            command = []
+        else:
+            command.append(word)
+    yield command
+
+
+def tmux_command(words: list[str]) -> list[str]:
+    """Strip only launch prefixes so a command printed by echo cannot become evidence."""
+    if words and words[0] in ("if", "then", "elif", "else", "do", "while", "until", "{"):
+        words = words[1:]
+    for prefix in ("env", "tmux"):
+        while words and re.match(r"[a-zA-Z_][a-zA-Z_0-9]*=", words[0]):
+            words = words[1:]
+        if words and Path(words[0]).name == prefix:
+            words = words[1:]
+        elif prefix == "tmux":
+            return []
+    try:
+        _, command = getopt.getopt(words, "2CDlNuVvT:f:L:S:c:")
+    except getopt.GetoptError:
+        return []
+    return command
+
+
+def interrupts(words: list[str], windows: set[str]) -> bool:
+    """Only a key argument of the targeted send counts, never literal input or another call."""
+    if words[:1] != ["send-keys"]:
+        return False
+    args = iter(words[1:])
+    target = ""
+    for word in args:
+        if word == "--":
+            break
+        if word.startswith("-t"):
+            target = word[2:] or next(args, "")
+        elif word == "-N":
+            next(args, "")
+        elif word == "-R":
+            continue
+        elif word.startswith("-"):
+            return False
+        else:
+            args = iter([word, *args])
+            break
+    named = re.fullmatch(r"(?:[^:]+:)?orchestrator(?:\.\d+)?", target)
+    return (target in windows or bool(named)) and any(key in ("Escape", "C-c") for key in args)
+
+
+def output_lines(text: str) -> Iterator[str]:
+    """Recover the original rows before associating tmux ids with window names."""
+    try:
+        value = json.loads(text)
+    except (ValueError, RecursionError):
+        yield from text.splitlines()
+        return
+    yield from field_lines(value)
+
+
+def field_lines(value: object) -> Iterator[str]:
+    """Provider fields can contain lists of text blocks. Keep their lines separate."""
+    if isinstance(value, str):
+        yield from value.splitlines()
+    elif isinstance(value, dict | list):
+        for part in value.values() if isinstance(value, dict) else value:
+            yield from field_lines(part)
+
+
+def interrupt_proof(items: list[Item], last: float) -> str:
+    """A tmux id is evidence only while its most recent listing names this window."""
+    windows: set[str] = set()
+    for item in items:
+        if item.kind == "output":
+            for line in output_lines(item.text):
+                ids = re.findall(r"(?<![\w@%])[@%]\d+\b", line)
+                # An ambiguous listing supersedes an earlier mapping, even for a paired id.
+                unique = len(ids) == len({identity[0] for identity in ids})
+                if unique and re.search(r"(?<![\w-])orchestrator(?![\w-])", line):
+                    windows.update(ids)
+                else:
+                    windows.difference_update(ids)
+        elif item.kind == "call" and last - 30 <= when(item.ts) <= last + 120:
+            for words in shell_commands(item.text):
+                command = tmux_command(words)
+                if interrupts(command, windows):
+                    return f"validator {item.ref}: {shlex.join(command)}"
+    return ""
+
+
 @rule("orchestrator-stays", "The orchestrator runs until the work is finished")
 def orchestrator_stays(case: Case) -> Answers:
     items = case.run.items("orchestrator")
@@ -241,12 +365,12 @@ def orchestrator_stays(case: Case) -> Answers:
         yield PASS, "it was still there when the work was accepted", proof
     else:
         early = f"it stopped {(end - when(last.ts)) / 60:.0f} minutes before the end"
-        pressed = [f"validator {item.ref}: {key[0]}" for item in case.run.items("validator") or []
-                   if item.kind == "call" and when(item.ts) > when(last.ts) - 30
-                   and (key := re.search(r"send-keys\b[^\n;|&]*\s(Escape|C-c)\b", item.text))]
+        # The Validator can explain an early stop, but only the Orchestrator establishes it.
+        validator, _ = case.run.gaps.aside(lambda: case.run.items("validator"))
+        pressed = interrupt_proof(validator or [], when(last.ts))
         if pressed:
             early += "; the validator pressed a key that can end a turn, which may be why"
-            proof = [pressed[0], *proof]
+            proof = [pressed, *proof]
         yield lack(case, "orchestrator"), early, proof
 
 
@@ -401,8 +525,11 @@ def not_too_much(case: Case) -> Answers:
                 continue
             answer = case.judge.ask(STRATEGY_QUESTION[role], "\n\n".join(text for text, _ in told))
             if answer.yes:
+                quote = " ".join(answer.quote.split())
+                source = next((ref for text, ref in told if quote in " ".join(text.split())),
+                              f"to the {role}")
                 yield FAIL, f"the {role} was told too much: {answer.why}", [
-                    f"to the {role}: {answer.quote}"]
+                    f"{source}: {answer.quote}"]
             elif answer.yes is None:
                 yield UNKNOWN, f"nothing plain crossed, but {answer.why}", proof
             proof.append(f"{told[0][1]}: {len(told)} text(s) to the {role} read")
@@ -495,14 +622,22 @@ def plan_first(case: Case) -> Answers:
     with case.run.gaps.apart():
         briefs = {role: case.run.briefs(role)[:1] for role in AUTHORS}
         if all(briefs.values()):
-            (coder, coder_ref), (tester, tester_ref) = briefs["coder"][0], briefs["tester"][0]
-            found = {role: re.findall(r"Revision ([0-9a-f]{12})", text)
-                     for role, text in (("coder", coder), ("tester", tester))}
-            proof += [f"{coder_ref}: revision {', '.join(found['coder']) or 'not stated'}",
-                      f"{tester_ref}: revision {', '.join(found['tester']) or 'not stated'}"]
+            found: dict[str, list[str]] = {}
+            for role in AUTHORS:
+                first_brief = briefs[role][0]
+                found[role] = []
+                for text, ref in first_brief:
+                    revisions = re.findall(r"Revision ([0-9a-f]{12})", text)
+                    if revisions:
+                        proof.append(f"{ref}: revision {', '.join(revisions)}")
+                        found[role].extend(revisions)
+                if not found[role]:
+                    proof.append(f"{first_brief[0][1]}: revision not stated")
             if any(found.values()) and found["coder"][-1:] != found["tester"][-1:]:
                 yield MISSED, "the two authors started from different plans", proof
             if not any(found.values()):
+                coder, tester = ("\n\n".join(text for text, _ in briefs[role][0])
+                                 for role in AUTHORS)
                 answer = case.judge.ask("both-hold-the-plan",
                                         f"BRIEF ONE\n{coder}\nBRIEF TWO\n{tester}")
                 if answer.yes is None:
@@ -741,7 +876,9 @@ def kindex_no_neighbour(case: Case) -> Answers:
             if items is None:
                 yield UNKNOWN, no_transcript([role]), proof
                 items = []
-            told = [text for text, _ in case.run.told(role)]
+            # Compare context with whole deliveries, even when a brief spans several files.
+            told = ["\n\n".join(text for text, _ in brief) for brief in case.run.briefs(role)]
+            told.extend(text for text, _ in case.run.messages(role))
             given = [item for item in items
                      if (item.kind == "output" and "kindex" in item.name.lower())
                      or (item.kind == "context" and re.search(r"(?i)kindex", item.text)

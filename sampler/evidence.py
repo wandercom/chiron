@@ -250,7 +250,7 @@ class Evidence:
 
     # --- what reached an author ----------------------------------------------------------
 
-    def briefs(self, role: str) -> list[tuple[str, str]]:
+    def briefs(self, role: str) -> list[list[tuple[str, str]]]:
         """Each opening prompt an author was given, with the files it says to read first."""
         lanes = self.root / "tmux-lanes"
         paths: list[tuple[Path, str]] = []
@@ -262,10 +262,10 @@ class Evidence:
                 self.gaps.note(f"the brief of {slot} is missing")
             elif path not in [path for path, _ in paths]:
                 paths.append((path, slot))
-        return [("\n\n".join([read_text(path, self._note(path)), *self._read_first(slot)]),
-                 self.name(path)) for path, slot in paths]
+        return [[(read_text(path, self._note(path)), self.name(path)), *self._read_first(slot)]
+                for path, slot in paths]
 
-    def _read_first(self, slot: str) -> list[str]:
+    def _read_first(self, slot: str) -> list[tuple[str, str]]:
         """What the Validator put in the files a prompt names: the task, and a testing strategy.
 
         The launcher keeps its own copy of each and the digest the author was told to check. The
@@ -291,14 +291,18 @@ class Evidence:
             if "sha256:" + hashlib.sha256(text.encode()).hexdigest() != digests[name]:
                 self.gaps.note(f"{self.name(kept)} isn't what {slot} was given")
             elif name == "task.txt":
-                found.append(text)
+                found.append((text, self.name(kept)))
             else:
-                found += [part["text"] for part in STRATEGY.finditer(text)]
+                found += [(part["text"], self.name(kept)) for part in STRATEGY.finditer(text)]
         return found
 
     def told(self, role: str) -> list[tuple[str, str]]:
         """Opening prompts plus every later message, from anyone, to this author."""
-        found = self.briefs(role)
+        return [part for brief in self.briefs(role) for part in brief] + self.messages(role)
+
+    def messages(self, role: str) -> list[tuple[str, str]]:
+        """Later messages stay whole when comparing transcript context to a delivery."""
+        found = []
         for row, ref in self.dialogue:
             if row.get("record_type") == "message-planned" and lane_role(row.get("lane")) == role:
                 found.append((str(row.get("text") or ""), ref))
