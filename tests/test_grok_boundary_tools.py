@@ -385,13 +385,13 @@ def test_a_command_may_run_where_it_may_read_and_only_read_there(
     assert (answered == "" and not notes) is allowed
 
 
-# Falsifier: the address is taken for a folder's name below the project.
-@pytest.mark.parametrize("folder", ["project", "home"])
-def test_a_command_whose_run_folder_is_an_address_is_refused(
-        tmp_path: Path, places: dict[str, str], folder: str) -> None:
-    answered, _ = _hook(tmp_path, places, "run_terminal_command",
-                        {"command": "ls", "description": "look"}, f"file://{places[folder]}")
-    assert json.loads(answered)["hookSpecificOutput"]["permissionDecision"] == "deny"
+# Falsifiers: the address is taken for a folder's name below the project, or each one is refused.
+@pytest.mark.parametrize("folder, outside", [("project", ""), ("home", "/home")])
+def test_a_command_whose_run_folder_is_an_address_is_judged_by_the_folder_it_names(
+        tmp_path: Path, places: dict[str, str], folder: str, outside: str) -> None:
+    _assert_hook_says(*_hook(tmp_path, places, "run_terminal_command",
+                             {"command": "ls", "description": "look"}, f"file://{places[folder]}"),
+                      outside and tmp_path.name + outside)
 
 
 # Falsifier: the rule for Grok Build's run folder is laid on every client.
