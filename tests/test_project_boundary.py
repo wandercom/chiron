@@ -36,6 +36,14 @@ def _protocol_host() -> Any:
 
 
 @pytest.fixture
+def host_siblings(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The host imports its siblings by bare name when a request arrives. As a program it always
+    finds them beside itself, so they stay importable for the whole of a test that uses it."""
+
+    monkeypatch.syspath_prepend(str(REPO / "harness"))
+
+
+@pytest.fixture
 def world(tmp_path: Path) -> dict[str, Path]:
     runs = tmp_path / "runs"
     run = runs / "this-run"
@@ -288,6 +296,7 @@ def test_every_hooked_client_gets_the_boundary_before_its_tools(world: dict[str,
     assert "SessionStart" in settings["hooks"]  # the lifecycle hooks are kept
 
 
+@pytest.mark.usefixtures("host_siblings")
 def test_a_hosted_sessions_outside_request_is_declined_without_a_question(
         world: dict[str, Path]) -> None:
     """Muse and Antigravity ask through their session protocol; an author's request for
@@ -569,6 +578,7 @@ def _decided(sent: list[dict[str, Any]]) -> list[str]:
     return [row["choiceId"] for row in sent if row.get("method") == "approval/decide"]
 
 
+@pytest.mark.usefixtures("host_siblings")
 def test_a_muse_request_is_judged_by_its_arguments_as_text_or_as_an_object(
         world: dict[str, Path]) -> None:
     outside = {"command": f"cat {world['outside'] / 'secret.txt'}"}
@@ -584,6 +594,7 @@ def test_a_muse_request_is_judged_by_its_arguments_as_text_or_as_an_object(
     assert _decided(sent) == [] and host.asking is not None
 
 
+@pytest.mark.usefixtures("host_siblings")
 def test_an_outside_request_is_never_left_allowable_when_no_once_only_no_is_offered(
         world: dict[str, Path]) -> None:
     raw = json.dumps({"command": f"cat {world['outside'] / 'secret.txt'}"})
@@ -609,6 +620,7 @@ def test_an_outside_request_is_never_left_allowable_when_no_once_only_no_is_offe
     {"kind": "move", "locations": [{"path": "{other}/notes.txt"}]},
     {"kind": "fetch", "rawInput": {"url": "https://example.invalid"}},
 ])
+@pytest.mark.usefixtures("host_siblings")
 def test_an_antigravity_request_is_judged_as_the_kind_of_tool_it_is(
         world: dict[str, Path], call: dict[str, Any]) -> None:
     text = json.dumps(call).replace("{other}", str(world["other"] / "work"))
@@ -620,6 +632,7 @@ def test_an_antigravity_request_is_judged_as_the_kind_of_tool_it_is(
 
 
 @pytest.mark.parametrize("raw", [{"CommandLine": "ls"}, {}])
+@pytest.mark.usefixtures("host_siblings")
 def test_an_antigravity_read_of_another_run_is_still_the_operators_question(
         world: dict[str, Path], raw: dict[str, Any]) -> None:
     host, sent, _ = _host(world)

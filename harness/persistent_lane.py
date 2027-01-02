@@ -1012,8 +1012,9 @@ def run_terminal(
     session, not that it was accepted; a stop report means the session reported ending a
     response, not that it will not continue. ``phase`` therefore names the last report
     (``starting``, ``started``, ``prompt-observed``, ``stop-reported``, ``asking-operator``,
-    ``waiting-for-input``, ``exited``), a delivery ends at ``observed``, and no stop report
-    is ever attributed to a message.
+    ``waiting-for-input``, ``exited``), or a hosted session's question for as long as its host
+    says one is open (``beneath`` then holds what applies without it), a delivery ends at
+    ``observed``, and no stop report is ever attributed to a message.
 
     When a message is typed. Never because a phase looks idle: no stop report proves that.
     A message is typed when the session has reported starting, none of this wrapper's
@@ -1313,9 +1314,18 @@ def run_terminal(
             dash_status.host_event(root, slot, note, "blocked")
         elif kind == "SessionEnd":
             dash_status.host_event(root, slot, note, "ended")
+        # A hosted session's receipt or stop names a question that is still open, and its host
+        # reports the close. Any other later report means that question is behind it.
+        open_question = row.get("notification_type") if kind != "Notification" else None
+        closed = kind == "Notification" and row.get("notification_type") == native_session.CLOSED
+        last, beneath = state["last_native_event"], state.pop("beneath", None)
+        if beneath and (open_question or closed):
+            state.update(beneath)
+        if kind != "Notification" or closed:
+            state.pop("asking", None)
+        if closed:
+            return
         state["last_native_event"] = {"event": kind, "at": time.time()}
-        if kind != "Notification":
-            state.pop("asking", None)  # any later report means that question is behind it
         if kind in ("UserPromptSubmit", "Stop") and not state["session_started"]:
             # A resumed session may send no start report (Cursor did not). Its first prompt
             # or stop report is the same evidence that it is running and taking input; until
@@ -1471,10 +1481,19 @@ def run_terminal(
             if row.get("notification_type") == native_session.WAITING:
                 state["phase"] = "waiting-for-input"
             elif state["session_started"]:
+                state["beneath"] = beneath or {"phase": state["phase"],
+                                               "last_native_event": last}
                 state["phase"] = "asking-operator"
                 state["asking"] = str(row.get("notification_type"))
         elif kind == "SessionEnd":
             state["session_ended"] = str(row.get("reason") or "reported")
+        if open_question:
+            # The question's own report stands over this one until it is closed.
+            state.update(
+                beneath={key: state[key] for key in ("phase", "last_native_event")},
+                phase="asking-operator", asking=open_question,
+                last_native_event=last if beneath else {"event": "Notification",
+                                                        "at": time.time()})
 
     def reopen(row):
         journal_path = path.parent / f"{slot}-launch.jsonl"
