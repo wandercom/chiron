@@ -222,6 +222,8 @@ def _parser(
                           "else .factory/runs in the current directory)")
     ordinary.add_argument("--log")
     ordinary.add_argument("--budget", type=float)
+    ordinary.add_argument("--max-minutes", type=int,
+                          help="stop the run's own processes after this many elapsed minutes")
     ordinary.add_argument("--exceptional", metavar="WHY",
                           help="why this job needs a model kept for exceptional jobs")
     commands.add_parser("keeper", help="maintain a pool of local Factory runs")
@@ -1104,8 +1106,8 @@ def main(argv: list[str] | None = None) -> int:
             runs = arguments.runs or os.environ.get("FACTORY_RUNS_DIR") or ".factory/runs"
             command = ["bash", str(script), arguments.run, arguments.task,
                        "--repo", arguments.repo, "--runs", runs]
-            for key in ("log", "budget", "exceptional"):
-                value = getattr(arguments, key)
+            for key in ("log", "budget", "max-minutes", "exceptional"):
+                value = getattr(arguments, key.replace("-", "_"))
                 if value is not None:
                     command.extend([f"--{key}", str(value)])
             # Selects the public CLI in run_record's printed hint only.

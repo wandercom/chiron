@@ -196,6 +196,28 @@ def resource_home() -> Path:
     return home
 
 
+def utc_now() -> dt.datetime:
+    return dt.datetime.now(dt.UTC)
+
+
+def seconds_left(doc: dict) -> float | None:
+    """Run time remaining, zero when expired and None for an unlimited run."""
+    if "deadline_at" not in doc:
+        return None
+    try:
+        deadline = dt.datetime.fromisoformat(doc["deadline_at"])
+        return max(0.0, (deadline - utc_now()).total_seconds())
+    except (TypeError, ValueError):
+        raise ValueError("invalid retained run deadline") from None
+
+
+def require_time_remaining(doc: dict) -> float | None:
+    remaining = seconds_left(doc)
+    if remaining == 0:
+        raise ValueError(f"run time limit reached at {doc['deadline_at']}")
+    return remaining
+
+
 def create(
     runs: Path,
     run: str,
@@ -203,6 +225,7 @@ def create(
     task: bytes,
     *,
     budget: float | None = None,
+    max_minutes: int | None = None,
     log: str = os.devnull,
     prepared: dict[str, Any] | None = None,
     exceptional: str | None = None,
@@ -252,6 +275,7 @@ def create(
     # Freeze the namespace before starting a server so cleanup can prove absence
     # even if the caller later changes TMUX_TMPDIR.
     socket_dir = Path(os.environ.get("TMUX_TMPDIR") or "/tmp").resolve()
+    created = utc_now()
     kept_rules, rules_digest = _run_policy().retained(run, _run_policy().configured())
     record = dict(
         dash_instruction=dash_status.SCHEMA,
@@ -268,8 +292,15 @@ def create(
         log=log,
         tmux_tmpdir=str(socket_dir),
         tmux_socket="factory-" + hashlib.sha256(str(root).encode()).hexdigest()[:20],
-        created_at=dt.datetime.now(dt.UTC).isoformat(),
+        created_at=created.isoformat(),
     )
+    if max_minutes is not None:
+        if type(max_minutes) is not int or max_minutes <= 0:
+            raise ValueError("--max-minutes must be a positive integer")
+        try:
+            record["deadline_at"] = (created + dt.timedelta(minutes=max_minutes)).isoformat()
+        except OverflowError:
+            raise ValueError("--max-minutes is too large") from None
     record[_run_policy().EXCEPTIONAL] = exceptional.strip() if exceptional else None
     if agent_binding is not None:
         record["agent_bin"] = agent_binding
@@ -502,6 +533,7 @@ def publish_pr(runs: Path, run: str, repository: Path, commit: str, operation: s
     root, doc = load(runs, run)
     lifecycle = importlib.import_module("harness.run_lifecycle")
     lifecycle.refuse_terminal(root)
+    require_time_remaining(doc)
     lifecycle.validate_check_names(shutdown_checks)
     actual = run_host_git(repository, ["rev-parse", "--verify", "HEAD^{commit}"]).decode().strip()
     if commit != actual:
@@ -527,6 +559,7 @@ def publish_pr(runs: Path, run: str, repository: Path, commit: str, operation: s
     if title is not None:
         argv += [f"--title={title}"]
     argv += [f"--body-file={body_file.resolve(strict=True)}"]
+    require_time_remaining(doc)
     outcome = dict(operation=operation, mutation="uncertain", verification="unavailable", pr=pr)
     if operation == "create":
         # GitHub can open it and this process die before the answer is written down.
@@ -574,6 +607,7 @@ def context(runs: Path, run: str, *, with_agent_bin: bool = False) -> None:
         doc.get("tmux_tmpdir", ""),
     ]
     if with_agent_bin:
+        require_time_remaining(doc)
         agent_bin, custom_claude = retained_agent_bin(doc)
         entries = (doc.get("agent_bin") or {}).get("entries", {})
         legacy_cursor = "agent" in entries and "cursor-agent" not in entries
@@ -1129,6 +1163,9 @@ def status_summary(root: Path, doc: dict[str, Any]) -> str:
     import importlib
 
     lines = [f"run {root.name}: {doc.get('repository')} @ {str(doc.get('resolved_commit'))[:12]}"]
+    if "deadline_at" in doc:
+        state = " (reached)" if seconds_left(doc) == 0 else ""
+        lines.append(f"  time limit   {doc['deadline_at']}{state}")
     for role, seat in doc.get("seats", {}).items():
         state = (f"{seat['phase']}, process {seat.get('process_state')}"
                  if seat.get("native") and seat.get("phase")
@@ -1328,6 +1365,9 @@ def _coordinator_prompt(root: Path, doc: dict, resources: Path, role: str, agent
         "Current user instructions govern. Preserve assigned agents and models. "
         "Do not create a catalog, signatures, waivers or approval paperwork."
     )
+    if "deadline_at" in doc:
+        prompt += (f" The run stops at {doc['deadline_at']}. Leave time for checks and "
+                   "handoff. Report unfinished work and stop at the limit.")
     if doc.get("dash_instruction") == dash_status.SCHEMA:
         prompt += f" Script {tools}/dash_status.py, run directory {root}. "
         prompt += dash_status.instruction(
@@ -1957,6 +1997,8 @@ def start(runs: Path, run: str, only: str = "", *,
     guard: Callable[[], None] | None = None
     readiness: _CoordinatorReadiness | None = None
     with run_storage_lock(root), run_storage_lock(root, lifecycle=True):
+        # Even a resumable exit must keep its terminal record when the budget is spent.
+        require_time_remaining(load(runs, run)[1])
         controller = _select_dispatch(root, only)
         if controller is None:
             lifecycle = importlib.import_module("harness.run_lifecycle")
@@ -1990,6 +2032,7 @@ def start(runs: Path, run: str, only: str = "", *,
             if time.time() >= controller.operation["identity_expires_at"]:
                 raise refusal("expired prelaunch proof")
             try:
+                require_time_remaining(controller.doc)
                 if tmux_command(controller.doc) != tmux:
                     raise ValueError("configured tmux changed; nothing was started")
                 if only:
@@ -2293,6 +2336,7 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
     # close, which stays final.
     kept = None
     # A restarted seat joins the live session; only a whole start creates (and on failure ends) one.
+    require_time_remaining(doc)
     created = bool(only)
     creating = False  # tmux may make the session before an interrupt reaches us
     window_created = False
@@ -2384,6 +2428,8 @@ def _start_locked(runs: Path, run: str, only: str = "", *,
             # Manifest and script creation must not stretch the authenticated deadline.
             if readiness is not None and readiness.remaining() <= 0:
                 raise ValueError("expired prelaunch proof")
+            # An earlier seat's launch or this preparation can use up the run's time.
+            require_time_remaining(doc)
             # The checks above can take minutes. A keeper's claim must still be good here.
             if lifecycle.claim_ending(root):
                 raise ValueError("the keeper's claim on this run is ending; nothing was started")
@@ -2556,7 +2602,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["create", "start", "resume", "attach", "context",
                                            "status", "message", "notify", "capture", "provenance",
-                                           "pr", "validator-context", "dash-check", "hand-on"])
+                                           "pr", "validator-context", "dash-check", "hand-on",
+                                           "time-check"])
     parser.add_argument("--runs", type=Path, required=True)
     parser.add_argument("--run", required=True)
     parser.add_argument("--agent-entrypoints", action="store_true")
@@ -2582,6 +2629,7 @@ def main() -> int:
     parser.add_argument("--shutdown-check", action="append", default=[],
                         help="expected workflow/check; repeat for the full set")
     parser.add_argument("--budget", type=float)
+    parser.add_argument("--max-minutes", type=int)
     parser.add_argument("--exceptional", metavar="WHY", help=(
         "create: why this job needs a model kept for exceptional jobs; kept in the run's record"))
     parser.add_argument("--log", default=os.environ.get("FACTORY_LOG", os.devnull))
@@ -2598,6 +2646,8 @@ def main() -> int:
         "(not sent), 70 not recorded (a record stayed locked or failed; retry)"))
     parser.add_argument("--id", dest="notice_id", help="notify: the notice's id, told once")
     args = parser.parse_args()
+    if args.max_minutes is not None and args.action != "create":
+        parser.error("--max-minutes applies only to create")
     try:
         if args.action == "create":
             if args.repo is None or (args.task_file is None and args.prepared_request is None):
@@ -2622,7 +2672,8 @@ def main() -> int:
                 task = args.task_file.read_bytes()
             print(create(
                 args.runs, args.run, args.repo, task, budget=args.budget,
-                log=args.log, prepared=prepared, exceptional=args.exceptional,
+                max_minutes=args.max_minutes, log=args.log, prepared=prepared,
+                exceptional=args.exceptional,
             ))
         elif args.action in {"start", "resume"}:
             if args.action == "resume":
@@ -2652,6 +2703,9 @@ def main() -> int:
             attach(args.runs, args.run)
         elif args.action == "context":
             context(args.runs, args.run, with_agent_bin=args.agent_entrypoints)
+        elif args.action == "time-check":
+            # Shell launchers ask again after preparation, just before they start an author.
+            require_time_remaining(load(args.runs, args.run)[1])
         elif args.action == "validator-context":
             # A harness script, so a seat that may run only listed harness programs (the
             # Antigravity allowlist) can index its evidence without asking anyone.

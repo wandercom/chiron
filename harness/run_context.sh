@@ -37,6 +37,14 @@ factory_load_context() {
   export FACTORY_RUNS_DIR FACTORY_HARNESS_ROOT FACTORY_HARNESS_META FACTORY_SOURCE_ROOT FACTORY_GENERATION
 }
 
+# Preparation can outlast the run. Ask again immediately before spending or launching.
+factory_require_time() {
+  local d
+  d="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
+  PYTHONPATH="$d/.." "$FACTORY_PYTHON" -P -m harness.run_record time-check \
+    --run "${1:?run required}" --runs "${FACTORY_RUNS_ROOT:?load the run first}"
+}
+
 # Old runs may retain a bare agent binding only for integrity. They cannot
 # start/restart a Cursor process through a different ambient executable.
 factory_require_dedicated_cursor_binding() {

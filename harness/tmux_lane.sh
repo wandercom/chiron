@@ -994,6 +994,8 @@ protocol = f"""FACTORY TMUX LANE PROTOCOL (role={role}, slot={slot})
 - This standalone repository, including its .git directory, is yours. Make useful
   checkpoint commits; do not ask the host to commit for you.
 - Commit useful coherent changes. Silence or time since a commit does not prove failure.
+- For repeated changes, show one real working path first. Reuse the production
+  implementation in examples. Report recurring defects before spreading a design.
 - Before each checkpoint, inspect your own status/diff, run the relevant checks,
   and commit only the work assigned to this lane.
 - Do not read or infer the other author lane's work.
@@ -1050,6 +1052,9 @@ sys.path.insert(0, sys.argv[15])  # Trusted harness, never a target-owned namesp
 from run_record import builder_attribution, read_json
 import dash_status
 metadata = read_json(pathlib.Path(sys.argv[14]) / "harness.json")
+if "deadline_at" in metadata:
+    protocol += (f"- Run deadline: {metadata['deadline_at']}. This includes all lanes and waits. "
+                 "Leave time to check and commit your work before the run stops.\n")
 attribution = builder_attribution(metadata)
 if metadata.get("dash_instruction") == dash_status.SCHEMA:
     protocol += "\n" + dash_status.instruction(metadata["run_id"], role) + "\n"
@@ -1104,6 +1109,7 @@ PY
   # A run created without --budget cannot start a metered round.
   BUDGET_RESERVATION=""
   if [ -n "$CAP_MICROUSD" ]; then
+    factory_require_time "$RUN" || refuse 70 "the run's time was not confirmed; nothing was reserved or started"
     BUDGET_RESERVATION=$("$FACTORY_PYTHON" "$D/lane_budget.py" reserve \
       --metadata "$FACTORY_HARNESS_META" --ledger "$ROOT/budget-reservations.jsonl" \
       --requested-microusd "$CAP_MICROUSD" --run "$RUN" --role "$ROLE" \
@@ -1613,6 +1619,10 @@ PY
   fi
   if [ -e "$ROOT/lifecycle-terminal.json" ] || [ -L "$ROOT/lifecycle-terminal.json" ]; then
     refuse 64 "this run is retiring or stopped; create a new run"
+  fi
+  if ! factory_require_time "$RUN"; then
+    append_event "$(mark launch-failed)"
+    refuse 70 "the run's time was not confirmed; $LANE was not started"
   fi
   if ! tmux new-window -t "$RUN" -n "$LANE" -c "$REPOSITORY" \
       ${FACTORY_OTEL_TMUX_ENV[@]+"${FACTORY_OTEL_TMUX_ENV[@]}"} "$LANE_BASH" -c "$LANE_CMD"; then

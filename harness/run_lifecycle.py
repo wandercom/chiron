@@ -1,4 +1,4 @@
-"""Retire one run after Validator exit or exact-head required GitHub checks."""
+"""Retire one run on Validator exit, an explicit time limit or exact-head required checks."""
 from __future__ import annotations
 
 import datetime as dt
@@ -344,6 +344,9 @@ def _retire(root: Path, doc: dict[str, Any], terminal: dict[str, Any]) -> None:
         if time.monotonic() - begun >= ASK_SECONDS + FORCE_SECONDS:
             raise failure or ValueError("run process exit not verified")
         time.sleep(0.2)
+    if terminal["reason"] == "time-limit":
+        # A kickoff conversation is external. End its wait without signalling its process.
+        importlib.import_module("harness.inbox_wake").stop(root)
     store(root / TERMINAL, {**terminal, "teardown": "stopped"})
 
 
@@ -403,6 +406,16 @@ def claim_ending(root: Path) -> bool:
 
 def claimed(root: Path) -> bool:
     return importlib.import_module("harness.keeper_prepare").claimed(root)
+
+
+def _terminal_trigger(
+    root: Path, doc: dict[str, Any], kickoff: bool, native: dict[str, Any] | None,
+    table: dict[int, dict[str, Any]],
+) -> tuple[str, dict[str, Any]] | None:
+    """What ends this run now: its time limit, else its Validator. Call under lifecycle custody."""
+    if run_record.seconds_left(doc) == 0:
+        return "time-limit", {"deadline_at": doc["deadline_at"]}
+    return _validator_terminal(root, kickoff, native, table)
 
 
 def _validator_terminal(
@@ -835,6 +848,49 @@ def _notify(text: str) -> None:
         pass
 
 
+def _finish(root: Path, doc: dict[str, Any], reason: str, evidence: dict[str, Any],
+            outcome: str, observed: list[dict[str, Any]],
+            table: dict[int, dict[str, Any]]) -> None:
+    """Record one terminal decision, then retire the run. Call under lifecycle custody."""
+    terminal = {
+        "reason": reason, "observed_at": dt.datetime.now(dt.UTC).isoformat(),
+        "outcome": outcome,
+        "evidence": evidence, "owned": lane_watchdog.process_tree(
+            table, [*observed, *_owned(root, doc, table)],
+        ),
+        "teardown": "pending",
+    }
+    store(root / TERMINAL, terminal)
+    _retire(root, doc, terminal)
+
+
+def _await_deadline(root: Path, doc: dict[str, Any], interval: float) -> None:
+    """Hold only the time limit of a kickoff run with no session left to watch.
+
+    Its external Validator may still be waiting on the inbox, and nothing else would end that
+    wait. A resumed run has its own watcher; both decide under one lock, so either may finish.
+    """
+    while (root / "harness.json").is_file():
+        try:
+            if os.path.lexists(root / TERMINAL) or run_record.seconds_left(doc) == 0:
+                with run_storage_lock(root, lifecycle=True):
+                    if os.path.lexists(root / TERMINAL):
+                        terminal = run_record.read_json(root / TERMINAL)
+                        if terminal["teardown"] != "stopped":
+                            _retire(root, doc, terminal)
+                        return
+                    table = lane_watchdog.process_snapshot()
+                    if table is None:
+                        raise ValueError("run process state cannot be verified")
+                    # No session was seen, and a process can outlive one: go by the records.
+                    _finish(root, doc, "time-limit", {"deadline_at": doc["deadline_at"]},
+                            "incomplete", _recorded(root), table)
+                    return
+        except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
+            print(f"lifecycle: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
+        time.sleep(interval)
+
+
 def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> None:
     root, doc = run_record.load(root.parent, root.name)
     # Read the startup binding once. A replaced/reused process never becomes this Validator.
@@ -923,6 +979,8 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
                         except (OSError, ValueError) as error:
                             print(f"lifecycle: unattended check: {error}", file=sys.stderr,
                                   flush=True)
+                        if "deadline_at" in doc:
+                            _await_deadline(root, doc, interval)
                     return
                 observed = lane_watchdog.process_tree(
                     table, [p for p in observed if _alive(p, table)] + current,
@@ -939,7 +997,7 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
                 with run_storage_lock(root, lifecycle=True):
                     if not own_generation():
                         return
-                    finishing = _validator_terminal(root, kickoff, validator, table)
+                    finishing = _terminal_trigger(root, doc, kickoff, validator, table)
                 ci_evidence = None
                 if finishing is None and time.monotonic() >= next_ci and (root / TRACK).is_file():
                     ci_evidence = green(root)
@@ -955,7 +1013,7 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
                         table = lane_watchdog.process_snapshot()
                         if table is None:
                             continue
-                        finishing = _validator_terminal(root, kickoff, validator, table)
+                        finishing = _terminal_trigger(root, doc, kickoff, validator, table)
                         if finishing is not None:
                             reason, evidence = finishing
                             outcome = "incomplete"
@@ -966,16 +1024,7 @@ def watch(root: Path, *, interval: float = 5.0, ci_interval: float = 60.0) -> No
                             outcome = "ci-green"
                         else:
                             continue
-                        terminal = {
-                            "reason": reason, "observed_at": dt.datetime.now(dt.UTC).isoformat(),
-                            "outcome": outcome,
-                            "evidence": evidence, "owned": lane_watchdog.process_tree(
-                                table, [*observed, *_owned(root, doc, table)],
-                            ),
-                            "teardown": "pending",
-                        }
-                        store(root / TERMINAL, terminal)
-                        _retire(root, doc, terminal)
+                        _finish(root, doc, reason, evidence, outcome, observed, table)
                         return
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
             # Status stays pending. An observation failure never turns into success.

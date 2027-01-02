@@ -6,6 +6,7 @@ directory. Neither a receipt nor a running Dash row can be spent as a second lau
 from __future__ import annotations
 
 import datetime as dt
+import math
 import os
 import stat
 import time
@@ -318,6 +319,10 @@ class Controller:
     def admit(self) -> int:
         previous = self.state.get("version", 0)
         session = self._session()
+        # The run's own deadline bounds every request, so an expired run cannot claim a task.
+        left = records.seconds_left(self.doc)
+        run_end = math.inf if left is None else time.monotonic() + left
+        session.deadline = min(session.deadline, run_end)
         # A valid bearer digest says nothing about the authenticated principal. Refuse
         # before writing even a local attempt. Fence before the first mutating request.
         self.operation.update(session.identify())
@@ -330,7 +335,8 @@ class Controller:
             self.claim = self.state
             self._prelaunch()
         version = session.verify(previous=previous, claim=True)
-        self.proof_deadline = min(session.identity_deadline, time.monotonic() + MAX_PROOF_AGE)
+        self.proof_deadline = min(session.identity_deadline, time.monotonic() + MAX_PROOF_AGE,
+                                  run_end)
         return version
 
     def _commit(self, version: int) -> None:

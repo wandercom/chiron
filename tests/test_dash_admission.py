@@ -209,7 +209,7 @@ class Lab:
         return subprocess.CompletedProcess(argv, rc, stdout="validator\n",
                                            stderr="no server running")
 
-    def create(self, required=True):
+    def create(self, required=True, **options):
         if required:
             write(self.contract, self.policy)
             os.environ.update(FACTORY_REQUIRE_DASH="1", FACTORY_DASH_CONTRACT=str(self.contract),
@@ -219,7 +219,7 @@ class Lab:
             token = self.owner / "dash.token"
             token.write_text(TOKEN)
             token.chmod(0o600)
-        run_record.create(self.root.parent, self.root.name, self.repo, TASK)
+        run_record.create(self.root.parent, self.root.name, self.repo, TASK, **options)
 
     def grant(self, number, seat="all"):
         write(self.owner / "dispatch.json", {

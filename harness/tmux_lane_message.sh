@@ -1156,6 +1156,10 @@ finally:
     os.close(fd)
 PY
   refuse_retiring_run
+  factory_require_time "$RUN" || {
+    echo "lane-message: the run's time was not confirmed, so nothing was started and $MESSAGE_ID is planned and NOT delivered" >&2
+    exit 70
+  }
   # No live turn: resume the retained thread, in a fresh window when the lane's was closed.
   if [ "$PANE_DEAD" = "missing" ]; then
     tmux new-window -t "$RUN" -n "$WINDOW" -c "$REPOSITORY" \
