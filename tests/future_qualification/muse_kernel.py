@@ -16,7 +16,7 @@ from tests.test_hosted_transport_contract import FAKE, read_log
 from tests.test_native_claude_contract import execute, launch
 
 pytest_plugins = ["tests.test_native_claude_contract"]
-H = Path(__file__).resolve().parents[1] / "harness"
+H = Path(__file__).resolve().parents[2] / "harness"
 
 
 def eventually(check):

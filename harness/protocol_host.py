@@ -677,6 +677,7 @@ class Host:
     begun = ""  # the start of an escape sequence whose rest has not been read yet
     begun_at = 0.0
     can_answer = False  # whether all that was last read, as it came, was an ``ANSWER``
+    typed = False  # whether the last read held any typed character, escape sequences aside
 
     def __init__(self, args: argparse.Namespace, provider: list[str]) -> None:
         self.args = args
@@ -1238,7 +1239,7 @@ class Host:
         if not self.waiting or (self.asking and not self.asking.get("answered")):
             return
         self.asking, self.waiting = self.waiting[0], self.waiting[1:]
-        self.asking.update(answered=False, told=False, ahead=False)
+        self.asking.update(answered=False, told=False, hinted=False, ahead=False)
         self.report("Notification", notification_type="permission_prompt")
         self.say(f"\n[asking the operator] {self.asking['what']}\n"
                  "  press a to allow this once, d to deny it, in lowercase (Caps Lock off). "
@@ -1262,6 +1263,7 @@ class Host:
             if not part:
                 break
             text += part
+        self.typed = False
         if not text:
             if time.monotonic() - self.begun_at > ESCAPE_S:
                 self.begun = ""
@@ -1272,8 +1274,9 @@ class Host:
         text = ESCAPE.sub("", text)
         rest = ESCAPE_BEGUN.search(text)
         self.begun, self.begun_at = rest.group() if rest else "", time.monotonic()
-        return "".join(key for key in text[:rest.start() if rest else None].lower()
-                       if key in "ad")
+        text = text[:rest.start() if rest else None]
+        self.typed = bool(text)
+        return "".join(key for key in text.lower() if key in "ad")
 
     def throw_away(self, keys: str) -> None:
         """Say, once each time a question is shown, that keys came too early to answer it."""
@@ -1585,6 +1588,10 @@ class Host:
                     if self.decide(key):
                         self.throw_away(typed[at:])  # typed before the next one was shown
                         break
+            elif self.typed and self.asking and not (
+                    self.asking.get("hinted") or self.asking.get("answered")):
+                self.asking["hinted"] = True
+                self.say("  ignored: press a or d alone, in lowercase")
             readable, _, _ = select.select([server.fileno()], [], [], 0)
             if server.fileno() in readable:
                 with server.accept()[0] as connection:
