@@ -1680,12 +1680,13 @@ class LaneWatch:
             return "usage-limit", ("its provider's usage limit is reached; that is a wait on no "
                                    "one at the run. It goes on when a seat hands its role on, "
                                    "with approved paid use or when the limit resets")
-        names = (dialog.get("kinds") or []) if isinstance(dialog, dict) else []
-        kinds = ", ".join(kind for kind in names if kind not in seat_attention.NOTICE_ONLY)
-        if kinds:
-            return (f"dialog:{kinds}:{dialog.get('digest')}",
-                    f"its pane shows a host dialog ({kinds}) that nothing here answers; read its "
-                    "window")
+        if isinstance(dialog, dict):
+            names = dialog.get("kinds") or []
+            kinds = ", ".join(kind for kind in names if kind not in seat_attention.NOTICE_ONLY)
+            if kinds:
+                return (f"dialog:{kinds}:{dialog.get('digest')}",
+                        f"its pane shows a host dialog ({kinds}) that nothing here answers; "
+                        "read its window")
         phase = native.get("phase")
         # ``on_record``: an unreadable session record, briefly, after a turn end on record.
         if (phase in SESSION_WAITS or on_record) and self._session(native) != "dead":
