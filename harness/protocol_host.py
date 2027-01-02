@@ -100,8 +100,24 @@ ESCAPE = re.compile(r"\x1b+(?:\[\[?[0-?]*[ -/]*[@-Z\\-~]|O[0-9;]*[@-~]"
 ESCAPE_BEGUN = re.compile(r"\x1b+(?:\[\[?[0-?]*[ -/]*|O[0-9;]*|[]PX^_][^\x07\x1b]*\x1b?)?\Z")
 #: A colour or style sequence: the only kind that leaves the cursor where it was for certain.
 STYLE = re.compile(r"\x1b+\[[0-9;:]*m")
-#: A style sequence begun but not finished at the end of a piece of an agent's text.
-STYLE_BEGUN = re.compile(r"\x1b+(?:\[[0-?]*[ -/]*)?\Z")
+#: A sequence in an agent's text, as a terminal reads it, once ``SENT_BEGUN`` is cut off the end.
+SENT = re.compile(r"\x1b++(?:\[[0-?]*[ -/]*[@-~]"
+                  r"|\][^\x07\x18\x1a\x1b]*(?:[\x07\x18\x1a]|\x1b\\)?"
+                  r"|[PX^_k][^\x18\x1a\x1b]*(?:[\x18\x1a]|\x1b\\)?"
+                  r"|[ -/]+[0-~]|[0-OQ-WYZ\\`-jl-~])")
+#: All the sequences before the first words, and the spaces and line ends between them.
+SENT_FIRST = re.compile(rf"(?:\s*{SENT.pattern})*")
+#: Sequences with nothing between them: what follows, a space too, is drawn where they leave off.
+SENT_RUN = re.compile(rf"(?:{SENT.pattern})*")
+#: A sequence of any kind begun but not finished at the end of a piece of an agent's text.
+SENT_BEGUN = re.compile(r"\x1b++(?:\[[0-?]*[ -/]*|\][^\x07\x18\x1a\x1b]*\x1b?"
+                        r"|[PX^_k][^\x18\x1a\x1b]*\x1b?|[ -/]+)?\Z")
+#: What surely leaves the cursor in place: styles, erasing, a few modes, character sets, titles.
+STILL = re.compile(r"\x1b++(?:\[[0-?]*[mJKX]|\[\?(?:25|2004|2026)[hl]|[()][0-~]"
+                   r"|\][^\x07\x18\x1a\x1b]*(?:[\x07\x18\x1a]|\x1b\\)?"
+                   r"|k[^\x18\x1a\x1b]*(?:[\x18\x1a]|\x1b\\)?)")
+#: Wherever the cursor is and whatever part of the window scrolls: one blank row below it all.
+BELOW_ALL = "\x1b[r\x1b[9999H\n\n"
 #: The only input that can answer a question: one of the letters, once or repeated, and Enter.
 ANSWER = re.compile(r"(?:a+|d+)[\r\n]?")
 HANDSHAKE_S = float(os.environ.get("FACTORY_HOSTED_HANDSHAKE_S", "60"))
@@ -685,8 +701,9 @@ class Host:
     can_answer = False  # whether all that was last read, as it came, was an ``ANSWER``
     typed = False  # whether the last read held any typed character, escape sequences aside
     newlines = 2  # how many the pane ends with, other whitespace and styles aside; 2: a blank row
-    cut = ""  # the start of a style sequence whose rest the agent has not sent yet
+    cut = ""  # the start of a sequence whose rest the agent has not sent yet, shortened if long
     moved = False  # whether another sequence since the host's last line makes ``newlines`` unknown
+    adrift = False  # whether one of those may have moved the cursor off the pane's last words
     apart = False  # whether the agent's next words go one blank row below what the pane holds
 
     def __init__(self, args: argparse.Namespace, provider: list[str]) -> None:
@@ -867,22 +884,33 @@ class Host:
         a write that waited for the terminal would wait for itself. What does not fit is
         dropped from the front; the lane's record is elsewhere."""
 
-        whole = self.cut + text
-        rest = ESCAPE.match(whole) if self.cut else None
-        at = rest.end() - len(self.cut) if rest else 0  # never inside the agent's sequence
-        plain = ESCAPE.sub("", whole)
-        begun = STYLE_BEGUN.search(plain)
-        self.cut = begun.group() if begun else ""
-        plain = plain[:len(plain) - len(self.cut)]
-        self.moved = self.moved or "\x1b" in STYLE.sub("", whole).removesuffix(self.cut)
+        whole, held = self.cut + text, len(self.cut)
+        begun = SENT_BEGUN.search(whole)
+        cut = "\x1b" + begun.group().lstrip("\x1b") if begun else ""
+        self.cut = cut[:64] + cut[64:][-1:]  # its kind and its last character are all that matter
+        whole = whole[:begun.start()] if begun else whole
+        ahead = SENT_FIRST.match(whole)
+        first = ahead.group() if ahead else ""
+        placed, drawn = "", 0  # the text up to the last return below it all, and its end in whole
+        for run in SENT_RUN.finditer(first) if self.apart else ():
+            self.adrift = self.adrift or "\x1b" in STILL.sub("", run.group())
+            if self.adrift and run.end() < len(whole):
+                placed += text[max(drawn - held, 0):max(run.end() - held, 0)] + BELOW_ALL
+                drawn, self.newlines, self.moved, self.adrift = run.end(), 2, False, False
+        text, whole, first = text[max(drawn - held, 0):], whole[drawn:], first[drawn:]
+        plain = SENT.sub("", whole)
+        self.adrift = self.adrift or "\x1b" in STILL.sub("", whole)
+        self.moved = self.moved or "\x1b" in STYLE.sub("", whole)
         words = plain.rstrip()
         if self.apart and words:
             self.apart = False
             lead = plain[:len(plain) - len(plain.lstrip())].count("\n")
+            at = next((one.end() - held for one in SENT.finditer(first)
+                       if held and one.end() > held), 0)  # never inside the agent's sequence
             text = text[:at] + "\n" * (2 - self.newlines - lead) + text[at:]
         self.newlines = 0 if self.moved else (
             plain[len(words):].count("\n") + (0 if words else self.newlines))
-        self.pane.extend(text.encode("utf-8", "replace"))
+        self.pane.extend((placed + text).encode("utf-8", "replace"))
         if len(self.pane) > PANE_LIMIT:
             del self.pane[:len(self.pane) - PANE_LIMIT]
         self.drain()
@@ -902,8 +930,11 @@ class Host:
         """Show a line of this program's own, one blank row below whatever came before it: the
         watchdog reads an agent's FACTORY_ line from the screen down to the next blank row."""
 
-        self.apart, self.cut, self.moved = False, "", False
-        text = "\n" * (2 - self.newlines) + text.lstrip("\n")
+        gap = "\x18" if self.cut else ""  # CAN: the terminal gives up the unfinished sequence
+        gap += BELOW_ALL if self.adrift else "\n" * (2 - self.newlines)
+        self.pane.extend(gap.encode())
+        self.apart, self.cut, self.moved, self.adrift = False, "", False, False
+        text = text.lstrip("\n")
         self.show(text if text.endswith("\n") else text + "\n")
 
     def keep(self, direction: str, frame: object) -> None:
