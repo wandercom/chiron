@@ -563,7 +563,8 @@ def test_signed_out_codex_is_refused_with_the_exact_fix_before_anything_starts(
     refused = lanes.lane("coder")
     assert refused.returncode == 77, refused.stdout + refused.stderr
     assert "AUTH:" in refused.stderr and "cannot start non-interactively" in refused.stderr
-    assert "Not logged in" in refused.stderr
+    assert "Codex is not signed in" in refused.stderr and "codex login status" in refused.stderr
+    assert "Not logged in" not in refused.stderr, "Codex's own words can hold a setting's value"
     assert "remediation: CODEX_HOME=" in refused.stderr
     assert "codex login --device-auth" in refused.stderr
     assert lanes.windows("coder") == [] and lanes.windows("watch-coder") == []
