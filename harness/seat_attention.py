@@ -50,8 +50,13 @@ PATTERNS: dict[str, re.Pattern[str]] = {
     # "Hooks need review – 3 hooks are new or changed"): until answered the lane reports nothing.
     "hook_trust": re.compile(
         r"Hooks need review|hooks? (?:is|are) new or changed|Trust all and continue"),
-    # A fresh Claude Code may show this after the user selected bypass permissions.
-    "bypass_permissions": re.compile(r"running in Bypass Permissions mode"),
+    # A fresh Claude Code may show this after the user selected bypass permissions. At 80 columns
+    # its heading is 16 rows up, out of reach of the rows read, and the line below it is not (a
+    # Validator stood there for 74 min, unseen, on 2027-01-01).
+    "bypass_permissions": re.compile(
+        r"running in Bypass Permissions mode|"
+        r"^\s*In Bypass Permissions mode, Claude Code will not ask\b"
+    ),
     # A host panel that takes the seat's input until it is closed: Claude Code's "Teach auto mode
     # about your environment?" held a Validator for 1 h 43 min on 2026-11-17, with its own
     # background updates queued behind it ("Background update waiting while this panel is open").
