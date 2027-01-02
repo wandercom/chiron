@@ -58,6 +58,15 @@ def _delta(feature: str, stage: str = "in_flight", *, nodes=(), flows=(), summar
     }
 
 
+def _shipped_dip() -> dict:
+    return _delta(
+        "ink",
+        "shipped",
+        nodes=[{"id": "pad", "roles": ["dry"]}],
+        flows=[{"source": "tray", "target": "pad", "relation": "dip"}],
+    )
+
+
 def _inventory(ledger: CapabilityLedger) -> dict:
     return {
         "shipped": [entry.to_dict() for entry in ledger.shipped],
@@ -79,26 +88,38 @@ def _read(kernel, ledger, in_flight=(), *, shipped=(), preview=None):
         entries.append(preview)
     candidate_args = () if preview is None else (load_delta(preview),)
 
-    def read_once(kernel, ledger):
+    def check_history(kernel, ledger):
+        assert kernel.to_dict() == original_kernel
+        assert _inventory(ledger) == expected
+        assert [entry.to_dict() for entry in ledger.deltas(*candidate_args)] == entries
+
+    def read_model(kernel, ledger):
         model = ledger.replay(kernel, *candidate_args).to_dict()
+        assert model["delta_order"] == [entry["id"] for entry in entries]
+        check_history(kernel, ledger)
+        return model
+
+    def read_analysis(kernel, ledger):
         analysis = analyze(kernel, ledger, *candidate_args)
         result = analysis.to_dict()
         # This D0 rule must block both a proven conflict and an unknown endpoint.
         assert analysis.blocked is (result["status"] != "satisfied")
         assert analysis.satisfied is (result["status"] == "satisfied")
-        assert kernel.to_dict() == original_kernel
-        assert _inventory(ledger) == expected
-        assert [entry.to_dict() for entry in ledger.deltas(*candidate_args)] == entries
-        assert model["delta_order"] == [entry["id"] for entry in entries]
-        return model, result
+        check_history(kernel, ledger)
+        return result
 
-    first = read_once(kernel, ledger)
-    assert read_once(kernel, ledger) == first
+    model = read_model(kernel, ledger)
+    result = read_analysis(kernel, ledger)
+    assert read_model(kernel, ledger) == model
+    assert read_analysis(kernel, ledger) == result
+
+    # A caller loading the history can ask for a verdict without first replaying it.
     restored_kernel = InvariantKernel.from_dict(json.loads(json.dumps(original_kernel)))
     restored_ledger = _reload(ledger)
-    assert read_once(restored_kernel, restored_ledger) == first
-    assert read_once(restored_kernel, restored_ledger) == first
-    return first
+    for _ in range(2):
+        assert read_analysis(restored_kernel, restored_ledger) == result
+        assert read_model(restored_kernel, restored_ledger) == model
+    return model, result
 
 
 def _step(entry, flow):
@@ -178,7 +199,7 @@ def test_cancel_page_override_exposes_the_shipped_violation(kernel):
 
 
 def test_mixed_stage_cancellation_cannot_revive_a_defaulted_page_override(kernel):
-    """Round 3 (A52, W9). Removing only the explicit edit would hide the shipped conflict."""
+    """Removing only the explicit edit would hide the shipped conflict (A52, W9)."""
     print_run = _delta("print", "shipped", flows=[_transfer()])
     draft = _delta("cover", "candidate", nodes=[_page("blank", "First proof")])
     revision = _delta("cover", "in_flight", nodes=[_page("dry", "Second proof")])
@@ -227,6 +248,23 @@ def test_cancellation_distinguishes_inventories_even_with_identical_id_and_stage
     _assert_active(view, [base, other, fresh], "violated")
 
 
+def test_cancelling_a_reused_definition_reveals_the_intervening_edit(kernel):
+    """An entry equal to a shipment can still be a removable in-flight override."""
+    proof = _delta("cover", "shipped", nodes=[_page("blank", "Proof")])
+    bind = _delta("bind", nodes=[_page("bound", "Bound leaf")], flows=[_transfer()])
+    stop = _delta("cover", "cancelled")
+
+    # Even the same object can occupy both positions. JSON reload breaks that alias.
+    leaf = load_delta(proof)
+    ledger = CapabilityLedger(shipped=(leaf,)).append(load_delta(bind)).append(leaf)
+    view = _read(kernel, ledger, [bind, proof], shipped=[proof])
+    _assert_active(view, [proof, bind, proof], "satisfied")
+
+    cancelled = ledger.append(load_delta(stop))
+    view = _read(kernel, cancelled, [bind, proof, stop], shipped=[proof])
+    _assert_active(view, [proof, bind], "violated")
+
+
 def test_tombstone_alone_cannot_introduce_its_own_nodes_or_flows(kernel):
     stop = _delta("madder", "cancelled", nodes=[_page("blank", "Unused")], flows=[_transfer()])
     ledger = CapabilityLedger().append(load_delta(stop))
@@ -242,6 +280,17 @@ def test_cancellation_spares_other_ids_and_shipped_work(kernel, feature, stage):
     ledger = CapabilityLedger.from_dict({"shipped": shipped, "in_flight": pending})
     view = _read(kernel, ledger.append(load_delta(stop)), [*pending, stop], shipped=shipped)
     _assert_active(view, [transfer], "violated")
+
+
+def test_tombstone_in_shipped_history_cannot_erase_a_shipment_or_block_later_work(kernel):
+    original = _delta("madder", "shipped", flows=[_transfer("stamp")])
+    stop = _delta("madder", "cancelled", nodes=[_page("blank", "Unused")])
+    fresh = _delta("madder", flows=[{"source": "page", "target": "tray", "relation": "return"}])
+    shipped = [original, stop]
+    ledger = CapabilityLedger.from_dict({"shipped": shipped, "in_flight": [fresh]})
+
+    view = _read(kernel, ledger, [fresh], shipped=shipped)
+    _assert_active(view, [original, fresh], "violated")
 
 
 def test_withdraw_all_matching_edits_then_reactivate_only_new_work(kernel):
@@ -286,9 +335,8 @@ def test_candidate_cancellation_does_not_change_the_underlying_ledger(kernel):
 
 
 def test_candidate_can_reuse_a_cancelled_id_to_complete_a_shipped_path(kernel):
-    dip = {"source": "tray", "target": "pad", "relation": "dip"}
+    base = _shipped_dip()
     press = {"source": "pad", "target": "page", "relation": "press"}
-    base = _delta("ink", "shipped", nodes=[{"id": "pad", "roles": ["dry"]}], flows=[dip])
     stop = _delta("madder", "cancelled")
     ledger = CapabilityLedger(shipped=(load_delta(base),)).append(load_delta(stop))
     fresh = _delta("madder", "candidate", flows=[press])
@@ -297,13 +345,25 @@ def test_candidate_can_reuse_a_cancelled_id_to_complete_a_shipped_path(kernel):
     _assert_active(_read(kernel, ledger, [stop], shipped=[base]), [base], "satisfied")
 
 
+def test_cancelling_a_shortcut_still_reports_the_longer_violation(kernel):
+    """The verdict alone cannot expose a stale shortcut or a missing shipped hop."""
+    dip = _shipped_dip()
+    shortcut = _delta("ink", flows=[_transfer("stamp")])
+    press = _delta("print", flows=[{"source": "pad", "target": "page", "relation": "press"}])
+    stop = _delta("ink", "cancelled")
+    pending = [shortcut, press]
+    ledger = CapabilityLedger.from_dict({"shipped": [dip], "in_flight": pending})
+
+    # The surviving first hop has the same stable ID as the withdrawn shortcut.
+    preview = _read(kernel, ledger, pending, shipped=[dip], preview=stop)
+    cancelled = ledger.append(load_delta(stop))
+    committed = _read(kernel, cancelled, [*pending, stop], shipped=[dip])
+    _assert_active(preview, [dip, press], "violated", via=("pad",))
+    _assert_active(committed, [dip, press], "violated", via=("pad",))
+
+
 def test_withdrawing_the_middle_transfer_preserves_both_ends_of_the_path(kernel):
-    dip = _delta(
-        "ink",
-        "shipped",
-        nodes=[{"id": "pad", "roles": ["dry"]}],
-        flows=[{"source": "tray", "target": "pad", "relation": "dip"}],
-    )
+    dip = _shipped_dip()
     roll = _delta(
         "madder",
         nodes=[{"id": "sample", "roles": ["spare"]}],
