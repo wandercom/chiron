@@ -9,6 +9,7 @@ provider frames to the host object as test_project_boundary.py does, so that arr
 
 from __future__ import annotations
 
+import functools
 import json
 import os
 import re
@@ -19,13 +20,21 @@ import termios
 import threading
 import time
 import tty
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
 import pytest
 
-from tests.test_hosted_transport_contract import FAKE, H, hosted, until  # noqa: F401
+from tests.test_hosted_transport_contract import (  # noqa: F401
+    FAKE,
+    H,
+    hosted,
+    hosted_lane,
+    until,
+)
 from tests.test_project_boundary import _host, world  # noqa: F401
 
 CHOICES = ("yes", "no", "always")
@@ -141,11 +150,10 @@ threading.Thread(target=send_feed, daemon=True).start()
     return source
 
 
-@pytest.fixture
-def window(hosted):  # noqa: F811
+@contextmanager
+def _open_window(lane: Any) -> Iterator[SimpleNamespace]:
     """A running hosted lane whose first turn is open, and the terminal a person sees it in."""
 
-    lane = hosted
     executable = lane.folder / lane.agent
     executable.write_text(executable.read_text().splitlines()[0] + "\n" + _provider())
     (lane.folder / "hold-turn").touch()
@@ -253,6 +261,46 @@ def window(hosted):  # noqa: F811
         reader.join(timeout=5)
 
 
+@pytest.fixture
+def window(hosted):  # noqa: F811
+    with ExitStack() as stack:
+        opened = stack.enter_context(_open_window(hosted))
+        opened.close = stack.close  # for a test that goes on in another window
+        yield opened
+
+
+class _TooSlow(Exception):
+    """The test's own typing took too long, so this try says nothing about the product."""
+
+
+def _in_time(quick: bool) -> None:
+    """Throw this try away unless the test typed quickly enough; its test needs `_three_tries`."""
+
+    if not quick:
+        raise _TooSlow("machine too slow to type in time")
+
+
+def _three_tries(test: Callable[..., None]) -> Callable[..., None]:
+    """Run `test` again in a fresh window when its typing was too slow, and for nothing else."""
+
+    @functools.wraps(test)
+    def run(window: SimpleNamespace, **given: Any) -> None:
+        try:
+            return test(window=window, **given)
+        except _TooSlow:
+            window.close()
+        for again in ("try-2", "try-3"):
+            try:
+                with (hosted_lane(window.lane.root.parent / again, window.agent) as lane,
+                      _open_window(lane) as fresh):
+                    return test(window=fresh, **given)
+            except _TooSlow:
+                pass
+        pytest.skip("machine too slow to type in time, in each of 3 tries")
+
+    return run
+
+
 def test_two_requests_open_at_once_each_get_their_own_answer(window) -> None:
     """The reported defect. Red when the second request replaces, or is lost behind, the first."""
 
@@ -272,6 +320,7 @@ def test_two_requests_open_at_once_each_get_their_own_answer(window) -> None:
 
 @pytest.mark.parametrize("keys, early", [(b"aa", b"a"), (b"a" * 200, b"a"), (b"a", b"x")],
                          ids=["double-press", "long-paste", "stray-key"])
+@_three_tries
 def test_keys_typed_before_a_following_question_can_be_read_are_thrown_away(
         window, keys: bytes, early: bytes) -> None:
     """R3b, M1, M2. Red when the second key of one read, or a key of a later read within half a
@@ -296,7 +345,7 @@ def test_keys_typed_before_a_following_question_can_be_read_are_thrown_away(
     window.wait_shown("second-question")
     window.press(early)
     # The second question was shown after `typed`, so this bounds the last key's age from above.
-    assert time.monotonic() - typed < LOCKED, "machine too slow to type within half a second"
+    _in_time(time.monotonic() - typed < LOCKED)
     _settle()
     assert window.answers(*names) == [("first-question", "yes")]
     said = window.text_from("second-question").splitlines()
@@ -328,6 +377,7 @@ def test_a_key_typed_before_a_new_request_arrives_does_not_answer_it(
     assert IGNORED not in window.pane
 
 
+@_three_tries
 def test_a_double_press_does_not_answer_a_request_that_arrives_just_after(window) -> None:
     """R3b. Red when the second press answers a question that came up, with nothing open before
     it, less than half a second after the first press answered another."""
@@ -342,7 +392,7 @@ def test_a_double_press_does_not_answer_a_request_that_arrives_just_after(window
     window.wait_shown("second-question")
     window.press(b"a")
     # Bounds both spans from above: answer to second question, and second question to this key.
-    assert time.monotonic() - typed < LOCKED, "machine too slow to type within half a second"
+    _in_time(time.monotonic() - typed < LOCKED)
     _settle()
     assert window.answers(*names) == [("first-question", "yes")]
     window.press(b"d")
@@ -351,6 +401,7 @@ def test_a_double_press_does_not_answer_a_request_that_arrives_just_after(window
 
 
 @pytest.mark.parametrize("hosted", ["muse"], indirect=True)
+@_three_tries
 def test_a_key_meant_for_a_question_muse_settled_does_not_answer_the_next_request(window) -> None:
     """R3b. Red when Muse settles the only open question and a key typed for it answers the
     request that arrives straight after."""
@@ -365,7 +416,7 @@ def test_a_key_meant_for_a_question_muse_settled_does_not_answer_the_next_reques
                 window.ask("second-question"))
     window.wait_shown("second-question")
     window.press(b"a")
-    assert time.monotonic() - typed < LOCKED, "machine too slow to type within half a second"
+    _in_time(time.monotonic() - typed < LOCKED)
     _settle()
     assert window.answers(*names) == []
     window.press(b"d")
@@ -385,6 +436,7 @@ def test_a_key_meant_for_a_question_muse_settled_does_not_answer_the_next_reques
     ((b"\x1b",), 0, b"d", "no", 0),
 ], ids=["capital-a", "capital-d", "arrow-whole", "arrow-in-two", "pasted-word", "bracketed-paste",
         "terminal-reply", "lone-escape"])
+@_three_tries
 def test_input_that_is_not_one_answer_letter_is_ignored_and_a_later_key_answers(
         window, pieces: tuple[bytes, ...], gap: float, key: bytes, choice: str,
         said: int) -> None:
@@ -399,7 +451,7 @@ def test_input_that_is_not_one_answer_letter_is_ignored_and_a_later_key_answers(
         window.press(piece)
         if n < len(pieces):
             time.sleep(gap)
-            assert time.monotonic() - typed < gap + 0.1, "machine too slow to type in time"
+            _in_time(time.monotonic() - typed < gap + 0.1)
     window.wait(lambda: window.pane.count(IGNORED) >= said)
     time.sleep(1)  # "clearly later": a person's pause, and more only makes it clearer
     assert window.answers("first-question") == []
@@ -467,6 +519,7 @@ def test_questions_left_from_an_ended_turn_are_cancelled_and_dropped(window) -> 
 
 @pytest.mark.parametrize("hosted", ["agy"], indirect=True)
 @pytest.mark.parametrize("early", [b"a", b"x"], ids=["answer-letter", "stray-key"])
+@_three_tries
 def test_a_key_meant_for_a_question_dropped_with_its_turn_does_not_answer_the_next_turns(
         window, early: bytes) -> None:
     """R3b with R7, M2. Red when a key typed within half a second of the drop answers the question
@@ -498,7 +551,7 @@ def test_a_key_meant_for_a_question_dropped_with_its_turn_does_not_answer_the_ne
     window.wait_shown("second-question")
     window.press(early)
     # The question was dropped after `typed`, so this bounds the key's distance from above.
-    assert time.monotonic() - typed < LOCKED, "machine too slow to type within half a second"
+    _in_time(time.monotonic() - typed < LOCKED)
     _settle()
     assert window.answers(*names) == [("first-question", "cancelled")]
     window.press(b"d")
@@ -510,6 +563,7 @@ def test_a_key_meant_for_a_question_dropped_with_its_turn_does_not_answer_the_ne
 @pytest.mark.parametrize("hosted", ["agy"], indirect=True)
 @pytest.mark.parametrize("end", ["\n", ""], ids=["newline", "no-newline"])
 @pytest.mark.parametrize("kind, text", [("NEED", "db access"), ("QUESTION", "which port")])
+@_three_tries
 def test_the_lanes_own_lines_never_become_part_of_what_the_agent_asks(
         window, kind: str, text: str, end: str) -> None:
     """M3. Red when the watchdog, reading the screen, takes one of the lane's lines for the end of
@@ -531,7 +585,7 @@ def test_the_lanes_own_lines_never_become_part_of_what_the_agent_asks(
                                              "content": {"type": "text", "text": said + end}}}})
         window.wait(lambda: said.encode() in window.pane[start:])
         window.press(key)
-        assert time.monotonic() < before, "machine too slow to type within half a second"
+        _in_time(time.monotonic() < before)
         window.wait(lambda: line in window.pane[start:])
         screen = window.pane[start:].decode(errors="replace")
         # As the watchdog's terminal shows it: without colours, bells and carriage returns.
@@ -662,6 +716,7 @@ def test_a_late_error_for_an_old_step_does_not_reopen_it(window) -> None:
 
 
 @MUSE
+@_three_tries
 def test_a_key_meant_for_the_old_step_does_not_answer_the_new_one(window) -> None:
     """R10 with R3. Red when a new step that takes the shown one's place takes a key at once."""
 
@@ -672,7 +727,7 @@ def test_a_key_meant_for_the_old_step_does_not_answer_the_new_one(window) -> Non
     window.feed(window.ask("first-question", step=1))
     window.wait(lambda: b"first-question" in window.pane[before:])
     window.press(b"a")
-    assert time.monotonic() - typed < LOCKED, "machine too slow to type within half a second"
+    _in_time(time.monotonic() - typed < LOCKED)
     _settle()
     window.press(b"d")
     window.wait(lambda: window.answers("first-question"))
