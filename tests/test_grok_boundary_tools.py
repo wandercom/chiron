@@ -135,3 +135,36 @@ def test_the_hook_denies_and_notes_what_reaches_outside_and_is_silent_inside(
     assert "outside your project" in said["permissionDecisionReason"]
     [note] = spool.read_text().splitlines()
     assert named in re.findall(r"\w+", note) and place in note
+
+
+# Contract (chiron-488, done 1-2): every path in Task's file_attachments is judged as a read, so
+# a picture handed to a sub-agent may come only from the project; the value must be a list.
+# Outside places are the fixture's home, which may not be read (another run's folder may).
+# Falsifier: file_attachments is not read as a path field, or a string is parsed as a list.
+@pytest.mark.parametrize("attachments, allowed", [
+    (["{project}/notes.txt"], True), (["notes.txt"], True),
+    (["{home}/notes.txt"], False), (["../home/notes.txt"], False),
+    (["way-home/notes.txt"], False),  # a link in the project that leads to home
+    (["file://{home}/notes.txt"], False),
+    (["{project}/notes.txt", "{home}/notes.txt"], False),  # one outside among inside ones
+    ('["{home}/notes.txt"]', False)])  # a list written as text is refused, never parsed
+def test_a_sub_agents_attachments_come_only_from_inside_the_project(
+        places: dict[str, str], attachments: list[str] | str, allowed: bool) -> None:
+    (Path(places["project"]) / "way-home").symlink_to(places["home"])
+    if isinstance(attachments, list):  # _filled fills only top-level strings
+        attachments = [place.format(**places) for place in attachments]
+    assert _allowed(places, "Task", {"description": "look", "prompt": "Describe the picture.",
+                                     "file_attachments": attachments}) is allowed
+
+
+# Contract (chiron-488, done 3): a file address in a path field is refused, in any letter case,
+# wherever it leads. Falsifier: file:///outside/x is taken for a relative name in the project.
+@pytest.mark.parametrize("tool, given", [
+    ("read_file", {"target_file": "file://{home}/notes.txt"}),
+    ("read_file", {"target_file": "FILE://{home}/notes.txt"}),
+    ("write", {"file_path": "file://{home}/new.txt", "content": "changed"}),
+    ("Delete", {"file_path": "file://{home}/notes.txt"}),
+    ("run_terminal_cmd", {"command": "ls", "working_directory": "file://{home}"})])
+def test_a_file_address_to_an_outside_file_is_refused(
+        places: dict[str, str], tool: str, given: dict[str, Any]) -> None:
+    assert not _allowed(places, tool, given)
