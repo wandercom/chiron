@@ -251,7 +251,8 @@ def private_names(files: dict[str, str], note: Note) -> set[str]:
 
 def test_names(files: dict[str, str], note: Note) -> set[str]:
     return {node.name for name, text in files.items() for node, _ in _nodes(name, text, note)
-            if isinstance(node, ast.FunctionDef) and node.name.startswith("test_")}
+            if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef)
+            and node.name.startswith("test_")}
 
 
 def _nodes(name: str, text: str, note: Note) -> list[tuple[ast.AST, int]]:
