@@ -98,6 +98,8 @@ def test_a_resource_of_the_lanes_own_server_is_saved_only_inside_the_project(
 # The note has the boundary's own name for the tool: another one could vouch for another request.
 @pytest.mark.parametrize("tool, given, named, place", [
     ("Delete", {"file_path": "{project}/notes.txt"}, "", ""),
+    # The same file may be read, so it is the deleting that is refused.
+    ("read_file", {"target_file": "{readable}/notes.txt"}, "", ""),
     ("Delete", {"file_path": "{readable}/notes.txt"}, "Delete", "other-run/notes.txt"),
     ("Delete", {"file_path": "/usr/bin/env"}, "Delete", "/usr/bin/env"),
     ("FetchMcpResource", {"server": OWN, "uri": "notes://one"}, "", ""),
@@ -118,7 +120,7 @@ def test_the_hook_denies_and_notes_what_reaches_outside_and_is_silent_inside(
     answered = subprocess.run(
         [sys.executable, "-I", "-S", str(ROOT / "harness/project_boundary.py"), "hook",
          "--dialect", "grok", "--role", "tester", "--project", places["project"], "--server",
-         OWN, "--spool", str(spool)],
+         OWN, "--readable", places["readable"], "--spool", str(spool)],
         input=json.dumps({"hookEventName": "PreToolUse", "tool_name": tool,
                           "tool_input": _filled(given, places), "cwd": places["project"]}),
         env={"PATH": os.environ["PATH"], "HOME": places["home"]},
