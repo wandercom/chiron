@@ -1279,7 +1279,7 @@ class Host:
     def put_next(self, question: dict) -> None:
         """Queue a question ahead of the others, behind any put ahead before it."""
 
-        question["ahead"] = True
+        question.update(ahead=True, answered=False)
         at = len(list(itertools.takewhile(lambda q: q.get("ahead"), self.waiting)))
         self.waiting = (*self.waiting[:at], question, *self.waiting[at:])
 
