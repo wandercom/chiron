@@ -139,7 +139,12 @@ def inspect_sdist(path: Path, *, version: str) -> None:
             "PKG-INFO",
             *REQUIRED_PACKAGE_FILES,
         }
-        missing = sorted(required - relative_names)
+        relative_files = {
+            "/".join(item[1:])
+            for member, item in zip(members, parts, strict=True)
+            if member.isfile() and len(item) > 1
+        }
+        missing = sorted(required - relative_files)
         if missing:
             raise DistributionError("sdist is missing required files: " + ", ".join(missing))
 
