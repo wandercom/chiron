@@ -50,9 +50,12 @@ class Screens:
     root: Path
     folder: Path
     windows: dict[str, Window] = field(default_factory=dict)
+    latest: set[str] = field(default_factory=set)
 
     def look(self, now: float) -> None:
-        for name, text in capture(self.root).items():
+        found = capture(self.root)
+        self.latest = set(found)
+        for name, text in found.items():
             self.seen(name, text, now)
 
     def seen(self, name: str, text: str, now: float) -> None:
@@ -74,6 +77,12 @@ class Screens:
             text, before.since if before and same else now, rows, kinds,
             before.asked if before and standing else now, own,
             before.own_since if before and own and before.own == own else now)
+
+    def validator_quiet(self, now: float, seconds: float) -> bool:
+        """A retained screen alone cannot show that the Validator has finished."""
+        window = self.windows.get("validator")
+        return ("validator" in self.latest and window is not None and bool(window.text)
+                and not window.kinds and now - window.since >= seconds)
 
     def waiting(self) -> str:
         """Which coordinator stands at a question or a limit, in words, or nothing."""
@@ -106,8 +115,11 @@ def capture(root: Path) -> dict[str, str]:
                                     if doc.get("tmux_tmpdir") else {})}
 
     def tmux(*args: str) -> str:
-        done = subprocess.run(["tmux", "-L", socket, *args], env=environment, text=True,
-                              capture_output=True, stdin=subprocess.DEVNULL, check=False)
+        try:
+            done = subprocess.run(["tmux", "-L", socket, *args], env=environment, text=True,
+                                  capture_output=True, stdin=subprocess.DEVNULL, check=False)
+        except (OSError, UnicodeDecodeError):
+            return ""
         return done.stdout if done.returncode == 0 else ""
 
     found = {}
