@@ -27,18 +27,42 @@ def _pairs(raw: list[bytes]) -> dict[int, int]:
     return pairs
 
 
-def _signal(body: list[bytes]) -> str | None:
+def _is_literal_token(token: bytes) -> bool:
+    return (
+        token.startswith((b"'", b'"'))
+        or token.isdigit()
+        or token in (b"true", b"false", b"null")
+    )
+
+
+def _identical_decimals(body: list[bytes], positions: list[int]) -> bool:
+    """Require identical digit tokens and contiguous source bytes on both sides."""
+    left = body[2:5]
+    right = body[9:12]
+    whole, _, fraction = left
+    # The lexer drops comments and whitespace, so matching tokens alone can hide gaps.
+    return (
+        left == right
+        and whole.isdigit()
+        and fraction.isdigit()
+        and positions[4] - positions[2] == len(whole) + 1 == positions[11] - positions[9]
+    )
+
+
+def _signal(body: list[bytes], positions: list[int]) -> str | None:
     if body and body[-1] == b";":
         body = body[:-1]
     if not body:
         return "empty-test"
     match body:
         case [b"expect", b"(", left, b")", b".", b"toBe" | b"toEqual", b"(", right, b")"]:
-            if left == right and (
-                left.startswith((b"'", b'"'))
-                or left.isdigit()
-                or left in (b"true", b"false", b"null")
-            ):
+            if left == right and _is_literal_token(left):
+                return "only-identical-literals"
+        case [
+            b"expect", b"(", _, b".", _, b")", b".",
+            b"toBe" | b"toEqual", b"(", _, b".", _, b")",
+        ]:
+            if _identical_decimals(body, positions):
                 return "only-identical-literals"
     return None
 
@@ -143,7 +167,7 @@ def inspect_javascript(source: Source) -> list[Body]:
                     fingerprint,
                     evidence,
                     call,
-                    _signal(raw[block + 1 : end]) if call else None,
+                    _signal(raw[block + 1 : end], positions[block + 1 : end]) if call else None,
                 )
             )
     return sorted(bodies, key=lambda b: b.evidence["span"]["start_byte"])
