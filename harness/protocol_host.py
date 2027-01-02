@@ -97,6 +97,8 @@ ESCAPE_S = 0.3
 ESCAPE = re.compile(r"\x1b+(?:\[\[?[0-?]*[ -/]*[@-Z\\-~]|O[0-9;]*[@-~]"
                     r"|[]PX^_][^\x07\x1b]*(?:\x07|\x1b\\|(?=\x1b[^\\]))|[^][OPX^_\x1b])")
 ESCAPE_BEGUN = re.compile(r"\x1b+(?:\[\[?[0-?]*[ -/]*|O[0-9;]*|[]PX^_][^\x07\x1b]*\x1b?)?\Z")
+#: The only input that can answer a question: one of the letters, once or repeated, and Enter.
+ANSWER = re.compile(r"(?:a+|d+)[\r\n]?")
 HANDSHAKE_S = float(os.environ.get("FACTORY_HOSTED_HANDSHAKE_S", "60"))
 FRAME_LOG_LIMIT = 16 * 1024 * 1024
 #: How much pane text may wait for the terminal before the oldest is dropped.
@@ -674,6 +676,7 @@ class Host:
     gone_at = float("-inf")  # when a question was last answered, set aside, settled or dropped
     begun = ""  # the start of an escape sequence whose rest has not been read yet
     begun_at = 0.0
+    can_answer = False  # whether all that was last read, as it came, was an ``ANSWER``
 
     def __init__(self, args: argparse.Namespace, provider: list[str]) -> None:
         self.args = args
@@ -1246,8 +1249,7 @@ class Host:
         self.unread_until = now + READ_S if replacing or now - self.gone_at < READ_S else 0.0
 
     def read_keys(self) -> str:
-        """Each lowercase a and d typed since the last read, and nothing of an escape sequence.
-        A capital is no answer: it may be the late end of an arrow key."""
+        """Each a and d typed since the last read, and nothing of an escape sequence."""
 
         text = ""
         # A moment's wait after an Esc tells the key itself from the start of a sequence.
@@ -1260,21 +1262,18 @@ class Host:
             if not part:
                 break
             text += part
-        now = time.monotonic()
-        if now - self.begun_at > ESCAPE_S:
-            self.begun = ""
         if not text:
+            if time.monotonic() - self.begun_at > ESCAPE_S:
+                self.begun = ""
             return ""
-        # A kept Esc that no [ or O follows was the key on its own.
-        kept = self.begun if self.begun.strip("\x1b") or text[0] in "[O" else ""
-        text = kept + text
-        goes_on = kept and not ESCAPE.match(text)  # still unfinished: its time runs on
+        self.can_answer = bool(ANSWER.fullmatch(text))
+        if self.begun.strip("\x1b") or text[0] in "[O":
+            text = self.begun + text  # otherwise what was kept was the Esc key on its own
         text = ESCAPE.sub("", text)
         rest = ESCAPE_BEGUN.search(text)
-        self.begun = rest.group() if rest else ""
-        if not (goes_on and rest and rest.start() == 0):
-            self.begun_at = now
-        return "".join(key for key in text[:rest.start() if rest else None] if key in "ad")
+        self.begun, self.begun_at = rest.group() if rest else "", time.monotonic()
+        return "".join(key for key in text[:rest.start() if rest else None].lower()
+                       if key in "ad")
 
     def throw_away(self, keys: str) -> None:
         """Say, once each time a question is shown, that keys came too early to answer it."""
@@ -1395,7 +1394,8 @@ class Host:
             wanted = "allow_once" if key == "a" else "reject_once"
             chosen = next((c for c in choices if c.get("kind") == wanted), None)
             if chosen is None and key == "a":
-                self.say("  this request offers no allow-once choice; lowercase d denies it")
+                self.say("  this request offers no allow-once choice; "
+                         "lowercase d (Caps Lock off) denies it")
                 return False
             self.write({"jsonrpc": "2.0", "id": question["id"], "result": {"outcome": (
                 {"outcome": "selected", "optionId": chosen.get("optionId")}
@@ -1580,7 +1580,7 @@ class Host:
             typed = self.read_keys()
             if self.unread_until:
                 self.throw_away(typed)
-            else:
+            elif self.can_answer:
                 for at, key in enumerate(typed, 1):
                     if self.decide(key):
                         self.throw_away(typed[at:])  # typed before the next one was shown
