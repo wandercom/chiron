@@ -20,7 +20,7 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)/factory_python.sh"
 
 USAGE='usage: tmux_lane.sh <run> <coder|tester> <launch|qualify|freeze|retire-probe> [options]
   launch|qualify  --repo <the lane'"'"'s own clone> --prompt <brief file>
-                  [--agent codex|codex-interactive|codex-ollama|cursor-agent|claude|claude-ollama|agy|muse|prime-agent] [--model <model>]
+                  [--agent codex|codex-interactive|codex-ollama|cursor-agent|claude|claude-ollama|agy|muse|pi|prime-agent] [--model <model>]
                   [--effort <low|medium|high|xhigh|max>]
                   [--persistent (resident native session; always on for Claude, which runs
                    as an interactive Claude Code session and never in print mode, and for
@@ -164,23 +164,24 @@ if [ "$ACTION" = launch ] || [ "$ACTION" = qualify ]; then
   # Claude Code is a resident native terminal session for every action: it has no print mode here.
   # So is Cursor's agent: its interactive program, never `-p`. So is Muse Code: its interactive
   # session, never `muse exec`. So is Antigravity: its interactive session, never `--print`.
+  # So is Pi: its own RPC server, hosted, never `--print`.
   # So is Codex (`codex`, which is the lane agent codex-interactive): its interactive session,
   # hosted by the wrapper, never `codex exec`.
   case "$ACTION:$AGENT" in
     launch:claude|qualify:claude|launch:claude-ollama|qualify:claude-ollama|\
     launch:cursor-agent|qualify:cursor-agent|launch:muse|qualify:muse|launch:agy|qualify:agy|\
-    launch:codex-interactive|qualify:codex-interactive)
+    launch:pi|qualify:pi|launch:codex-interactive|qualify:codex-interactive)
       PERSISTENT=1; PERSISTENT_ARGS=(--persistent) ;;
   esac
-  case "$AGENT" in codex|codex-interactive|codex-ollama|cursor-agent|claude|claude-ollama|agy|muse|prime-agent) ;;
-    *) echo "tmux-lane: agent must be codex|codex-interactive|codex-ollama|cursor-agent|claude|claude-ollama|agy|muse|prime-agent" >&2; exit 64 ;;
+  case "$AGENT" in codex|codex-interactive|codex-ollama|cursor-agent|claude|claude-ollama|agy|muse|pi|prime-agent) ;;
+    *) echo "tmux-lane: agent must be codex|codex-interactive|codex-ollama|cursor-agent|claude|claude-ollama|agy|muse|pi|prime-agent" >&2; exit 64 ;;
   esac
   if [ "$PERSISTENT" = 1 ]; then
     case "$ACTION:$AGENT" in
       launch:claude|qualify:claude|launch:claude-ollama|qualify:claude-ollama|\
       launch:cursor-agent|qualify:cursor-agent|launch:muse|qualify:muse|launch:agy|qualify:agy|\
-      launch:codex-interactive|qualify:codex-interactive) ;;
-      *) echo "tmux-lane: --persistent requires --agent claude, claude-ollama, cursor-agent, muse, agy or codex-interactive" >&2; exit 64 ;;
+      launch:pi|qualify:pi|launch:codex-interactive|qualify:codex-interactive) ;;
+      *) echo "tmux-lane: --persistent requires --agent claude, claude-ollama, cursor-agent, muse, agy, pi or codex-interactive" >&2; exit 64 ;;
     esac
   fi
   # The startup syntax and read-only route receipt share this validation.
@@ -327,7 +328,7 @@ if [ "$ACTION" != "freeze" ]; then
     IFS= read -r -d '' START_REQUIRES <&4 && IFS= read -r -d '' PROTOCOL_NOTE <&4; } || exit 70
   exec 4<&-
   MEMORY_ISOLATION=${MEMORY_ISOLATION#memory:}
-  if [ "$AGENT" = claude-ollama ]; then
+  if [ "$AGENT" = claude-ollama ] || [ "$AGENT" = pi ]; then
     "$FACTORY_PYTHON" - "$AGENT" "$MODEL" <<'PY_CLAUDE_MODEL' || exit $?
 import sys
 from model_settings import author_local_model
@@ -391,7 +392,7 @@ if [ "$ACTION" != "freeze" ]; then
   # Muse's own shell sandbox cannot be applied inside the boundary, and running Muse with
   # that sandbox off is not adopted.
   EARLY_BOUNDARY=null
-  case "$AGENT" in muse|agy)
+  case "$AGENT" in muse|agy|pi)
     PROTECTED=""
     for NAME in FACTORY_REQUIRE_SIGNET FACTORY_REQUIRE_AUTHOR_CUSTODY; do
       case "${!NAME:-}" in ""|0) ;; *) PROTECTED="$PROTECTED $NAME" ;; esac
@@ -410,6 +411,10 @@ if [ "$ACTION" != "freeze" ]; then
     done
     if [ -n "$BOUNDED" ] && [ "$AGENT" = muse ]; then
       refuse 77 "a kernel boundary is required ($(printf '%s' "$BOUNDED" | cut -c2-)), and a hosted muse session is refused under one: Muse's own shell sandbox cannot be applied inside the boundary (macOS forbids a second sandbox), and running Muse with that sandbox off is not adopted, because the boundary leaves IP egress open and would not keep Muse's own network policy for shell commands" \
+        "run this lane without the boundary, or choose another agent for it; nothing was started"
+    fi
+    if [ -n "$BOUNDED" ] && [ "$AGENT" = pi ]; then
+      refuse 77 "a kernel boundary is required ($(printf '%s' "$BOUNDED" | cut -c2-)), and a hosted pi session is refused under one: Pi has not been run inside the boundary" \
         "run this lane without the boundary, or choose another agent for it; nothing was started"
     fi
     if [ -n "$BOUNDED" ]; then
@@ -682,7 +687,7 @@ PY
         refuse 70 "the lane's repository has a Codex project hook file of its own, which is not edited or replaced: $OCCUPIED" \
           "an interactive Codex lane's hooks can be added beside the operator's only through that path, so it cannot run in this repository; choose another agent for this lane"
     fi
-    # A hosted Muse or Antigravity session writes nothing into the clone, so a project's own
+    # A hosted Muse, Antigravity or Pi session writes nothing into the clone, so a project's own
     # .muse/hooks.json or .agents/plugins/lane is no obstacle and is not looked for.
   fi
   if [ "$ACTION" = launch ]; then
@@ -779,6 +784,7 @@ PY
     TERM="$SAFE_TERM" SHELL="$SAFE_SHELL" LANG="$SAFE_LANG" CODEX_HOME="$SAFE_CODEX_HOME"
     PYTHONSAFEPATH=1 PYTHONPATH="$D/trusted_startup:$D:$REPO_ROOT"
     ${CLAUDE_CONFIG_DIR:+CLAUDE_CONFIG_DIR="$CLAUDE_CONFIG_DIR"}
+    ${PI_CODING_AGENT_DIR:+PI_CODING_AGENT_DIR="$PI_CODING_AGENT_DIR"}
     ${FACTORY_CLAUDE_LAUNCHER:+FACTORY_CLAUDE_LAUNCHER="$FACTORY_CLAUDE_LAUNCHER"}
     ${FACTORY_CA_ENV[@]+"${FACTORY_CA_ENV[@]}"})
 
@@ -1442,7 +1448,7 @@ PY
   if [ "$PERSISTENT" = 1 ]; then
     PERSISTENT_WRAP=' --persistent'
     WRAP+="$PERSISTENT_WRAP"
-    case "$AGENT" in claude|claude-ollama|cursor-agent|muse|agy|codex-interactive)
+    case "$AGENT" in claude|claude-ollama|cursor-agent|muse|agy|pi|codex-interactive)
       # The session's own hook commands write its lifecycle journal here, so it is the lane's
       # private runtime, which a kernel boundary leaves writable, not the host control tree.
       # For Cursor, Muse and Antigravity it also holds the record of the project files the
@@ -1483,7 +1489,7 @@ PY
       printf -v LANE_CMD '%s %s --session-agent codex-interactive --session-file %q --prompt-arg %q -- codex --no-daemon --no-alt-screen %s %s %s -C %q -c %q -c %q -c %q -c %q -c allow_login_shell=false' \
         "$ENV_PREFIX" "$WRAP" "$THREAD_FILE" "$PROMPT" "$CODEX_POLICY_ARG" "$CODEX_HOOK_TRUST_ARG" "$LOCAL_ARGS" "$REPOSITORY" \
         'default_permissions="factory-lane"' "$PERMISSION_PROFILE" "$SHELL_POLICY" "$KINDEX_OVERRIDE" ;;
-    cursor-agent|claude|claude-ollama|agy|muse|prime-agent)
+    cursor-agent|claude|claude-ollama|agy|muse|pi|prime-agent)
       # A registry harness (harness/agents.py). Its lane configuration (the lane's scoped
       # Kindex) and its variables are built under the slot's agent home; the variables reach the
       # lane through an owner-only file the wrapper loads, never through this launch string. A

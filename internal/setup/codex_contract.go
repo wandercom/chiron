@@ -16,7 +16,7 @@ const agentContract = "harness/agent_contract.sh"
 // contractAgents are the seat agents agent_contract.sh knows.
 var contractAgents = map[string]bool{
 	"codex": true, "codex-ollama": true, "codex-interactive": true, "cursor-agent": true,
-	"claude": true, "claude-ollama": true, "agy": true, "muse": true, "prime-agent": true,
+	"claude": true, "claude-ollama": true, "agy": true, "muse": true, "pi": true, "prime-agent": true,
 }
 
 // packageManaged names how Homebrew and npm ship a binary, for copies too old to

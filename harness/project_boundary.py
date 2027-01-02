@@ -6,13 +6,14 @@ once; the run carries on.** The decision is ``factory_core.project_boundary.deci
 for every model. This program is its adapter to the providers' own pre-tool hooks:
 
   hook     run by the client before each tool call. Reads the client's payload on stdin and
-           answers in that client's dialect: nothing (Claude Code, Codex, Muse, Grok) or ``{}``
-           (Cursor) to let the call proceed under the client's usual rules, or an explicit
-           *deny* carrying the refusal text. A deny is never an *ask*: no approval dialog is
-           raised and nothing waits. The refusal is written to the lane's spool, which
-           the lane's watcher records as a need for the Validator (``lane_needs.py``):
-           the answer never waits on the run's own journal or inboxes. Always exits 0, so a
-           client never reads a hook failure as "go ahead" or as a reason to stop.
+           answers in that client's dialect: nothing (Claude Code, Codex, Muse, Grok), ``{}``
+           (Cursor) or a plain yes (Pi) to let the call proceed under the client's usual
+           rules, or an explicit *deny* carrying the refusal text. A deny is never an *ask*:
+           no approval dialog is raised and nothing waits. The refusal is written to the
+           lane's spool, which the lane's watcher records as a need for the Validator
+           (``lane_needs.py``): the answer never waits on the run's own journal or
+           inboxes. Always exits 0, so a client never reads a hook failure as "go ahead" or as a
+           reason to stop.
   prepare  create the project-local scratch folder and exclude it from commits through the
            lane clone's own ``info/exclude`` (never the project's tracked ``.gitignore``).
 
@@ -30,9 +31,13 @@ import hashlib
 import json
 import os
 import pathlib
+import posixpath
+import re
 import shlex
 import subprocess
 import sys
+import unicodedata
+import urllib.parse
 from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
@@ -66,6 +71,7 @@ def _load_core() -> Any:
 
 if TYPE_CHECKING:
     from factory_core.project_boundary import (
+        PATH_KEYS,
         SCRATCH_DIR,
         Access,
         Boundary,
@@ -76,6 +82,7 @@ if TYPE_CHECKING:
     )
 else:
     _core = _load_core()
+    PATH_KEYS = _core.PATH_KEYS
     SCRATCH_DIR = _core.SCRATCH_DIR
     Access = _core.Access
     Boundary = _core.Boundary
@@ -84,7 +91,9 @@ else:
     decide = _core.decide
     is_author = _core.is_author
 
-DIALECTS = ("claude", "codex", "muse", "cursor", "grok")
+DIALECTS = ("claude", "codex", "muse", "cursor", "grok", "pi")
+#: Pi's tools that read from MCP servers by name, or from all of them when none is named.
+PI_RESOURCES = ("list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource")
 #: Grok Build's own tools that run a command, and the one that calls an MCP server's tool.
 GROK_SHELLS = ("run_terminal_command", "monitor")
 GROK_MCP = "use_tool"
@@ -126,16 +135,47 @@ def request_from(dialect: str, payload: Mapping[str, Any]) -> tuple[str, dict[st
                 raise ValueError("the hook payload names no MCP server")
         if "__" in name:
             return name if name.startswith("mcp__") else f"mcp__{name}", {}, cwd
+    if dialect == "pi":
+        if name in PI_RESOURCES:
+            return f"mcp__{parameters.get('server') or 'every server'}__{name}", {}, cwd
+        if name in ("bash", "powershell"):
+            return "Bash", _run_in(parameters, cwd), cwd
+        if not name.startswith("mcp__"):
+            opened = [place for key, value in parameters.items()
+                      if key.lower() in PATH_KEYS and isinstance(value, str) and value
+                      for place in pi_places(value, cwd)]
+            parameters = {key: value for key, value in parameters.items()
+                          if key.lower() not in PATH_KEYS or not isinstance(value, str)}
+            if opened:
+                parameters["paths"] = opened
     if dialect == "codex" and name == "Bash":
         parameters = _run_in(parameters, cwd)
     return name, parameters, cwd
 
 
+def pi_places(given: str, cwd: str) -> list[str]:
+    """Every place Pi's file tools may open for ``given``: Pi reads a file URL as its path,
+    goes up from ``..`` in the text before it follows a link, and tries other spellings of a
+    name that is not there (its ``core/tools/path-utils.js``, 1.12.0)."""
+
+    if given.startswith("file://"):
+        given = urllib.parse.unquote(urllib.parse.urlsplit(given).path)
+    elif given == "~" or given.startswith("~/"):
+        given = os.path.expanduser("~") + given[1:]
+    found: dict[str, None] = {}
+    for text in (given, re.sub("[\u00a0\u2000-\u200a\u202f\u205f\u3000]", " ", given)):
+        apart = unicodedata.normalize("NFD", text)
+        for spelling in (text, re.sub(r" (AM|PM)\.", "\u202f\\1.", text, flags=re.IGNORECASE),
+                         apart, text.replace("'", "\u2019"), apart.replace("'", "\u2019")):
+            found[posixpath.normpath(posixpath.join(cwd or "/", spelling))] = None
+    return list(found)
+
+
 def _run_in(parameters: dict[str, Any], cwd: str) -> dict[str, Any]:
     """A command's input with the folder it runs in, so that the folder is judged even when the
-    command names no path. Grok Build and Codex give that folder only as the payload's ``cwd``.
-    A folder the input already names, under any key in any case, stays beside it and is judged
-    too."""
+    command names no path. Grok Build, Codex and Pi give that folder only as the payload's
+    ``cwd``. A folder the input already names, under any key in any case, stays beside it and is
+    judged too."""
 
     if not cwd:
         return parameters
@@ -146,15 +186,18 @@ def _run_in(parameters: dict[str, Any], cwd: str) -> dict[str, Any]:
 def denial(dialect: str, text: str) -> dict[str, Any]:
     if dialect == "cursor":
         return {"permission": "deny", "user_message": text, "agent_message": text}
+    if dialect == "pi":
+        return {"allow": False, "reason": text}
     return {"hookSpecificOutput": {"hookEventName": "PreToolUse",
                                    "permissionDecision": "deny",
                                    "permissionDecisionReason": text}}
 
 
 def allowance(dialect: str) -> str:
-    """What lets a call proceed under the client's own rules: no decision at all."""
+    """What lets a call proceed under the client's own rules: no decision at all. Pi's is read
+    by an extension of ours (protocol_host.PI_BOUNDARY), which takes nothing less than a yes."""
 
-    return "{}" if dialect == "cursor" else ""
+    return {"cursor": "{}", "pi": '{"allow": true}'}.get(dialect, "")
 
 
 def refuse(*, lane: str, tool: str, decision: Decision, spool: pathlib.Path | None) -> str:
@@ -204,8 +247,8 @@ def hook(dialect: str, role: str, boundary: Boundary, raw: bytes, *,
     return json.dumps(denial(dialect, text))
 
 
-def hook_command(python: str, *, dialect: str, role: str, boundary: Boundary,
-                 spool: pathlib.Path) -> str:
+def hook_argv(python: str, *, dialect: str, role: str, boundary: Boundary,
+              spool: pathlib.Path) -> list[str]:
     argv = [python, *HOOK_START, str(pathlib.Path(__file__).resolve()), "hook",
             "--dialect", dialect, "--role", role, "--project", boundary.project,
             "--spool", str(spool)]
@@ -215,7 +258,13 @@ def hook_command(python: str, *, dialect: str, role: str, boundary: Boundary,
         argv += ["--closed", value]
     for value in boundary.lane_servers:
         argv += ["--server", value]
-    return shlex.join(argv)
+    return argv
+
+
+def hook_command(python: str, *, dialect: str, role: str, boundary: Boundary,
+                 spool: pathlib.Path) -> str:
+    return shlex.join(hook_argv(python, dialect=dialect, role=role, boundary=boundary,
+                                spool=spool))
 
 
 def entries(dialect: str, command: str) -> dict[str, list[dict[str, Any]]]:

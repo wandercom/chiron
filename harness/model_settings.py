@@ -23,7 +23,7 @@ from pathlib import Path
 
 ROLES = ("validator", "orchestrator", "coder", "tester")
 FIELDS = ("agent", "model", "effort")
-LOCAL_ADAPTERS = frozenset({"ollama", "claude-ollama", "codex-ollama"})
+LOCAL_ADAPTERS = frozenset({"ollama", "claude-ollama", "codex-ollama", "pi"})
 NATIVE_FAMILIES = (
     (("claude", "opus", "sonnet", "haiku", "fable"), ("claude",)),
     (("gpt", "codex", "sol", "o1", "o3", "o4"), ("codex", "codex-interactive")),
@@ -295,6 +295,11 @@ def author_local_model(agent: str, model: str, legacy: str = "") -> str:
         raise RouteSelectionError(
             "invalid-selection",
             "claude-ollama needs --model (an Ollama model, e.g. glm-5.3:cloud)",
+        )
+    elif agent == "pi" and not re.fullmatch(r"[A-Za-z0-9._-]+/[A-Za-z0-9._:/-]+", model):
+        raise RouteSelectionError(
+            "invalid-selection",
+            "pi needs --model <provider>/<model>, as Pi's own models.json names them",
         )
     # Both author adapters send this identifier to Ollama. Apply the same coarse
     # name grammar as the existing model availability guard, not a model catalog.

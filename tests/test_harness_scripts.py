@@ -71,7 +71,7 @@ def run(
     blockers = support / "unmocked-native"
     blockers.mkdir(exist_ok=True)
     for executable in ("tmux", "codex", "agy", "claude", "cl", "agent", "cursor-agent",
-                       "muse", "prime-agent", "ollama"):
+                       "muse", "pi", "prime-agent", "ollama"):
         blocker = blockers / executable
         resolved = shutil.which(executable, path=env["PATH"])
         if resolved and Path(resolved).resolve().is_relative_to(

@@ -36,7 +36,7 @@ def _home(tmp_path: Path) -> Path:
 
 
 def test_registry_lists_every_harness_the_lanes_accept() -> None:
-    for name in ("claude", "claude-ollama", "codex", "agy", "muse", "prime-agent",
+    for name in ("claude", "claude-ollama", "codex", "agy", "muse", "pi", "prime-agent",
                  "cursor-agent"):
         assert name in agents.HARNESSES
     assert lane_agent.agent("claude").auth == "claude-plan"
@@ -46,7 +46,8 @@ def test_registry_lists_every_harness_the_lanes_accept() -> None:
     # Metered by construction: a prime-agent lane needs a spend cap even without --metered.
     assert lane_agent.agent("prime-agent").metered
     assert not any(lane_agent.agent(name).metered
-                   for name in ("claude", "claude-ollama", "agy", "muse", "cursor-agent"))
+                   for name in ("claude", "claude-ollama", "agy", "muse", "pi",
+                                "cursor-agent"))
     # Every registry harness tmux_lane.sh routes through lane-setup is one lane_agent knows.
     for name in agents.HARNESSES:
         if name != "codex":

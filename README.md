@@ -161,7 +161,7 @@ If a provider reports a model retired, the Validator checks that provider's curr
 |---|---|---|
 | Validator | `codex` (default), `claude`, `agy`, `prime-agent`, `ollama` (Codex on a local Ollama model) | `FACTORY_VALIDATOR_AGENT`, `FACTORY_VALIDATOR_MODEL` (`FACTORY_VALIDATOR_OLLAMA_MODEL`, required for `ollama`) |
 | Orchestrator | `agy` (default), `codex`, `claude`, `prime-agent` | `FACTORY_ORCHESTRATOR_AGENT`, `FACTORY_ORCHESTRATOR_MODEL` |
-| Coder, Tester | `codex` (the default: Codex's own interactive session, hosted; `codex-interactive` is the same adapter by its own name), `claude` and `claude-ollama` (Claude Code's own interactive session, hosted; the second on a local Ollama model), `cursor-agent` (Cursor's own interactive agent, hosted; never `agent -p`), `muse` and `agy` (Muse Code and Antigravity, each run as its own session server on your sign-in and driven through its published protocol; transport only: refused wherever a Signet guard, author custody or a kernel boundary is required, and proven on a real model only by one text-only turn each, with no tool call; see `docs/HARNESS.md`), `codex-ollama` (`codex exec` on a local Ollama model; not converted), `prime-agent` (still print mode; not converted) | `tmux_lane.sh --agent ... --model ...` (`codex-ollama` and `claude-ollama` require one) |
+| Coder, Tester | `codex` (the default: Codex's own interactive session, hosted; `codex-interactive` is the same adapter by its own name), `claude` and `claude-ollama` (Claude Code's own interactive session, hosted; the second on a local Ollama model), `cursor-agent` (Cursor's own interactive agent, hosted; never `agent -p`), `muse` and `agy` (Muse Code and Antigravity, each run as its own session server on your sign-in and driven through its published protocol; transport only: refused wherever a Signet guard, author custody or a kernel boundary is required, and proven on a real model only by one text-only turn each, with no tool call; see `docs/HARNESS.md`), `pi` (Pi, run as its own RPC server on a model server of this machine; the same transport and the same refusals as `muse` and `agy`; see `docs/HARNESS.md`), `codex-ollama` (`codex exec` on a local Ollama model; not converted), `prime-agent` (still print mode; not converted) | `tmux_lane.sh --agent ... --model ...` (`codex-ollama`, `claude-ollama` and `pi` require one) |
 
 `harness/agents.py` is the registry behind these lane agents: each entry states how the harness
 starts the program (its own interactive session wherever one is hosted; `docs/HARNESS.md` says
@@ -187,7 +187,7 @@ ask before doing it.
 Set `FACTORY_AGENT_BIN` before `factory run` to an absolute, trusted directory
 whose executable entries are provider wrappers or links to them. Use the CLI's
 command name for each entry: `codex`, `claude`, `cursor-agent` (Cursor), `agy`, `muse`,
-`prime-agent`, or `ollama`. Each wrapper can prepare its own environment and
+`pi`, `prime-agent`, or `ollama`. Each wrapper can prepare its own environment and
 then forward its arguments directly to the provider, for example
 `exec /absolute/path/to/real/codex "$@"`. Use the real executable's absolute
 path, since looking up `codex` on PATH can invoke the wrapper again. Keep the

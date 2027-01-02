@@ -55,6 +55,7 @@ import tempfile
 import threading
 import time
 import tomllib
+import urllib.error
 import urllib.request
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -156,13 +157,15 @@ AGENTS: Mapping[str, Agent] = {
     # Muse Code, interactive, hosted like Claude Code on a terminal the wrapper owns. Its
     # first message is its launch argument; later ones are typed. Never `muse exec`.
     "muse": Agent("muse", "muse", "terminal", False, "muse-usage"),
+    # Pi, hosted through its RPC mode on a model server of this machine. Never `--print`.
+    "pi": Agent("pi", "pi", "terminal", False, "pi-local"),
     # prime-agent bills OpenRouter per use by construction; it has no plan to sign in to.
     "prime-agent": Agent("prime-agent", "prime-agent", "argv", False, "registry", metered=True),
 }
 
 
 #: Lanes that stay resident and take later messages into the same native process.
-PERSISTENT_AGENTS = frozenset({"claude", "claude-ollama", "cursor-agent", "muse", "agy",
+PERSISTENT_AGENTS = frozenset({"claude", "claude-ollama", "cursor-agent", "muse", "agy", "pi",
                                "codex-interactive"})
 #: Of those, the ones hosted as a native terminal session rather than a stream: each
 #: reports its own lifecycle through hooks the wrapper adds beside the operator's.
@@ -191,7 +194,7 @@ MODEL_FAMILIES = (
     ("gpt", "openai"), ("codex", "openai"), ("sol", "openai"),
     ("gemini", "google"), ("argon", "google"),
     ("grok", "xai"), ("composer", "cursor"), ("glm", "zhipu"),
-    ("qwen", "alibaba"), ("deepseek", "deepseek"),
+    ("qwen", "alibaba"), ("swift-qwen", "alibaba"), ("deepseek", "deepseek"),
     ("kimi", "moonshot"), ("llama", "meta"), ("muse", "meta"),
 )
 AGENT_FAMILIES = {
@@ -612,7 +615,7 @@ def preflight(
             raise PreflightRefused("invalid selected native executable",
                                    "resolve the dedicated executable on the lane PATH")
         chosen = dataclasses.replace(chosen, executable=executable)
-    if name in ("muse", "agy"):
+    if name in agents.HOSTED_DIALECTS:
         # A hosted session has no guard and no custody (protocol_host). Where one is required
         # the lane is refused as such, before the provider's own account command is run.
         import protocol_host
@@ -805,6 +808,17 @@ def preflight(
         if result.returncode != 0:
             raise PreflightRefused("muse usage did not report a signed-in account", remediation)
         return "muse-usage"
+    if chosen.auth == "pi-local":
+        # No account and no bill: what must hold is that the model is served by this machine
+        # and that its server is up with that model, which Pi would only find out mid-turn.
+        if billing == "metered":
+            raise PreflightRefused("a pi lane runs on a local model server and is never billed",
+                                   "launch the lane without --metered")
+        result = _status([chosen.executable, "--version"], timeout=timeout, runner=runner,
+                         remediation="install Pi and put `pi` on PATH", label="Pi", env=environ)
+        if result.returncode != 0:
+            raise PreflightRefused("Pi is not runnable", "install Pi and put `pi` on PATH")
+        return pi_server(environ, model, timeout=timeout)
     if chosen.auth == "registry":
         _status([chosen.executable, "--version"], timeout=timeout, runner=runner,
                 remediation=f"install {chosen.executable} and sign it in as this user",
@@ -814,6 +828,37 @@ def preflight(
     # has already run `ollama show`); Codex's --oss mode uses no ChatGPT sign-in. ollama.com
     # sign-in for a :cloud model has no non-interactive status command to check.
     return "ollama-model-available"
+
+
+def pi_server(environ: Mapping[str, str], model: str, *, timeout: float = 20) -> str:
+    """Ask the local server that Pi would use whether it serves this model, as Pi would ask."""
+
+    remediation = (f"start the local server that Pi's {agents.pi_directory(environ)}/models.json "
+                   "names for this model, then try again")
+    try:
+        found = agents.pi_endpoint(environ, model)
+    except ValueError as error:
+        raise PreflightRefused(str(error), "name a model of a local server in Pi's "
+                               "models.json") from None
+    asked = urllib.request.Request(f"{found.url}/models", headers=dict(found.headers))
+    try:
+        # No proxy: the address is this machine's own.
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open(asked, timeout=timeout) as response:
+            served = [item["id"] for item in json.load(response)["data"]]
+    except urllib.error.HTTPError as error:
+        if error.code in (401, 403) and found.by_command:
+            return "pi-local-server-wants-a-key-only-pi-has"  # it is up; Pi runs the command
+        raise PreflightRefused(f"the model server at {found.url} answers {error.code} when asked "
+                               "for its models", remediation) from None
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise PreflightRefused(f"the model server at {found.url} does not answer ({error})",
+                               remediation) from None
+    if agents.pi_model(model)[1] not in served:
+        raise PreflightRefused(f"the model server at {found.url} serves "
+                               f"{', '.join(map(str, served)) or 'nothing'}, not {model}",
+                               remediation)
+    return "pi-local-server-answers"
 
 
 # -- codex model ---------------------------------------------------------------------------------
@@ -1099,12 +1144,13 @@ def run_lane(
             and slot in {"validator", "orchestrator"}):
         raise ValueError("native coordinator proof requires its own plan-only coordinator seat")
     if launch_message_id and not (native and chosen is not None
-                                  and chosen.dialect in ("codex", "cursor", "muse", "agy")):
+                                  and chosen.dialect in ("codex", "cursor",
+                                                         *agents.HOSTED_DIALECTS)):
         # Never dropped quietly: only these take the message that restarts a session at
-        # their start (Codex and Cursor as a launch argument, a hosted Muse or Antigravity
-        # session through its host).
+        # their start (Codex and Cursor as a launch argument, a hosted Muse, Antigravity or
+        # Pi session through its host).
         raise ValueError("--launch-message-id is for a resumed interactive Codex or Cursor "
-                         "session, or a hosted Muse or Antigravity session, only")
+                         "session, or a hosted Muse, Antigravity or Pi session, only")
     if prompt is not None and not persistent:
         argv.append(argv_prompt(prompt, pathlib.Path.cwd()))
     # What the provider's program is given: never this wrapper's own start-up isolation, and
@@ -1247,13 +1293,26 @@ def run_lane(
                     # Its own Kindex's guidance comes after the boundary at every event.
                     pre_tool = lane_guidance.merged(
                         held, lane_guidance.entries(dialect, guidance) if guidance else {})
-            if chosen is not None and chosen.dialect in ("muse", "agy"):
-                # Muse and Antigravity are hosted through their own session servers
+            if chosen is not None and chosen.dialect in agents.HOSTED_DIALECTS:
+                # Muse, Antigravity and Pi are hosted through their own session servers
                 # (protocol_host): no terminal UI is driven and nothing is written into the
                 # lane's clone. The first message, or the one that restarts an ended
                 # session (``--launch-message-id``), is the host's launch argument.
                 import protocol_host
 
+                if chosen.dialect == "pi":
+                    # A restart gives its message once, and a server that went away since the
+                    # launch would spend it: asked before the hand-over is recorded.
+                    taken = agents.pi_server_taken(child_env, pathlib.Path.cwd())
+                    if taken:
+                        raise protocol_host.GuardRequired(
+                            f"{taken} has, or may have, an MCP server named like the lane's own "
+                            f"({agents.LANE_SERVER}), which Pi would load in its place; rename it")
+                    try:
+                        pi_server(child_env, argv[argv.index("--model") + 1])
+                    except PreflightRefused as error:
+                        raise protocol_host.GuardRequired(
+                            f"{error}. {error.remediation}") from None
                 assert prompt is not None
                 native_plan = protocol_host.plan(
                     argv[1:], dialect=chosen.dialect, executable=launcher.path,
@@ -1416,7 +1475,7 @@ def run_lane(
             except (OSError, ValueError, KeyError, TypeError) as error:
                 _append(log, f"lane-agent: folder not pre-trusted ({error}); the agent "
                              "asks its own trust question\n".encode())
-    if native and chosen is not None and chosen.dialect in ("muse", "agy"):
+    if native and chosen is not None and chosen.dialect in agents.HOSTED_DIALECTS:
         # A hosted session's host is trusted and stays outside the boundary, as this wrapper
         # does; it puts only the provider's server inside (protocol_host). Wrapping the host
         # here would put its records and its socket within the provider's reach.
@@ -1691,7 +1750,7 @@ def run_lane(
             # A hosted session's host is trusted and starts the provider's server itself:
             # it is handed the provider's settings carried, as this wrapper was, not set.
             host_env = (trusted_start.trusted_environment(child_env, provider_settings)
-                        if chosen is not None and chosen.dialect in ("muse", "agy")
+                        if chosen is not None and chosen.dialect in agents.HOSTED_DIALECTS
                         else child_env)
             # Native planning and host setup may have taken time; check the pinned
             # prompt again at the process boundary, and again when actually consumed.
@@ -1737,7 +1796,7 @@ def run_lane(
                        dict(queue_env=host_env, queue_command=functools.partial(
                            protocol_host.queue, sys.executable, protocol_host.record_path(
                                native_dir or log.parent, slot)))
-                       if chosen is not None and chosen.dialect in ("muse", "agy") else {}))
+                       if chosen is not None and chosen.dialect in agents.HOSTED_DIALECTS else {}))
                 observe_return()
         elif terminal:
             observe_launch()

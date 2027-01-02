@@ -77,7 +77,7 @@ _NETWORK_TOOLS = frozenset({
 #: Tools that read what an MCP server holds, from the server their input names.
 _RESOURCE_TOOLS = frozenset({"fetchmcpresource", "listmcpresources"})
 #: Input keys that name a file or directory in any provider's tool input.
-_PATH_KEYS = frozenset({
+PATH_KEYS = frozenset({
     "file_path", "path", "notebook_path", "dir_path", "directory", "target_file",
     "absolute_path", "filepath", "filename", "file", "paths", "absolute_paths",
     "target_directory", "cwd", "workdir", "working_directory",
@@ -311,7 +311,7 @@ def _attached(value: object) -> Iterator[Access]:
         if isinstance(item, (list, tuple)):
             left[:0] = item
         elif isinstance(item, Mapping):
-            if item and all(isinstance(key, str) and key.lower() in _PATH_KEYS for key in item):
+            if item and all(isinstance(key, str) and key.lower() in PATH_KEYS for key in item):
                 left[:0] = item.values()
             else:
                 yield unreadable
@@ -711,7 +711,7 @@ def _accesses(tool_name: str, tool_input: Mapping[str, object], here: str) -> li
                          for access in _named("write", text))
         if key.lower() in _ATTACH_KEYS:
             found.extend(_attached(value))
-        if key.lower() not in _PATH_KEYS:
+        if key.lower() not in PATH_KEYS:
             continue
         for text in _strings(value):
             if text:

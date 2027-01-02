@@ -1127,6 +1127,8 @@ def record_hook(journal: pathlib.Path, payload: Mapping[str, object],
         # A hosted session's turn ends with the provider's own terminal word (Muse's
         # completed, failed or cancelled; Antigravity's stop reason), kept as given.
         row["status"] = payload["status"]
+        if isinstance(payload.get("unreported"), str):
+            row["unreported"] = payload["unreported"]  # the mark of a message with no receipt
     if (dialect == "hosted" and event in ("UserPromptSubmit", "Stop")
             and payload.get("notification_type") in ASKING):
         # The host knows that a question is still open as it reports this.

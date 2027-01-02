@@ -127,6 +127,13 @@ case "$AGENT" in
     HELP=$("${RUN_AGY[@]}" acp --help 2>&1) || HELP=""
     needs "$HELP" "agy acp" "$VERSION" --stdio
     CONTRACT="agy-session-server-v1" ;;
+  pi)
+    # Pi, hosted through its own RPC mode (protocol_host.py). Only what that start uses is
+    # required; its print mode is not, because it is never used.
+    VERSION=$(provider pi --version 2>/dev/null | head -1) || fail "pi CLI is not runnable ($(at pi))"
+    HELP=$(provider pi --help 2>/dev/null) || HELP=""
+    needs "$HELP" pi "$VERSION" --mode rpc --session --model --thinking --extension --exclude-tools
+    CONTRACT="pi-rpc-server-v1" ;;
   prime-agent)
     # A registry harness (harness/agents.py): the registry builds its headless turn.
     if [ -z "$EXECUTABLE" ]; then

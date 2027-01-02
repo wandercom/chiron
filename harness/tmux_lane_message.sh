@@ -127,7 +127,7 @@ if len(active) != 1 or type(active[0].get("persistent", False)) is not bool:
     raise SystemExit("lane-message: retained launch transport is missing or malformed")
 persistent = active[0].get("persistent", False)
 recorded = True
-if active[0].get("agent") in {"claude", "claude-ollama", "cursor-agent", "muse", "agy"} and not persistent:
+if active[0].get("agent") in {"claude", "claude-ollama", "cursor-agent", "muse", "agy", "pi"} and not persistent:
     raise SystemExit(
         "lane-message: this lane was launched in print mode by an earlier Factory, and print "
         "mode is never used; start its native session with tmux_lane.sh launch "
@@ -150,7 +150,7 @@ if persistent:
     if (record.get("schema_version") != "factory-lane-turn/1"
             or record.get("agent") != active[0].get("agent")
             or record.get("agent") not in {"claude", "claude-ollama", "cursor-agent", "muse",
-                                           "agy", "codex-interactive"}
+                                           "agy", "pi", "codex-interactive"}
             or record.get("persistent") is not True):
         raise SystemExit("lane-message: launch and turn transports disagree")
 elif turn.is_file() and not turn.is_symlink():
@@ -345,7 +345,7 @@ import json, os, pathlib, sys
 sys.path.insert(0, sys.argv[1])
 from validator_boundary import validate_lane_record
 record = json.loads(sys.argv[2])
-code = 70 if sys.argv[5] in ("muse", "agy") else 77
+code = 70 if sys.argv[5] in ("muse", "agy", "pi") else 77
 if record is None and os.environ.get("FACTORY_REQUIRE_BOUNDARY") == "1":
     print("lane-message: required retained author boundary is absent", file=sys.stderr)
     raise SystemExit(code)
@@ -373,7 +373,7 @@ if [ "$BOUNDARY_RECORD" != null ]; then
 fi
 case "$AGENT" in
   codex-ollama|codex-interactive) ;;
-  cursor-agent|claude|claude-ollama|agy|muse|prime-agent)
+  cursor-agent|claude|claude-ollama|agy|muse|pi|prime-agent)
     [ -f "$TURN_RECORD" ] && [ ! -L "$TURN_RECORD" ] || {
       echo "lane-message: the $AGENT lane has no turn record to resume it by; launch a new --round instead" >&2; exit 70;
     } ;;
@@ -744,14 +744,14 @@ if [ "$PERSISTENT" = 1 ]; then
         echo "lane-message: $RUN:$SLOT's $AGENT session has ended, and its launch (by an earlier Factory) did not record what a restart needs, so $MESSAGE_ID is planned and NOT delivered. Start a new hosted session with tmux_lane.sh launch --replace-session '<why>'" >&2
         exit 70
       }
-      case "$AGENT" in muse|agy)
+      case "$AGENT" in muse|agy|pi)
         # A hosted session is one a hosting wrapper started. One that an earlier Factory ran
         # as the provider's terminal UI is not taken over by a host it never had.
         [ -f "$NATIVE_DIR/$SLOT-hosted.json" ] && [ ! -L "$NATIVE_DIR/$SLOT-hosted.json" ] || {
           echo "lane-message: $RUN:$SLOT's $AGENT session was started as the program's own terminal UI by an earlier Factory, not as a hosted session, so it is not restarted here and $MESSAGE_ID is planned and NOT delivered. Start a hosted session in its place: tmux_lane.sh launch --round <name> --replace-session '<why>'" >&2
           exit 70
         }
-        # No Signet guard and no custody exist for these two (harness/agents.py), and a
+        # No Signet guard and no custody exist for these (harness/agents.py), and a
         # restart is a start: refused before anything is spawned, as a launch is.
         PROTECTED=""
         for NAME in FACTORY_REQUIRE_SIGNET FACTORY_REQUIRE_AUTHOR_CUSTODY; do
@@ -779,6 +779,10 @@ if [ "$PERSISTENT" = 1 ]; then
           echo "lane-message: a kernel boundary is required ($(printf '%s' "$BOUNDED" | cut -c2-)), and a hosted muse session is refused under one (Muse's own shell sandbox cannot be applied inside it, and Muse with that sandbox off is not adopted), so $RUN:$SLOT is not restarted and $MESSAGE_ID is planned and NOT delivered. Nothing was started" >&2
           exit 77
         fi
+        if [ -n "$BOUNDED" ] && [ "$AGENT" = pi ]; then
+          echo "lane-message: a kernel boundary is required ($(printf '%s' "$BOUNDED" | cut -c2-)), and a hosted pi session is refused under one (Pi has not been run inside it), so $RUN:$SLOT is not restarted and $MESSAGE_ID is planned and NOT delivered. Nothing was started" >&2
+          exit 77
+        fi
         if [ "$BOUNDARY_RECORD" != null ]; then
           # The restart is held to the boundary as the launch was, before anything of the
           # lane's is started: its control records, the code the trusted side runs from and
@@ -791,7 +795,7 @@ if [ "$PERSISTENT" = 1 ]; then
           }
         fi ;;
       esac
-      case "$AGENT" in codex-interactive|cursor-agent|muse|agy) LAUNCH_ARGUMENT_RESTART=1 ;; esac
+      case "$AGENT" in codex-interactive|cursor-agent|muse|agy|pi) LAUNCH_ARGUMENT_RESTART=1 ;; esac
       if [ "$LAUNCH_ARGUMENT_RESTART" = 1 ]; then
         # Codex and Cursor take the message that restarts them as the launch argument of
         # their own resume, because a resumed session of either reports nothing until it is
