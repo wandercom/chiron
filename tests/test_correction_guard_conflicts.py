@@ -1,4 +1,4 @@
-"""Regression for U-chiron-3973-1 and T37. A duplicate must not hide a red guard."""
+"""Regression for U-chiron-3973-1 (T37, T44). Keep one review reason per distinct failure."""
 
 from random import Random
 
@@ -31,56 +31,83 @@ def _verify(*guards: tuple[str, ...]) -> CorrectionReport:
 
 
 def _guard_cases():
-    # Per seed, 15 conflicts in both orders and 10 passing guards with and without a copy.
+    # Each of five pairs per seed gets two conflicts in both orders, adjacent and
+    # separated, plus a single pass and a duplicate pass. That gives 50 actions.
     conflicts = []
     passing = []
     for seed in range(3, 13):
         rng = Random(seed)
-        for index in range(10):
+        for index in range(5):
             label = f"seed-{seed}-pair-{index}"
             if index == 0:
                 guard_id = "fold" if seed == 3 else f"guard-{seed}"
-                pass_id = fail_id = guard_id
-                pass_role = fail_role = "green-now"
+                other_id = unrelated_id = guard_id
+                other_role = unrelated_role = "green-now"
             else:
                 guard_id = f"guard-{rng.randrange(1_000_000)}"
-                pass_id, fail_id = rng.sample((guard_id, f" {guard_id} ", f"\t{guard_id}"), 2)
-                pass_role, fail_role = rng.choices(("green-now", "positive"), k=2)
-            passed = (pass_id, pass_role, "passed")
-            failed = (fail_id, fail_role, "failed", "unrelated")
+                spellings = (guard_id, f" {guard_id} ", f"\t{guard_id}")
+                other_id, unrelated_id = rng.sample(spellings, 2)
+                other_role, unrelated_role = rng.choices(("green-now", "positive"), k=2)
+            passed = (other_id, other_role, "passed")
+            defect = (other_id, other_role, "failed", "defect")
+            unrelated = (unrelated_id, unrelated_role, "failed", "unrelated")
+            suspected = f"suspected-over-constraint:{guard_id}"
+            ambiguous = (
+                f"control-classification-ambiguous:{guard_id}:"
+                "green-now-guard-failed-on-defect-behavior"
+            )
             passing.append(pytest.param(guard_id, passed, id=label))
-            conflicts.append(pytest.param(guard_id, (passed, failed), id=label))
-            if index % 2 == 0:
-                # A distinct guard makes moving the classification to the last slot visible.
-                other = ("seal", "green-now", "passed")
-                conflicts.append(
-                    pytest.param(guard_id, (passed, other, failed), id=f"{label}-separated")
+            conflicts.append(
+                pytest.param(guard_id, passed, unrelated, (suspected,), id=f"{label}-pass")
+            )
+            conflicts.append(
+                pytest.param(
+                    guard_id, defect, unrelated, (suspected, ambiguous), id=f"{label}-defect"
                 )
+            )
     return tuple(conflicts), tuple(passing)
 
 
 CONFLICTS, PASSING = _guard_cases()
 
 
-@pytest.mark.parametrize("guard_id, guards", CONFLICTS)
-@pytest.mark.parametrize("reverse", [False, True], ids=["pass-first", "fail-first"])
+@pytest.mark.parametrize("guard_id, other, unrelated, reasons", CONFLICTS)
+@pytest.mark.parametrize("reverse", [False, True], ids=["unrelated-last", "unrelated-first"])
+@pytest.mark.parametrize("separated", [False, True], ids=["adjacent", "separated"])
 def test_failure_keeps_its_review_reason_and_original_slot(
-    guard_id: str, guards: tuple[tuple[str, ...], ...], reverse: bool
+    guard_id: str,
+    other: tuple[str, ...],
+    unrelated: tuple[str, ...],
+    reasons: tuple[str, ...],
+    reverse: bool,
+    separated: bool,
 ) -> None:
-    """Taking the first or last result loses a failure in one of the two orders."""
-    report = _verify(*(guards[::-1] if reverse else guards))
+    """A pass cannot hide an unrelated failure, which in turn cannot hide a defect failure."""
+    first, last = (unrelated, other) if reverse else (other, unrelated)
+    ink = ("ink", "red-now", "satisfied")
+    failed = (guard_id, "green-now", "suspected-over-constraint")
+    if separated:
+        # Surround the first occurrence so moving it to either end is visible.
+        guards = [("seal", "green-now", "passed"), first, ("arch", "green-now", "passed"), last]
+        expected = [
+            ink,
+            ("seal", "green-now", "satisfied"),
+            failed,
+            ("arch", "green-now", "satisfied"),
+        ]
+    else:
+        guards = [first, last]
+        expected = [ink, failed]
 
-    expected = [
-        ("ink", "red-now", "satisfied"),
-        (guard_id, "green-now", "suspected-over-constraint"),
-    ]
-    if len(guards) == 3:
-        expected.append(("seal", "green-now", "satisfied"))
-    assert report.gate_reasons == (f"suspected-over-constraint:{guard_id}",)
+    report = _verify(*guards)
+
+    # Each distinct failure requires exactly one reason, in either presentation order.
+    assert report.gate_reasons in (reasons, reasons[::-1])
     assert report.integrity_issues == (f"control-observation-duplicate:{guard_id}",)
     actual = [(c.test_id, c.declared_role, c.disposition) for c in report.classifications]
     assert actual == expected
-    assert report.classifications[1].reason == "green-now-guard-failed-on-unrelated-behavior"
+    guard = report.classifications[expected.index(failed)]
+    assert guard.reason == "green-now-guard-failed-on-unrelated-behavior"
     assert report.satisfied is False
 
 
