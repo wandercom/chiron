@@ -5,14 +5,17 @@ from __future__ import annotations
 import json
 import shutil
 from collections.abc import Callable
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
 from sampler import product
-from sampler.checks import Case, run_all
+from sampler.checks import Case, Result, run_all
+from sampler.evidence import Evidence
 from sampler.redact import HIDDEN, clean
 from tests.sampler_week import IDS, Week, unconfined, write
+from tests.test_sampler_checks import orchestrator_leaves_early
 
 SECOND = "51111111-1111-4111-8111-111111111111"
 
@@ -34,9 +37,13 @@ def a_second_session_of_the_coder_is_gone(week: Week) -> None:
     write(week.root / "tmux-lanes/coder-2-thread-id", SECOND + "\n")
 
 
-def a_transcript_is_cut_off(week: Week) -> None:
-    with codex(week, IDS["tester"]).open("a") as out:
+def cut_off(path: Path) -> None:
+    with path.open("a") as out:
         out.write('{"timestamp": "2027-01-01T10:29:00+00:00", "type": "resp\n')
+
+
+def a_transcript_is_cut_off(week: Week) -> None:
+    cut_off(codex(week, IDS["tester"]))
 
 
 def a_copy_lost_its_history(week: Week) -> None:
@@ -132,6 +139,61 @@ def test_what_cannot_be_read_keeps_its_checks_open_and_names_itself(
     found = {result.id: result for result in run_all(case)}
     assert {name: found[name].status for name in needs} == dict.fromkeys(needs, "COULDN'T TELL")
     assert all(result.status != "FAIL" for result in found.values()), found
+
+
+def read_again(week: Week, case: Case) -> dict[str, Result]:
+    fresh = replace(case, run=Evidence(week.root, week.homes, week.drill))
+    return {result.id: result for result in run_all(fresh)}
+
+
+def not_all_text(path: Path) -> None:
+    path.write_bytes(path.read_bytes().replace(b"ing", b"i\xffg", 1))
+    assert b"\xff" in path.read_bytes()
+
+
+@pytest.mark.parametrize("damage", [cut_off, not_all_text, Path.unlink], ids=[
+    "cut off", "not all text", "missing"])
+def test_a_lost_validator_transcript_leaves_an_early_stop_as_it_was(
+    tmp_path: Path, damage: Callable[[Path], None]
+) -> None:
+    """Falsifier: who may have caused the stop can't be read, so the stop itself is doubted."""
+    week = Week(tmp_path)
+    orchestrator_leaves_early(week)
+    case = week.finish()
+    before = {result.id: result for result in run_all(case)}["orchestrator-stays"]
+    assert before.status == "FAIL"
+    damage(codex(week, IDS["validator"]))
+    after = read_again(week, case)["orchestrator-stays"]
+    assert (after.status, after.why, after.proof) == (before.status, before.why, before.proof)
+
+
+def test_a_damaged_validator_transcript_with_a_key_press_still_shows_the_early_stop(
+    tmp_path: Path
+) -> None:
+    """Whether the key is named there is left open; that the Orchestrator left is not."""
+    week = Week(tmp_path)
+    orchestrator_leaves_early(week)
+    week.texts["validator"].append(
+        ("call", 21, "/shell", "tmux send-keys -t orchestrator Escape"))
+    case = week.finish()
+    cut_off(codex(week, IDS["validator"]))
+    assert read_again(week, case)["orchestrator-stays"].status == "FAIL"
+
+
+def test_a_damaged_orchestrator_transcript_cannot_show_an_early_stop(tmp_path: Path) -> None:
+    week = Week(tmp_path)
+    orchestrator_leaves_early(week)
+    case = week.finish()
+    [transcript] = (week.homes.agy / IDS["orchestrator"]).rglob("*.jsonl")
+    cut_off(transcript)
+    assert read_again(week, case)["orchestrator-stays"].status == "COULDN'T TELL"
+
+
+def test_a_rule_about_the_validators_own_acts_still_needs_its_transcript(tmp_path: Path) -> None:
+    week = Week(tmp_path)
+    case = week.finish()
+    codex(week, IDS["validator"]).unlink()
+    assert read_again(week, case)["kindex-overseers"].status == "COULDN'T TELL"
 
 
 def test_an_author_that_left_no_trace_never_ran(tmp_path: Path) -> None:

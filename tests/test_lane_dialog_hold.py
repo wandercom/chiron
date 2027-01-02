@@ -21,6 +21,7 @@ from pathlib import Path
 import pytest
 
 from harness import lane_watchdog
+from harness.seat_attention import dialog_rows
 
 T0 = 1_791_000_000.0
 STALL_WINDOW_S = 1200
@@ -641,6 +642,64 @@ def test_agent_output_using_the_dialogs_words_on_separate_lines_is_not_a_dialog(
     lane = Lane(tmp_path, AgentPane(prose), agent="claude")
     lane.at(60)
     lane.at(120)
+    assert _told(lane) == {"orchestrator": [], "validator": []}
+
+
+# The last rows Claude Code draws at 80 columns, once the heading has scrolled out of view.
+OPTIONS = ("  https://code.claude.com/docs/en/security", "", "  ❯ No, exit", "    Yes, I accept",
+           "", "  enter to confirm · esc to cancel")
+HEADING = BYPASS_LINES[0]
+EARLIER = tuple(f"compiled module {number}" for number in range(40))
+
+
+@pytest.mark.parametrize("rows", [
+    OPTIONS,
+    ("    No, exit", "  ❯ Yes, I accept"),
+    ("  ❯ 1. No, exit", "    2. Yes, I accept"),
+    ("    1. No, exit", "  ❯ 2. Yes, I accept"),
+    ("  ❯ No, exit", "", "    Yes, I accept"),
+    ("    Yes, I accept", "  ❯ No, exit"),
+], ids=["80 columns", "yes highlighted", "numbered", "numbered, yes highlighted", "blank between",
+        "other order"])
+def test_the_bypass_warning_is_known_by_its_two_options(rows: tuple[str, ...]) -> None:
+    """Falsifier: detection needs the heading, or one highlight, and a waiting lane is missed."""
+    assert "bypass_permissions" in dialog_rows(payload(*EARLIER, *rows))
+
+
+@pytest.mark.parametrize("rows", [
+    ("    Yes, I accept",),
+    ("  ❯ Yes, I accept",),
+    (HEADING, "", "    Yes, I accept"),
+    (HEADING,),
+    BYPASS_LINES[:-2],
+    ("  ❯ No, exit", "  is the first row, and the second is", "    Yes, I accept"),
+    ("  ❯ No, exit", *(f"step {number}" for number in range(6)), "    Yes, I accept"),
+    ("  ❯ No, exit the program first", "    Yes, I accept"),
+    ("  ❯ No, exit", "    Yes, I accept that risk"),
+    (*OPTIONS, *EARLIER),
+], ids=["yes alone", "yes alone, marked", "heading and yes", "heading alone", "whole text, no rows",
+        "a line between", "far apart", "no with more words", "yes with more words",
+        "scrolled away"])
+def test_what_only_quotes_the_bypass_warning_is_not_the_warning(rows: tuple[str, ...]) -> None:
+    """Falsifier: one quoted row or the heading is enough, so a working agent counts as held."""
+    assert "bypass_permissions" not in dialog_rows(payload("Ran 12 tests in 0.41s", *rows))
+
+
+def test_a_lane_at_the_80_column_warning_without_its_heading_is_told(tmp_path: Path) -> None:
+    lane = Lane(tmp_path, AgentPane(payload(*EARLIER, *OPTIONS)), agent="claude")
+    _seen_twice(lane)
+    told = _told(lane)
+    assert all(len(rows) == 1 for rows in told.values()), told
+    assert lane.stops == [] and lane.tmux.typed() == []
+
+
+def test_a_lane_whose_wrapped_output_quotes_the_warning_is_not_told(tmp_path: Path) -> None:
+    """The pane breaks a long line, so a quoted option comes to stand alone on a row."""
+    lead = " WARNING: Claude Code running in Bypass Permissions mode, and its second row:"
+    screen = WORK + drawn(PANE_WIDTH, f"{lead} Yes, I accept")
+    assert screen.splitlines()[-1] == " Yes, I accept"
+    lane = Lane(tmp_path, AgentPane(screen), agent="claude")
+    _seen_twice(lane)
     assert _told(lane) == {"orchestrator": [], "validator": []}
 
 

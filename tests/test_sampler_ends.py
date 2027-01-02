@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -23,7 +24,7 @@ import pathlib, sys
 from sampler import drill, weekly
 weekly.FACTORY, weekly.GONE_SECONDS = pathlib.Path(sys.argv[1]), 2
 drill.find_kindex, drill.drill = (lambda: pathlib.Path("none")), (lambda *a: {})
-sys.exit(weekly.main(["run", "--home", sys.argv[2], "--judge", "false"]))
+sys.exit(weekly.main(["run", *sys.argv[2:]]))
 """
 LAUNCHER = """#!/bin/bash
 runs="$6"; mkdir -p "$runs/$1"
@@ -41,19 +42,20 @@ def stop_unfinished(root, doc): raise ValueError("run process exit not verified"
 """
 
 
-def start(tmp_path: Path, launcher: str, closing: str = CLOSES) -> subprocess.Popen[str]:
+def start(tmp_path: Path, launcher: str, closing: str = CLOSES, home: str = "weeks",
+          judge: tuple[str, ...] = ("--judge", "false")) -> subprocess.Popen[str]:
     factory = tmp_path / "factory"
     write(factory / "harness/factory.sh", LAUNCHER + launcher)
     write(factory / "harness/run_lifecycle.py", closing)
     return subprocess.Popen(
-        [sys.executable, "-c", DRIVER, str(factory), str(tmp_path / "weeks")], cwd=FACTORY,
-        text=True, stdout=subprocess.PIPE)
+        [sys.executable, "-c", DRIVER, str(factory), "--home", str(tmp_path / home), *judge],
+        cwd=FACTORY, text=True, stdout=subprocess.PIPE)
 
 
-def still_running(tmp_path: Path) -> list[int]:
+def still_running(tmp_path: Path, home: str = "weeks") -> list[int]:
     """What names a week's folder, which the stand-ins do and the week itself does not."""
     return [int(pid) for pid in subprocess.run(
-        ["pgrep", "-f", f"{tmp_path}/weeks/"], capture_output=True, text=True).stdout.split()]
+        ["pgrep", "-f", f"{tmp_path}/{home}/"], capture_output=True, text=True).stdout.split()]
 
 
 def note(tmp_path: Path) -> dict[str, str]:
@@ -86,6 +88,46 @@ def test_a_launch_told_to_end_twice_still_leaves_nothing(
     assert week.returncode == 128 + ending
     assert still_running(tmp_path) == []
     assert note(tmp_path)["ended"] == "was told to end"
+
+
+def stopped(tmp_path: Path, home: str, judge: tuple[str, ...]) -> tuple[Path, list[str]]:
+    """The folder of a week that was told to end, and the words of the command it then printed."""
+    week = start(tmp_path, '"$FACTORY_PYTHON" -c "import time; time.sleep(120)" "$runs/step"\n',
+                 home=home, judge=judge)
+    deadline = time.monotonic() + 30
+    while len(still_running(tmp_path, home)) < 3 and time.monotonic() < deadline:
+        time.sleep(0.1)
+    assert len(still_running(tmp_path, home)) == 3, "the launcher, its step and the seat"
+    week.send_signal(signal.SIGTERM)
+    said = week.communicate(timeout=60)[0]
+    assert week.returncode == 128 + signal.SIGTERM
+    command = "python -m sampler.weekly check"
+    assert said.count(command) == 1, said
+    [folder] = (tmp_path / home).iterdir()
+    return folder, shlex.split(said[said.index(command):].splitlines()[0])
+
+
+def test_the_command_printed_after_a_stop_reads_the_same_week_with_the_same_judge(
+    tmp_path: Path
+) -> None:
+    """Falsifier: a path or judge with a space or a quote falls apart when it is pasted, or the
+    judge that was chosen is left out and another one answers."""
+    judge = shlex.join([sys.executable, str(tmp_path / "the judge's own.py")])
+    folder, words = stopped(tmp_path, 'one\'s "own" weeks', ("--judge", judge))
+    assert words == ["python", "-m", "sampler.weekly", "check", "--week", str(folder),
+                     "--judge", judge]
+    (folder / "verdict.json").unlink(missing_ok=True)
+    (tmp_path / "home").mkdir()
+    subprocess.run([sys.executable, *words[1:]], cwd=FACTORY, timeout=120, capture_output=True,
+                   env={"PATH": os.environ["PATH"], "HOME": str(tmp_path / "home")})
+    assert json.loads((folder / "verdict.json").read_text())["results"]
+
+
+def test_the_command_printed_after_a_stop_names_no_judge_that_was_not_chosen(
+    tmp_path: Path
+) -> None:
+    folder, words = stopped(tmp_path, "weeks", ())
+    assert words == ["python", "-m", "sampler.weekly", "check", "--week", str(folder)]
 
 
 def test_what_the_factory_cannot_close_is_named_and_not_ended_for_its_name(
