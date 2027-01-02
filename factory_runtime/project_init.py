@@ -34,6 +34,7 @@ from factory_runtime.authority import (
 )
 from factory_runtime.broker import BROKER_CAPABILITY
 from factory_runtime.durability import CHAIN_ROOT_KEY_FILENAME
+from factory_runtime.runs_location import IGNORE_LINES as RUNS_IGNORE_LINES
 from factory_runtime.schema import validate_document
 from factory_runtime.tessera import TesseraCli, VerifiedEnvelope
 
@@ -128,7 +129,8 @@ def _load(keys_dir: Path, tessera: TesseraCli) -> ProjectKeys:
 
 # Signed records are local integrity evidence, not project knowledge. What the project keeps in
 # git is the artifacts themselves, each item annotated with its authority (AUTHORITY.md H2, H8).
-LOCAL_ONLY = ("keys/", CHAIN_ROOT_KEY_FILENAME, "runs/", "receipts/", "*.tessera.json")
+LOCAL_ONLY = ("keys/", CHAIN_ROOT_KEY_FILENAME, "runs/", "receipts/", "*.tessera.json",
+              *RUNS_IGNORE_LINES)
 
 
 def _keep_signatures_out_of_git(factory_dir: Path) -> None:

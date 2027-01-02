@@ -182,6 +182,10 @@ def run_root(runs: Path, run: str) -> Path:
     return root
 
 
+def socket_name(root: Path) -> str:
+    return "factory-" + hashlib.sha256(str(root).encode()).hexdigest()[:20]
+
+
 def resource_home() -> Path:
     """Select doctrine only; executable helpers and Python imports stay with this checkout."""
     value = os.environ.get("FACTORY_HOME", str(Path(__file__).resolve().parent.parent))
@@ -208,9 +212,11 @@ def create(
     exceptional: str | None = None,
 ) -> Path:
     from factory_runtime.host_git import run_host_git
+    from factory_runtime.runs_location import planned_runs, prepare_runs
 
     resource_home()  # Refuse invalid resource selection before creating any run state.
-    root = run_root(runs, run)
+    # Where the run will live. The runs directory is not touched until every check has passed.
+    root = run_root(planned_runs(runs), run)
     repository = repository.resolve(strict=True)
     agent_bin = os.environ.get("FACTORY_AGENT_BIN", "")
     agent_binding = None
@@ -218,7 +224,8 @@ def create(
         directory, entries = fresh_agent_bin(agent_bin)
         for candidate in (directory, *entries.values()):
             path = Path(candidate)
-            if path.is_relative_to(repository) or path.is_relative_to(root.parent):
+            if any(path.is_relative_to(off_limits)
+                   for off_limits in (repository, root.parent, runs.resolve())):
                 raise ValueError(f"agent entrypoint must be outside the target and runs: {path}")
         agent_binding = {"directory": directory, "entries": entries}
     if not task.strip():
@@ -267,7 +274,7 @@ def create(
         budget_usd=budget,
         log=log,
         tmux_tmpdir=str(socket_dir),
-        tmux_socket="factory-" + hashlib.sha256(str(root).encode()).hexdigest()[:20],
+        tmux_socket=socket_name(root),
         created_at=dt.datetime.now(dt.UTC).isoformat(),
     )
     record[_run_policy().EXCEPTIONAL] = exceptional.strip() if exceptional else None
@@ -278,6 +285,9 @@ def create(
     owner = None
     if _dash_requested():
         owner = importlib.import_module("harness.dash_policy").policy(root, record)
+    prepare_runs(runs)
+    if run_root(runs, run) != root:
+        raise ValueError("the runs directory changed while this run was being created; try again")
     root.parent.mkdir(parents=True, exist_ok=True)
     root.mkdir(mode=0o700)  # Existing runs, including failed launches, are never overwritten.
     from factory_runtime.kindex_workspace import mark_no_index
@@ -304,11 +314,14 @@ def load(runs: Path, run: str, *, bounded: bool = False) -> tuple[Path, dict]:
             "this command requires a local task record; "
             "historical signed runs are preserved, not adopted"
         )
-    if (
-        not re.fullmatch(r"factory-[0-9a-f]{20}", doc.get("tmux_socket", ""))
-        or doc["tmux_socket"] != "factory-" + hashlib.sha256(str(root).encode()).hexdigest()[:20]
-    ):
-        raise ValueError("run socket does not match its directory")
+    if doc.get("tmux_socket") != socket_name(root):
+        from factory_runtime.runs_location import original_root
+
+        # A run put back after its runs directory became a link keeps the path it was made under.
+        original = original_root(root)
+        if original is None or doc.get("tmux_socket") != socket_name(original):
+            raise ValueError("run socket does not match its directory")
+        root = original
     if "tmux_tmpdir" in doc:
         directory = doc["tmux_tmpdir"]
         if not isinstance(directory, str) or not Path(directory).is_absolute() or "\0" in directory:

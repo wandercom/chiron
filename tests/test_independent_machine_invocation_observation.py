@@ -192,7 +192,7 @@ def test_nonpersistent_lane_launcher_has_exact_run_root(tmp_path):
     (line,) = lanes.windows("coder")
     assert "lane_agent.py run" in line
     assert "--run-root" in line
-    assert str(lanes.root) in line.split("--run-root", 1)[1].split(" -- ", 1)[0]
+    assert str(lanes.root.resolve()) in line.split("--run-root", 1)[1].split(" -- ", 1)[0]
 
 
 def test_optional_running_receipt_is_not_readiness_gate(owned_run, monkeypatch):
@@ -235,7 +235,8 @@ def test_nonpersistent_resume_wrapper_has_exact_run_root(tmp_path, sandbox):
     assert len(rows) == 1
     line = rows[0]
     assert "--run-root" in line
-    assert str(tmp_path / ".factory/runs/r1") in line.split("--run-root", 1)[1].split(" -- ", 1)[0]
+    root = str((tmp_path / ".factory/runs/r1").resolve())
+    assert root in line.split("--run-root", 1)[1].split(" -- ", 1)[0]
 
 
 def test_validation_command_duration_excludes_observation_metadata_setup(owned_run, monkeypatch):

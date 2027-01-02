@@ -43,7 +43,7 @@ def test_restart_waits_or_refuses_while_previous_owned_wrapper_is_stopping(nativ
     old_pid = original['wrapper']['pid']
     command = subprocess.run(['ps', '-ww', '-p', str(old_pid), '-o', 'command='],
                              capture_output=True, text=True).stdout
-    assert str(root) in command and 'lane_agent.py' in command
+    assert str(root.resolve()) in command and 'lane_agent.py' in command
     record = json.loads(execute(native_case['base'] + ['status'] + native_case['common'],
                                 native_case['env']).stdout)
     child = None

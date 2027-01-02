@@ -70,7 +70,8 @@ def run(tmp_path: Path):
         capture_output=True,
     )
     assert p.returncode == 0, p.stderr
-    return runs, runs / "example", repo
+    # On macOS a new runs directory is a link, and reports name the resolved path.
+    return runs, (runs / "example").resolve(), repo
 
 
 def snapshot(root: Path) -> dict[str, tuple]:

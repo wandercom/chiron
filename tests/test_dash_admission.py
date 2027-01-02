@@ -24,6 +24,7 @@ from pathlib import Path
 import pytest
 
 from factory_runtime import host_git, version
+from factory_runtime.runs_location import prepare_runs
 from harness import dash_admission, dash_client, lane_watchdog, run_record
 
 TASK = b"synthetic-private-text-do-not-transmit"
@@ -136,7 +137,11 @@ class Wire:
 
 class Lab:
     def __init__(self, tmp: Path, patch):
-        self.root = tmp / "runs" / "trial"
+        # On macOS `create` links a new runs directory to `runs.noindex`; the owner contract
+        # names the resolved run root, as every run identity does.
+        runs = tmp / "runs"
+        prepare_runs(runs)
+        self.root = run_record.run_root(runs, "trial")
         self.repo = tmp / "target"
         self.repo.mkdir()
         self.owner = tmp / "controller"

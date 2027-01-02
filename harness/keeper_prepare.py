@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from factory_runtime.host_git import HostGitError, run_host_git
+from factory_runtime.runs_location import NOINDEX_SUFFIX
 from harness import keeper_settings as defaults
 from harness.keeper_source import Refused, Task, read, save
 
@@ -26,13 +27,18 @@ class Base:
     document: bytes | None = None
 
 
+def in_keeper_runs(root: Path) -> bool:
+    """Whether this run is under a keeper's runs directory, or the directory macOS links it to."""
+    return root.parent.name in (defaults.RUNS, defaults.RUNS + NOINDEX_SUFFIX)
+
+
 def hold_path(root: Path) -> Path:
     return root.parent.parent / defaults.HOLDS / (root.name + ".json")
 
 
 def hold_state(run_root: Path) -> str:
     path = hold_path(run_root)
-    if run_root.parent.name != defaults.RUNS:
+    if not in_keeper_runs(run_root):
         return "none"
     try:
         state = read(path)["state"]
@@ -72,12 +78,12 @@ def remembered(root: Path) -> list[dict]:
 
 def claimed(root: Path) -> bool:
     """Whether a keeper started this run under a claim that can end."""
-    return root.parent.name == defaults.RUNS and lease_path(root).is_file()
+    return in_keeper_runs(root) and lease_path(root).is_file()
 
 
 def claim_ending(root: Path, time: float) -> bool:
     """Whether a keeper started this run and its claim is about to lapse."""
-    return root.parent.name == defaults.RUNS and time >= read(lease_path(root), {}).get(
+    return in_keeper_runs(root) and time >= read(lease_path(root), {}).get(
         "stop_at", float("inf")
     )
 

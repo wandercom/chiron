@@ -16,7 +16,12 @@ cmd=$1 run=${3-}
 T=$(cd "$2" && pwd -P) || die "no directory $2"
 [ "$cmd" = list ] || case $run in '' | .* | */*) die "bad run name: $run" ;; esac
 [ "$(git -C "$T" rev-parse --show-toplevel 2>/dev/null)" = "$T" ] || die "$T is not a repository root"
-W=$T/.factory/checkouts/$run S=$T/.factory/checkouts/$run.human R=$T/.factory/runs/$run
+# On macOS Factory keeps the runs in a sibling runs.noindex, which Spotlight skips, behind a
+# runs link (factory_runtime/runs_location.py). Work with the physical path, never through a link.
+RUNS=$T/.factory/runs
+if [ -L "$RUNS" ] && [ "$(readlink "$RUNS")" = runs.noindex ] && [ -d "$RUNS.noindex" ] &&
+  [ ! -L "$RUNS.noindex" ]; then RUNS=$RUNS.noindex; fi
+W=$T/.factory/checkouts/$run S=$T/.factory/checkouts/$run.human R=$RUNS/$run
 # A finished run's rebuildable bulk: the validation check copies and each lane's agent and
 # kindex homes and snapshots. Its evidence, artifacts, reviews, ledgers and lane logs stay.
 bulk() {
@@ -232,9 +237,9 @@ clean)
   done
   ;;
 list)
-  for run in $(ls "$T/.factory/checkouts" "$T/.factory/runs" 2>/dev/null | grep -v -e ':$' -e '[.]human$' -e '^$' | sort -u); do
+  for run in $(ls "$T/.factory/checkouts" "$RUNS" 2>/dev/null | grep -v -e ':$' -e '[.]human$' -e '^$' | sort -u); do
     case $run in .* | *.json | *.manifest | *.lock) continue ;; esac
-    W=$T/.factory/checkouts/$run R=$T/.factory/runs/$run
+    W=$T/.factory/checkouts/$run R=$RUNS/$run
     b=()
     if [ -d "$R" ]; then while IFS= read -r d; do b+=("$d"); done < <(bulk "$R"); fi
     [ -d "$W" ] || [ ${#b[@]} -gt 0 ] || continue
