@@ -15,8 +15,9 @@ import sys
 import time
 import uuid
 from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -59,6 +60,7 @@ LIMIT = "You've hit your usage limit. Try again at 6:00 PM.\n"
 AT_LIMIT = "the validator waited at its plan's usage limit"
 #: Ends a wait that should have ended long before, so a wrong rule fails and never hangs.
 TOO_LONG = 90 / 3600
+CLOSED = ("validator-closed (complete)", "")
 
 
 def until(true: Callable[[], bool], what: str) -> None:
@@ -122,17 +124,45 @@ class Run:
         return kept.exists() and text in kept.read_text()
 
     def open(self, text: str) -> None:
-        """Start the window, again if a server of this name was still ending."""
         self.show(text)
+        self.tmux("new-session", "-d", "-s", "run", "-n", "validator",
+                  sys.executable, "-c", SEAT, str(self.shown), str(self.typed))
+        until(lambda: bool(self.screen()), "the validator's window shows its text")
 
-        def started() -> bool:
-            self.tmux("new-session", "-d", "-s", "run", "-n", "validator",
-                      sys.executable, "-c", SEAT, str(self.shown), str(self.typed))
-            return bool(self.screen())
-        until(started, "the validator's window shows its text")
+    def open_coder(self) -> None:
+        """A window that always counts on, so each look leaves another text in its kept screen."""
+        counts = self.shown.with_name("counts")
+        counts.write_text(WORKING)
+        self.tmux("new-window", "-d", "-t", "run:", "-n", "coder",
+                  sys.executable, "-c", SEAT, str(counts), str(self.typed))
+
+    def looked(self) -> None:
+        """Return right after the sampler's next look."""
+        kept = self.week / "screens/coder.txt"
+        before = kept.read_text() if kept.exists() else ""
+        until(lambda: kept.exists() and kept.read_text() not in ("", before), "another look")
+
+    def pane(self) -> list[str]:
+        """The id of the validator's pane and of the process in it."""
+        return self.tmux("display-message", "-p", "-t", "run:validator",
+                         "#{pane_id} #{pane_pid}").split()
+
+    def end_record(self) -> Path:
+        """The run's own word on its end, still beside the place where it counts."""
+        new = self.root / "lifecycle-terminal.new"
+        new.write_text(json.dumps({"reason": "validator-closed", "outcome": "complete"}))
+        return new
 
     def close(self) -> None:
         self.tmux("kill-server")
+
+
+@pytest.fixture
+def short_still(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Quiet comes first, so a wrong acceptance shows. The screen never changes, so a slow
+    machine makes these waits longer and never changes how they end."""
+    monkeypatch.setattr(weekly, "QUIET_SECONDS", 1)
+    monkeypatch.setattr(screens, "STILL_SECONDS", 3)
 
 
 @pytest.fixture
@@ -166,60 +196,95 @@ def test_an_accepted_week_goes_on_while_its_validators_window_changes(run: Run) 
     run.open(WORKING)
     with ThreadPoolExecutor(1) as pool:
         ending = pool.submit(weekly.wait, run.week, TOO_LONG)
-        stays_open(ending.done)
+        stays_open(ending, 2 * weekly.QUIET_SECONDS)
         run.show(DONE)
         assert ending.result() == ("accepted", "")
 
 
-def stays_open(ended: Callable[[], bool]) -> None:
-    """Watch for twice as long as a quiet window would need."""
-    watched = time.monotonic() + 2 * weekly.QUIET_SECONDS
+def stays_open(ending: Future[Any], seconds: float) -> None:
+    watched = time.monotonic() + seconds
     while time.monotonic() < watched:
-        assert not ended(), "the week ended before its Validator was seen to be quiet"
+        assert not ending.done(), f"ended too early: {ending.exception() or ending.result()}"
         time.sleep(0.05)
 
 
 @pytest.mark.parametrize(("text", "waited"), [(TRUST, AT_TRUST), (LIMIT, AT_LIMIT)],
                          ids=["question", "limit"])
 def test_an_accepted_week_whose_validator_is_held_up_stands_still_and_gets_no_key(
-    run: Run, monkeypatch: pytest.MonkeyPatch, text: str, waited: str
+    run: Run, short_still: None, text: str, waited: str
 ) -> None:
     """D3, C3. Falsifier: a question or limit on a still window passes for a Validator done."""
-    monkeypatch.setattr(screens, "STILL_SECONDS", 9)
     run.accept()
     run.open(text)
     assert weekly.wait(run.week, TOO_LONG) == ("nothing moved for 30 minutes", waited)
     assert not run.typed.exists(), "the sampler pressed a key"
 
 
-@pytest.mark.parametrize("lost", ["empty", "unreadable"])
-def test_a_look_that_shows_nothing_of_the_validator_is_not_quiet(run: Run, lost: str) -> None:
-    """D4. Falsifier: time since the last change seen also counts while nothing can be seen."""
+def test_looks_that_show_nothing_of_the_validator_are_not_quiet(run: Run) -> None:
+    """D4. Falsifier: an empty window passes for a still one, or a lost server ends the wait."""
     run.accept()
     run.open(WORKING)
     with ThreadPoolExecutor(1) as pool:
         ending = pool.submit(weekly.wait, run.week, TOO_LONG)
         until(lambda: run.seen("Working"), "the sampler saw it work")
-        if lost == "empty":
-            run.show("")
-        else:
-            run.close()
+        run.show("")
         until(lambda: not run.screen(), "the window shows nothing")
-        stays_open(ending.done)
-        if lost == "empty":
-            run.show(DONE)
+        stays_open(ending, 2 * weekly.QUIET_SECONDS)
+        run.close()
+        stays_open(ending, 1)
+        run.end_record().replace(run.root / "lifecycle-terminal.json")
+        assert ending.result() == CLOSED
+
+
+@pytest.mark.parametrize("broken", ["missing", "replaced"])
+def test_a_break_in_the_view_starts_the_quiet_time_again_though_the_text_is_the_same(
+    run: Run, monkeypatch: pytest.MonkeyPatch, broken: str
+) -> None:
+    """D4. Falsifier: the same text before and after counts as quiet through the break.
+
+    That ends the week about 3 seconds after the break, and the contract's rule no sooner than 5.
+    """
+    monkeypatch.setattr(weekly, "QUIET_SECONDS", 5)
+    monkeypatch.setattr(weekly, "POLL_SECONDS", 0.3)
+    run.accept()
+    run.open(DONE)
+    run.open_coder()
+
+    def wait() -> tuple[tuple[str, str], float]:
+        return weekly.wait(run.week, TOO_LONG), time.monotonic()
+
+    with ThreadPoolExecutor(1) as pool:
+        ending = pool.submit(wait)
+        until(lambda: run.seen(DONE.strip()), "the sampler's first look")
+        stays_open(ending, 2)
+        pane, process = run.pane()
+        if broken == "missing":
+            run.tmux("rename-window", "-t", "run:validator", "away")
+            run.looked()  # may have begun before the window went
+            run.looked()
+            back = time.monotonic()
+            run.tmux("rename-window", "-t", "run:away", "validator")
+            assert run.pane() == [pane, process]
         else:
-            run.open(DONE)
-        assert ending.result() == ("accepted", "")
+            run.looked()  # so that the next look finds the new process with its text drawn
+            back = time.monotonic()
+            run.tmux("respawn-pane", "-k", "-t", "run:validator",
+                     "sh", "-c", 'cat "$1"; exec sleep 300', "sh", str(run.shown))
+            until(lambda: run.screen() == DONE.strip(), "the new process shows the same text")
+            again, other = run.pane()
+            assert again == pane and other != process
+        how, ended = ending.result()
+    assert how == ("accepted", "")
+    # A second less than the whole, as a look may take its time before it reads the window.
+    assert ended - back > weekly.QUIET_SECONDS - 1, "the time before the break was counted"
 
 
 @pytest.mark.parametrize(("text", "waited"), [(DONE, ""), (TRUST, AT_TRUST)],
                          ids=["silent", "question"])
 def test_a_week_without_the_accepted_branch_ends_when_nothing_moves(
-    run: Run, monkeypatch: pytest.MonkeyPatch, text: str, waited: str
+    run: Run, short_still: None, text: str, waited: str
 ) -> None:
     """D5, a control: holds before and after. Falsifier: a quiet window alone is accepted."""
-    monkeypatch.setattr(screens, "STILL_SECONDS", 9)
     run.open(text)
     assert weekly.wait(run.week, TOO_LONG) == ("nothing moved for 30 minutes", waited)
 
@@ -227,7 +292,7 @@ def test_a_week_without_the_accepted_branch_ends_when_nothing_moves(
 def test_a_week_without_the_accepted_branch_ends_at_its_limit_in_hours(run: Run) -> None:
     """D5, a control: holds before and after. Falsifier: a run that always moves never ends."""
     run.open(WORKING)
-    how, waited = weekly.wait(run.week, 5 / 3600)
+    how, waited = weekly.wait(run.week, 2 / 3600)
     assert how.startswith("still unfinished after ") and how.endswith(" hours")
     assert waited == ""
 
@@ -244,11 +309,9 @@ def test_the_runs_own_end_record_wins_over_an_accepted_and_quiet_week(
     run.accept()
     run.open(DONE)
     run.log.touch()  # so that the log's time does not end the week at the first look either
-    record = run.root / "lifecycle-terminal.json"
-    new = record.with_suffix(".new")
-    new.write_text(json.dumps({"reason": "validator-closed", "outcome": "complete"}))
+    record = run.end_record()
     with ThreadPoolExecutor(1) as pool:
         ending = pool.submit(weekly.wait, run.week, TOO_LONG)
         until(lambda: run.seen(DONE.strip()), "the sampler's first look")
-        new.replace(record)
-        assert ending.result() == ("validator-closed (complete)", "")
+        record.replace(run.root / "lifecycle-terminal.json")
+        assert ending.result() == CLOSED
