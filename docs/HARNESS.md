@@ -1292,7 +1292,14 @@ and they are not the same thing:
   rules are literal command prefixes with no wildcard, and each part of a compound command
   is checked separately; git on the run's repositories is read through `git_read.py`, which
   runs only `log`, `show`, `diff`, `status`, `rev-parse`, `merge-base`, `ls-files` and
-  `branch --list` with external diff, textconv, fsmonitor and hooks off. Every other
+  `branch --list` with an exact option list per command before the first `--`. After it,
+  only `diff` adds `./` to dash-leading paths, leaving a lone `-` intact. The wrapper requires
+  Git 2.45+ and disables lazy fetching, external diff, textconv, fsmonitor, hooks and optional
+  locks. Older Git versions can still refresh index timestamps if `diff` ignores
+  `--no-optional-locks`. Status and diff report submodule commit changes but omit changed
+  content inside submodules. The caller's environment is inherited, and configured clean or
+  process filters can run when `status`, a worktree diff or `ls-files -m` reads a changed file.
+  The wrapper places no path restrictions on `diff --no-index`. Every other
   command asks a person. Nothing is typed into the seat: it reads its inbox through its
   own `dispatcher.py --observe` loop, so a wake addressed to it is still reported
   `unsupported` and the message is read from the inbox. As Orchestrator it keeps that loop
