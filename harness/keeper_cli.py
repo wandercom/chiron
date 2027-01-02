@@ -29,10 +29,11 @@ def parser() -> Parser:
     root = Parser(prog="factory keeper")
     commands = root.add_subparsers(dest="action", required=True)
     default = os.getenv("FACTORY_KEEPER_HOME") or defaults.DEFAULT_HOME
-    for action in ("run", "list", "pause", "unpause", "stop", "say", "accept", "break-glass"):
+    actions = ("run", "list", "pause", "unpause", "retry", "stop", "say", "accept", "break-glass")
+    for action in actions:
         cmd = commands.add_parser(action)
         cmd.add_argument("--home", type=Path, default=default)
-        if action in {"stop", "say", "accept"}:
+        if action in {"retry", "stop", "say", "accept"}:
             cmd.add_argument("workstream")
         if action == "break-glass":
             cmd.add_argument("task")
@@ -91,7 +92,8 @@ def _display(status, as_json):
         return
     runs, silent = status.pop("runs"), status.pop("silent")
     waiting = [dict(waits_for=row.pop("holder"), **row) for row in silent]
-    for row in [status, *runs, *waiting]:
+    retries = status.pop("retries")
+    for row in [status, *runs, *waiting, *retries]:
         print(" ".join(f"{key}={value}" for key, value in row.items()).replace("\n", "\\n"))
 
 
@@ -143,6 +145,8 @@ def _command(args):
             k.pause()
         case "unpause":
             k.unpause()
+        case "retry":
+            print(k.retry(args.workstream))
         case "stop":
             k.stop(args.workstream)
         case "say":
@@ -158,8 +162,10 @@ def main(argv: list[str]) -> int:
         _command(parser().parse_args(argv))
     except keeper.Refused as exc:
         print("factory keeper: refused:", exc.reason, file=sys.stderr)
-        for name in exc.detail.get("live", []):
+        for name in exc.detail.get("retryable", exc.detail.get("live", [])):
             print(name, file=sys.stderr)
+        if exc.reason == "pull-request-exists":
+            print(exc.detail["pull_request"], file=sys.stderr)
         return 77
     except keeper.ReleasePending:
         print(

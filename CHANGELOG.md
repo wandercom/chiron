@@ -7,6 +7,11 @@ public API is still pre-1.0.
 
 ### Added
 
+- `factory keeper retry` queues a stopped, lost or failed task under a new name and starts
+  its branch at the old branch's last commit. It only reads the old work. It refuses live
+  or finished runs and work with an open or merged pull request. Every new keeper clone,
+  including one for an ordinary start, now appears under its name only once it is complete.
+  See [Keeping local runs active](docs/HARNESS.md#keeping-local-runs-active).
 - A weekly sampler (`sampler/`) takes one made-up ticket through a fresh copy of the Factory and
   says from the run's own logs which of its rules held, with the lines that show it. See
   [The sampler](sampler/README.md).

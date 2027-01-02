@@ -8,6 +8,7 @@ import shutil
 import sys
 from collections.abc import Callable, Sequence
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from traceback import extract_tb
@@ -27,6 +28,7 @@ from harness.keeper_prepare import (
     reminder,
     seen_path,
     set_stop_at,
+    snapshot,
 )
 from harness.keeper_pull import UNREACHABLE, PullRequest, Undecided
 from harness.keeper_request import NO_ANSWER, obtain
@@ -86,6 +88,7 @@ class RunDriver(Protocol):
     def draft(self, name: str) -> PullRequest | None: ...
     def recover(self, name: str) -> PullRequest | None: ...
     def validation(self, name: str, commit: str) -> Validation: ...
+    def left(self, name: str, url: str | None) -> PullRequest | None: ...
     def built(self, repo: Path, branch: str) -> str | None: ...
     def deliver(self, name: str, text: str) -> None: ...
     def stop(self, name: str) -> None: ...
@@ -143,9 +146,9 @@ class Keeper:
         self.gap = sleep_gap_seconds
 
     @contextmanager
-    def _urgent(self):
+    def _urgent(self, *, write=True):
         """The session of a command that must not wait for every free slot to be filled first."""
-        with locked(self.home / defaults.WAITING_LOCK, fcntl.LOCK_SH), self._session():
+        with locked(self.home / defaults.WAITING_LOCK, fcntl.LOCK_SH), self._session(write=write):
             yield
 
     def _someone_waits(self) -> bool:
@@ -193,7 +196,7 @@ class Keeper:
                     self.data[key] = path
 
     @contextmanager
-    def _session(self):
+    def _session(self, *, write=True):
         with locked(self.home / defaults.STATE_LOCK):
             self.data = read(self.path, dict(paused=False, slots=self.slots, runs={}, episodes=[]))
             self.conditions: list = []
@@ -203,13 +206,15 @@ class Keeper:
             self.runs = self.data["runs"]
             # Claims asked for with no known answer, or whose return has not been confirmed.
             self.pending = self.data.setdefault("pending", {})
+            self.retries = self.data.setdefault("retries", {})
             self._upgrade()
             for run in self.runs.values():
                 run["since"] = stamp(datetime.fromisoformat(run["since"]))
             self.time = self.clock()
             self.seconds = self.time.timestamp()
             yield
-            save(self.path, self.data)
+            if write:
+                save(self.path, self.data)
 
     def _upgrade(self):
         """Take over what a version that did not name its runs yet left on this machine."""
@@ -301,7 +306,7 @@ class Keeper:
             foreign = self.driver.foreign()
             fields = (
                 "workstream full_name task state restarts since question branch run_root "
-                "pull_request reason"
+                "pull_request reason retry_of retried_as"
             ).split()
             return dict(
                 paused=self.data["paused"],
@@ -312,6 +317,10 @@ class Keeper:
                 copy_of=self.data.get("source"),
                 copied_at=self.data.get("copied_at"),
                 silent=self.data.get("silent", []),
+                retries=[
+                    dict(task=key, name=q["name"], retry_of=q["retry_of"])
+                    for key, q in self.retries.items()
+                ],
                 runs=[
                     {k: r.get(k) for k in fields}
                     | {"planned_by": r.get("planned_by", self.data.get("source"))}
@@ -351,6 +360,63 @@ class Keeper:
             self._deliver(
                 run, "The operator accepted your explanation. The author hold is released."
             )
+
+    def retry(self, name: str) -> str:
+        """Reserve a new branch without moving the old branch or claiming its task."""
+        with self._urgent(write=False):
+            old = self.runs.get(run_name(name))
+            if not old:
+                names = [n for n, r in self.runs.items() if r["state"] in FINAL - {"finished"}]
+                raise Refused("unknown-workstream", {"retryable": names})
+            key = old["task"]
+            queued = self.retries.get(key)
+            if queued and queued["retry_of"] == old["workstream"]:
+                return queued["name"]
+            self._same_source()
+            source = self.data["source"]
+            if old.get("planned_by", source) != source:
+                raise Refused("another-source")
+            if key in self.pending or any(
+                r["task"] == key and (r["state"] not in FINAL or self._owes(r))
+                for r in self.runs.values()
+            ):
+                raise Refused("running-here")
+            if any(r["state"] == "finished" for r in self._history(key, old.get("request"))):
+                raise Refused("already-finished")
+            entry = snapshot(self.home, old, self.runs, self.retries)
+            entry["closed"] = self._check_previous(old, Path(entry["repo"]))
+            detail = dict(name=entry["name"], head=entry["head"], branch=old["branch"])
+            if queued:
+                self.runs[queued["retry_of"]].pop("retried_as", None)
+                detail["replaced"] = queued["name"]
+            entry.update(source=source, request=old.get("request"))
+            self.retries[key] = entry
+            old["retried_as"] = entry["name"]
+            self.event("retry", old, **detail)
+            save(self.path, self.data)
+            return entry["name"]
+
+    def _check_previous(self, old: dict, repo: Path) -> str | None:
+        """Check each branch through a surviving checkout, even for deleted siblings."""
+        closed = None
+        for run in self._history(old["task"], old.get("request")):
+            try:
+                url = self.driver.built(repo, run["branch"])
+                if url:
+                    raise Refused("pull-request-exists", {"pull_request": url})
+                pull = self.driver.left(run["workstream"], run.get("pull_request"))
+            except Undecided as exc:
+                raise Refused(UNREACHABLE) from exc
+            if pull and pull.state != "CLOSED":
+                raise Refused("pull-request-exists", {"pull_request": pull.url})
+            if pull and run is old:
+                closed = pull.url
+        return closed
+
+    def _history(self, key, request):
+        source = self.data["source"]
+        return [r for r in self.runs.values() if r["task"] == key
+                and r.get("planned_by", source) == source and r.get("request") == request]
 
     def stop(self, name: str) -> None:
         with self._urgent():
@@ -918,7 +984,14 @@ class Keeper:
         for task in [*asked, *ready]:
             if self.blocked or self.offline or self._someone_waits():
                 break
-            if any(self._built_here(r, task) for r in self.runs.values()):
+            retry = self.retries.get(task.id)
+            if retry and (
+                retry["source"] != self.data["source"] or retry["request"] != task.request
+            ):
+                retry = None
+            if retry:
+                task = replace(task, workstream=retry["name"], full_name=retry["full_name"])
+            if any(self._built_here(r, task, retry) for r in self.runs.values()):
                 continue
             park = None
             if self._occupied(foreign) >= self.slots:
@@ -932,7 +1005,8 @@ class Keeper:
             row = dict(task=task.id, workstream=task.workstream, full_name=task.full_name)
             try:
                 self.driver.check()  # Before the claim, which every pass would only hand back.
-                contents = checked(task, self.runs)
+                reserved = {q["name"] for q in self.retries.values() if q is not retry}
+                contents = checked(task, self.runs.keys() | reserved)
                 root = self.home / defaults.RUNS / task.workstream
                 clone = self.home / defaults.REPOS / task.workstream
                 # Never adopt a hand-started run just because its name matches. An earlier run
@@ -944,6 +1018,10 @@ class Keeper:
                 ):
                     raise Refused("name-in-use")
                 branch = defaults.BRANCH_PREFIX + task.workstream
+                if retry:
+                    if not Path(retry["repo"]).is_dir() and not clone.is_dir():
+                        raise Refused("old-clone-missing")
+                    self._check_previous(self.runs[retry["retry_of"]], task.repo)
                 branches = [branch]
                 if task.request:
                     # An older keeper put every revision here, so this can be a build of this one.
@@ -976,7 +1054,7 @@ class Keeper:
             if not self._claim(task, branch):
                 continue
             try:
-                self._start(task, row, branch, contents, base)
+                self._start(task, row, branch, contents, base, retry)
                 if park and row["state"] in {"held", "waiting"}:
                     self._state(park, "parked")
                     self.event("parked", park)
@@ -988,12 +1066,14 @@ class Keeper:
                 if task.workstream not in self.runs:
                     self._give_back(task.id, "start failed")
 
-    def _built_here(self, r, task):
+    def _built_here(self, r, task, retry):
         """Open work blocks all revisions. History counts only for its source and revision."""
         if r["task"] != task.id:
             return False
         if r["state"] not in FINAL or self._owes(r):
             return True
+        if retry and r["state"] != "finished":
+            return False
         source = self.data["source"]
         return r.get("planned_by", source) == source and r.get("request") == task.request
 
@@ -1038,7 +1118,7 @@ class Keeper:
         del self.pending[key]
         save(self.path, self.data)
 
-    def _start(self, task, r, branch, contents, base: Base):
+    def _start(self, task, r, branch, contents, base: Base, retry=None):
         name = task.workstream
         r.update(
             run=self.pending[task.id]["run"],
@@ -1056,10 +1136,12 @@ class Keeper:
             request=task.request,
         )
         with self._step(r, "prepare"):
-            file, repo, base = prepare(self.home, task, contents, branch, base)
+            file, repo, base = prepare(self.home, task, contents, branch, base, retry)
         r["handover"] = digests(file.parent.parent / defaults.HANDOVER / name, r["order"])
         # During a slow clone the claim can end, and the approval can be withdrawn.
         self._confirm(r)
+        if retry:
+            r["retry_of"] = self.retries.pop(task.id)["retry_of"]
         self.runs[name] = r
         asked = self.pending.pop(task.id)
         save(self.path, self.data)
@@ -1079,6 +1161,8 @@ class Keeper:
             else:
                 del self.runs[name]
                 self.pending[task.id] = asked
+                if retry:
+                    self.retries[task.id] = retry
                 save(self.path, self.data)
             raise
         Path(r["run_root"]).mkdir(parents=True, mode=0o700, exist_ok=True)

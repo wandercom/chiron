@@ -1577,7 +1577,7 @@ List at least two distinct handover files, conversation first and specification
 second, with no repeated entries. A workstream name may be longer than 64 characters. Its
 run, branch and folders then use the first 31 characters and a digest of the whole name, which
 is the same on every machine. The full name stays in the run's task text, its `start` event and
-`factory keeper list`, and `stop`, `say` and `accept` take either one. Reserve `all` for stopping every live run.
+`factory keeper list`, and `stop`, `retry`, `say` and `accept` take either one. Reserve `all` for stopping every live run.
 An optional `completion` string describes where the build ends. A task's string
 takes precedence over the file's default. Without either, the handover decides.
 The keeper never merges, deploys or releases.
@@ -1845,9 +1845,40 @@ Validator is told about it. If the proof is missing the run is `undecided` with
 `pull-request-not-proven`, or `several-pull-requests` if more than one has it.
 
 The keeper also looks before it builds. A task whose branch already has an open or merged pull
-request is refused with `pull-request-exists`, because a build here would be a second one. Close
-the pull request to have the task built again. Without an answer from GitHub, as when `gh` is not
-signed in, tasks from a GitHub checkout wait with `github-unreachable`.
+request is refused with `pull-request-exists`, because a build here would be a second one. Without an
+answer from GitHub, as when `gh` is not signed in, tasks from a GitHub checkout wait with
+`github-unreachable`. If the task has no run in this home, closing the open pull request
+lets the keeper build it when offered. If a run here stopped, closing the pull request
+alone does not restart it. Use `factory keeper retry` to queue another build.
+
+**Retrying a run**
+
+Use `factory keeper retry [--home DIR] WORKSTREAM` for a stopped, lost or failed run.
+It prints the new name and queues the task even if the keeper is paused or absent.
+Use `factory keeper list` to see the queue. On its next unpaused pass with room to start,
+the keeper tries to claim the same task from the same source at the same revision. If the
+source does not offer it or refuses the claim, it stays queued. The normal approval,
+handover and claim checks still apply. The new authors wait for fresh acceptance.
+
+For `job`, the keeper tries `job-2`, `job-3` and so on, skipping runs, queued names and
+names with existing run, repository, handover, task or clone records. It appends the number
+to the full name before shortening it to fit 64 characters. Retrying `job-2` starts at
+`job-2-2`. While queued, repeating the command prints the same name and changes nothing.
+Choosing a different run of that task replaces the queued retry.
+
+The branch `keeper/job-2` starts at the last commit of the old branch when you gave the
+command. The keeper keeps the old clone, run, handover and task file and only reads them.
+It leaves staged, modified and untracked files behind. Keep the old clone until the new
+one is ready. Without the old commit the keeper refuses with `old-clone-missing`.
+For a prepared request the new branch must contain the approved commit.
+
+To avoid competing builds, the keeper refuses a live run, a pending claim or an outstanding
+release for the task. It refuses a run from another source and a revision already finished
+here. It checks every run of that revision for open or merged pull requests, both when
+you queue the retry and before claiming it. If a run asked GitHub to open a pull request
+and stopped before recording the answer, the keeper also checks the repository and branch
+in that request. If the old pull request was closed, the new
+run gets its link and instructions to open a new one.
 
 Use a separate durable home per keeper and work source. While a home has open runs, its
 keeper refuses any other source with `another-source`.
@@ -1879,11 +1910,12 @@ Review the Validator's explanation before `factory keeper accept NAME --by WHO -
 That releases the author hold. It is refused with `not-explained` until the Validator has
 finished a turn or asked something. Use `factory keeper say -- NAME TEXT` for a single
 quoted message and `factory keeper list --json` for current capacity and questions.
-The home retains `events.jsonl` and all work after a stop. A retry reuses a clone
+The home retains `events.jsonl` and all work after a stop. A repeated start reuses a clone
 only if the keeper's record outside the checkout matches the task and source,
 the expected branch is checked out, and there are no staged, modified or untracked
-files. A clone that no run began in is first brought up to the remote's newest commit, unless
-it has commits that the remote lacks.
+files. For a queued retry the clone must still be at the saved commit. For an ordinary
+start without a pinned base, a clone that no run began in is first brought up to the
+remote's newest commit, unless it has commits that the remote lacks.
 A `leftover-repo` refusal leaves the directory intact and releases the claim.
 For unexpected failures, look for `keeper-error`. Each affected workstream and
 step reports the exception class once until that step succeeds. The event omits
