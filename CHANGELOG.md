@@ -156,6 +156,15 @@ public API is still pre-1.0.
 
 ### Fixed
 
+- A Codex Coder or Tester starts on a machine where a Codex plugin brings MCP servers. Turning such
+  a server off without naming its kind made Codex 0.180 refuse its whole configuration, so the
+  author's first launch ended. A refusal now says what Codex wrote.
+- An Antigravity Orchestrator raises an alarm (`escalate.py post`) without asking a person first.
+  The Validator's prompt tells it to press no key in the Orchestrator's window, where Escape ends a
+  turn for good.
+- The sampler reads the files an author's prompt points to, and the calls Codex makes from a script
+  of its own. It blamed the Validator for facts the task file held and for Kindex calls it did make.
+  It also says who cut the Orchestrator off, and a run told to end says how to read what it left.
 - The Factory recognises the folder-trust question Codex 0.180 asks ("Trust this folder?"), so a
   seat that stands at it is reported again.
 - A refused request for a web address without a scheme (`user:password@host/path?token=...`) no

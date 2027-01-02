@@ -32,6 +32,11 @@ while args[:1] == ["-c"]:
         said[table].update(values)
     args = args[2:]
 if given[args[0]] in (None, "null"): sys.exit(3)
+for name, entry in said["mcp_servers"].items():
+    # Codex reads each entry alone, whatever else defines that server (run against 0.180.0).
+    plugin = any(row.get("plugin") for row in json.loads(given["mcp"]) if row["name"] == name)
+    if plugin and not {{"command", "url"}} & entry.keys():
+        sys.exit(f"Error: invalid transport in `mcp_servers.{{name}}`")
 if not {obeys!r}: said = {{"features": {{}}, "mcp_servers": {{}}}}
 if args == ["features", "list"]:
     for line in given["features"].splitlines():
@@ -58,6 +63,25 @@ def test_codex_authors_start_without_the_operators_servers_connectors_and_memory
     assert author_config.codex_arguments(program, tmp_path, {}) == [
         "-c", "features.apps=false", "-c", "features.memories=false", "-c",
         'mcp_servers={"kindex"={enabled=false},"two words.and a dot"={enabled=false}}']
+
+
+def test_codex_authors_start_where_a_plugin_brings_the_servers(tmp_path):
+    """Both authors of a real run were refused: an entry that only said "off" for a server that
+    a plugin defines stopped Codex itself."""
+    program = codex(tmp_path, servers=[
+        {"name": "local", "enabled": True, "plugin": True, "transport": {"type": "stdio"}},
+        {"name": "hosted", "enabled": True, "plugin": True,
+         "transport": {"type": "streamable_http"}}])
+    assert author_config.codex_arguments(program, tmp_path, {})[-1] == (
+        'mcp_servers={"local"={enabled=false,command="true"},'
+        '"hosted"={enabled=false,url="http://127.0.0.1/"}}')
+
+
+def test_a_refusal_says_what_codex_stopped_at(tmp_path):
+    program = codex(tmp_path, servers=[{"name": "new kind", "enabled": True, "plugin": True,
+                                        "transport": {"type": "carrier-pigeon"}}])
+    with pytest.raises(author_config.NotConfined, match="invalid transport in .*new kind"):
+        author_config.codex_arguments(program, tmp_path, {})
 
 
 def test_codex_is_never_given_a_feature_it_does_not_know(tmp_path):

@@ -75,6 +75,10 @@ def not_text(name: str) -> Callable[[Week], None]:
     return lose
 
 
+def a_brief_is_not_what_was_handed_over(week: Week) -> None:
+    (week.root / "tmux-lanes/coder-task.txt").write_text("Something else.")
+
+
 GAPS: list[tuple[Callable[[Week], None], set[str]]] = [
     (a_second_session_of_the_coder_is_gone,
      {"authors-apart", "kindex-used", "kindex-own-copy", "kindex-no-neighbour"}),
@@ -92,6 +96,8 @@ GAPS: list[tuple[Callable[[Week], None], set[str]]] = [
     (without("tmux-lanes/coder-launch.jsonl"), {"four-roles", "authors-apart", "kindex-used"}),
     (without("tmux-lanes/coder-thread-id"), {"kindex-used"}),
     (without("tmux-lanes/coder/initial-prompt.txt"), {"validator-not-too-much"}),
+    (without("tmux-lanes/coder-brief.json"), {"validator-not-too-much", "validator-enough"}),
+    (a_brief_is_not_what_was_handed_over, {"validator-not-too-much", "validator-enough"}),
     (without("harness.json"), {"orchestrator-stays", "efficient"}),
     (without("inputs"), {"authors-apart"}),
     (without("orchestrator-lane.log"), {"four-roles"}),

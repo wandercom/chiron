@@ -18,6 +18,7 @@ import contextlib
 import datetime as dt
 import json
 import os
+import shlex
 import signal
 import subprocess
 import sys
@@ -73,7 +74,12 @@ def main(argv: list[str] | None = None) -> int:
         week = args.week.resolve()
     else:
         week = args.home.resolve() / dt.datetime.now(dt.UTC).strftime("%Y-%m-%d-%H%M")
-        play(week, args.config, args.hours)
+        try:
+            play(week, args.config, args.hours)
+        except SystemExit:
+            print(f"The sample ticket was told to end, so nothing was checked. This reads what it "
+                  f"left: python -m sampler.weekly check --week {shlex.quote(str(week))}")
+            raise
     verdict = judge_week(week, args.judge, previous(week))
     print(verdict["post"])
     return 0

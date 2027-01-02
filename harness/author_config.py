@@ -27,6 +27,7 @@ Nothing here writes the operator's configuration.
 
 from __future__ import annotations
 
+import importlib
 import json
 import pathlib
 import subprocess
@@ -37,6 +38,10 @@ LANE_SERVERS = {"claude": ("kindex",)}
 OTHER_LANE_SERVERS = ("lane-kindex", "lane_kindex")
 #: Codex features that bring in servers or other sessions' notes.
 CODEX_FEATURES = ("apps", "memories")
+#: What an entry that switches a server off says it runs, by the kind of server it is. Codex reads
+#: each entry alone: one for a server that only a plugin defines has nothing else to take this
+#: from, and Codex stops ("invalid transport"). Nothing is ever started from these.
+CODEX_OFF = {"stdio": 'command="true"', "streamable_http": 'url="http://127.0.0.1/"'}
 
 
 class NotConfined(ValueError):
@@ -120,7 +125,11 @@ def codex_arguments(executable: str, cwd: pathlib.Path, environ: Mapping[str, st
         except (OSError, subprocess.SubprocessError) as error:
             raise NotConfined(f"{said} did not run ({type(error).__name__})") from error
         if done.returncode != 0:
-            raise NotConfined(f"{said} ended with {done.returncode}")
+            # Its own first lines name the setting it stopped at; the operator is to put it right.
+            status = importlib.import_module(
+                "harness.dash_status" if __package__ else "dash_status")
+            why = status.scrub(done.stderr[:300])
+            raise NotConfined(f"{said} ended with {done.returncode}" + (f" ({why})" if why else ""))
         return done.stdout
 
     def features(*options: str) -> dict[str, bool]:
@@ -133,7 +142,7 @@ def codex_arguments(executable: str, cwd: pathlib.Path, environ: Mapping[str, st
             raise NotConfined(f"`codex features list` names none of {', '.join(CODEX_FEATURES)}")
         return found
 
-    def servers(*options: str) -> list[str]:
+    def servers(*options: str) -> dict[str, str]:
         said = ask(*options, "mcp", "list", "--json")
         try:
             rows = json.loads(said)
@@ -143,15 +152,21 @@ def codex_arguments(executable: str, cwd: pathlib.Path, environ: Mapping[str, st
                 isinstance(row, dict) and isinstance(row.get("name"), str) and row["name"]
                 and isinstance(row.get("enabled"), bool) for row in rows):
             raise NotConfined("`codex mcp list --json` gave no list of servers")
-        return [row["name"] for row in rows
-                if row["enabled"] and row["name"] not in OTHER_LANE_SERVERS]
+        found = {}
+        for row in rows:
+            if row["enabled"] and row["name"] not in OTHER_LANE_SERVERS:
+                transport = row.get("transport")
+                kind = transport.get("type") if isinstance(transport, dict) else None
+                found[row["name"]] = CODEX_OFF.get(str(kind), "")
+        return found
 
     options = [part for name in features() for part in ("-c", f"features.{name}=false")]
     # One table, not a dotted path for each: a path has no way to write a name with a dot.
-    if off := ",".join(f"{json.dumps(name)}={{enabled=false}}" for name in servers()):
+    if off := ",".join(f"{json.dumps(name)}={{enabled=false{runs and ','}{runs}}}"
+                       for name, runs in servers().items()):
         options += ["-c", f"mcp_servers={{{off}}}"]
     if options:
-        left = [name for name, on in features(*options).items() if on] + servers(*options)
+        left = [name for name, on in features(*options).items() if on] + list(servers(*options))
         if left:
             raise NotConfined(f"Codex keeps {', '.join(map(repr, left))} on when told not to")
     return options
