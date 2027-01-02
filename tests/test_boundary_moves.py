@@ -435,6 +435,12 @@ def test_text_given_to_another_program_is_not_judged(place, program):
 @pytest.mark.parametrize("command", [
     "sed -i '' '/foo/d' notes.txt",
     """sed -i '' -E "/^    '(a|b)': /d" notes.txt""",
+    "sed -i '' 's/a/b/' notes.txt",
+    "sed -i '' 's|a|b|g' notes.txt",
+    "sed -i '' '1,3d' notes.txt",
+    "sed -i '' '$d' notes.txt",
+    "sed -n -i '' '/foo/p' notes.txt",
+    "sed -i '' -n '/foo/p' notes.txt",
 ])
 def test_macos_sed_in_place_on_a_project_file_is_allowed(place, command):
     assert judge(place, command).allowed
@@ -449,6 +455,31 @@ def test_macos_sed_in_place_on_a_project_file_is_allowed(place, command):
     "sed -i '' /etc/hosts",
 ])
 def test_sed_in_place_on_a_file_outside_is_refused(place, command):
+    decision = judge(place, command)
+    assert not decision.allowed
+    assert OUTSIDE in decision.refusal()
+
+
+# Reading R3, as narrowed in review. Falsifier: the first word after the empty one
+# is passed over as the pattern whatever it says, or though -e or -f gave the
+# script, so a file outside that GNU sed would empty, edit or read is never judged;
+# or an s command that writes to a file outside passes for a harmless one.
+@pytest.mark.parametrize("command", [
+    "sed -n -i '' ../outside/notes.txt notes.txt",
+    "sed -i '' ../outside/notes.txt notes.txt",
+    "sed -i '' -n ../outside/notes.txt notes.txt",
+    "sed -i '' /etc/hosts notes.txt",
+    "sed -E -i '' ../outside/notes.txt notes.txt",
+    "sed -r -i '' ../outside/notes.txt notes.txt",
+    "sed -ni '' ../outside/notes.txt notes.txt",
+    "sed -i '' -e 's/a/b/' ../outside/notes.txt",
+    "sed -i '' -e 's/a/b/' /etc/d",
+    "sed -i '' -f edit.sed ../outside/notes.txt",
+    "sed -i '' -f ../outside/edit.sed notes.txt",
+    "sed -i '' 's/a/b/w ../outside/notes.txt' notes.txt",
+    "sed -i '' 's/a/b/' notes.txt ../outside/notes.txt",
+])
+def test_sed_file_outside_is_judged_when_gnu_sed_would_open_it(place, command):
     decision = judge(place, command)
     assert not decision.allowed
     assert OUTSIDE in decision.refusal()
