@@ -32,8 +32,12 @@ def _summary(digest: str, code: str, firings: int, runs: int) -> Row:
     }
 
 
-# A truthy non-string also has to reach the typed refusal without a string operation failing.
-@pytest.mark.parametrize("digest", [*INVALID_DIGESTS, 7], ids=repr)
+# Cover individual separators as well as mixtures. A truthy number must reach AuditError too.
+@pytest.mark.parametrize(
+    "digest",
+    [*INVALID_DIGESTS, "\r", "\v", "\f", "\u00a0", "\u2003", "\u2028", "\u3000", 7],
+    ids=repr,
+)
 def test_malformed_digest_raises_with_the_original_row(digest: object) -> None:
     """A single space must raise the same typed refusal as an empty or non-string digest."""
     row = _row("q7", digest)
@@ -41,6 +45,15 @@ def test_malformed_digest_raises_with_the_original_row(digest: object) -> None:
     with pytest.raises(AuditError) as error:
         frequency_table([row])
     assert str(error.value) == message
+
+
+def _check_tally(rows: list[Row], expected: list[Row]) -> tuple[tuple[str, str], ...]:
+    """Check each result against the hand tally. Only the display order is relative."""
+    table = frequency_table(rows)
+    assert isinstance(table, tuple)
+    key = itemgetter("vocab_digest", "code")
+    assert sorted(table, key=key) == sorted(expected, key=key)
+    return tuple(key(entry) for entry in table)
 
 
 @pytest.mark.parametrize("seed", range(10))
@@ -60,15 +73,12 @@ def test_digest_sequences(seed: int) -> None:
             _summary("v", MASS, 2, verdicts + 1),
             _summary(padded, VERDICT, 1, 1),
         ]
-        table = frequency_table(rows)
-        assert isinstance(table, tuple)
-        key = itemgetter("vocab_digest", "code")
-        assert sorted(table, key=key) == sorted(expected, key=key)
+        order = _check_tally(rows, expected)
 
         rows.append(rng.choice(rows).copy())
-        assert frequency_table(rows) == table
+        assert _check_tally(rows, expected) == order
         rng.shuffle(rows)
-        assert frequency_table(rows) == table
+        assert _check_tally(rows, expected) == order
 
         # At most ten slots, so each invalid digest visits every position across ten seeds.
         slot = (seed + index) % (len(rows) + 1)
@@ -84,7 +94,7 @@ def test_digest_sequences(seed: int) -> None:
             # Finish all 50 actions even on a base that accepts whitespace.
             accepted.append((slot, digest))
 
-        assert frequency_table(rows) == table
+        assert _check_tally(rows, expected) == order
     assert not accepted, f"seed {seed} accepted invalid digests at (slot, digest) {accepted!r}"
 
 
@@ -92,6 +102,8 @@ def _audit_table(directory: Path, rows: list[Row]) -> subprocess.CompletedProces
     source = directory / "rows.json"
     payload = json.dumps(rows).encode()
     source.write_bytes(payload)
+    # A rewrite of identical bytes must be visible even on a coarse filesystem clock.
+    os.utime(source, (1, 1))
     modified = source.stat().st_mtime_ns
     cli = [sys.executable, "-B", "-P", "-m", "factory_runtime.cli"]
     result = subprocess.run(
@@ -121,19 +133,31 @@ def test_cli_refuses_without_partial_table(tmp_path: Path, digest: str, slot: in
     result = _audit_table(tmp_path, rows)
     assert result.returncode == 1, result
     assert result.stdout == ""
-    assert f"refusing to count a malformed row: {bad!r}" in result.stderr
+    assert result.stderr.count(f"refusing to count a malformed row: {bad!r}") == 1
     assert "Traceback" not in result.stderr
     assert "firings" not in result.stderr
     assert '"table"' not in result.stderr
 
 
 def test_cli_preserves_digest_spelling_and_counts(tmp_path: Path) -> None:
-    """Trimming a valid digest or counting the duplicate twice changes the JSON tally."""
-    rows = [_row("q7", "v"), _row("q7", " v "), _row("q8", "v"), _row("q7", "v")]
+    """Normalizing digests, repeating a firing or using a per-code denominator changes JSON."""
+    rows = [
+        _row("q7", "v"),
+        _row("q7", " v "),
+        _row("q8", "v"),
+        _row("q7", "v"),
+        _row("q8", "v", MASS),
+        _row("q7", "V"),
+        _row("q7", "v v"),
+    ]
     result = _audit_table(tmp_path, rows)
     assert result.returncode == 0, result.stderr
     assert result.stderr == ""
+    # Both runs saw "v", but only q8 fired MASS. Each other spelling saw q7 alone.
     assert json.loads(result.stdout)["table"] == [
         _summary(" v ", VERDICT, 1, 1),
+        _summary("V", VERDICT, 1, 1),
+        _summary("v", MASS, 1, 2),
         _summary("v", VERDICT, 2, 2),
+        _summary("v v", VERDICT, 1, 1),
     ]
