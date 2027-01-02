@@ -15,6 +15,7 @@ from harness import (
     dash_admission,
     dash_client,
     inbox_wake,
+    lane_watchdog,
     run_lifecycle,
     run_record,
     validate_candidate,
@@ -225,6 +226,37 @@ def test_an_empty_kickoff_session_still_ends_at_the_deadline(task, monkeypatch):
     assert (record["reason"], record["outcome"], record["teardown"]) == (
         "time-limit", "incomplete", "stopped")
     assert inbox_wake.stopped(root)
+
+
+def test_the_deadline_stops_a_lane_that_outlived_its_unseen_session(task, monkeypatch):
+    """Red when expiry is called stopped while a process the run recorded is still alive."""
+    if not shutil.which("tmux"):
+        pytest.skip("tmux unavailable")
+    monkeypatch.setenv("TMUX_TMPDIR", "/tmp")
+    runs, _, repo, _ = task
+    root = run_record.create(runs, "outlived", repo, b"brief", max_minutes=10)
+    _, doc = run_record.load(runs, "outlived")
+    run_lifecycle.record_validator_mode(root, "kickoff")
+    lane, outsider = (subprocess.Popen(["sleep", "300"]) for _ in range(2))
+    for process in (lane, outsider):
+        threading.Thread(target=process.wait, daemon=True).start()  # leave no zombie
+    try:
+        table = lane_watchdog.process_snapshot()
+        folder = root / "tmux-lanes"
+        folder.mkdir(exist_ok=True)
+        (folder / "coder-process.json").write_text(json.dumps({
+            "schema": "factory-worker-process/1", "slot": "coder",
+            "worker": {"pid": lane.pid, "started": table[lane.pid]["started"]}}))
+        deadline = dt.datetime.fromisoformat(doc["deadline_at"])
+        monkeypatch.setattr(run_record, "utc_now", lambda: deadline)
+        run_lifecycle._await_deadline(root, doc, 0.05)
+        table = lane_watchdog.process_snapshot()
+        assert json.loads((root / run_lifecycle.TERMINAL).read_text())["teardown"] == "stopped"
+        assert lane.pid not in table or table[lane.pid]["state"].startswith("Z")
+        assert not table[outsider.pid]["state"].startswith("Z"), "not this run's process"
+    finally:
+        for process in (lane, outsider):
+            process.kill()
 
 
 @pytest.mark.parametrize("timeout", [float("nan"), float("inf")])

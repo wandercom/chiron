@@ -882,8 +882,9 @@ def _await_deadline(root: Path, doc: dict[str, Any], interval: float) -> None:
                     table = lane_watchdog.process_snapshot()
                     if table is None:
                         raise ValueError("run process state cannot be verified")
+                    # No session was seen, and a process can outlive one: go by the records.
                     _finish(root, doc, "time-limit", {"deadline_at": doc["deadline_at"]},
-                            "incomplete", [], table)
+                            "incomplete", _recorded(root), table)
                     return
         except (OSError, ValueError, KeyError, subprocess.SubprocessError) as error:
             print(f"lifecycle: {type(error).__name__}: {error}", file=sys.stderr, flush=True)
