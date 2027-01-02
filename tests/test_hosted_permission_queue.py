@@ -1,6 +1,6 @@
 """Every permission request a hosted agent makes gets its own answer.
 
-Expected values come from rules R1-R7 of the agy-questions contract, revision 2, never from a run
+Expected values come from rules R1-R11 of the agy-questions contract, revision 6, never from a run
 of the host. The wire tests run the real wrapper and host in a pseudo-terminal, with the synthetic
 provider of test_hosted_transport_contract.py; no model is called. The direct tests hand provider
 frames to the host object as test_project_boundary.py does, so that arrival order is exact.
@@ -10,9 +10,11 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import termios
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -23,11 +25,19 @@ from tests.test_hosted_transport_contract import FAKE, H, hosted, until  # noqa:
 from tests.test_project_boundary import _host, world  # noqa: F401
 
 CHOICES = ("yes", "no", "always")
+LOCKED = 0.5  # R3: seconds for which a question that took another's place accepts no key
+
+
+def _settle() -> None:
+    """Let R3's half second pass. The contract names real time and no clock to inject; a longer
+    wait never changes a result, so a slow machine cannot turn a test red here."""
+
+    time.sleep(LOCKED + 0.25)
 
 
 def _permission(agent: str, name: str, *, session: str = "s-1", turn: str = "turn-1",
                 tool: str = "bash", command: str | None = None,
-                offered: tuple[str, ...] = CHOICES) -> dict[str, Any]:
+                offered: tuple[str, ...] = CHOICES, step: int = 0) -> dict[str, Any]:
     """One request, carrying `name` as its identity and in what a person is shown."""
 
     command = command or f"echo {name}"
@@ -39,10 +49,11 @@ def _permission(agent: str, name: str, *, session: str = "s-1", turn: str = "tur
                          "rawInput": {"command": command}},
             "options": [{"optionId": c, "name": c, "kind": kinds[c]} for c in offered]}}
     terms = {"yes": ("approved", "once"), "no": ("denied", "once"),
-             "always": ("approved", "localPersistent")}
+             "always": ("approved", "localPersistent"), "abort": ("abort", "once"),
+             "never": ("denied", "session")}
     return {"jsonrpc": "2.0", "id": name, "method": "approval/request", "params": {
         "sessionId": session, "approvalId": name, "toolName": tool,
-        "currentRequirementId": {"approvalId": name, "sourceIndex": 0},
+        "currentRequirementId": {"approvalId": name, "sourceIndex": step},
         "rawArgs": json.dumps({"command": command}), "subject": {"kind": "command"},
         "turnId": turn, "itemId": f"item-{name}", "toolCallId": f"call-{name}",
         "availableChoices": [{"choiceId": c, "label": c, "decision": terms[c][0],
@@ -57,8 +68,16 @@ def _answers(frames: list[dict[str, Any]], *names: str) -> list[tuple[str, str |
         if frame.get("method") == "approval/decide" or "outcome" in (frame.get("result") or {}):
             text = json.dumps(frame)
             [name] = [n for n in names if f'"{n}"' in text]
-            found.append((name, next((c for c in CHOICES if f'"{c}"' in text), None)))
+            found.append((name, next(
+                (c for c in (*CHOICES, "abort", "never", "cancelled") if f'"{c}"' in text), None)))
     return found
+
+
+def _steps(frames: list[dict[str, Any]]) -> list[int]:
+    """Which step of its approval each decision sent to Muse names, in order."""
+
+    return [(frame.get("params") or frame)["requirementId"]["sourceIndex"] for frame in frames
+            if frame.get("method") == "approval/decide"]
 
 
 # --- Over the wire: real wrapper, real host, real terminal keys -------------------------------
@@ -68,12 +87,19 @@ def _provider() -> str:
     """The synthetic provider, made to hold its turn and to send the frames the test hands it."""
 
     feed = '''
+requirements = {}
+
+
 def send_feed():
     n = 0
     while True:
         path = folder / f"feed-{n}.json"
         if path.exists():
             frames = json.loads(path.read_text())
+            for f in frames:
+                if f.get("method") == "approval/request":
+                    q = f["params"]
+                    requirements[q["approvalId"]] = q["currentRequirementId"]
             with output_lock:
                 sys.stdout.write("".join(json.dumps(f) + "\\n" for f in frames))
                 sys.stdout.flush()
@@ -94,7 +120,13 @@ threading.Thread(target=send_feed, daemon=True).start()
         (prompted, '        if agent == "agy":\n            continue\n' + prompted),
         ('assert r["id"] == "permission-1" and ', "assert "),
         ('    if m == "initialize":\n',
-         '    if m == "approval/decide":\n        answer(r, {})\n'
+         '    if m == "approval/decide" and (\n'
+         '        p.get("requirementId") != requirements.get(p.get("approvalId"), "none")\n'
+         '    ):\n'
+         '        emit({"id": r["id"], "error": {"code": -32053, "message": "wrong step"}})\n'
+         '    elif m == "approval/decide" and (folder / "hold-decisions").exists():\n'
+         '        pass  # the test sends the reply\n'
+         '    elif m == "approval/decide":\n        answer(r, {})\n'
          '        settled = {"sessionId": sid, "approvalId": p.get("approvalId")}\n'
          '        notify("approval/resolved", settled)\n'
          '    elif m == "initialize":\n'),
@@ -156,8 +188,37 @@ def window(hosted):  # noqa: F811
         # A single key reaches the host only once it has taken the terminal out of line mode.
         wait(lambda: shown(name) and not termios.tcgetattr(master)[3] & termios.ICANON)
 
+    def text_from(name: str) -> str:
+        return pane.decode(errors="replace").partition(name)[2]
+
+    def wait_asked(name: str) -> None:
+        """Until the question shown last is the one called `name`."""
+
+        def asked() -> bool:
+            last = pane.decode(errors="replace").rpartition("[asking the operator]")[2]
+            found = re.search(r"[a-z]+-question", last)
+            return found is not None and found.group() == name
+
+        wait(asked)
+
+    def end_turn() -> None:
+        feed({"jsonrpc": "2.0", "id": prompts()[-1]["id"], "result": {"stopReason": "end_turn"}})
+
+    def received() -> list[dict[str, Any]]:
+        return [r["wire_received"] for r in lane.rows() if "wire_received" in r]
+
+    def hold_decisions() -> None:
+        (lane.folder / "hold-decisions").touch()
+
+    def refuse_last_decision(code: int) -> None:
+        """Muse's error for the newest decision, once that has arrived."""
+
+        decisions = wait(lambda: [f for f in received() if f.get("method") == "approval/decide"])
+        feed({"jsonrpc": "2.0", "id": decisions[-1]["id"],
+              "error": {"code": code, "message": "refused"}})
+
     def answers(*names: str) -> list[tuple[str, str | None]]:
-        return _answers([r["wire_received"] for r in lane.rows() if "wire_received" in r], *names)
+        return _answers(received(), *names)
 
     def ask(name: str, **request: Any) -> dict[str, Any]:
         # Under the session the host really opened: for Muse the host chooses the id itself.
@@ -172,7 +233,9 @@ def window(hosted):  # noqa: F811
         yield SimpleNamespace(
             lane=lane, agent=lane.agent, wait=wait, prompts=prompts, feed=feed, shown=shown,
             wait_shown=wait_shown, answers=answers, press=lambda keys: os.write(master, keys),
-            ask=ask)
+            ask=ask, text_from=text_from, wait_asked=wait_asked, end_turn=end_turn, pane=pane,
+            received=received, hold_decisions=hold_decisions,
+            refuse_last_decision=refuse_last_decision)
     finally:
         if child.poll() is None:
             child.terminate()
@@ -196,23 +259,106 @@ def test_two_requests_open_at_once_each_get_their_own_answer(window) -> None:
     window.wait_shown("second-question")
     window.wait(lambda: window.answers(*names))
     assert window.answers(*names) == [("first-question", "yes")]
+    _settle()
+    window.press(b"d")
+    window.wait(lambda: len(window.answers(*names)) == 2)
+    assert window.answers(*names) == [("first-question", "yes"), ("second-question", "no")]
+
+
+@pytest.mark.parametrize("keys", [b"aa", b"a" * 200], ids=["double-press", "long-paste"])
+def test_keys_typed_before_a_following_question_can_be_read_are_thrown_away(
+        window, keys: bytes) -> None:
+    """R3b. Red when the second key of one read, or a key of a later read within half a second,
+    answers a question nobody has read; or when the lane drops keys without a word."""
+
+    names = ("first-question", "second-question")
+    window.feed(*(window.ask(name) for name in names))
+    window.wait_shown("first-question")
+    _settle()  # only so that all of the first question's text is in
+    usual = window.text_from("first-question").replace(*names).splitlines()
+    typed = time.monotonic()
+    window.press(keys)
+    window.wait_shown("second-question")
+    window.press(b"a")
+    # The second question was shown after `typed`, so this bounds the last key's age from above.
+    assert time.monotonic() - typed < LOCKED, "machine too slow to type within half a second"
+    _settle()
+    assert window.answers(*names) == [("first-question", "yes")]
+    said = window.text_from("second-question").splitlines()
+    assert [line for line in said if line.strip() and line not in usual]
     window.press(b"d")
     window.wait(lambda: len(window.answers(*names)) == 2)
     assert window.answers(*names) == [("first-question", "yes"), ("second-question", "no")]
 
 
 @pytest.mark.parametrize("hosted", ["agy"], indirect=True)
-def test_a_double_press_does_not_answer_the_question_behind(window) -> None:
-    """R3. Red when the second key of one read allows a question nobody has seen."""
+def test_a_key_typed_before_a_new_request_arrives_does_not_answer_it(window) -> None:
+    """R3a. Red when a key left in the terminal answers the question that appears after it."""
+
+    window.press(b"a")
+    window.feed(window.ask("first-question"))
+    window.wait_shown("first-question")
+    _settle()
+    window.press(b"d")
+    window.wait(lambda: window.answers("first-question"))
+    assert window.answers("first-question") == [("first-question", "no")]
+
+
+def test_a_double_press_does_not_answer_a_request_that_arrives_just_after(window) -> None:
+    """R3b. Red when the second press answers a question that came up, with nothing open before
+    it, less than half a second after the first press answered another."""
 
     names = ("first-question", "second-question")
-    window.feed(*(window.ask(name) for name in names))
+    window.feed(window.ask("first-question"))
     window.wait_shown("first-question")
-    window.press(b"aa")
+    typed = time.monotonic()
+    window.press(b"a")
+    window.wait(lambda: window.answers(*names))
+    window.feed(window.ask("second-question"))
     window.wait_shown("second-question")
+    window.press(b"a")
+    # Bounds both spans from above: answer to second question, and second question to this key.
+    assert time.monotonic() - typed < LOCKED, "machine too slow to type within half a second"
+    _settle()
+    assert window.answers(*names) == [("first-question", "yes")]
     window.press(b"d")
     window.wait(lambda: len(window.answers(*names)) == 2)
     assert window.answers(*names) == [("first-question", "yes"), ("second-question", "no")]
+
+
+@pytest.mark.parametrize("hosted", ["agy"], indirect=True)
+@pytest.mark.parametrize("letter, key, choice", [(b"A", b"d", "no"), (b"D", b"a", "yes")])
+def test_an_arrow_key_answers_nothing(window, letter: bytes, key: bytes, choice: str) -> None:
+    """R9. Red when the last letter of an arrow key, whole or split across two reads, is taken
+    for a typed a or d. The key typed at the end is the other one, so the answer tells them
+    apart."""
+
+    window.feed(window.ask("first-question"))
+    window.wait_shown("first-question")
+    for parts in ((b"\x1b[" + letter,), (b"\x1bO" + letter,),
+                  (b"\x1b", b"[" + letter), (b"\x1b[", letter), (b"\x1bO", letter)):
+        for part in parts:
+            window.press(part)
+            # Far below "clearly later". If the host reads both parts at once the case is only
+            # weaker, never wrongly red.
+            time.sleep(0.02)
+    _settle()
+    window.press(key)
+    window.wait(lambda: window.answers("first-question"))
+    assert window.answers("first-question") == [("first-question", choice)]
+
+
+@pytest.mark.parametrize("hosted", ["agy"], indirect=True)
+def test_a_lone_escape_does_not_swallow_a_later_key(window) -> None:
+    """R9. Red when the lane goes on waiting for the rest of a sequence that never comes."""
+
+    window.feed(window.ask("first-question"))
+    window.wait_shown("first-question")
+    window.press(b"\x1b")
+    time.sleep(1)  # "clearly later": a person's pause, and more only makes it clearer
+    window.press(b"d")
+    window.wait(lambda: window.answers("first-question"))
+    assert window.answers("first-question") == [("first-question", "no")]
 
 
 @pytest.mark.parametrize("hosted", ["muse"], indirect=True)
@@ -224,20 +370,23 @@ def test_a_double_press_that_sets_a_question_aside_does_not_refuse_the_next(wind
     window.wait_shown("first-question")
     window.press(b"dd")
     window.wait_shown("second-question")
+    _settle()
     window.press(b"a")
     window.wait(lambda: window.answers(*names))
     assert window.answers(*names) == [("second-question", "yes")]
 
 
 @pytest.mark.parametrize("hosted", ["agy"], indirect=True)
-def test_questions_left_from_an_ended_turn_are_dropped(window) -> None:
-    """R7. Red when a leftover question is shown, or takes the key, in a later turn."""
+def test_questions_left_from_an_ended_turn_are_cancelled_and_dropped(window) -> None:
+    """R7. Red when the shown or the waiting question gets no outcome, a selected one or two, or
+    when one left over is shown, or takes the key, in a later turn."""
 
-    names = ("first-question", "second-question", "later-question")
-    window.feed(*(window.ask(name) for name in names[:2]))
+    left = ("first-question", "second-question")
+    names = (*left, "later-question")
+    window.feed(*(window.ask(name) for name in left))
     window.wait_shown("first-question")
-    window.feed({"jsonrpc": "2.0", "id": window.prompts()[0]["id"],
-                 "result": {"stopReason": "end_turn"}})
+    window.end_turn()
+    window.wait(lambda: len(window.answers(*names)) >= 2)
     message = window.lane.plan("the next turn")
 
     def next_turn_open() -> bool:
@@ -249,8 +398,122 @@ def test_questions_left_from_an_ended_turn_are_dropped(window) -> None:
     window.wait_shown("later-question")
     window.press(b"a")
     window.wait(lambda: ("later-question", "yes") in window.answers(*names))
-    assert [a for a in window.answers(*names) if a[1] in {"yes", "always"}] == [
-        ("later-question", "yes")]
+    *cancelled, last = window.answers(*names)
+    assert sorted(cancelled) == [(name, "cancelled") for name in left]
+    assert last == ("later-question", "yes")
+
+
+@pytest.mark.parametrize("hosted", ["agy"], indirect=True)
+def test_a_request_made_while_no_turn_runs_is_cancelled_and_said(window) -> None:
+    """R7. Red when such a request is left on screen, gets no outcome, or goes without a word."""
+
+    window.end_turn()
+    window.wait(lambda: window.lane.state().get("deliveries", {}).get("initial", {}).get("state")
+                == "observed")
+    before = len(window.pane)
+    window.feed(window.ask("first-question"))
+    window.wait(lambda: window.answers("first-question"))
+    window.wait(lambda: window.pane[before:].strip())
+    assert window.answers("first-question") == [("first-question", "cancelled")]
+    assert b"[asking the operator]" not in window.pane[before:]
+
+
+MUSE = pytest.mark.parametrize("hosted", ["muse"], indirect=True)
+
+
+def _answer_in_turn(window, names: tuple[str, ...],
+                    *turns: tuple[str, bytes]) -> None:
+    """Press each key once its question is the one on screen and can have been read."""
+
+    for name, key in turns:
+        window.wait_asked(name)
+        _settle()
+        before = len(window.answers(*names))
+        window.press(key)
+        window.wait(lambda before=before: len(window.answers(*names)) > before)
+
+
+@MUSE
+def test_a_refused_decision_leaves_its_question_open_to_answer_again(window) -> None:
+    """R8. Red when a question whose decision Muse refused can no longer be answered."""
+
+    window.hold_decisions()
+    window.feed(window.ask("first-question"))
+    window.wait_shown("first-question")
+    window.press(b"a")
+    window.refuse_last_decision(-32603)
+
+    def answered_again() -> bool:
+        # Nothing tells when the host has read the refusal, so the key is repeated.
+        return len(window.answers("first-question")) > 1 or not window.press(b"a")
+
+    window.wait(answered_again)
+    assert window.answers("first-question") == [("first-question", "yes")] * 2
+
+
+@MUSE
+def test_a_refused_decision_is_asked_again_right_after_the_question_now_shown(window) -> None:
+    """R8. Red when the refused question is lost, replaces the one shown, or goes to the back."""
+
+    names = ("first-question", "second-question", "third-question")
+    window.hold_decisions()
+    window.feed(*(window.ask(name) for name in names))
+    _answer_in_turn(window, names, ("first-question", b"a"))
+    window.refuse_last_decision(-32603)
+    _answer_in_turn(window, names, ("second-question", b"d"), ("first-question", b"a"),
+                    ("third-question", b"d"))
+    assert window.answers(*names) == [("first-question", "yes"), ("second-question", "no"),
+                                      ("first-question", "yes"), ("third-question", "no")]
+
+
+@MUSE
+@pytest.mark.parametrize("code", [-32050, -32051, -32059], ids=["gone", "resolved", "resolving"])
+def test_a_decision_refused_because_muse_settled_it_is_not_asked_again(window, code: int) -> None:
+    """R8. Red when a question Muse no longer has, or is settling itself, is opened again."""
+
+    names = ("first-question", "second-question", "third-question")
+    window.hold_decisions()
+    window.feed(*(window.ask(name) for name in names))
+    _answer_in_turn(window, names, ("first-question", b"a"))
+    window.refuse_last_decision(code)
+    _answer_in_turn(window, names, ("second-question", b"d"), ("third-question", b"d"))
+    assert window.answers(*names) == [("first-question", "yes"), ("second-question", "no"),
+                                      ("third-question", "no")]
+
+
+@MUSE
+def test_a_late_error_for_an_old_step_does_not_reopen_it(window) -> None:
+    """R10. Red when the old step is asked again beside, or in place of, the new one."""
+
+    names = ("first-question", "second-question", "third-question")
+    window.hold_decisions()
+    window.feed(*(window.ask(name) for name in names))
+    _answer_in_turn(window, names, ("first-question", b"a"))
+    window.feed(window.ask("first-question", step=1))
+    window.refuse_last_decision(-32603)
+    _answer_in_turn(window, names, ("second-question", b"d"), ("first-question", b"a"),
+                    ("third-question", b"d"))
+    assert window.answers(*names) == [("first-question", "yes"), ("second-question", "no"),
+                                      ("first-question", "yes"), ("third-question", "no")]
+    assert _steps(window.received()) == [0, 0, 1, 0]
+
+
+@MUSE
+def test_a_key_meant_for_the_old_step_does_not_answer_the_new_one(window) -> None:
+    """R10 with R3. Red when a new step that takes the shown one's place takes a key at once."""
+
+    window.feed(window.ask("first-question"))
+    window.wait_shown("first-question")
+    _settle()
+    before, typed = len(window.pane), time.monotonic()
+    window.feed(window.ask("first-question", step=1))
+    window.wait(lambda: b"first-question" in window.pane[before:])
+    window.press(b"a")
+    assert time.monotonic() - typed < LOCKED, "machine too slow to type within half a second"
+    _settle()
+    window.press(b"d")
+    window.wait(lambda: window.answers("first-question"))
+    assert window.answers("first-question") == [("first-question", "no")]
 
 
 # --- Directly: exact arrival order, and what a person is shown ---------------------------------
@@ -275,6 +538,13 @@ class _Direct:
     def take(self, frame: dict[str, Any]) -> None:
         take = self.host.take_acp if self.agent == "agy" else self.host.take_msp
         take(frame, frame["method"], frame["params"])
+
+    def press(self, key: str) -> None:
+        """A key pressed once the question shown can have been read (R3)."""
+
+        if len(self.notices) > 1:  # the one shown may have taken another's place
+            _settle()
+        self.host.decide(key)
 
     def question(self) -> str:
         """The last question's own text, without what was said of the request on its arrival."""
@@ -307,10 +577,91 @@ def test_waiting_questions_are_shown_one_at_a_time_as_a_first_one_is(
         assert alone.shown and "permission_prompt" in json.dumps(alone.notices)
         assert lane.shown[-len(alone.shown):] == alone.shown
         assert len(lane.notices) == count and lane.notices[-1:] == alone.notices
-        lane.host.decide("a")
+        lane.press("a")
         assert _answers(lane.sent, *names) == [(n, "yes") for n in names[:count]]
-    lane.host.decide("a")
+    lane.press("a")
     assert len(_answers(lane.sent, *names)) == 3
+
+
+@AGENTS
+def test_a_request_made_twice_is_one_question(
+        world: dict[str, Path], agent: str) -> None:  # noqa: F811
+    """R10. Red when a repeat of the shown or of a waiting request is shown or answered again."""
+
+    lane = _Direct(world, agent)
+    for name in ("one", "two", "one", "two"):
+        lane.ask(name)
+    assert len(lane.notices) == 1
+    for _ in range(4):
+        lane.press("a")
+    assert _answers(lane.sent, "one", "two") == [("one", "yes"), ("two", "yes")]
+    assert len(lane.notices) == 2
+
+
+def test_a_copy_of_a_request_already_answered_is_ignored(
+        world: dict[str, Path]) -> None:  # noqa: F811
+    """R10. Red when Muse's repeat of a request it has yet to settle is asked or answered again."""
+
+    lane = _Direct(world, "muse")
+    lane.ask("one")
+    lane.press("a")
+    lane.ask("one")
+    lane.press("a")
+    assert _answers(lane.sent, "one") == [("one", "yes")] and len(lane.notices) == 1
+
+
+@pytest.mark.parametrize("before, name, shown, answered", [
+    (0, "one", 2, [("one", 1), ("two", 0), ("three", 0)]),
+    (0, "two", 1, [("one", 0), ("two", 1), ("three", 0)]),
+    (3, "three", 4, [("one", 0), ("two", 0), ("three", 0), ("three", 1)]),
+], ids=["shown", "waiting", "answered"])
+def test_the_next_step_of_an_approval_takes_the_old_ones_place(
+        world: dict[str, Path], before: int, name: str, shown: int,  # noqa: F811
+        answered: list[tuple[str, int]]) -> None:
+    """R10. Red when the new step is taken for a repeat, is asked beside the old one or out of
+    its place, or is answered with the old step's requirement."""
+
+    names = ("one", "two", "three")
+    lane = _Direct(world, "muse")
+    for each in names:
+        lane.ask(each)
+    for _ in range(before):
+        lane.press("a")
+    lane.ask(name, step=1)
+    assert len(lane.notices) == shown
+    for _ in range(len(answered) - before):
+        lane.press("a")
+    given = [who for who, _ in _answers(lane.sent, *names)]
+    assert list(zip(given, _steps(lane.sent), strict=True)) == answered
+
+
+@pytest.mark.parametrize("offered, key, expected", [
+    (("abort", "yes", "no"), "d", [("one", "no")]),
+    (("never", "always", "yes", "abort"), "d", [("one", "abort")]),
+    (("always", "never", "abort", "no"), "a", []),
+], ids=["denied-first", "abort-when-no-once-only-denial", "nothing-lasting-allowed"])
+def test_a_key_picks_only_the_once_only_choice_it_stands_for(
+        world: dict[str, Path], offered: tuple[str, ...], key: str,  # noqa: F811
+        expected: list[tuple[str, str]]) -> None:
+    """R11. Red when d cannot deny with "abort", prefers it to a denial, or takes a lasting
+    choice; or when a takes anything but an approval for once."""
+
+    lane = _Direct(world, "muse")
+    lane.ask("one", offered=offered)
+    lane.press(key)
+    assert _answers(lane.sent, "one") == expected
+
+
+@pytest.mark.parametrize("offered, choice", [
+    (("yes", "abort", "never"), "never"), (("yes", "abort"), "abort")])
+def test_an_outside_request_is_refused_with_abort_only_when_no_denial_is_offered(
+        world: dict[str, Path], offered: tuple[str, ...], choice: str) -> None:  # noqa: F811
+    """R11. Red when the request is left open though "abort" refuses it, or "abort" is chosen
+    over a denial."""
+
+    lane = _Direct(world, "muse")
+    lane.ask("outside", command=f"cat {world['outside'] / 'secret.txt'}", offered=offered)
+    assert _answers(lane.sent, "outside") == [("outside", choice)]
 
 
 @AGENTS
@@ -323,7 +674,7 @@ def test_an_outside_request_is_refused_while_another_question_waits(
     lane.ask("outside", command=f"cat {world['outside'] / 'secret.txt'}")
     assert _answers(lane.sent, "waiting", "outside") == [("outside", "no")]
     assert len(lane.notices) == 1
-    lane.host.decide("a")
+    lane.press("a")
     assert _answers(lane.sent, "waiting", "outside") == [("outside", "no"), ("waiting", "yes")]
 
 
@@ -340,17 +691,17 @@ def test_an_outside_request_with_no_refusal_keeps_its_place_and_cannot_be_allowe
     lane.ask("one")
     lane.ask("outside", **outside)
     lane.ask("three")
-    lane.host.decide("a")
+    lane.press("a")
     assert len(lane.notices) == 2 and lane.question() == alone.question()
-    lane.host.decide("a")
+    lane.press("a")
     assert _answers(lane.sent, *names) == [("one", "yes")] and len(lane.notices) == 2
-    lane.host.decide("d")
+    lane.press("d")
     assert _answers(lane.sent, *names) == [("one", "yes")] and len(lane.notices) == 3
-    lane.host.decide("a")
+    lane.press("a")
     assert _answers(lane.sent, *names) == [("one", "yes"), ("three", "yes")]
     assert len(lane.notices) == 4 and lane.question() == alone.question()
     for key in "da":  # nothing else waits: it stays, and still cannot be allowed
-        lane.host.decide(key)
+        lane.press(key)
         assert lane.host.asking is not None and len(_answers(lane.sent, *names)) == 2
 
 
@@ -364,10 +715,10 @@ def test_a_question_that_cannot_be_refused_goes_to_the_back_still_open(
     lane.ask("one", offered=("yes",))
     lane.ask("two")
     lane.ask("three")
-    lane.host.decide("d")
+    lane.press("d")
     assert _answers(lane.sent, *names) == []
     for _ in names:
-        lane.host.decide("a")
+        lane.press("a")
     assert _answers(lane.sent, *names) == [("two", "yes"), ("three", "yes"), ("one", "yes")]
 
 
@@ -385,13 +736,13 @@ def test_a_question_muse_settles_itself_is_removed_wherever_it_waits(
 
     for name in names:
         lane.ask(name)
-    lane.host.decide("a")
+    lane.press("a")
     resolved("one")  # Muse's own word on the answer just given: "two" is the one shown now
     resolved("three")
     assert len(lane.notices) == 2
     resolved("two")
     assert len(lane.notices) == 3
-    lane.host.decide("a")
+    lane.press("a")
     assert _answers(lane.sent, *names) == [("one", "yes"), ("four", "yes")]
     resolved("four")
     assert lane.host.asking is None
