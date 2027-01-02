@@ -330,7 +330,7 @@ def frequency_table(
         digest = row.get("vocab_digest")
         code = str(row.get("code", ""))
         run = _run_key(row.get("run_id"))
-        if not isinstance(digest, str) or not digest or code not in AUDIT_CODES or not run:
+        if not isinstance(digest, str) or not digest.strip() or code not in AUDIT_CODES or not run:
             raise AuditError(f"refusing to count a malformed row: {dict(row)!r}")
         by_digest.setdefault(digest, {}).setdefault(code, set()).add(run)
         runs_by_digest.setdefault(digest, set()).add(run)

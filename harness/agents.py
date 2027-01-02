@@ -872,8 +872,9 @@ HARNESSES: Mapping[str, Harness] = {
             "Antigravity is run as its own session server in the lane's window, on your "
             "sign-in and settings; its terminal UI is not shown. If the session asks "
             "permission for an action, the window shows the request and waits: press a to "
-            "allow that one action, d to deny it. Nothing is approved for you. After the "
-            "lane ends, `agy --conversation <id>` reopens the conversation in Antigravity.")),
+            "allow that one action, d to deny it, in lowercase (Caps Lock off). Nothing is "
+            "approved for you. After the lane ends, `agy --conversation <id>` reopens the "
+            "conversation in Antigravity.")),
     "muse": Muse(
         "muse", "muse", (), False, api_env=("META_API_KEY",),
         memory="beside-operator", dialect="muse", native_blocker=_BLOCKERS["muse"],
@@ -885,8 +886,8 @@ HARNESSES: Mapping[str, Harness] = {
             "Muse is run as its own session server in the lane's window, on your sign-in "
             "and settings; its terminal UI is not shown. If the session asks approval for "
             "an action, the window shows the request and waits: press a to allow that one "
-            "action, d to deny it. Nothing is approved for you. After the lane ends, "
-            "`muse resume <id>` reopens the session in Muse.")),
+            "action, d to deny it, in lowercase (Caps Lock off). Nothing is approved for "
+            "you. After the lane ends, `muse resume <id>` reopens the session in Muse.")),
     "prime-agent": PrimeAgent("prime-agent", "prime-agent", (), True,
                               api_env=("OPENROUTER_API_KEY",), plan=False,
                               native_blocker=_BLOCKERS["prime-agent"]),

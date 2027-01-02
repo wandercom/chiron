@@ -168,12 +168,16 @@ public API is still pre-1.0.
 
 ### Fixed
 
+- A question in a hosted lane takes only a lowercase `a` or `d`, and every hint says so.
+- A hosted lane says, at most once per question, that typed text was ignored because it is not `a` or
+  `d` alone. A blank row keeps this and its other replies to a key out of an agent's `FACTORY_` line.
 - An Antigravity coordinator seat reads the run's report status (`dash_status.py show` on its
   own run, and `--help`) without waiting for a person, and as Validator prepares a report's
   arguments (`update`, which writes nothing). Recording a report (`record`) asks.
 - A lane's sign-in check tells an unavailable agent, such as one the run was not set up with, from
   a signed-out one. The launch is refused with exit 69 and shows the program's own message,
   which the run's records leave out. It was reported as not signed in, with instructions to log in.
+- A hosted Muse or Antigravity lane keeps every open permission request and asks them one at a time.
 - A Codex Coder or Tester starts on a machine where a Codex plugin brings MCP servers. Turning such
   a server off without naming its kind made Codex 0.180 refuse its whole configuration, so the
   author's first launch ended. A refusal now says what Codex wrote.

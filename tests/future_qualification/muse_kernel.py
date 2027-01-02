@@ -12,11 +12,11 @@ from pathlib import Path
 import pytest
 
 from harness.validator_boundary import Boundary
-from tests.test_hosted_transport_contract import FAKE
+from tests.test_hosted_transport_contract import FAKE, read_log
 from tests.test_native_claude_contract import execute, launch
 
 pytest_plugins = ["tests.test_native_claude_contract"]
-H = Path(__file__).resolve().parents[1] / "harness"
+H = Path(__file__).resolve().parents[2] / "harness"
 
 
 def eventually(check):
@@ -137,8 +137,7 @@ if args and args[0] == 'usage':
     assert result.returncode == 0, result.stdout + result.stderr
 
     def rows():
-        path = case["bin_dir"] / "rpc.jsonl"
-        return [json.loads(line) for line in path.read_text().splitlines()] if path.exists() else []
+        return read_log(case["bin_dir"] / "rpc.jsonl")
 
     def state():
         path = run / "tmux-lanes/coder-persistent.json"
