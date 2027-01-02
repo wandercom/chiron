@@ -55,7 +55,7 @@ EVENT_KINDS = frozenset({
     "restart", "parked", "unparked", "limit", "finished", "failure", "claim-lost", "stop",
     "paused", "unpaused", "say", "sign-in-needed", "disk-low", "source-unreachable",
     "keeper-error", "not-confirmed-stopped", "break-glass", "awaiting-review", "undecided",
-    "adopted",
+    "adopted", "retry",
 })
 LIVE_STATES = frozenset({"held", "working", "quiet", "waiting", "parked", "limit", "dead", "review",
                          "undecided"})
@@ -140,9 +140,15 @@ class ScriptedDriver:
         self.sign_in_needed = False
         self.validator_unsupported = False
         self.start_attempts: list[str] = []
+        # The task text of every start that was asked for, also of one that then failed.
+        self.attempted_texts: dict[str, list[str]] = {}
         self.unobservable: set[str] = set()
         # What GitHub shows of a run that is over: a pull request, or an error to raise.
         self.pulls: dict[str, PullRequest | Exception] = {}
+        # The open or merged pull request that GitHub lists for a branch, or an error to raise.
+        self.branch_pulls: dict[str, str | Exception] = {}
+        # Every question the keeper put to GitHub through this driver, by what it asked about.
+        self.asked: list[str] = []
         # (step, run name) pairs whose call fails with an unexpected error
         self.faults: set[tuple[str, str]] = set()
         # What happens elsewhere while a start or resume of the named run is under way.
@@ -167,6 +173,9 @@ class ScriptedDriver:
 
     def start(self, name: str, *, task_file: Path, repo: Path) -> None:
         self.start_attempts.append(name)
+        if Path(task_file).is_file():
+            self.attempted_texts.setdefault(name, []).append(
+                Path(task_file).read_text(encoding="utf-8"))
         self._fault("start", name)
         self.check()
         if self.sign_in_needed:
@@ -197,6 +206,7 @@ class ScriptedDriver:
         )
 
     def pull_request(self, name: str) -> PullRequest | None:
+        self.asked.append(name)
         found = self.pulls.get(name)
         if isinstance(found, Exception):
             raise found
@@ -219,7 +229,19 @@ class ScriptedDriver:
         return None  # its scripted runs never lose a receipt
 
     def built(self, repo: Path, branch: str) -> str | None:
-        return None
+        self.asked.append(branch)
+        found = self.branch_pulls.get(branch)
+        if isinstance(found, Exception):
+            raise found
+        return found
+
+    def left(self, name: str, url: str | None) -> PullRequest | None:
+        """What an old run's own record names, scripted in ``pulls`` like any run's."""
+        self.asked.append(name)
+        found = self.pulls.get(name)
+        if isinstance(found, Exception):
+            raise found
+        return found
 
     def deliver(self, name: str, text: str) -> None:
         self._fault("deliver", name)
@@ -272,6 +294,8 @@ class SwitchableSource:
 
     def __init__(self, inner: FileSource) -> None:
         self.inner = inner
+        # The keeper knows a source by this. Behind the switch it is still the same one.
+        self.identity = inner.identity
         self.reachable = True
 
     def _gate(self) -> None:
@@ -334,6 +358,24 @@ class SlowAfterClaim(SwitchableSource):
         meanwhile, self.meanwhile = self.meanwhile, None
         if meanwhile:
             meanwhile()
+
+
+class DiesAtClaim(SwitchableSource):
+    """The real file work source, where the keeper's process ends right after its nth claim.
+
+    The first claim takes the task. The second confirms it once the clone is there."""
+
+    def __init__(self, inner: FileSource, nth: int) -> None:
+        super().__init__(inner)
+        self.remaining = nth
+
+    def claim(self, task_id: str, worker: str, *, branch: str, lease_seconds: int,
+              revision: str | None = None, keep: str | None = None) -> None:
+        super().claim(task_id, worker, branch=branch, lease_seconds=lease_seconds,
+                      revision=revision, keep=keep)
+        self.remaining -= 1
+        if self.remaining == 0:
+            raise SystemExit
 
 
 class DroppedReplies(SwitchableSource):
@@ -493,17 +535,17 @@ def make_handover(directory: Path, label: str) -> Path:
     return directory
 
 
-def tree_snapshot(folder: Path) -> dict[str, object]:
+def tree_snapshot(folder: Path, *, index: bool = False) -> dict[str, object]:
     """Every file under a folder, byte for byte, with what kind of entry each path is.
 
-    One file is left out: git's own ``index``. Any reader that asks git whether a checkout
-    is clean may have git refresh the file times cached there, which changes those bytes
-    without changing anything a person would call the checkout's content. What the index
-    says is compared through git instead (see ``checkout_state``)."""
+    Unless ``index`` is asked for, one file is left out: git's own ``index``. Any reader that
+    asks git whether a checkout is clean may have git refresh the file times cached there,
+    which changes those bytes without changing anything a person would call the checkout's
+    content. What the index says is compared through git instead (see ``checkout_state``)."""
     seen: dict[str, object] = {}
     for path in sorted(folder.rglob("*")):
         relative = path.relative_to(folder).as_posix()
-        if relative == ".git/index":
+        if relative == ".git/index" and not index:
             continue
         if path.is_symlink():
             seen[relative] = ("link", os.readlink(path))

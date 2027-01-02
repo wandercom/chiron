@@ -14,26 +14,34 @@ terminal session or a network call. Where a command needs builds to act on, they
 in the home by an in-process keeper over the scripted run driver, and only commands that
 read or write the home (``list``, ``pause``, ``unpause``, ``accept``, and refusals) are
 used on them. ``say`` and ``stop`` on a live build are left to the live scratch trial.
+``retry`` also asks the run driver about the old run, so its tests have a real run record
+behind them, with a ``gh`` stand-in and scripted seats (``keeper_github``).
 """
 
 from __future__ import annotations
 
 import json
+import os
 import signal
 import stat
 import subprocess
 import time
+from collections.abc import Iterator
+from contextlib import contextmanager
+from datetime import UTC, datetime
 from pathlib import Path
 
 import pytest
 
 from harness.keeper import hold_state
+from tests.keeper_github import RealRuns
 from tests.keeper_support import (
     BROKEN_TASK_FILES,
     REPO_ROOT,
     TIMESTAMP,
     World,
     child_environment,
+    git,
     is_temporary,
     keeper_command,
     read_events,
@@ -81,6 +89,7 @@ CONTROL_COMMANDS = {
     "stop": ("stop", "--home", "{home}", "alpha"),
     "say": ("say", "--home", "{home}", "alpha", "hello"),
     "accept": ("accept", "--home", "{home}", "alpha", "--by", "owner", "--source", "a chat"),
+    "retry": ("retry", "--home", "{home}", "alpha"),
 }
 
 
@@ -169,6 +178,8 @@ USAGE_ERRORS = {
     "say-without-text": ("say", "--home", "{home}", "alpha"),
     "stop-without-a-name": ("stop", "--home", "{home}"),
     "accept-without-who": ("accept", "--home", "{home}", "alpha", "--source", "a chat"),
+    "retry-without-a-name": ("retry", "--home", "{home}"),
+    "retry-with-two-names": ("retry", "--home", "{home}", "alpha", "beta"),
 }
 
 
@@ -305,3 +316,153 @@ def test_control_commands_from_another_process_are_honoured_by_a_keeper_on_that_
     assert lines[0].startswith(REFUSED + "unknown-workstream")
     assert sorted(line.strip() for line in lines[1:] if line.strip()) == ["alpha", "beta"]
     assert hold_state(used_home / "runs" / "beta") == "held"
+
+
+@pytest.fixture
+def stopped(tmp_path, fixture_coordinator_env, monkeypatch):
+    """A home with one real stopped run, and the command line in the same environment."""
+    world = RealRuns(tmp_path, monkeypatch)
+    # A keeper in a process of its own has the real time, and both work on this home.
+    world.clock.now = datetime.now(UTC)
+    world.add_task("t1", "alpha")
+    keeper = world.keeper()
+    # As ``keeper run --tasks FILE`` does: a later command learns from the home what it reads.
+    keeper.use(tasks=str(world.tasks_path.resolve()), synedrion=None)
+    world.start_working(keeper, "alpha")
+    world.head = world.build("alpha")
+    keeper.stop("alpha")
+    world.env = child_environment({**fixture_coordinator_env, "PATH": os.environ["PATH"],
+                                   "GIT_CONFIG_GLOBAL": os.environ["GIT_CONFIG_GLOBAL"]})
+    yield world
+    world.crash()
+
+
+def keeper_says(world, verb: str, *args: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(keeper_command("keeper", verb, "--home", str(world.home), *args),
+                          cwd=REPO_ROOT, env=world.env, capture_output=True, text=True,
+                          timeout=120)
+
+
+def test_retry_prints_the_new_name_alone_each_time_it_is_asked(stopped):
+    """Catches a name that a script can't take from stdout, and a repeat that is an error or
+    a second order."""
+    first = keeper_says(stopped, "retry", "alpha")
+    assert (first.returncode, first.stdout) == (0, "alpha-2\n"), first.stderr
+    again = keeper_says(stopped, "retry", "alpha")
+    assert (again.returncode, again.stdout) == (0, "alpha-2\n"), again.stderr
+    assert len(read_events(stopped.home, "retry")) == 1
+
+
+def test_both_listings_show_a_queued_retry(stopped):
+    """Catches an order that only the person who gave it knows of."""
+    before = json.loads(keeper_says(stopped, "list", "--json").stdout)
+    assert before["retries"] == []
+    assert [(run["retry_of"], run["retried_as"]) for run in before["runs"]] == [(None, None)]
+    assert "alpha-2" not in keeper_says(stopped, "list").stdout
+    assert keeper_says(stopped, "retry", "alpha").returncode == 0
+
+    listed = json.loads(keeper_says(stopped, "list", "--json").stdout)
+    [retry] = listed["retries"]
+    assert (retry["task"], retry["name"], retry["retry_of"]) == ("t1", "alpha-2", "alpha")
+    [run] = listed["runs"]
+    assert (run["retry_of"], run["retried_as"]) == (None, "alpha-2")
+    assert "alpha-2" in keeper_says(stopped, "list").stdout
+
+
+def refused_retry(world, name: str) -> tuple[str, list[str]]:
+    """The reason and the further lines of a refused ``retry``, which changed nothing."""
+    files = [world.home / "keeper.json", world.home / "events.jsonl"]
+    before = [path.read_bytes() for path in files]
+    result = keeper_says(world, "retry", name)
+    assert (result.returncode, result.stdout) == (77, ""), result.stderr
+    assert [path.read_bytes() for path in files] == before
+    first, *rest = result.stderr.splitlines()
+    assert first.startswith(REFUSED)
+    return first.removeprefix(REFUSED), [line.strip() for line in rest if line.strip()]
+
+
+def test_retry_of_an_unknown_name_shows_the_names_that_can_be_retried(stopped):
+    """Catches a mistyped name that leaves the operator to look for the right one."""
+    assert refused_retry(stopped, "alhpa") == ("unknown-workstream", ["alpha"])
+
+
+def test_retry_of_a_run_with_an_open_pull_request_shows_its_url(stopped):
+    """Catches a refusal that does not say which pull request is in the way."""
+    url = stopped.github.open("keeper/alpha", stopped.head, "Build alpha")
+    assert refused_retry(stopped, "alpha") == ("pull-request-exists", [url])
+
+
+def test_retry_of_a_live_run_is_refused(stopped):
+    """Catches a second build beside one that still goes."""
+    stopped.add_task("t2", "beta")
+    stopped.keeper().tick()
+    assert refused_retry(stopped, "beta") == ("running-here", [])
+
+
+@contextmanager
+def resident(world, seen: str, *options: str) -> Iterator[subprocess.Popen[str]]:
+    """A real keeper process that holds this home, once it has recorded one more ``seen``."""
+    earlier = len(read_events(world.home, seen))
+    running = subprocess.Popen(
+        keeper_command("keeper", "run", "--allow-temporary-home", *options,
+                       "--tasks", str(world.tasks_path), "--home", str(world.home)),
+        cwd=REPO_ROOT, env=world.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        deadline = time.monotonic() + 60
+        while len(read_events(world.home, seen)) == earlier:
+            assert running.poll() is None, running.stderr.read()
+            assert time.monotonic() < deadline, f"the keeper never recorded {seen}"
+            time.sleep(0.02)
+        yield running
+        assert running.poll() is None, "the running keeper must be left running"
+        running.send_signal(signal.SIGTERM)
+        running.communicate(timeout=60)
+    finally:
+        if running.poll() is None:
+            running.kill()
+            running.communicate(timeout=30)
+
+
+def test_a_retry_given_to_a_running_keeper_outlives_it(stopped):
+    """Catches a command that is turned away by the running keeper's lock, and an order that
+    the running keeper writes over when it ends. That keeper is offered nothing, so it can
+    start no build; the next one on the home finds the task and starts it."""
+    entries, stopped.entries = stopped.entries, []
+    stopped.write_tasks()
+    with resident(stopped, "keeper-started", "--every", "1"):
+        given = keeper_says(stopped, "retry", "alpha")
+        assert (given.returncode, given.stdout) == (0, "alpha-2\n"), given.stderr
+
+    stopped.entries = entries
+    stopped.write_tasks()
+    stopped.clock.now = datetime.now(UTC)
+    stopped.keeper().tick()
+    assert stopped.launches == ["alpha", "alpha-2"]
+    clone = stopped.home / "repos" / "alpha-2"
+    assert git(clone, "rev-parse", "HEAD") == stopped.head
+
+
+def test_the_next_pass_of_a_resident_keeper_starts_a_retry_given_meanwhile(stopped):
+    """Catches a resident keeper that goes on from what it knew before the command, so that an
+    order waits for its restart.
+
+    A real keeper process would open real agent seats, so the resident is shown in two halves.
+    One is a real process that holds the home's run lock throughout. Its one pass meets an
+    unreadable tasks file, and its next is an hour away, so it starts nothing. The other is a
+    keeper object that was there before the command and makes its own next pass after it."""
+    keeper = stopped.keeper()
+    keeper.tick()
+    approved = stopped.tasks_path.read_bytes()
+    stopped.tasks_path.write_text("{", encoding="utf-8")
+    with resident(stopped, "source-unreachable", "--every", "3600"):
+        given = keeper_says(stopped, "retry", "alpha")
+        assert (given.returncode, given.stdout) == (0, "alpha-2\n"), given.stderr
+        locked_out = keeper_says(stopped, "run", "--once", "--allow-temporary-home",
+                                 "--tasks", str(stopped.tasks_path))
+        assert locked_out.returncode == 75, "the home must still be held by that process"
+        stopped.tasks_path.write_bytes(approved)
+        stopped.clock.now = datetime.now(UTC)
+        keeper.tick()
+        assert stopped.launches == ["alpha", "alpha-2"]
+    clone = stopped.home / "repos" / "alpha-2"
+    assert git(clone, "rev-parse", "HEAD") == stopped.head
