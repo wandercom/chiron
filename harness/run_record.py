@@ -203,6 +203,7 @@ def create(
     budget: float | None = None,
     log: str = os.devnull,
     prepared: dict[str, Any] | None = None,
+    exceptional: str | None = None,
 ) -> Path:
     from factory_runtime.host_git import run_host_git
 
@@ -223,6 +224,8 @@ def create(
     task.decode("utf-8")
     if budget is not None and (not math.isfinite(budget) or budget <= 0):
         raise ValueError("budget must be positive and finite")
+    if exceptional is not None and not exceptional.strip():
+        raise ValueError("--exceptional needs the reason this job is exceptional")
     if log != os.devnull and not Path(log).is_absolute():
         log = str(Path(log).resolve())
     # Pin inputs without checking out, cleaning, signing or modifying the user's repository.
@@ -265,6 +268,7 @@ def create(
         tmux_socket="factory-" + hashlib.sha256(str(root).encode()).hexdigest()[:20],
         created_at=dt.datetime.now(dt.UTC).isoformat(),
     )
+    record[_run_policy().EXCEPTIONAL] = exceptional.strip() if exceptional else None
     if agent_binding is not None:
         record["agent_bin"] = agent_binding
     if prepared is not None:
@@ -1593,12 +1597,16 @@ def _coordinator_policy(root: Path, doc: dict, role: str, chosen: dict[str, str]
     """Judge one coordinator's start. Restarting exactly what is known to have started is never
     refused, and only Fast is settled anew; a restart on another selection is a new choice."""
     policy = _run_policy()
-    return policy.decide(
+    resume = _started_selection(root, role) == chosen
+    decision = policy.decide(
         lambda: policy.facts(run=root.name, repository=Path(doc["repository"]), role=role,
                              **chosen),
-        resume=_started_selection(root, role) == chosen,
+        resume=resume,
         rules=lambda: policy.held_to(root),
     )
+    if not resume:
+        policy.require_reason(root, chosen["model"])
+    return decision
 
 
 def _coordinator_choices(root: Path) -> dict[str, dict[str, str]]:
@@ -2551,6 +2559,8 @@ def main() -> int:
     parser.add_argument("--shutdown-check", action="append", default=[],
                         help="expected workflow/check; repeat for the full set")
     parser.add_argument("--budget", type=float)
+    parser.add_argument("--exceptional", metavar="WHY", help=(
+        "create: why this job needs a model kept for exceptional jobs; kept in the run's record"))
     parser.add_argument("--log", default=os.environ.get("FACTORY_LOG", os.devnull))
     parser.add_argument("--to", choices=["validator", "orchestrator"])
     parser.add_argument("--seat", choices=["orchestrator"],
@@ -2589,7 +2599,7 @@ def main() -> int:
                 task = args.task_file.read_bytes()
             print(create(
                 args.runs, args.run, args.repo, task, budget=args.budget,
-                log=args.log, prepared=prepared,
+                log=args.log, prepared=prepared, exceptional=args.exceptional,
             ))
         elif args.action in {"start", "resume"}:
             if args.action == "resume":

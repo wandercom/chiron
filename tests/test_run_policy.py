@@ -254,6 +254,28 @@ def test_a_run_from_before_rules_were_kept_answers_to_what_is_configured_now(
     assert run_policy.main(ask) == run_policy.REFUSED
 
 
+def test_a_model_for_exceptional_jobs_starts_only_where_the_run_has_a_reason(
+        tmp_path, monkeypatch, capsys):
+    root = tmp_path / "runs" / "r1"
+    root.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.delenv("FACTORY_CONFIG", raising=False)
+    ask = ["--runs", str(root.parent), "--run", "r1", "--role", "coder", "--agent", "claude",
+           "--model"]
+    keep(root, None)
+    assert run_policy.main([*ask, "fable"]) == 0  # A run from before reasons were kept.
+    record = json.loads((root / "harness.json").read_text())
+    (root / "harness.json").write_text(json.dumps({**record, run_policy.EXCEPTIONAL: None}))
+    capsys.readouterr()
+    assert run_policy.main([*ask, "fable"]) == run_policy.REFUSED
+    said = capsys.readouterr().out
+    assert "kept for exceptional jobs" in said and "--exceptional" in said
+    assert run_policy.main([*ask, model_settings.CLAUDE_MODEL]) == 0
+    assert run_policy.main([*ask, "fable", "--resume"]) == 0  # What started comes back.
+    (root / "harness.json").write_text(json.dumps({**record, run_policy.EXCEPTIONAL: "a proof"}))
+    assert run_policy.main([*ask, "fable"]) == 0
+
+
 @pytest.mark.parametrize("ruled", [True, False])
 @pytest.mark.parametrize("lose", [
     lose_both, lambda root: (root / "harness.json").unlink(),
@@ -668,3 +690,35 @@ def test_a_refused_coordinator_opens_no_window(tmp_path, rules):
         _ignite_and_launcher(tmp_path, "Refused.", {"FACTORY_CONFIG": env["FACTORY_CONFIG"]})
     log = tmp_path / "tmux.log"
     assert not log.exists() or "-n validator" not in log.read_text()
+
+
+@pytest.mark.parametrize("reason", [None, "it proves the scheduler free of deadlock"])
+def test_a_coordinator_for_exceptional_jobs_needs_the_run_s_reason(
+        tmp_path, rules, monkeypatch, reason):
+    """The Validator is started by another path than a lane, and the same reason covers both."""
+    seat = Seat(tmp_path / "r1", monkeypatch, rules())
+    record = json.loads((seat.root / "harness.json").read_text())
+    (seat.root / "harness.json").write_text(json.dumps({**record, run_policy.EXCEPTIONAL: reason}))
+    fable = {"agent": "claude", "model": "claude-fable-5-2", "effort": ""}
+    if reason:
+        assert seat.judge(fable)
+    else:
+        with pytest.raises(run_policy.PolicyRefusal, match="exceptional"):
+            seat.judge(fable)
+    assert seat.judge({**fable, "model": model_settings.CLAUDE_MODEL})
+
+
+def test_a_run_keeps_the_reason_it_was_given_for_an_exceptional_model(tmp_path, monkeypatch):
+    monkeypatch.setenv("HOME", str(tmp_path))
+    source = tmp_path / "source"
+    source.mkdir()
+    for args in (["init", "-q"], ["-c", "user.name=t", "-c", "user.email=t@example.com",
+                                  "commit", "-q", "--allow-empty", "-m", "start"]):
+        subprocess.run(["git", "-C", str(source), *args], check=True)
+    runs = tmp_path / "runs"
+    with pytest.raises(ValueError, match="reason"):
+        run_record.create(runs, "blank", source, b"A job.", exceptional="  ")
+    plain = run_record.create(runs, "plain", source, b"A job.")
+    special = run_record.create(runs, "special", source, b"A proof.", exceptional="It is a proof.")
+    assert [json.loads((root / "harness.json").read_text())[run_policy.EXCEPTIONAL]
+            for root in (plain, special)] == [None, "It is a proof."]

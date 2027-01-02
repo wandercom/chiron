@@ -114,6 +114,10 @@ public API is still pre-1.0.
 
 ### Changed
 
+- Claude seats run on Opus 5.6: it is setup's Validator, and what Claude Code runs on in a run
+  wherever no model is named, in place of the model its user chose for their own work. Claude
+  Fable starts only in a run created with `--exceptional "why"`, and the reason stays in the
+  run's record. See [Choosing models](README.md#choosing-models).
 - Claude Code and Codex author lanes start without the operator's MCP servers, connectors and
   session memory, and Claude Code without the instruction files of the home folder and the
   folders above the project. Cursor's hook refuses calls to any server but the lane's. See

@@ -109,7 +109,9 @@ def keep(root: Path, choices: Mapping[str, Choice], env: Mapping[str, str] | Non
 
 
 def _choice(entry: Mapping[str, str]) -> Choice:
-    return {field: entry.get(field, "") for field in model_settings.FIELDS}
+    choice = {field: entry.get(field, "") for field in model_settings.FIELDS}
+    choice["model"] = model_settings.settled_model(choice["agent"], choice["model"])
+    return choice
 
 
 def _is_choice(value: object) -> bool:
@@ -276,6 +278,7 @@ def _ready(root: Path, role: str, choice: Choice, env: Mapping[str, str]) -> boo
             lambda: run_policy.facts(run=root.name, repository=run_policy._repository(root),
                                      role=role, environ=env, **choice),
             rules=lambda: run_policy.held_to(root, env))
+        run_policy.require_reason(root, choice["model"])
     except (SystemExit, OSError, ValueError):
         return False  # a CLI that cannot hold this role, or one the run's rules refuse
     return True
@@ -291,7 +294,7 @@ def listed(root: Path, role: str, env: Mapping[str, str] | None = None) -> list[
         named = [record["roles"][other] for other in SHARED_ORDER if other in record["roles"]]
     env = environment(root, env)
     found: list[Choice] = []
-    for choice in named:
+    for choice in map(_choice, named):
         if choice["agent"] != "kickoff" and choice not in found and _ready(
                 root, role, choice, env):
             found.append(choice)

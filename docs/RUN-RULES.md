@@ -71,7 +71,8 @@ Every question carries all of these facts, and one that is not known is empty:
 | `model`, `effort` | what was selected; empty when the agent's own default applies |
 | `day` | today as a number, 20300131, so that a rule can end |
 
-An empty `model` means the agent chooses. A cap that must hold should refuse an empty one too.
+An empty `model` means the agent chooses, except that Claude Code is always given one. A cap that
+must hold should refuse an empty one too.
 A configuration that rules require goes in the role defaults in the same file; a rule can then
 refuse everything else and name it as the `alternative`.
 

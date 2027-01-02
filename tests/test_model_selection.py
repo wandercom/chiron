@@ -33,8 +33,8 @@ def test_changed_cli_does_not_inherit_another_cli_model(tmp_path):
     config = tmp_path / "defaults.toml"
     config.write_text('[roles.tester]\nagent="agy"\nmodel="some-gemini"\neffort="high"\n')
     env = {"FACTORY_CONFIG": str(config)}
-    assert model_settings.resolve("tester", environ=env, explicit={"agent": "claude"}) == {
-        "agent": "claude",
+    assert model_settings.resolve("tester", environ=env, explicit={"agent": "codex"}) == {
+        "agent": "codex",
         "model": "",
         "effort": "",
     }
@@ -42,6 +42,25 @@ def test_changed_cli_does_not_inherit_another_cli_model(tmp_path):
         "tester", environ=env, explicit={"agent": "claude", "model": "assigned"}
     )
     assert choice["model"] == "assigned"
+
+
+def test_claude_runs_on_factory_s_model_unless_one_is_named(tmp_path):
+    """Claude Code's own default is a person's choice for their own work, never for a run."""
+    config = tmp_path / "defaults.toml"
+    config.write_text('[roles.coder]\nagent = "claude"\n'
+                      '[roles.tester]\nagent = "claude"\nmodel = "opus"\n')
+    env = {"FACTORY_CONFIG": str(config)}
+    chosen, origins = model_settings.selection_with_origin("coder", environ=env)
+    assert chosen["model"] == model_settings.CLAUDE_MODEL
+    assert origins["model"] == ("shipped-default", False)
+    assert model_settings.resolve("tester", environ=env)["model"] == "opus"
+
+
+@pytest.mark.parametrize("model, kept", [
+    ("fable", True), ("claude-fable-5-2", True), ("us.anthropic.Claude-Fable-5-2[1m]", True),
+    ("claude-opus-5-6", False), ("fabled-1", False), ("", False)])
+def test_a_model_kept_for_exceptional_jobs_is_known_by_any_spelling(model, kept):
+    assert model_settings.exceptional(model) is kept
 
 
 @pytest.mark.parametrize(
