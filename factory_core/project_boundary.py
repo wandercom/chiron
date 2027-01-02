@@ -61,7 +61,7 @@ DEFAULT_LANE_SERVERS: tuple[str, ...] = ("kindex", "lane-kindex")
 #: reader, so a tool this list does not know is still held to the project.
 _WRITE_TOOLS = frozenset({
     "write", "edit", "multiedit", "notebookedit", "write_file", "edit_file", "replace",
-    "create_file", "delete_file", "str_replace_editor", "search_replace",
+    "create_file", "delete_file", "delete", "str_replace_editor", "search_replace",
 })
 _SHELL_TOOLS = frozenset({
     "bash", "shell", "exec_command", "local_shell", "run_shell_command", "unified_exec",
@@ -72,6 +72,8 @@ _NETWORK_TOOLS = frozenset({
     "webfetch", "websearch", "web_search", "web_fetch", "fetch", "google_web_search",
     "web_search_preview",
 })
+#: Tools that read what an MCP server holds, from the server their input names.
+_RESOURCE_TOOLS = frozenset({"fetchmcpresource", "listmcpresources"})
 #: Input keys that name a file or directory in any provider's tool input.
 _PATH_KEYS = frozenset({
     "file_path", "path", "notebook_path", "dir_path", "directory", "target_file",
@@ -80,6 +82,8 @@ _PATH_KEYS = frozenset({
 })
 #: Those of them that say where a command runs.
 _RUN_IN = ("cwd", "workdir", "working_directory")
+#: Input keys that say where a tool saves what it gets: a write, whatever else the tool does.
+_SAVE_KEYS = frozenset({"downloadpath"})
 _URL = re.compile(r"^(?:https?|ftp|ssh|git|s3|gs)://", re.IGNORECASE)
 _SCP_LIKE = re.compile(r"^[A-Za-z0-9._-]+@[A-Za-z0-9.-]+:")
 #: This host's own loopback: a program of the project, under test, is not off the host.
@@ -491,6 +495,11 @@ def _accesses(tool_name: str, tool_input: Mapping[str, object]) -> list[Access]:
     if lowered.startswith("mcp__") or lowered.startswith("mcp:"):
         server = re.split(r"__|:", name, maxsplit=2)[1] if re.search(r"__|:", name) else ""
         found.append(Access("server", server or name))
+    if lowered in _RESOURCE_TOOLS:
+        named = tool_input.get("server")
+        # Without a server it reaches all of them, and so some that are not the lane's.
+        found.append(Access("server", named if isinstance(named, str) and named.strip()
+                            else "(every server)"))
     if lowered in _NETWORK_TOOLS:
         target = str(tool_input.get("url") or "")
         if not _LOOPBACK.match(target):
@@ -506,6 +515,8 @@ def _accesses(tool_name: str, tool_input: Mapping[str, object]) -> list[Access]:
                                     or tool_input.get("command")))
     kind = "write" if lowered in _WRITE_TOOLS else "read"
     for key, value in tool_input.items():
+        if key.lower() in _SAVE_KEYS:
+            found.extend(Access("write", text) for text in _strings(value) if text)
         if key.lower() not in _PATH_KEYS:
             continue
         for text in _strings(value):
