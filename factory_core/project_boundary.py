@@ -111,7 +111,7 @@ _LOCAL_HOST = re.compile(
 _HOME_WORD = re.compile(r"^(?:~|\$HOME\b|\$\{HOME\})")
 _PATCH_FILE = re.compile(r"^\*\*\* (?:Add|Update|Delete) File: (.+)$|^\*\*\* Move to: (.+)$")
 #: Shell words that open a redirect; the word after them (or glued to them) is a path.
-_REDIRECT = re.compile(r"^(?:\d*>>?|\d*<|&>>?|>\||<<<)(.*)$")
+_REDIRECT = re.compile(r"^(?:[0-9]*>>?|[0-9]*<|&>>?|>\||<<<)(.*)$")
 
 
 def is_author(role: str) -> bool:
@@ -144,8 +144,9 @@ class Boundary:
 class Access:
     """One thing a request reaches: a path to read or write, or an address off the host."""
 
-    #: "read", "write", "use" (shell: read or run), "network", "server", or "unreadable": a
-    #: value that names a place in a form not known here. That last one is always refused.
+    #: "read", "write", "use" (shell: read or run), "network", "server", "unreadable": a value
+    #: that names a place in a form not known here, or "move": a change of folder that only a
+    #: real shell can follow. Those last two are always refused.
     kind: str
     target: str
 
@@ -169,8 +170,12 @@ class Decision:
 
         if self.allowed:
             return ""
+        moves = [access.kind == "move" for access in self.outside]
+        why = ("Where this command goes cannot be told from its text" if moves and all(moves)
+               else "This is outside your project")
         return (
-            "No. This is outside your project, so it is refused: " + self.named() + ". "
+            f"No. {why}, so it is refused: {self.named()}. "
+            + ("Name the folder to go to instead. " if any(moves) else "") +
             "You work only in this repository's working tree; if it is not in the code base "
             "here, it does not exist for this task. Nobody will approve it and nothing waits "
             "on it: carry on with the task inside the project. Put scratch files under "
@@ -320,10 +325,6 @@ def _attached(value: object) -> Iterator[Access]:
             yield unreadable
 
 
-#: A here-document's body is the command's input, not a request of its own.
-_HEREDOC = re.compile(
-    r"(?P<open>^(?P<before>[^\n]*?)<<-?[ \t]*(?P<quote>['\"]?)(?P<word>[A-Za-z_][\w.-]*)(?P=quote)"
-    r"[^\n]*\n)(?P<body>.*?)(?P<close>^[ \t]*(?P=word)[ \t]*$)", re.MULTILINE | re.DOTALL)
 #: Programs whose here-document is a script, so its body is read as commands.
 _SHELLS = frozenset({"sh", "bash", "zsh", "dash", "ksh"})
 #: Words before the command itself.
@@ -383,17 +384,68 @@ _GIT_CHANGES = frozenset({
 })
 _ASSIGNMENT = re.compile(r"^[A-Za-z_]\w*=")
 _OPERATOR = re.compile(r"^[;&|()\n]+$")
+#: Commands that move the shell to another folder, and the options of theirs, which name none.
+_MOVES = frozenset({"cd", "chdir", "pushd", "popd"})
+_MOVE_OPTION = re.compile(r"-[A-Za-z@]+")
+#: One piece of command text. ``drop`` is no word of the command: a comment, or the number of a
+#: redirected stream (the 2 of ``2>x``), also after joined lines. ``mark`` is the word that ends
+#: a here-document.
+_PIECE = re.compile(
+    r"""(?<![^ \t\n;&|()])(?P<drop>(?:\\\n)*(?:\#[^\n]*|[0-9]+(?=[<>])))"""
+    r"""|\\.(?:[#0-9]|\\\n)*|\$\$|\$'(?:\\.|[^'\\])*'|'[^']*'|\(\([^()\n]*\)\)|<<<"""
+    r"""|<<(?P<tabs>-?)[ \t]*(?P<mark>(?:\\.|'[^'\n]*'|"(?:\\.|[^"\\\n])*"|[^\s;&|()<>'"\\])+)"""
+    r"""|.""", re.DOTALL)
+#: One piece of double-quoted text, where only ``$(`` starts command text again.
+_QUOTED_PIECE = re.compile(r"\\.|\$\(\([^()\n]*\)\)|\$\(|.", re.DOTALL)
 
 
 def _without_input(script: str) -> str:
-    """``script`` without the bodies of its here-documents, save those a shell would run."""
+    """``script`` without its comments, the numbers of its redirected streams and the bodies of
+    its here-documents, save those a shell would run.
 
-    def kept(match: re.Match[str]) -> str:
-        words = re.split(r"[\s;&|()]+", match.group("before").strip())
-        shell = any(posixpath.basename(word) in _SHELLS for word in words)
-        return match.group("open") + (match.group("body") if shell else "")
+    Read once from left to right, since each of quotes, comments and here-documents can hold
+    what looks like another."""
 
-    return _HEREDOC.sub(kept, script)
+    kept: list[str] = []
+    opened: list[str] = []  # the `"` and `(` not closed yet
+    bodies: list[tuple[str, str, bool]] = []  # those that start after this line
+    shell, since = False, 0  # whether this line names a shell, as read up to ``since``
+    at = 0
+    while at < len(script):
+        quoted = opened[-1:] == ['"']
+        piece = (_QUOTED_PIECE if quoted else _PIECE).match(script, at)
+        assert piece is not None  # any one character is a piece
+        text, start, at = piece[0], at, piece.end()
+        if text == "\\":
+            continue  # the last character, which no lexer reads; the command means the same without
+        if text == '"':
+            opened.pop() if quoted else opened.append(text)
+        elif text == ("$(" if quoted else "("):
+            opened.append("(")
+        elif text == ")" and opened[-1:] == ["("]:
+            opened.pop()
+        elif not quoted and piece["drop"]:
+            continue
+        elif not quoted and piece["mark"]:
+            shell = shell or any(posixpath.basename(word) in _SHELLS for word in
+                                 re.split(r"[\s;&|()]+", script[since:start]))
+            since = at
+            bodies.append((re.escape("".join(shlex.split(piece["mark"]))),
+                           r"\t*" if piece["tabs"] else "", shell))
+        if not quoted and text.startswith("$'"):  # the lexer knows no \\' inside single quotes
+            text = shlex.quote(re.sub(r"\\(['\"\\])", r"\1", text[2:-1]))
+        kept.append(text)
+        if text == "\n" and not quoted:
+            for word, tabs, runs in bodies:
+                # Without the exact end a shell reads on to the last line; a near one is enough.
+                end = (re.compile(rf"^{tabs}{word}$", re.MULTILINE).search(script, at)
+                       or re.compile(rf"^[ \t]*{word}[ \t]*$", re.MULTILINE).search(script, at))
+                if runs or end is None:
+                    break
+                at = end.end()
+            bodies.clear()
+            shell, since = False, at
+    return "".join(kept)
 
 
 def _shell_commands(command: object) -> list[list[str]]:
@@ -407,23 +459,23 @@ def _shell_commands(command: object) -> list[list[str]]:
         return [words]
     if not isinstance(command, str):
         return []
-    lexer = shlex.shlex(_without_input(command).replace("\\\n", " "), posix=True,
-                        punctuation_chars=";&|()<>\n")
+    script = _without_input(command).replace("\\\n", " ")
+    lexer = shlex.shlex(script, posix=True, punctuation_chars=";&|()<>\n")
     lexer.whitespace = " \t\r"
     lexer.whitespace_split = True
     lexer.commenters = ""
     try:
         words = list(lexer)
     except ValueError:
-        return [line.split() for line in command.splitlines()]
+        # An unmatched quote spoils only its own part. `2>&1`, `&>` and `>|` do not end one.
+        parts = re.split(r"[;\n]|(?<!>)\||(?<![<>])&(?!>)", script)
+        if len(parts) == 1:
+            return [script.split()] if script.strip() else []
+        return [words for part in parts for words in _shell_commands(part)]
     commands: list[list[str]] = [[]]
-    comment = False
     for word in words:
         if _OPERATOR.match(word):
-            comment = comment and "\n" not in word
             commands.append([])
-        elif comment or word.startswith("#"):
-            comment = True
         else:
             commands[-1].append(word)
     return [words for words in commands if words]
@@ -434,10 +486,14 @@ def _reaches_out(word: str) -> bool:
                 or word.startswith("../") or "/../" in word or word.endswith("/.."))
 
 
-def _from(moved: str, word: str) -> str:
-    """``word`` as a path, from where a `cd` earlier in the command line went."""
+def _from(moved: str, word: str) -> list[str]:
+    """What ``word`` can name from ``moved``, where a `cd` earlier in the command line went:
+    with the ``..`` in ``moved`` taken by where links lead, and by name, as shells do."""
 
-    return word if word.startswith("/") or _HOME_WORD.match(word) else moved + word
+    if word.startswith("/") or _HOME_WORD.match(word):
+        return [word]
+    named = posixpath.normpath(moved).rstrip("/") + "/"
+    return list(dict.fromkeys((moved + word, named + word)))
 
 
 def _command_start(words: Sequence[str]) -> int:
@@ -510,15 +566,17 @@ def _hosts(name: str, arguments: Sequence[str]) -> Iterator[str]:
                 return
 
 
-def _shell_targets(command: object, at: str = "") -> Iterator[Access]:
+def _shell_targets(command: object, at: str) -> Iterator[Access]:
     """The paths and addresses a command line names, each as something it reads or changes.
 
     Read from the words alone: enough to keep an ordinary command to the project and to keep a
     readable run unchanged, and no more than that. A command can hide what it does. ``at`` is
-    the folder the request asks to run it in."""
+    the folder it runs in."""
 
     # Where that, or a `cd` in the same command line, went, for the relative paths after it.
-    moved = at.rstrip("/") + "/" if at else ""
+    moved = at.rstrip("/") + "/"
+    before, stack = "", list[str]()  # where `cd -` and `popd` go back to
+    physical = False  # after a move with -P, the folder that `..` leaves by name is not known
     for words in _shell_commands(command):
         start = _command_start(words)
         name = posixpath.basename(words[start]) if start < len(words) else ""
@@ -536,10 +594,13 @@ def _shell_targets(command: object, at: str = "") -> Iterator[Access]:
             if word.startswith("<<"):
                 redirected = word.strip("<-") == ""
                 continue  # the word that ends a here-document, or the input itself
-            target = redirect.group(1) or (words[index + 1] if index + 1 < len(words) else "")
-            redirected = not redirect.group(1)
-            if target and not target.startswith("&"):  # "&" names another open stream
-                yield Access("write" if ">" in word else "use", _from(moved, target))
+            glued = redirect.group(1).lstrip("&|")  # the rest of `>&` and `>|`
+            target = glued or (words[index + 1] if index + 1 < len(words) else "")
+            redirected = not glued
+            if target and not (redirect.group(1).startswith("&")
+                               and re.fullmatch(r"[0-9]*-?", target)):  # another open stream
+                yield from (Access("write" if ">" in word else "use", path)
+                            for path in _from(moved, target))
         hosts = list(_hosts(name, arguments)) if name in _CONNECTS else []
         yield from (Access("network", host) for host in hosts)
         if name in _PRINTS and not any("`" in word for word in arguments):
@@ -568,9 +629,38 @@ def _shell_targets(command: object, at: str = "") -> Iterator[Access]:
                         yield Access("network", part)
                 elif _reaches_out(part) or not word.startswith("-") and (
                         kind == "write" or index >= 0 and name in _READS):
-                    yield Access(kind, _from(moved, part))
-        if name in ("cd", "pushd") and arguments:
-            moved = _from(moved, arguments[-1]).rstrip("/") + "/"
+                    yield from (Access(kind, path) for path in _from(moved, part))
+        # `./bin/cd` is a program, which cannot move the shell, and `command -v cd` only asks.
+        if name not in _MOVES or words[start] != name or {"-v", "-V"} & set(words[:start]):
+            continue
+        end = arguments.index("--") if "--" in arguments else len(arguments)  # of the options
+        options = [word for word in arguments[:end] if _MOVE_OPTION.fullmatch(word)]
+        folder = next(iter([word for word in arguments[:end] if word not in options]
+                           + arguments[end + 1:]), None)
+        if re.fullmatch(r"[-+][0-9]+", folder or "") or name in ("pushd", "popd") and (
+                "-n" in options or name == "pushd" and folder is None):
+            yield Access("move", "by the shell's folder stack")
+            continue
+        if physical and ".." in (folder or "").split("/"):
+            yield Access("move", "up with `..` after a move with -P")
+            continue
+        if name == "popd" and not stack or folder == "-" and not before:
+            yield Access("move", "back to a folder this command does not name")
+            continue
+        physical = physical or any("P" in word for word in options)
+        if name == "popd":
+            path = stack.pop()
+        elif folder == "-":
+            path = before
+        else:
+            places = _from(moved, "~" if folder is None else folder)
+            path = places[0]
+            # A shell goes up by name, or by where links lead: each way must stay inside.
+            yield from (Access("use", place)
+                        for place in dict.fromkeys((*places, posixpath.normpath(path))))
+        if name == "pushd":
+            stack.append(moved)
+        before, moved = moved, path.rstrip("/") + "/"
 
 
 def _patch_targets(value: object) -> Iterator[Access]:
@@ -581,8 +671,8 @@ def _patch_targets(value: object) -> Iterator[Access]:
                 yield from _named("write", (matched.group(1) or matched.group(2)).strip())
 
 
-def _accesses(tool_name: str, tool_input: Mapping[str, object]) -> list[Access]:
-    """Everything one tool request reaches, as named by its input."""
+def _accesses(tool_name: str, tool_input: Mapping[str, object], here: str) -> list[Access]:
+    """Everything one tool request, made from the folder ``here``, reaches by its input."""
 
     name = tool_name.strip()
     lowered = name.lower()
@@ -606,8 +696,9 @@ def _accesses(tool_name: str, tool_input: Mapping[str, object]) -> list[Access]:
             access.target for key, value in tool_input.items() if key.lower() in _RUN_IN
             for text in _strings(value) if text for access in _named("use", text))
         command = tool_input.get("command") or tool_input.get("cmd")
-        for number, folder in enumerate(folders or [""]):
-            found.extend([access for access in _shell_targets(command, folder)
+        for number, folder in enumerate(folders or [here]):
+            at = _from(here.rstrip("/") + "/", folder)[0]
+            found.extend([access for access in _shell_targets(command, at)
                           if number == 0 or access not in found])
     if lowered in _PATCH_TOOLS or (lowered in _SHELL_TOOLS and "apply_patch" in str(
             tool_input.get("command") or "")):
@@ -657,7 +748,7 @@ def decide(boundary: Boundary, tool_name: str, tool_input: Mapping[str, object],
     system = [posixpath.normpath(root) for root in boundary.system]
     outside: list[Access] = []
     reasons: list[str] = []
-    for access in _accesses(tool_name, tool_input):
+    for access in _accesses(tool_name, tool_input, here):
         if access.kind == "server":
             if access.target not in boundary.lane_servers:
                 outside.append(access)
@@ -670,6 +761,10 @@ def decide(boundary: Boundary, tool_name: str, tool_input: Mapping[str, object],
         if access.kind == "unreadable":
             outside.append(access)
             reasons.append("what it names cannot be judged")
+            continue
+        if access.kind == "move":
+            outside.append(access)
+            reasons.append("where it goes cannot be told from its text")
             continue
         raw = _expand_home(access.target, home)
         if _HOME_WORD.match(raw):
@@ -696,7 +791,7 @@ def decide(boundary: Boundary, tool_name: str, tool_input: Mapping[str, object],
                 continue
         outside.append(Access(access.kind, path))
         reasons.append(f"{path} is outside {project}")
-    return Decision(not outside, tuple(outside), tool_name, tuple(reasons))
+    return Decision(not outside, tuple(dict.fromkeys(outside)), tool_name, tuple(reasons))
 
 
 def boundary_from(project: str, *, readable: Iterable[str] = (), closed: Iterable[str] = (),

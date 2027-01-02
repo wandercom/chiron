@@ -510,9 +510,9 @@ The boundary judges these requests so:
   other address given as a path is refused.
 - **An attachment.** Each file in `file_attachments` is judged, also in a nested list, in an object
   of path keys, or in JSON written as one text. A form the boundary cannot read is refused.
-- **A run folder.** Grok Build gives the hook the folder a command runs in beside the command. It is
-  judged even when the command names no path. If the input names a folder too, both are judged, and
-  so is each relative path from each of them.
+- **A run folder.** Grok Build and Codex give the hook the folder a command runs in beside the
+  command. It is judged even when the command names no path. If the input names a folder too, both
+  are judged, and so is each relative path from each of them.
 - **A server's resources.** This rule knows only Grok Build's tool names (`FetchMcpResource`,
   `ListMcpResources`), so it covers Grok Build lanes and not every author.
 
@@ -526,7 +526,8 @@ project before the boundary judged them.
 - A sub-agent's own requests are not in the trial. They were refused when tried by hand on 2.0.31.
 - A script's import and its server calls are not tried.
 - A very long request reaches the hook shortened, so the boundary does not see all of it.
-- Shell text is read only for the paths it names. `curl file:///x` is not read as a path.
+- Shell text is read only for the paths it names and the folders it moves to. `curl file:///x`
+  is not read as a path.
 
 The trial gets no sign-in and nothing of the run, and its proxy settings lead back to the same
 local server, so a program that follows them reaches no other service. It does get the operator's
