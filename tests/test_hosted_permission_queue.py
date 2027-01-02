@@ -1276,6 +1276,27 @@ def test_a_turns_end_refuses_its_own_questions_and_leaves_the_others_open(
     assert _answers(lane.sent, *asked)[len(refused):] == [(name, "yes") for name in still_open]
 
 
+def test_a_turns_end_refuses_a_question_that_waits_again_after_muse_refused_its_approval(
+        world: dict[str, Path]) -> None:  # noqa: F811
+    """T1, T3, T5. Red when the question is taken for answered because an approval was once sent
+    for it, so that the turn's end leaves it open, shows it or sends no refusal for it; when
+    either question gets two refusals; or when `a` still approves one afterwards."""
+
+    lane = _Direct(world, "muse")
+    lane.ask("one")
+    lane.ask("two")
+    lane.press("a")
+    [decision] = lane.host.decided
+    lane.host.decision_answered({"id": decision, "error": {"code": -32603}})
+    assert "two" in lane.question()  # still the one shown; "one" waits behind it
+    lane.end_turn()
+    lane.press("a")
+    approved, *refused = _answers(lane.sent, "one", "two")
+    assert approved == ("one", "yes")
+    assert sorted(refused) == [("one", "no"), ("two", "no")]
+    assert lane.host.asking is None and not lane.host.waiting
+
+
 @pytest.mark.parametrize("before, late, answered, steps", [
     (None, OWN, ["no"], [0]),
     ("a", {"step": 1}, ["yes", "no"], [0, 1]),
