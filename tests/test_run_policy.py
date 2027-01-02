@@ -263,16 +263,18 @@ def test_a_model_for_exceptional_jobs_starts_only_where_the_run_has_a_reason(
     ask = ["--runs", str(root.parent), "--run", "r1", "--role", "coder", "--agent", "claude",
            "--model"]
     keep(root, None)
-    assert run_policy.main([*ask, "fable"]) == 0  # A run from before reasons were kept.
     record = json.loads((root / "harness.json").read_text())
-    (root / "harness.json").write_text(json.dumps({**record, run_policy.EXCEPTIONAL: None}))
-    capsys.readouterr()
-    assert run_policy.main([*ask, "fable"]) == run_policy.REFUSED
-    said = capsys.readouterr().out
-    assert "kept for exceptional jobs" in said and "--exceptional" in said
-    assert run_policy.main([*ask, model_settings.CLAUDE_MODEL]) == 0
-    assert run_policy.main([*ask, "fable", "--resume"]) == 0  # What started comes back.
-    (root / "harness.json").write_text(json.dumps({**record, run_policy.EXCEPTIONAL: "a proof"}))
+    kept = run_policy.EXCEPTIONAL
+    # No reason, one that is no reason, a run from before reasons were kept and one that lost it.
+    for given in ({kept: None}, {kept: "  "}, {kept: True}, {kept: ["a proof"]}, {}):
+        (root / "harness.json").write_text(json.dumps({**record, **given}))
+        capsys.readouterr()
+        assert run_policy.main([*ask, "fable"]) == run_policy.REFUSED
+        said = capsys.readouterr().out
+        assert "kept for exceptional jobs" in said and "--exceptional" in said
+        assert run_policy.main([*ask, model_settings.CLAUDE_MODEL]) == 0
+        assert run_policy.main([*ask, "fable", "--resume"]) == 0  # What started comes back.
+    (root / "harness.json").write_text(json.dumps({**record, kept: "a proof"}))
     assert run_policy.main([*ask, "fable"]) == 0
 
 
@@ -706,6 +708,32 @@ def test_a_coordinator_for_exceptional_jobs_needs_the_run_s_reason(
         with pytest.raises(run_policy.PolicyRefusal, match="exceptional"):
             seat.judge(fable)
     assert seat.judge({**fable, "model": model_settings.CLAUDE_MODEL})
+
+
+def test_an_old_run_goes_on_with_what_it_started_and_starts_no_exceptional_model(seat, rules):
+    rules()
+    (seat.root / "harness.json").write_text(json.dumps(OLDER))
+    fable = {"agent": "claude", "model": "fable", "effort": ""}
+    opus = {**fable, "model": model_settings.CLAUDE_MODEL}
+    seat.register()
+    seat.record("started", opus)
+    assert not seat.is_new(opus) and seat.is_new(fable)
+    seat.record("started", fable)
+    assert not seat.is_new(fable) and seat.is_new({**fable, "model": "best"})
+
+
+def test_the_lane_launcher_starts_no_exceptional_model_without_a_reason(tmp_path):
+    root, _, tmux_log, launch = _ignite_and_launcher(tmp_path, "An ordinary job.", {})
+    record = json.loads((root / "harness.json").read_text())
+    del record[run_policy.EXCEPTIONAL]
+    for given in ({run_policy.EXCEPTIONAL: None}, {run_policy.EXCEPTIONAL: " "}, {}):
+        (root / "harness.json").chmod(0o600)
+        (root / "harness.json").write_text(json.dumps({**record, **given}))
+        for model in ("fable", "best"):
+            refused = launch("coder", "--agent", "claude", "--model", model)
+            assert refused.returncode == run_policy.REFUSED, refused.stderr
+            assert "created without a reason" in refused.stderr
+    assert "-n coder" not in tmux_log.read_text()
 
 
 def test_a_run_keeps_the_reason_it_was_given_for_an_exceptional_model(tmp_path, monkeypatch):

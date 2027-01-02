@@ -303,15 +303,20 @@ def decide(find: Callable[[], Facts], *, resume: bool = False,
     )
 
 
-def require_reason(root: Path, model: str) -> None:
-    """Refuse a model kept for exceptional jobs in a run that was created without a reason.
+def require_reason(root: Path, agent: str, model: str,
+                   environ: Mapping[str, str] | None = None) -> None:
+    """Refuse a new start on a model kept for exceptional jobs, unless the run has its reason.
 
     The reason is part of the run's task record, so it is given once, before the work, and stays
-    with the run. A run from before reasons were kept has no such field and goes on as it was."""
+    with the run. A record that has none, for whatever cause, gives no permission, and that
+    includes a run from before reasons were kept. Callers leave out only the restart of exactly
+    what is known to have started."""
 
-    if model_settings.exceptional(model) and generation(root).get(EXCEPTIONAL, "-") is None:
+    why = model_settings.needs_reason(agent, model, os.environ if environ is None else environ)
+    reason = generation(root).get(EXCEPTIONAL) if why else None
+    if why and not (isinstance(reason, str) and reason.strip()):
         raise PolicyRefusal(
-            f"{model} is kept for exceptional jobs, and this run was created without a reason",
+            f"{why}, and this run was created without a reason",
             f"name {model_settings.CLAUDE_MODEL} instead, or create the run for that job with "
             '--exceptional "why it needs this model"')
 
@@ -363,7 +368,7 @@ def main(argv: list[str] | None = None) -> int:
     try:
         decision = decide(find, resume=args.resume, rules=lambda: held_to(root))
         if not args.resume:
-            require_reason(root, args.model)
+            require_reason(root, args.agent, args.model)
     except PolicyRefusal as refusal:
         print("\n".join(" ".join(part.split()) for part in (refusal.args[0], refusal.remediation)))
         return REFUSED

@@ -37,6 +37,8 @@ NATIVE_FAMILIES = (
 CLAUDE_MODEL = "claude-opus-5-6"
 #: Model families that start only in a run created with a reason (``create --exceptional``).
 EXCEPTIONAL = ("fable",)
+#: The Claude families any run may use.
+ORDINARY_CLAUDE = ("opus", "sonnet", "haiku")
 DEFAULTS = {
     role: {"agent": "agy" if role == "orchestrator" else "codex", "model": "", "effort": ""}
     for role in ROLES
@@ -106,9 +108,41 @@ def settled_model(agent: str, model: str) -> str:
     return model or (CLAUDE_MODEL if agent == "claude" else "")
 
 
-def exceptional(model: str) -> bool:
-    """Whether this model is kept for exceptional jobs, by any spelling its provider takes."""
-    return not set(re.split(r"[^a-z]+", model.lower())).isdisjoint(EXCEPTIONAL)
+def _claude_tier(tier: str, env: Mapping[str, str]) -> set[str]:
+    """What Claude Code's short name for a tier can mean here. The operator's environment and
+    their Claude Code settings can each point one at another model."""
+    variable = f"ANTHROPIC_DEFAULT_{tier.upper()}_MODEL"
+    profile = Path(env.get("CLAUDE_CONFIG_DIR") or Path(env.get("HOME") or Path.home()) / ".claude")
+    try:
+        settings = json.loads((profile / "settings.json").read_bytes())
+    except FileNotFoundError:
+        settings = {}
+    kept = settings.get("env", {}) if isinstance(settings, dict) else {}
+    named = (env.get(variable), kept.get(variable) if isinstance(kept, dict) else None)
+    return {str(model) for model in named if model} or {tier}
+
+
+def needs_reason(agent: str, model: str, env: Mapping[str, str]) -> str:
+    """Why this model starts only in a run created with a reason, or "" when any run may use it.
+
+    It goes by the model the seat would really run on, so a short name that stands for another
+    model is that model, and a Claude name that says no family Factory knows (``best``,
+    ``default``, a provider's own id) is not taken for an ordinary one."""
+    short = re.fullmatch(r"(opus|sonnet|haiku)(\[1m\])?", model.lower())
+    names = {model}
+    if agent == "claude" and short:
+        try:
+            names = _claude_tier(short[1], env)
+        except (OSError, ValueError):
+            return f"the Claude Code settings that say what {model} means cannot be read"
+    for name in sorted(names):
+        words = set(re.split(r"[^a-z]+", name.lower()))
+        known = model if name == model or short and name == short[1] else f"{model} ({name} here)"
+        if not words.isdisjoint(EXCEPTIONAL):
+            return f"{known} is kept for exceptional jobs"
+        if agent == "claude" and words.isdisjoint(ORDINARY_CLAUDE):
+            return f"{known} does not say which Claude model it is"
+    return ""
 
 
 def _native_adapter(agent: str) -> str:
