@@ -38,9 +38,11 @@ def test_writing_or_program_running_options_are_refused(args):
 
 def test_reads_run_with_diff_programs_and_hooks_off():
     built = git_read.command(["-C", "/repo", "log", "-p", "--format=fuller", "a..b"])
-    n = 1 + len(git_read.SAFE)
-    assert built[:n] == ["git", *git_read.SAFE] and built[n:n + 3] == ["-C", "/repo", "log"]
-    assert built[n + 3:] == ["--no-ext-diff", "--no-textconv", "-p", "--format=fuller", "a..b"]
+    n = built.index("-C")
+    assert built[0] == "git" and built[n:n + 3] == ["-C", "/repo", "log"]
+    assert {"core.hooksPath=/dev/null", "diff.external=", "--no-pager"} <= set(built[:n])
+    assert set(built[n + 3:-3]) == {"--no-ext-diff", "--no-textconv", "--submodule=short"}
+    assert built[-3:] == ["-p", "--format=fuller", "a..b"]
     assert git_read.command(["-C", "/r", "branch", "--list"])[-2:] == ["branch", "--list"]
 
 
