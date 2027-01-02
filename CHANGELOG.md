@@ -188,6 +188,7 @@ public API is still pre-1.0.
 - A hosted lane says, at most once per question, that typed text was ignored because it is not `a` or
   `d` alone. A blank row above every line the Factory writes there, and between two messages of
   Muse's, keeps what follows an agent's `FACTORY_` line out of it.
+- Those blank rows in a hosted lane hold after the agent moves the cursor or splits an escape code.
 - A hosted lane counts as asking exactly while a question is open, and takes messages again after.
 - When a Muse turn ends, the questions it left open are refused, so the lane takes messages again.
 - An Antigravity coordinator seat reads the run's report status (`dash_status.py show` on its
