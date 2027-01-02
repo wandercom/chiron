@@ -18,6 +18,13 @@ public API is still pre-1.0.
   `agent` entry in `FACTORY_AGENT_BIN` is left alone instead of stopping the run, and a Codex
   wrapper that refuses is reported with its own words, without anything secret in them, instead of
   as a missing sign-in.
+- The trial before a Grok Build lane asks with the tools the program offers, whichever names they
+  have, and never looks at its version. It knows the names of 1.0.122 and 2.0.31. It now also tries
+  delete, notebook edit, server calls, server resources and scripts, and the lane's log names each
+  offered tool it does not know. For every author, the project boundary now refuses to delete a file
+  outside the project or to save a fetched resource there, and to read the resources of a server
+  that is not the lane's. See
+  [`cursor-agent` may be Grok Build](docs/HARNESS.md#cursor-agent-may-be-grok-build).
 - The Coder and the Tester each start from the `.kin` at their checkout and change it in their
   own copy, with Kindex's background guidance on. Neither sees the other's records or advice
   while they work. The Validator can withhold a record or a file of it from either
