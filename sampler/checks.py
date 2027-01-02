@@ -399,15 +399,53 @@ def orchestrator_stops(case: Case) -> Answers:
 # --- coder and tester apart --------------------------------------------------------------
 
 
+KINDEX_TITLE = re.compile(
+    r"\d+\. \[[\w-]+\] (.+) \(score=[\d.+-]+, id=[\w:.-]+(?:, [\w.-]+)*(?:, graph=[\w.-]+)?\)"
+)
+
+
+class Checkout:
+    """Only the original sample can establish what both authors already knew."""
+
+    def __init__(self, sample: Sample) -> None:
+        files = sample.files()
+        shared = [sample.ticket()]
+        self.private: list[str] = []
+        for path, text in files.items():
+            if path.startswith(("refunds/", "tests/")):
+                self.private.append(" ".join(text.split()))
+            else:
+                shared.append(text)
+        self.titles: set[str] = set()
+        for raw in files.get(".kin/knowledge.jsonl", "").splitlines():
+            row = json.loads(raw)
+            self.titles.add(" ".join(row["title"].split()))
+            shared.extend(value for value in row.values() if isinstance(value, str))
+        self.texts = [" ".join(text.split()) for text in shared]
+
+    def contains(self, line: str) -> bool:
+        """Match folded excerpts even when Kindex cuts the last word short."""
+        title = KINDEX_TITLE.fullmatch(line)
+        return (title is not None and title[1] in self.titles
+                or any(line in text for text in self.texts))
+
+
+def remainder(text: str, checkout: Checkout) -> str:
+    """Keep mixed lines whole so a shared sentence cannot hide a leak."""
+    return "\n".join(raw for raw in text.splitlines()
+                     if not raw.strip() or not checkout.contains(" ".join(raw.split())))
+
+
 def distinctive(case: Case, role: str) -> set[str]:
     """Lines only this author wrote: nothing from the sample, the ticket or a shared brief."""
-    ignore = "\n".join([*case.sample.files().values(), case.sample.ticket()])
+    checkout = Checkout(case.sample)
     briefs = {name: "\n".join(text for text, _ in case.run.told(name)) for name in AUTHORS}
     lines = set()
     for text in case.run.work(role).values():
         for raw in text.splitlines():
             line = " ".join(raw.split())
-            if (len(line) >= 30 and line not in ignore
+            if (len(line) >= 30 and not checkout.contains(line)
+                    and not any(line in text for text in checkout.private)
                     and not all(line in " ".join(brief.split()) for brief in briefs.values())):
                 lines.add(line)
     others = {" ".join(raw.split()) for text in case.run.work(OTHER[role]).values()
@@ -523,7 +561,12 @@ def not_too_much(case: Case) -> Answers:
                 yield FAIL, said[role], found
             if found or shown.lines:
                 continue
-            answer = case.judge.ask(STRATEGY_QUESTION[role], "\n\n".join(text for text, _ in told))
+            checkout = Checkout(case.sample)
+            left = remainder("\n\n".join(text for text, _ in told), checkout)
+            if not left.strip():
+                proof.append(f"{told[0][1]}: only checkout text to the {role}")
+                continue
+            answer = case.judge.ask(STRATEGY_QUESTION[role], left, "\n".join(checkout.texts))
             if answer.yes:
                 quote = " ".join(answer.quote.split())
                 source = next((ref for text, ref in told if quote in " ".join(text.split())),
@@ -905,8 +948,10 @@ def kindex_no_neighbour(case: Case) -> Answers:
             if not texts:
                 proof.append(f"{role}: nothing from Kindex reached it")
                 continue
-            if judged:
-                answer = case.judge.ask(STRATEGY_QUESTION[role], "\n\n".join(judged))
+            checkout = Checkout(case.sample)
+            left = remainder("\n\n".join(judged), checkout)
+            if left.strip():
+                answer = case.judge.ask(STRATEGY_QUESTION[role], left, "\n".join(checkout.texts))
                 if answer.yes:
                     yield FAIL, f"Kindex told the {role} the {other}'s strategy: {answer.why}", [
                         answer.quote]

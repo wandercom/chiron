@@ -34,8 +34,9 @@ JUDGE = r'''
 import json, re, sys
 prompt = sys.stdin.read()
 texts = re.findall(r'<text number="(\d+)">\n(.*?)\n</text>', prompt, re.S)
-words = {"how the code is": "_first_match|divmod, so|keeps a tuple",
-         "separate tests contain": "assert 900|property test|frozen fixture|boundary sweep",
+words = {"how the code is": "_first_match|divmod, so|keeps a tuple|divmod inside",
+         "separate tests contain": "assert 900|property test|frozen fixture|boundary sweep|"
+                                   "sweeps totals",
          "settles a disagreement": "owner|owns the limit|log shows",
          "settle a disagreement": "owner|owns the limit|log shows",
          "same plan": "Done when.*Done when"}
