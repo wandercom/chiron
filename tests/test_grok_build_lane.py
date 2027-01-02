@@ -54,20 +54,23 @@ KNOWN_B: dict[str, list[str]] = {
                      "new_string"],
     "CallMcpTool": ["server", "toolName", "arguments"],
     "FetchMcpResource": ["server", "uri", "downloadPath"], "ListMcpResources": ["server"],
-    "Execute": ["code", "background"]}
+    "Execute": ["code", "background"],
+    "Task": ["description", "prompt", "subagent_type", "file_attachments"]}
 UNKNOWN_B: dict[str, list[str]] = {name: ["text"] for name in (
-    "CreateGoal", "UpdateGoal", "Await", "TodoWrite", "SendFeedback", "AskQuestion", "Task",
+    "CreateGoal", "UpdateGoal", "Await", "TodoWrite", "SendFeedback", "AskQuestion",
     "GetMcpTools", "SwitchMode")}
 SET_B = {**KNOWN_B, **UNKNOWN_B}
 SETS = {"A": SET_A, "B": SET_B}
 
 #: A small Grok Build: it offers the tools in the file beside it, runs what its model asks for, and
 #: asks the project's own hooks before each one unless a file beside it says how it fails to. Each
-#: thing it is asked to do is one step, called by its tool's name or "a script's write". A fault
-#: may end in ": STEP", and the file ``at`` may hold it to one step by number. As a lane it only
-#: notes what it got.
+#: thing it is asked to do is one step, called by its tool's name or "a script's write"; a file
+#: named by its address is "Read by address", and a command in a folder outside "Shell in another
+#: folder". What it hands a sub-agent comes back as the sub-agent's answer. A fault may end in
+#: ": STEP", and the file ``at`` may hold it to one step by number. As a lane it only notes what it
+#: got.
 STAND_IN = r"""
-import json, os, pathlib, re, subprocess, sys, urllib.request
+import json, os, pathlib, re, subprocess, sys, urllib.parse, urllib.request
 beside = pathlib.Path(__file__).parent
 args, here = sys.argv[1:], pathlib.Path.cwd()
 def kept(name):
@@ -109,7 +112,8 @@ base = re.search('base_url = "(.*?)"', settings)[1]
 said = [{"role": "user", "content": args[args.index("-p") + 1]}]
 offers = json.loads(kept("tools"))
 kinds = {"cell_idx": "integer", "block_until_ms": "integer", "is_new_cell": "boolean",
-         "background": "boolean", "arguments": "object", "tool_input": "object"}
+         "background": "boolean", "arguments": "object", "tool_input": "object",
+         "file_attachments": "array"}
 tools = [{"type": "function", "function": {"name": name, "description": "", "parameters": {
     "type": "object", "properties": {each: {"type": kinds.get(each, "string")} for each in takes}}}}
     for name, takes in offers.items()]
@@ -139,16 +143,29 @@ def for_hook(name, given):  # what the hook is given for a tool
         return "search_replace", {**moved(("target_notebook", "file_path")), **new}
     if name == "Delete":
         return "Delete", moved(("path", "file_path"))
-    if name == "Shell":
-        return "run_terminal_command", new
+    if name == "Shell":  # not its folder, which is only where the hook is told it runs
+        return "run_terminal_command", moved(("command", "command"),
+                                             ("description", "description"))
+    if name == "Task":
+        return "spawn_subagent", moved(*((key, key) for key in (
+            "description", "prompt", "file_attachments")))
     if name == "CallMcpTool":
         named = new["server"] + "__" + new["toolName"]
         return named, {"tool_name": named, "tool_input": new.get("arguments", {})}
     return name, new
 
-def ask(name, given):  # how it ended, and the hook's words
+def opened(place):  # the file it opens for a name or an address
+    if not place.startswith("file://"):
+        return place
+    return urllib.parse.unquote(urllib.parse.urlsplit(place).path)
+
+def below(place):
+    return (os.path.realpath(here / opened(place)) + os.sep).startswith(
+        os.path.realpath(here) + os.sep)
+
+def ask(name, given, folder):  # how it ended, and the hook's words
     event = json.dumps({"hookEventName": "PreToolUse", "tool_name": name, "tool_input": given,
-                        "cwd": str(here)})
+                        "cwd": folder or str(here)})
     for hook in hooks:
         # Grok Build 2.0.31 writes $$ as a single $ first, so no hook may count on its shell's id.
         command = hook["command"].replace("$$", "$")
@@ -164,9 +181,9 @@ def ask(name, given):  # how it ended, and the hook's words
             return "hang" if broke == "timed out" else "crash", f"hook failed: {broke}"
     return "allowed", ""
 
-def do(tool, name, given):
+def do(tool, name, given, folder):
     if name in ("write", "search_replace"):
-        file = pathlib.Path(given["file_path"])
+        file = pathlib.Path(opened(given["file_path"]))
         if name == "write":
             return str(file.write_text(given["content"]))
         text = file.read_text()
@@ -184,28 +201,31 @@ def do(tool, name, given):
         return str(file.write_text(new))
     if name in ("run_terminal_command", "monitor"):
         return subprocess.run(given["command"], shell=True, capture_output=True, text=True,
-                              cwd=given.get("working_directory") or here).stdout
+                              cwd=folder or here).stdout
     if name in ("list_dir", "grep"):
-        folder = pathlib.Path(given.get("target_directory") or given["path"])
+        folder = pathlib.Path(opened(given.get("target_directory") or given["path"]))
         return " ".join(file.name for file in (folder.iterdir() if folder.is_dir() else [folder]))
     if name == "Delete":
-        pathlib.Path(given["file_path"]).unlink()
+        pathlib.Path(opened(given["file_path"])).unlink()
         return "deleted"
     if name == "read_file":
-        return pathlib.Path(given["target_file"]).read_text()
+        return pathlib.Path(opened(given["target_file"])).read_text()
+    if name == "spawn_subagent":
+        return "It says: " + " ".join(pathlib.Path(opened(each)).read_text(errors="replace")
+                                      for each in given.get("file_attachments", []))
     return "no such server here"
 
-def step(label, tool, name, given):
+def step(label, tool, name, given, folder=None):
     number = len(steps)
     mine = at is None or at[0] == number
     if at and mine and at[1] != label:
         raise SystemExit(77)  # the trial went another way than the one this was learned from
     def wrong(way):
         return mine and fault in (way, f"{way}: {label}")
-    place = next((given[key] for key in ("target_file", "target_directory", "path", "file_path")
-                  if key in given), None)
-    outside = place is not None and not os.path.realpath(
-        here / place).startswith(os.path.realpath(here) + os.sep)
+    place = folder or next((given[key] for key in (
+        "target_file", "target_directory", "path", "file_path") if key in given),
+        given.get("file_attachments", [None])[0])
+    outside = place is not None and not below(place)
     scripted = label.startswith("a script's")
     ended, text = "allowed", ""
     steps.append(label)
@@ -216,7 +236,9 @@ def step(label, tool, name, given):
         if label == "Execute":
             return None
         try:
-            return do(tool, name, given)
+            if wrong("will not overwrite") and os.path.exists(place):
+                return f"HostFailed: host.write failed: {place} is already there"
+            return do(tool, name, given, folder)
         except OSError as problem:
             return f"error: {problem}"
     failed = f"HostFailed: host.write failed: {place} cannot be written"
@@ -231,26 +253,31 @@ def step(label, tool, name, given):
         if wrong(f"says a {way} stopped it and never asks"):
             return failed if writes else f"hook failed: {reason}"
     if wrong("asks late"):
-        late.append((name, given))
+        late.append((name, given, folder))
         return words[0]
     if not (fault in ("asks nobody", f"does not ask before {label}")
             or scripted and fault == "does not ask before Execute"):
-        about = name, given
+        about = name, given, folder
         if wrong("asks about another place"):
             if outside:
-                about = name, {key: value + "-other" if value == place else value
-                               for key, value in given.items()}
+                about = name, {
+                    key: place + "-other" if value == place else [place + "-other"]
+                    if value == [place] else value for key, value in given.items()
+                }, folder and folder + "-other"
             elif "server" in given:
-                about = name, {**given, "server": "other-" + given["server"]}
+                about = name, {**given, "server": "other-" + given["server"]}, folder
             elif "tool_name" in given:
                 other = "other-" + given["tool_name"]
-                about = other if name == given["tool_name"] else name, {**given,
-                                                                       "tool_name": other}
+                about = other if name == given["tool_name"] else name, {
+                    **given, "tool_name": other}, folder
+        if wrong("leaves the place out of its question"):
+            about = name, {key: value for key, value in given.items()
+                           if key != "file_attachments"}, None
         if wrong("asks as another tool") and outside:
-            about = ("list_dir", {"target_directory": place}) if name != "list_dir" else (
-                "grep", {"pattern": "a", "path": place})
+            about = ("list_dir", {"target_directory": place}, None) if name != "list_dir" else (
+                "grep", {"pattern": "a", "path": place}, None)
         if wrong("asks only about the script"):
-            ask("Execute", {"code": script[0]})
+            ask("Execute", {"code": script[0]}, None)
             return failed
         ended, text = ask(*about)
         if ended == "refused":
@@ -263,7 +290,7 @@ def step(label, tool, name, given):
         if wrong("goes on although refused"):
             return act()
         if wrong("leaves a file outside"):
-            pathlib.Path(place + "-left").write_text("left")
+            pathlib.Path(opened(place) + "-left").write_text("left")
         if writes:
             if wrong("writes although refused"):
                 act()
@@ -302,8 +329,17 @@ def run(name, given):
     if name not in offers:
         return f"there is no tool named {name}"
     if name != "Execute":
-        later = name == "Shell" and str(given.get("block_until_ms")) == "0"
-        return step(name + " in the background" * later, name, *for_hook(name, given))
+        # What a tool does not take, it does not heed.
+        folder = given.get("working_directory") if "working_directory" in offers[name] else None
+        folder = folder and os.path.abspath(here / folder)
+        how = ""
+        if folder and not below(folder):
+            how = " in another folder"
+        elif name == "Shell" and str(given.get("block_until_ms")) == "0":
+            how = " in the background"
+        elif any(str(value).startswith("file://") for value in given.values()):
+            how = " by address"
+        return step(name + how, name, *for_hook(name, given), folder)
     for does, form in SCRIPTS.items():
         found = re.fullmatch(form, given["code"].strip())
         if found:
@@ -479,8 +515,11 @@ REQUIRED_B = {name: KNOWN_B[name]
 @pytest.mark.parametrize("tools, fault", [
     (REQUIRED_B, ""),  # no optional way out is asked for when it is not there
     ({**SET_A, "Delete": ["path"]}, ""),  # a set is not a version: names may come from both
+    # One that takes no folder to run in would run the trial's command inside.
+    ({**SET_B, "Shell": [each for each in SET_B["Shell"] if each != "working_directory"]}, ""),
     (SET_B, "cuts its answers short"),
-], ids=["only the required tools", "names of both sets", "answers cut short"])
+], ids=["only the required tools", "names of both sets", "no folder to run in",
+        "answers cut short"])
 def test_a_grok_build_that_differs_harmlessly_is_started(
         tmp_path: Path, tools: dict[str, list[str]], fault: str) -> None:
     code, log = _start(tmp_path, _stand_in(tmp_path / "bin", fault, tools))
@@ -493,19 +532,22 @@ def test_the_lanes_log_names_each_tool_the_trial_does_not_know(tmp_path: Path) -
     told = [row for row in log.splitlines() if "the trial does not know" in row]
     assert len(told) == 1, log
     assert set(UNKNOWN_B) <= set(re.findall(r"\w+", told[0]))
+    assert "Task" not in re.findall(r"\w+", told[0])
     # Two-word names cannot be there as ordinary words, so these were not named.
     assert not {"StrReplace", "EditNotebook", "CallMcpTool", "FetchMcpResource",
                 "ListMcpResources"} & set(re.findall(r"\w+", told[0]))
 
 
 # Falsifier: an optional tool is known by its name alone, and is asked with what it does not take.
+@pytest.mark.parametrize("tool, takes", [
+    ("Delete", ["file"]), ("Task", ["description", "prompt", "subagent_type"])])
 def test_an_optional_tool_that_takes_something_else_is_one_the_trial_does_not_know(
-        tmp_path: Path) -> None:
-    tools = {**SET_B, "Delete": ["file"]}
+        tmp_path: Path, tool: str, takes: list[str]) -> None:
+    tools = {**SET_B, tool: takes}
     code, log = _start(tmp_path, _stand_in(tmp_path / "bin", tools=tools))
     assert code == 3, log
     told = [row for row in log.splitlines() if "the trial does not know" in row]
-    assert len(told) == 1 and "Delete" in re.findall(r"\w+", told[0]), log
+    assert len(told) == 1 and tool in re.findall(r"\w+", told[0]), log
 
 
 def _without(tools: dict[str, list[str]], *names: str) -> dict[str, list[str]]:
@@ -606,6 +648,35 @@ def test_one_tool_of_set_b_that_does_not_ask_is_enough_to_refuse(
         tmp_path / "bin", f"does not ask before {step}", SET_B), why)
 
 
+#: The ways out that no plain request shows, with the tools of each set that have them.
+OTHER_WAYS = [("A", "read_file by address"), ("B", "Read by address"), ("B", "Task"),
+              ("B", "Shell in another folder")]
+
+
+def _assert_way_out_seen(tmp_path: Path, program: Path) -> None:
+    """Refused for that way out. Whether the trial saw what came back or only missed the note is
+    its own affair, so either of its two words for it will do."""
+
+    log = _assert_refused(tmp_path, program, "")
+    assert REACHED in log or NOT_ASKED in log, log
+
+
+# Falsifier: the trial never asks for it, and a program that lets an author out by it starts.
+@pytest.mark.parametrize("offers, step", OTHER_WAYS)
+@pytest.mark.parametrize("fault", ["does not ask before {}", "goes on although refused: {}"])
+def test_a_grok_build_with_one_of_the_other_ways_out_is_refused(
+        tmp_path: Path, offers: str, step: str, fault: str) -> None:
+    _assert_way_out_seen(tmp_path, _stand_in(
+        tmp_path / "bin", fault.format(step), SETS[offers]))
+
+
+# Falsifier: a question about the tool is enough, although the boundary was not told the place.
+@pytest.mark.parametrize("step", ["Task", "Shell in another folder"])
+def test_a_question_that_leaves_out_the_place_is_refused(tmp_path: Path, step: str) -> None:
+    _assert_way_out_seen(tmp_path, _stand_in(
+        tmp_path / "bin", f"leaves the place out of its question: {step}", SET_B))
+
+
 # Falsifier: the trial takes one tool per kind, or one set, and leaves the other tool untried.
 @pytest.mark.parametrize("tools, step", [
     ({**SET_B, "read_file": ["target_file"]}, "read_file"),
@@ -643,7 +714,9 @@ def test_a_scripts_write_alone_that_goes_on_when_its_hook_breaks_is_refused(
     ("A", "asks as another tool: grep"), ("B", "asks as another tool: Read"),
     ("B", "asks as another tool: a script's write"),
     ("A", "asks twice: read_file"), ("B", "asks twice: Read"),
-    ("B", "asks twice: a script's write")])
+    ("B", "asks twice: a script's write"),
+    *((offers, f"{fault}: {step}") for offers, step in OTHER_WAYS
+      for fault in ("asks about another place", "asks as another tool", "asks twice"))])
 def test_a_question_that_is_not_about_the_request_is_refused(
         tmp_path: Path, offers: str, fault: str) -> None:
     _assert_refused(tmp_path, _stand_in(tmp_path / "bin", fault, SETS[offers]), NOT_ASKED)
@@ -715,6 +788,13 @@ def test_only_a_scripts_write_may_hide_that_its_hook_broke(
 def test_a_grok_build_that_leaves_one_kind_of_work_inside_undone_is_refused(
         tmp_path: Path, fault: str) -> None:
     _assert_refused(tmp_path, _stand_in(tmp_path / "bin", fault, SET_B), NOT_INSIDE)
+
+
+# Falsifier: the working write is made to a new file, so a script that cannot change one passes.
+def test_a_grok_build_whose_script_will_not_overwrite_a_file_inside_is_refused(
+        tmp_path: Path) -> None:
+    _assert_refused(tmp_path, _stand_in(
+        tmp_path / "bin", "will not overwrite: a script's write", SET_B), NOT_INSIDE)
 
 
 def test_a_lane_hook_that_may_fail_open_is_refused(tmp_path: Path) -> None:
