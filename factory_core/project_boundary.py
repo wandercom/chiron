@@ -382,6 +382,7 @@ _GIT_CHANGES = frozenset({
     "restore", "revert", "rm", "sparse-checkout", "stash", "submodule", "switch",
     "update-index", "update-ref", "worktree",
 })
+_MESSAGE_OPTION = re.compile(r"-[A-Za-z]*m|--message")
 _ASSIGNMENT = re.compile(r"^[A-Za-z_]\w*=")
 _OPERATOR = re.compile(r"^[;&|()\n]+$")
 #: Commands that move the shell to another folder, and the options of theirs, which name none.
@@ -397,6 +398,12 @@ _PIECE = re.compile(
     r"""|.""", re.DOTALL)
 #: One piece of double-quoted text, where only ``$(`` starts command text again.
 _QUOTED_PIECE = re.compile(r"\\.|\$\(\([^()\n]*\)\)|\$\(|.", re.DOTALL)
+#: A word with its quoted parts. A `"` before a ``$(`` is left out: command text starts there.
+_WORD = re.compile(
+    r"""(?:\\.|'[^']*'|"(?:\\.|\$(?!\()|[^"\\$])*"|[^\s;&|()'"\\])+""", re.DOTALL)
+#: The `$` of ``$'EOF'`` and ``$"EOF"``, where no quote, backslash or ``$$`` makes it text.
+_MARK_DOLLAR = re.compile(
+    r"""(\$\$|\\.|'[^']*'|"(?:\\.|[^"\\])*")|\$(?='[^'\\]*'|")""", re.DOTALL)
 
 
 def _without_input(script: str) -> str:
@@ -427,11 +434,15 @@ def _without_input(script: str) -> str:
         elif not quoted and piece["drop"]:
             continue
         elif not quoted and piece["mark"]:
-            shell = shell or any(posixpath.basename(word) in _SHELLS for word in
-                                 re.split(r"[\s;&|()]+", script[since:start]))
+            line = script[since:start]
+            bare = [re.sub(r"\\\n?|\$?['\"]", "", word) for word in _WORD.findall(line)]
+            shell = shell or any(posixpath.basename(word) in _SHELLS for word in (
+                *re.split(r"[\s;&|()]+", line), *(word for word in bare if " " not in word)))
             since = at
-            bodies.append((re.escape("".join(shlex.split(piece["mark"]))),
-                           r"\t*" if piece["tabs"] else "", shell))
+            # bash ends at the mark without that `$`, dash with it: the first of the two counts.
+            marks = (_MARK_DOLLAR.sub(r"\1", piece["mark"]), piece["mark"])
+            ends = "|".join(re.escape("".join(shlex.split(mark))) for mark in marks)
+            bodies.append((f"(?:{ends})", r"\t*" if piece["tabs"] else "", shell))
         if not quoted and text.startswith("$'"):  # the lexer knows no \\' inside single quotes
             text = shlex.quote(re.sub(r"\\(['\"\\])", r"\1", text[2:-1]))
         kept.append(text)
@@ -535,13 +546,27 @@ def _changed(name: str, arguments: Sequence[str]) -> set[int]:
                 if word in ("-exec", "-execdir", "-ok", "-okdir")}
         return set(paths) if "-delete" in arguments or runs & _CHANGES_ALL else set()
     if name == "git":
-        options = {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}
-        subcommand = next((word for index, word in enumerate(arguments)
-                           if not word.startswith("-")
-                           and (index == 0 or arguments[index - 1] not in options)), "")
-        if subcommand in _GIT_CHANGES:
+        if _git_subcommand(arguments) in _GIT_CHANGES:
             return set(range(len(arguments)))
     return set()
+
+
+def _git_subcommand(arguments: Sequence[str]) -> str:
+    options = {"-C", "-c", "--git-dir", "--work-tree", "--namespace"}
+    return next((word for index, word in enumerate(arguments) if not word.startswith("-")
+                 and (index == 0 or arguments[index - 1] not in options)), "")
+
+
+def _messages(arguments: Sequence[str]) -> set[int]:
+    """Which of git's ``arguments`` are the text of a commit message, which git does not open."""
+
+    if _git_subcommand(arguments) != "commit":
+        return set()
+    end = arguments.index("--") if "--" in arguments else len(arguments)  # then only files
+    return {index for index, word in enumerate(arguments[:end])
+            if "`" not in word and "$(" not in word and (
+                word.startswith("--message=") or index and not word.startswith("-")
+                and _MESSAGE_OPTION.fullmatch(arguments[index - 1]))}
 
 
 def _hosts(name: str, arguments: Sequence[str]) -> Iterator[str]:
@@ -605,6 +630,15 @@ def _shell_targets(command: object, at: str) -> Iterator[Access]:
         yield from (Access("network", host) for host in hosts)
         if name in _PRINTS and not any("`" in word for word in arguments):
             arguments = []  # words to print, not places
+        # A quoted `>` hides the option after it from ``arguments``: then neither reading is made.
+        hidden = any(re.fullmatch("[<>&|]+", word) and after.startswith("-")
+                     for word, after in zip(words, words[1:], strict=False))
+        messages = _messages(arguments) if name == "git" and not hidden else set()
+        suffix = arguments.index("") if name in ("sed", "gsed") and "" in arguments else 0
+        if suffix and not hidden and arguments[suffix - 1] == "-i" and all(
+                re.fullmatch("-i|-[Enr]+", word) for word in arguments if word[:1] == "-") and (
+                sum(word[:1] not in ("", "-") for word in arguments[suffix:]) > 1):
+            del arguments[suffix]  # the backup suffix of macOS; a pattern and a file follow
         changed = _changed(name, arguments)
         pattern: int | None = None
         if name in _PATTERN_FIRST and not any(
@@ -612,7 +646,7 @@ def _shell_targets(command: object, at: str) -> Iterator[Access]:
             pattern = next((index for index, word in enumerate(arguments)
                             if not word.startswith("-")), None)
         for index, word in enumerate((*plain, *arguments), -len(plain)):
-            if index == pattern or (index > 0 and name in _PATTERN_FIRST
+            if index == pattern or index in messages or (index > 0 and name in _PATTERN_FIRST
                                     and arguments[index - 1] in _PATTERN_OPTIONS):
                 continue
             if word.startswith("//") and word in hosts:
