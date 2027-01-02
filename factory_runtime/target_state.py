@@ -203,6 +203,17 @@ def _verify_contract_sources(workdir: Path) -> None:
         raise TargetResolutionError("contract-digest-mismatch", detail)
 
 
+def _git_environment(parent: Mapping[str, str]) -> dict[str, str]:
+    """Keep inherited checkout and index paths from overriding Git's explicit arguments."""
+
+    environment = dict(parent)
+    for name in ("GIT_DIR", "GIT_WORK_TREE", "GIT_COMMON_DIR", "GIT_INDEX_FILE"):
+        environment.pop(name, None)
+    environment["GIT_CONFIG_NOSYSTEM"] = "1"
+    environment["GIT_CONFIG_GLOBAL"] = os.devnull
+    return environment
+
+
 class TargetResolver:
     """Git-backed resolver with an injectable child-process seam for denial tests."""
 
@@ -233,11 +244,9 @@ class TargetResolver:
             "http.followRedirects=false",
             *arguments,
         ]
-        environment = dict(os.environ)
+        environment = _git_environment(os.environ)
         environment.update(
             {
-                "GIT_CONFIG_NOSYSTEM": "1",
-                "GIT_CONFIG_GLOBAL": os.devnull,
                 "GIT_TERMINAL_PROMPT": "0",
                 "GIT_ASKPASS": os.devnull,
                 "SSH_ASKPASS": os.devnull,
@@ -747,7 +756,7 @@ def verify_target_state(
             check=False,
             text=True,
             timeout=120,
-            env={**os.environ, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull},
+            env=_git_environment(os.environ),
         )
         if result.returncode != 0:
             raise TargetResolutionError(
