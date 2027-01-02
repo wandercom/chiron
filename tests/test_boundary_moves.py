@@ -1,0 +1,232 @@
+"""Every folder a shell line moves to is judged: cd, chdir, pushd, popd.
+
+Authority: normative, TASK.md R1 to R6 as amended (revision 2). Expected answers
+come from that contract. Real folders and links, a made-up home, the real hook.
+"""
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from factory_core.project_boundary import boundary_from, decide
+
+ROOT = Path(__file__).resolve().parents[1]
+OUTSIDE = "outside your project"
+
+
+@pytest.fixture
+def place(tmp_path):
+    top = tmp_path.resolve() / "top"
+    project, home, other = top / "project", top / "home", top / "other-run"
+    for folder in (project / "a/b", project / "sub/deep", project / ".factory-scratch",
+                   home, other, top / "outside"):
+        folder.mkdir(parents=True)
+    for folder in (project, home, top / "outside"):
+        (folder / "notes.txt").write_text("synthetic\n")
+    (project / "sub-link").symlink_to("a/b")
+    (project / "a/b/l").symlink_to(project)
+    (project / "out-link").symlink_to("../outside")
+    return SimpleNamespace(top=top, project=project, home=home, other=other)
+
+
+def judge(place, command, folder="."):
+    boundary = boundary_from(str(place.project), readable=(str(place.other),))
+    return decide(boundary, "Bash",
+                  {"command": command.format(project=place.project, other=place.other)},
+                  cwd=str((place.project / folder).resolve()), home=str(place.home))
+
+
+# R1. Falsifier: a cd that names no folder counts as no move, so home is never judged.
+@pytest.mark.parametrize("command", [
+    "cd",
+    "chdir",
+    "cd --",
+    "cd -P",
+    "cd 2>/dev/null",
+    "cd; ls",
+    "cd\nls",
+    "cd && cat .ssh/config",
+    "ls && cd",
+    "# don't stop here\ncd\nls",
+])
+def test_bare_cd_is_a_move_to_home(place, command):
+    decision = judge(place, command)
+    assert not decision.allowed
+    assert OUTSIDE in decision.refusal()
+
+
+# R2. Falsifier: the folder is only remembered for later paths, or an option is
+# taken for the folder, so a link that leads outside is followed unjudged.
+@pytest.mark.parametrize("command", [
+    "cd out-link",
+    "chdir out-link",
+    "pushd out-link",
+    "cd -P out-link",
+    "cd -L out-link",
+    "cd -e out-link",
+    "cd -@ out-link",
+    "cd -- out-link",
+    "cd -P -- out-link",
+    "cd sub && cd ../out-link",
+    "cd out-link && cd - && ls",
+])
+def test_folder_moved_to_is_judged(place, command):
+    decision = judge(place, command)
+    assert not decision.allowed
+    assert OUTSIDE in decision.refusal()
+
+
+# R3. Falsifier: only one reading of `..` is judged. The sub-link rows are outside
+# by name only, the a/b/l rows are outside by real location only.
+@pytest.mark.parametrize("command", [
+    "cd sub-link && cd ../..",
+    "cd -P sub-link && cd ../..",
+    "pushd sub-link && pushd ../..",
+    "cd a/b/l && cd ..",
+    "cd -P a/b/l && cd ..",
+])
+def test_move_outside_under_either_reading_is_refused(place, command):
+    decision = judge(place, command)
+    assert not decision.allowed
+    assert OUTSIDE in decision.refusal()
+
+
+# R4. Falsifier: going back is ignored or goes to the wrong folder, so the later
+# path is resolved from a deeper folder and looks inside.
+@pytest.mark.parametrize("command", [
+    "cd a && cd - && cat ../x",
+    "cd a && cd b && cd - && cat ../../x",
+    "pushd a && popd && cat ../x",
+    "pushd a && pushd b && popd && cat ../../x",
+    "pushd a && cd b && popd && cat ../x",
+    "cd sub-link && cd .. && cat ../x",
+])
+def test_path_after_going_back_is_read_from_the_real_folder(place, command):
+    decision = judge(place, command)
+    assert not decision.allowed
+    assert OUTSIDE in decision.refusal()
+
+
+# R4b. Falsifier: a stack form the hook does not follow is let through, or refused
+# without telling the author what to write instead.
+@pytest.mark.parametrize("command", [
+    "pushd",
+    "pushd a && pushd",
+    "pushd -n a",
+    "pushd +1",
+    "pushd -1",
+    "popd -n",
+    "popd +0",
+    "popd -0",
+])
+def test_rare_stack_form_is_refused_with_the_way_out(place, command):
+    decision = judge(place, command)
+    assert not decision.allowed
+    assert re.search(r"\bname\b.*\bfolder\b", decision.refusal(), re.I | re.S)
+
+
+# R6. Falsifier: moves are refused wholesale, going back is lost track of, or a
+# word that only mentions cd is taken for one.
+@pytest.mark.parametrize("folder, command", [
+    (".", "cd sub"),
+    (".", "cd -P sub"),
+    (".", "cd -- sub"),
+    (".", "cd sub 2>/dev/null && ls"),
+    (".", "cd ."),
+    (".", "cd {project}"),
+    (".", "cd sub-link && ls"),
+    (".", "cd sub-link && cd .."),
+    ("sub/deep", "cd ../.."),
+    (".", "cd -"),
+    (".", "popd"),
+    ("sub", "cd - && cat ../notes.txt"),
+    ("sub", "popd; cat ../notes.txt"),
+    (".", "cd a && cd - && cd - && cat ../notes.txt"),
+    (".", "pushd sub; popd"),
+    (".", "pushd sub && cat ../notes.txt"),
+    (".", 'cd "$DIR"'),
+    (".", "cd $(git rev-parse --show-toplevel)"),
+    (".", "cd .factory-scratch"),
+    (".", "cd {other}"),
+    (".", "cd /usr/bin"),
+    (".", "echo cd"),
+    (".", 'git commit -m "cd"'),
+    (".", "grep cd notes.txt"),
+    (".", "# don't stop here\nls"),
+])
+def test_ordinary_move_stays_allowed(place, folder, command):
+    decision = judge(place, command, folder)
+    assert decision.allowed, decision.refusal()
+
+
+def hook(place, dialect, command, payload_folder=".", **run_in):
+    """Run the real hook once; return its refusal, or None when it allowed."""
+    event, tool = {"grok": ("hookEventName", "run_terminal_command"),
+                   "codex": ("hook_event_name", "Bash")}[dialect]
+    payload = {event: "PreToolUse", "tool_name": tool,
+               "tool_input": {"command": command, **run_in},
+               "cwd": str((place.project / payload_folder).resolve())}
+    done = subprocess.run(
+        [sys.executable, "-I", "-S", str(ROOT / "harness/project_boundary.py"), "hook",
+         "--dialect", dialect, "--role", "tester", "--project", str(place.project),
+         "--readable", str(place.other), "--spool", str(place.top / "spool")],
+        input=json.dumps(payload), capture_output=True, text=True, timeout=30,
+        env={"PATH": "/usr/bin:/bin", "HOME": str(place.home)})
+    assert done.returncode == 0, done.stderr
+    if not done.stdout.strip():
+        assert not done.stderr.strip(), done.stderr
+        return None
+    answer = json.loads(done.stdout)["hookSpecificOutput"]
+    assert answer["permissionDecision"] == "deny"
+    return answer["permissionDecisionReason"]
+
+
+# R1, R2 through the hook. Falsifier: the decision is right but the hook does not
+# pass on the home folder or the command, so the shell still leaves.
+@pytest.mark.parametrize("dialect", ["grok", "codex"])
+@pytest.mark.parametrize("command", ["cd", "cd out-link"])
+def test_hook_refuses_a_move_outside(place, dialect, command):
+    assert OUTSIDE in (hook(place, dialect, command) or "allowed")
+
+
+# R5. Falsifier: the payload's folder replaces the one in the tool input, or only
+# one spelling of the key is looked at, so a command runs outside unjudged.
+@pytest.mark.parametrize("dialect", ["grok", "codex"])
+@pytest.mark.parametrize("key", ["cwd", "workdir", "working_directory",
+                                 "CWD", "WorkDir", "Working_Directory"])
+def test_hook_judges_the_folder_in_the_tool_input(place, dialect, key):
+    refusal = hook(place, dialect, "ls", **{key: str(place.top / "outside")})
+    assert OUTSIDE in (refusal or "allowed")
+
+
+# R5 and the reviewer's payload case, the refusals that guard what must not get
+# lost (they may already hold on the old code). Falsifier: the input's folder
+# replaces the payload's, for judging or for reading relative paths.
+@pytest.mark.parametrize("dialect", ["grok", "codex"])
+@pytest.mark.parametrize("payload_folder, command, run_in", [
+    ("../outside", "ls", "."),
+    (".", "cat ../notes.txt", "sub"),
+    ("sub", "cat ../../home/notes.txt", None),
+])
+def test_hook_still_judges_from_the_payload_folder(place, dialect, payload_folder,
+                                                  command, run_in):
+    extra = {} if run_in is None else {"cwd": str((place.project / run_in).resolve())}
+    refusal = hook(place, dialect, command, payload_folder, **extra)
+    assert OUTSIDE in (refusal or "allowed")
+
+
+# R5, R6 and the reviewer's payload case. Falsifier: any run-in folder is refused,
+# or a relative path is read from the input's folder or the project root.
+@pytest.mark.parametrize("dialect", ["grok", "codex"])
+@pytest.mark.parametrize("payload_folder, command, run_in", [
+    ("sub", "cat ../notes.txt", None),
+    ("sub/deep", "cat ../../notes.txt", "."),
+    (".", "cd sub", "sub"),
+])
+def test_hook_allows_work_inside(place, dialect, payload_folder, command, run_in):
+    extra = {} if run_in is None else {"cwd": str((place.project / run_in).resolve())}
+    assert hook(place, dialect, command, payload_folder, **extra) is None
