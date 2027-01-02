@@ -13,7 +13,9 @@ public API is still pre-1.0.
   or pauses lane delivery.
 - A weekly sampler (`sampler/`) takes one made-up ticket through a fresh copy of the Factory and
   says from the run's own logs which of its rules held, with the lines that show it. See
-  [The sampler](sampler/README.md).
+  [The sampler](sampler/README.md). The checks for leaks through the Validator and Kindex
+  now skip text copied from the shared checkout and give the judge that background to
+  recognise restatements.
 - A `cursor-agent` lane starts when Grok Build answers under that name. Its first prompt no longer
   waits for ever, and it does not read the operator's shell profile. A Coder or Tester starts on
   it only after it has shown, in a trial before the lane, that it obeys the project boundary on
