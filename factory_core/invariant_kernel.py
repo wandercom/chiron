@@ -385,13 +385,26 @@ class CapabilityLedger:
     def replay(
         self, kernel: InvariantKernel, candidate: CapabilityDelta | None = None
     ) -> ComposedModel:
+        deltas = self.deltas(candidate)
+        # Resolve withdrawals before merging nodes so a cancelled override reveals
+        # the previous definition. Work after the last cancellation stays active.
+        last_cancellation = {
+            delta.id: index
+            for index, delta in enumerate(deltas)
+            if delta.stage == "cancelled"
+        }
+        # append() puts edits in flight even when their stage defaults to "candidate".
+        # A cancellation must leave the shipped baseline intact.
+        first_in_flight = len(self.shipped)
         nodes: dict[str, GraphNode] = {n.id: n for n in kernel.nodes}
         flows: list[LedgerFlow] = []
         order: list[str] = []
-        for delta in self.deltas(candidate):
+        for index, delta in enumerate(deltas):
             order.append(delta.id)
             if delta.stage == "cancelled":
                 continue  # tombstone: contributes no active capability
+            if first_in_flight <= index < last_cancellation.get(delta.id, -1):
+                continue
             for node in delta.nodes:
                 nodes[node.id] = node
             for flow in delta.flows:
