@@ -14,20 +14,27 @@ verified. An existing runs directory is therefore left where it is while it hold
 plain files, and is swapped for the link once its runs are cleaned up or archived. A runs path
 that already resolves into a ``.noindex`` directory, an operator's own symlink, or a name
 collision with an existing ``<name>.noindex`` is left alone.
+
+Git sees the link as a file, so a ``runs/`` ignore line does not cover it. Factory adds both names
+to the clone's ``.git/info/exclude``, which is never committed, instead of editing a tracked file.
 """
 
 from __future__ import annotations
 
 import fcntl
 import os
+import re
+import stat
 import sys
 from pathlib import Path
+
+from factory_runtime.host_git import HostGitError, run_host_git
 
 NOINDEX_SUFFIX = ".noindex"
 
 
 def _ignore_lines(name: str) -> tuple[str, str]:
-    """``.factory/.gitignore`` lines for a runs link called ``name`` and the directory behind it.
+    """Ignore lines for a runs link called ``name`` and the directory behind it.
 
     The link is not a directory to git, so the historical ``<name>/`` pattern does not cover it.
     """
@@ -43,16 +50,35 @@ def _notice(message: str) -> None:
 
 
 def _ignore_link(runs: Path) -> None:
-    """Extend a Factory-managed ``.factory/.gitignore`` to cover the link and its target."""
-    ignore = runs.parent / ".gitignore"
-    if runs.parent.name != ".factory" or ignore.is_symlink() or not ignore.is_file():
+    """Keep the link and its target out of ``git status`` in the clone that holds them, if any."""
+    try:
+        prefix, git_dir = os.fsdecode(run_host_git(runs.parent, [
+            "rev-parse", "--path-format=absolute", "--show-prefix", "--git-common-dir",
+        ])).splitlines()
+    except (HostGitError, ValueError) as exc:  # ValueError: a path with a line break in it.
+        if "not a git repository" not in str(exc):
+            _notice(f"could not tell git to ignore {runs} and {runs.name}{NOINDEX_SUFFIX}: {exc}")
         return
-    present = ignore.read_text(encoding="utf-8").splitlines()
-    if f"{runs.name}/" not in present:
-        return  # Not the ignore file `factory init` writes; the operator owns it.
-    missing = [line for line in _ignore_lines(runs.name) if line not in present]
-    if missing:
-        ignore.write_text("\n".join([*present, *missing]) + "\n", encoding="utf-8")
+    wanted = ["/" + re.sub(r"([\\*?\[\]])", r"\\\1", prefix + line)
+              for line in _ignore_lines(runs.name)]
+    exclude = Path(git_dir) / "info" / "exclude"
+    try:
+        # An agent may have written .git, so never follow a link or block on a pipe there.
+        if exclude.parent.is_symlink():
+            raise OSError("info is a symlink")
+        exclude.parent.mkdir(exist_ok=True)
+        fd = os.open(exclude, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK,
+                     0o644)
+        with os.fdopen(fd, "r+b", buffering=0) as stream:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                raise OSError("not a regular file")
+            present = stream.read()
+            missing = [line for line in wanted if os.fsencode(line) not in present.splitlines()]
+            if missing:
+                start = "" if not present or present.endswith(b"\n") else "\n"
+                stream.write(os.fsencode(start + "\n".join(missing) + "\n"))
+    except OSError as exc:
+        _notice(f"could not add {' and '.join(wanted)} to {exclude}: {exc}")
 
 
 def _blocker(runs: Path) -> str | None:
@@ -63,33 +89,63 @@ def _blocker(runs: Path) -> str | None:
     return None
 
 
+def _plan(runs: Path, platform: str | None) -> tuple[Path | None, str | None]:
+    """The directory ``runs`` should become a link to, or None and any reason worth a notice."""
+    if (platform or sys.platform) != "darwin":
+        return None, None
+    if runs.is_symlink():
+        return None, None  # Already linked, by this function or by the operator.
+    if runs.name in ("", ".."):
+        return None, None  # ".", ".." or "/": a place, not an entry Factory could replace.
+    if any(part.endswith(NOINDEX_SUFFIX) for part in runs.resolve().parts):
+        return None, None
+    target = runs.with_name(runs.name + NOINDEX_SUFFIX)
+    if os.path.lexists(target) and (runs.exists() or target.is_symlink() or not target.is_dir()):
+        return None, f"{runs} stays indexed by Spotlight: {target} already exists"
+    if runs.exists():
+        if not runs.is_dir():
+            return None, None
+        blocker = _blocker(runs)
+        if blocker is not None:
+            return None, (f"{runs} stays indexed by Spotlight until it holds no runs "
+                          f"({blocker} is still there); it then moves to {target.name}")
+    return target, None
+
+
+def planned_runs(runs: Path, *, platform: str | None = None) -> Path:
+    """Where ``runs`` will resolve once `prepare_runs` has run. Changes nothing."""
+    target, _ = _plan(runs, platform)
+    return (target or runs).resolve()
+
+
+def original_root(root: Path) -> Path | None:
+    """The path a run had before its runs directory became the link that now leads to ``root``."""
+    target = root.parent
+    if not target.name.endswith(NOINDEX_SUFFIX):
+        return None
+    runs = target.with_name(target.name.removesuffix(NOINDEX_SUFFIX))
+    if runs.is_symlink() and os.readlink(runs) == target.name:
+        return runs / root.name
+    return None
+
+
 def prepare_runs(runs: Path, *, platform: str | None = None) -> None:
     """Make ``runs`` a link to a sibling ``.noindex`` directory on macOS, without moving a run."""
-    if (platform or sys.platform) != "darwin":
+    target, notice = _plan(runs, platform)
+    if target is None:
+        if notice:
+            _notice(notice)
         return
-    if runs.is_symlink():
-        return  # Already linked, by this function or by the operator.
-    if any(part.endswith(NOINDEX_SUFFIX) for part in runs.resolve().parts):
-        return
-    target = runs.with_name(runs.name + NOINDEX_SUFFIX)
     runs.parent.mkdir(parents=True, exist_ok=True)
     lock = os.open(runs.parent, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if runs.is_symlink():
-            return  # Another process linked it while this one waited.
-        if os.path.lexists(target) and (runs.exists() or target.is_symlink()
-                                        or not target.is_dir()):
-            _notice(f"{runs} stays indexed by Spotlight: {target} already exists")
+        target, notice = _plan(runs, platform)  # Another process may have acted meanwhile.
+        if target is None:
+            if notice:
+                _notice(notice)
             return
         if runs.exists():
-            if not runs.is_dir():
-                return
-            blocker = _blocker(runs)
-            if blocker is not None:
-                _notice(f"{runs} stays indexed by Spotlight until it holds no runs "
-                        f"({blocker} is still there); it then moves to {target.name}")
-                return
             # Only plain runs-level files (ledgers, archives, locks): nothing is bound to them.
             os.rename(runs, target)
             _notice(f"moved {runs} to {target.name} so Spotlight skips it; {runs} links there")

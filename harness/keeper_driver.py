@@ -461,17 +461,19 @@ class FactoryDriver:
         )
         from harness.keeper_prepare import hold_state
 
+        # A socket is named for the run's resolved path, which on macOS is behind a link.
         own = {
             "factory-"
-            + hashlib.sha256(str(p.parent).encode()).hexdigest()[: defaults.SOCKET_DIGEST_LENGTH]
+            + hashlib.sha256(str(root).encode()).hexdigest()[: defaults.SOCKET_DIGEST_LENGTH]
             for p in self.runs.glob(f"*/{defaults.RECORD}")
             if hold_state(p.parent) != "none"
+            for root in (p.parent, p.parent.resolve())
         }
         return len(sockets - own)
 
     def _configured_foreign(self):
         runs = Path(os.getenv("FACTORY_RUNS_DIR") or defaults.DEFAULT_RUNS).resolve()
-        if runs == self.runs:
+        if runs == self.runs.resolve():
             return 0
         table = lane_watchdog.process_snapshot() or {}
         return sum(

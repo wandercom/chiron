@@ -456,8 +456,9 @@ and contracts depend on those paths. If cleanup or archiving leaves only plain
 files in the runs directory, the next run creation moves that directory and
 links it. Factory preserves existing symlinks, paths inside a `.noindex` directory
 and directories that would collide with a sibling. `factory init` ignores both
-names in `.factory/.gitignore`. Creating the link also extends an existing
-Factory ignore file that lists the runs directory.
+names in `.factory/.gitignore`. In a Git clone, creating the link also adds both
+names to `.git/info/exclude`, which Git never commits. An older run put back in
+the runs directory afterwards can still be read and archived.
 
 Inspect storage before deciding what to reclaim:
 
