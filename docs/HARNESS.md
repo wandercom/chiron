@@ -1533,6 +1533,38 @@ The resident Orchestrator reads all retained activity using
 for the next read. Output, exits and messages are evidence; silence is not proof of a
 stall. Oversight addresses concrete findings without automatic backlog suspensions.
 
+In both commands below, use the Factory's own interpreter for `python`,
+either `"$FACTORY_PYTHON"` or `.venv/bin/python` in the Factory checkout.
+
+To file a status report, first append the activity you observed. For example, before
+the Validator dispatches the Tester, run
+
+```sh
+python harness/orchestrator_channel.py append --root RUN_ROOT --kind pre_dispatch \
+  --source validator --detail "About to launch the Tester."
+```
+
+Set `through_cursor` in your assessment to the number printed by `append`. Set
+`observed_harness_status` to the run's state, then file the assessment with
+
+```sh
+python harness/orchestrator_channel.py report --root RUN_ROOT --input assessment.json
+```
+
+A new run is open until any entry named `lifecycle-terminal.json` appears directly
+in the run folder. Even a broken link or a pending teardown counts as closed.
+The terminal entry overrides any retained status, including `no`. Without that
+entry, older records keep their `open`, `closed` or `no` status.
+
+The channel requires a readable, regular `harness.json` file containing a JSON object.
+It refuses symbolic links and invalid status values. Without a status field, the
+record must have a supported schema version and a `run_id` matching the resolved run folder name.
+From inside the run folder, use `--root .`.
+An unusable record, a state mismatch, a cursor that names no activity, or an invalid
+assessment causes exit 70 with a reason on standard error and no report or block.
+On success the channel prints the report and saves it in `orchestrator/reports.jsonl`.
+A `block` also puts the summary in `lanes/validator.blocking`.
+
 ## Candidate checks and completion
 
 ```sh
