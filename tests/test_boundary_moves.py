@@ -205,10 +205,10 @@ def test_ordinary_move_stays_allowed(place, folder, command):
 # print a real body, apostrophe, `#` and outside path included, and read the
 # outside file in the three backslash lines.
 @pytest.mark.parametrize("command, allowed", [
-    ("# <<E\ncat ../outside/notes.txt", False),
-    ("# it's <<E\ncat ../outside/notes.txt", False),
-    ("echo '<<E'\ncat ../outside/notes.txt", False),
-    ("cat <<<E\ncat ../outside/notes.txt", False),
+    ("# <<E\ncat ../outside/notes.txt\nE", False),
+    ("# it's <<E\ncat ../outside/notes.txt\nE", False),
+    ("echo '<<E'\ncat ../outside/notes.txt\nE", False),
+    ("cat <<<E\ncat ../outside/notes.txt\nE", False),
     ("echo a; <../outside/notes.txt cat\\", False),
     ("<../outside/notes.txt cat\\", False),
     ("\\\n# <<E\ncat ../outside/notes.txt\nE", False),
@@ -226,9 +226,9 @@ def test_here_document_mark_in_comment_or_quotes_starts_none(place, command, all
 
 # A4. Falsifier: the Arabic digit is taken for a stream number, so the file word
 # is lost and a link of that name that leads outside is not judged. bash and zsh
-# read that link as the file `cat` names.
+# read that link as the file `cat` names and write it to `x`.
 def test_arabic_digit_file_name_is_not_lost(place):
-    decision = judge(place, "cat ٣")
+    decision = judge(place, "cat ٣>x")
     assert not decision.allowed
     assert OUTSIDE in decision.refusal()
 
