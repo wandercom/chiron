@@ -1,9 +1,10 @@
 """Every permission request a hosted agent makes gets its own answer.
 
-Expected values come from rules R1-R11 of the agy-questions contract, revision 7, never from a run
-of the host. The wire tests run the real wrapper and host in a pseudo-terminal, with the synthetic
-provider of test_hosted_transport_contract.py; no model is called. The direct tests hand provider
-frames to the host object as test_project_boundary.py does, so that arrival order is exact.
+Expected values come from rules R1-R11 of the agy-questions contract, revision 7, and K1-K3 of the
+hosted-keys contract, revision 1, never from a run of the host. The wire tests run the real wrapper
+and host in a pseudo-terminal, with the synthetic provider of test_hosted_transport_contract.py; no
+model is called. The direct tests hand provider frames to the host object as
+test_project_boundary.py does, so that arrival order is exact.
 """
 
 from __future__ import annotations
@@ -385,6 +386,41 @@ def test_an_unfinished_escape_does_not_swallow_a_later_key(window, begun: bytes)
     assert window.answers("first-question") == [("first-question", "no")]
 
 
+@pytest.mark.parametrize("hosted", ["agy"], indirect=True)
+@pytest.mark.parametrize("letter, key, choice", [(b"A", b"d", "no"), (b"D", b"a", "yes")])
+def test_a_capital_letter_answers_nothing(window, letter: bytes, key: bytes, choice: str) -> None:
+    """K1. Red when a capital, typed or left over from an arrow key the lane gave up on, answers
+    or closes the question. The key typed at the end is the other one, so the answer tells them
+    apart."""
+
+    window.feed(window.ask("first-question"))
+    window.wait_shown("first-question")
+    window.press(letter)
+    window.press(b"\x1b[")
+    time.sleep(1)  # K3: past the 0.3 seconds and the polling; longer only makes it clearer
+    window.press(letter)
+    window.press(key)
+    window.wait(lambda: window.answers("first-question"))
+    assert window.answers("first-question") == [("first-question", choice)]
+
+
+@pytest.mark.parametrize("hosted", ["agy"], indirect=True)
+def test_a_key_pressed_again_and_again_after_an_unfinished_escape_answers(window) -> None:
+    """K3. Red when each key typed meanwhile extends the wait for the rest of the sequence."""
+
+    window.feed(window.ask("first-question"))
+    window.wait_shown("first-question")
+    window.press(b"\x1b]")
+
+    def answered() -> list[tuple[str, str | None]]:
+        time.sleep(0.07)  # with the wait's own 0.03: a key about every 0.1 seconds
+        window.press(b"d")
+        return window.answers("first-question")
+
+    window.wait(answered)
+    assert window.answers("first-question") == [("first-question", "no")]
+
+
 @pytest.mark.parametrize("hosted", ["muse"], indirect=True)
 def test_a_double_press_that_sets_a_question_aside_does_not_refuse_the_next(window) -> None:
     """R3 with R5. Red when setting a question aside leaves its read's second key live."""
@@ -587,9 +623,9 @@ AGENTS = pytest.mark.parametrize("agent", ["agy", "muse"])
 @AGENTS
 def test_waiting_questions_are_shown_one_at_a_time_as_a_first_one_is(
         world: dict[str, Path], agent: str) -> None:  # noqa: F811
-    """R1, R2. The oracle for "the same way" is the same request asked with nothing before it.
-    Red when order is lost, a question is shown early, silently or not at all, or a key that
-    finds no question still answers one."""
+    """R1, R2, K2. The oracle for "the same way" is the same request asked with nothing before it.
+    Red when order is lost, a question is shown early, silently or not at all, or without saying
+    that its keys must be lowercase, or a key that finds no question still answers one."""
 
     names = ("one", "two", "three")
     lane = _Direct(world, agent)
@@ -599,6 +635,7 @@ def test_waiting_questions_are_shown_one_at_a_time_as_a_first_one_is(
         alone = _Direct(world, agent)
         alone.ask(name)
         assert alone.shown and "permission_prompt" in json.dumps(alone.notices)
+        assert "lowercase" in "\n".join(alone.shown).lower()
         assert lane.shown[-len(alone.shown):] == alone.shown
         assert len(lane.notices) == count and lane.notices[-1:] == alone.notices
         lane.press("a")

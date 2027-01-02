@@ -161,6 +161,7 @@ public API is still pre-1.0.
 
 ### Fixed
 
+- Only a lowercase `a` or `d` answers a hosted lane, and a stray Alt+key no longer swallows them.
 - An Antigravity coordinator seat reads the run's report status (`dash_status.py show` on its
   own run, and `--help`) without waiting for a person, and as Validator prepares a report's
   arguments (`update`, which writes nothing). Recording a report (`record`) asks.

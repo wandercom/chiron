@@ -510,7 +510,9 @@ def hosted(tmp_path, monkeypatch, request):
 
         def rows(self):
             p = folder / "rpc.jsonl"
-            return [json.loads(x) for x in p.read_text().splitlines()] if p.exists() else []
+            text = p.read_text() if p.exists() else ""
+            # The stand-in may still be writing its last line; only a newline completes one.
+            return [json.loads(x) for x in text[: text.rfind("\n") + 1].splitlines()]
 
         def state(self):
             p = folder / "coder-persistent.json"

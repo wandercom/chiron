@@ -1238,14 +1238,16 @@ class Host:
         self.asking.update(answered=False, told=False, ahead=False)
         self.report("Notification", notification_type="permission_prompt")
         self.say(f"\n[asking the operator] {self.asking['what']}\n"
-                 "  press a to allow this once, d to deny it. Nothing is decided for you, "
-                 "and no choice that lasts beyond this request is offered here.")
+                 "  press a to allow this once, d to deny it, in lowercase (Caps Lock off). "
+                 "Nothing is decided for you, and no choice that lasts beyond this request is "
+                 "offered here.")
         self.throw_away(self.read_keys())
         now = time.monotonic()
         self.unread_until = now + READ_S if replacing or now - self.gone_at < READ_S else 0.0
 
     def read_keys(self) -> str:
-        """Each a and d typed since the last read, and nothing of an escape sequence."""
+        """Each lowercase a and d typed since the last read, and nothing of an escape sequence.
+        A capital is no answer: it may be the late end of an arrow key."""
 
         text = ""
         # A moment's wait after an Esc tells the key itself from the start of a sequence.
@@ -1258,17 +1260,21 @@ class Host:
             if not part:
                 break
             text += part
+        now = time.monotonic()
+        if now - self.begun_at > ESCAPE_S:
+            self.begun = ""
         if not text:
-            if time.monotonic() - self.begun_at > ESCAPE_S:
-                self.begun = ""
             return ""
-        if self.begun.strip("\x1b") or text[0] in "[O":
-            text = self.begun + text  # otherwise what was kept was the Esc key on its own
+        # A kept Esc that no [ or O follows was the key on its own.
+        kept = self.begun if self.begun.strip("\x1b") or text[0] in "[O" else ""
+        text = kept + text
+        goes_on = kept and not ESCAPE.match(text)  # still unfinished: its time runs on
         text = ESCAPE.sub("", text)
         rest = ESCAPE_BEGUN.search(text)
-        self.begun, self.begun_at = rest.group() if rest else "", time.monotonic()
-        return "".join(key for key in text[:rest.start() if rest else None].lower()
-                       if key in "ad")
+        self.begun = rest.group() if rest else ""
+        if not (goes_on and rest and rest.start() == 0):
+            self.begun_at = now
+        return "".join(key for key in text[:rest.start() if rest else None] if key in "ad")
 
     def throw_away(self, keys: str) -> None:
         """Say, once each time a question is shown, that keys came too early to answer it."""
@@ -1389,7 +1395,7 @@ class Host:
             wanted = "allow_once" if key == "a" else "reject_once"
             chosen = next((c for c in choices if c.get("kind") == wanted), None)
             if chosen is None and key == "a":
-                self.say("  this request offers no allow-once choice; d denies it")
+                self.say("  this request offers no allow-once choice; lowercase d denies it")
                 return False
             self.write({"jsonrpc": "2.0", "id": question["id"], "result": {"outcome": (
                 {"outcome": "selected", "optionId": chosen.get("optionId")}
