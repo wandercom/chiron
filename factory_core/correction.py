@@ -345,22 +345,13 @@ def verify_correction(record: CorrectionRecord | None) -> CorrectionReport:
 
     gaps: list[str] = []
     failures: list[str] = []
-    integrity: list[str] = []
     gate_reasons: list[str] = []
     reports: list[str] = []
 
     if not record.defect_id.strip():
         gaps.append("correction-defect-id-missing")
 
-    classifications: list[ControlClassification] = []
-    seen: set[str] = set()
-    for observation in record.controls:
-        if observation.test_id and observation.test_id in seen:
-            integrity.append(f"control-observation-duplicate:{observation.test_id}")
-            continue
-        if observation.test_id:
-            seen.add(observation.test_id)
-        classifications.append(classify_control(observation))
+    classifications, integrity = _classify_controls(record.controls)
 
     if not record.baseline_available:
         # Categorically weaker than a bounded correction; it gates instead of blocking so the
@@ -399,6 +390,33 @@ def verify_correction(record: CorrectionRecord | None) -> CorrectionReport:
         gate_reasons=tuple(dict.fromkeys(gate_reasons)),
         reports=tuple(dict.fromkeys(reports)),
     )
+
+
+def _classify_controls(
+    controls: Sequence[ControlObservation],
+) -> tuple[list[ControlClassification], list[str]]:
+    """Keep one classification per named control without hiding unrelated guard failures."""
+
+    classifications: list[ControlClassification] = []
+    positions: dict[str, int] = {}
+    integrity: list[str] = []
+    for observation in controls:
+        item = classify_control(observation)
+        index = positions.get(item.test_id)
+        if index is None:
+            if item.test_id:
+                positions[item.test_id] = len(classifications)
+            classifications.append(item)
+            continue
+
+        integrity.append(f"control-observation-duplicate:{item.test_id}")
+        if (
+            classifications[index].declared_role == item.declared_role == CONTROL_GREEN_NOW
+            and item.disposition == CONTROL_SUSPECTED_OVER_CONSTRAINT
+        ):
+            classifications[index] = item
+
+    return classifications, integrity
 
 
 def _verify_reproduction(
