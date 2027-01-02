@@ -1,10 +1,11 @@
 """Every permission request a hosted agent makes gets its own answer.
 
-Expected values come from rules R1-R11 of the agy-questions contract, revision 7, and K1-K3 of the
-hosted-keys contract, revision 4, and M1-M3 of the hosted-ignored contract, revision 3, never from
-a run of the host. The wire tests run the real wrapper and host in a pseudo-terminal, with the
-synthetic provider of test_hosted_transport_contract.py; no model is called. The direct tests hand
-provider frames to the host object as test_project_boundary.py does, so that arrival order is exact.
+Expected values come from rules R1-R11 of the agy-questions contract, revision 7, K1-K3 of the
+hosted-keys contract, revision 4, M1-M3 of the hosted-ignored contract, revision 3, and K1-K5 of
+the hosted-lines contract, revision 3, cited here as L1-L5; never from a run of the host.
+The wire tests run the real wrapper and host in a pseudo-terminal, with the synthetic provider of
+test_hosted_transport_contract.py; no model is called. The direct tests hand provider frames to
+the host object as test_project_boundary.py does, so that arrival order is exact.
 """
 
 from __future__ import annotations
@@ -85,6 +86,22 @@ def _steps(frames: list[dict[str, Any]]) -> list[int]:
             if frame.get("method") == "approval/decide"]
 
 
+def _screen(pane: bytes) -> str:
+    """What the terminal shows: without colours, bells and carriage returns."""
+
+    return re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|[\r\x07]", "", pane.decode(errors="replace"))
+
+
+def _blank_rows(pane: bytes, said: str) -> int | None:
+    """Blank rows between `said` and the next written row; None until that row has appeared."""
+
+    _, found, after = _screen(pane).partition(said)
+    rest, *rows = after.split("\n")
+    if found and rest.strip():
+        return 0  # the next line was written on the agent's own row
+    return next((n for n, row in enumerate(rows) if row.strip()), None)
+
+
 # --- Over the wire: real wrapper, real host, real terminal keys -------------------------------
 
 
@@ -121,8 +138,10 @@ threading.Thread(target=send_feed, daemon=True).start()
     for old, new in (
         (reading, reading + feed),
         # Antigravity answers a prompt when its turn ends, so the test sends that answer itself.
-        # Muse answers at once and holds the turn open (hold-turn), as the original provider does.
-        (prompted, '        if agent == "agy":\n            continue\n' + prompted),
+        # Muse answers at once and holds the turn open (hold-turn), as the original provider does,
+        # unless the test sends its receipt too (hold-receipt).
+        (prompted, '        if agent == "agy" or (folder / "hold-receipt").exists():\n'
+                   '            continue\n' + prompted),
         ('assert r["id"] == "permission-1" and ', "assert "),
         ('    if m == "initialize":\n',
          '    if m == "approval/decide" and (\n'
@@ -142,13 +161,17 @@ threading.Thread(target=send_feed, daemon=True).start()
 
 
 @pytest.fixture
-def window(hosted):  # noqa: F811
-    """A running hosted lane whose first turn is open, and the terminal a person sees it in."""
+def window(hosted, request):  # noqa: F811
+    """A running hosted lane whose first turn is open, and the terminal a person sees it in.
+    With the parameter "hold-receipt" the provider has the first message but has not said so."""
 
     lane = hosted
     executable = lane.folder / lane.agent
     executable.write_text(executable.read_text().splitlines()[0] + "\n" + _provider())
     (lane.folder / "hold-turn").touch()
+    hold_receipt = getattr(request, "param", None) == "hold-receipt"
+    if hold_receipt:
+        (lane.folder / "hold-receipt").touch()
     master, slave = os.openpty()
     child = subprocess.Popen(lane.command, cwd=lane.project, env=lane.env,
                              preexec_fn=lambda: os.login_tty(slave))
@@ -207,10 +230,52 @@ def window(hosted):  # noqa: F811
         wait(asked)
 
     def end_turn() -> None:
-        feed({"jsonrpc": "2.0", "id": prompts()[-1]["id"], "result": {"stopReason": "end_turn"}})
+        feed(turn_end())
 
     def received() -> list[dict[str, Any]]:
         return [r["wire_received"] for r in lane.rows() if "wire_received" in r]
+
+    def first_state() -> str | None:
+        return lane.state().get("deliveries", {}).get("initial", {}).get("state")
+
+    def feed_receipt() -> None:
+        """What tells the lane that the session has its first message."""
+
+        first = prompts()[0]
+        session = first["params"]["sessionId"]
+        if lane.agent == "agy":
+            feed(*({"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": session,
+                "update": {"sessionUpdate": "user_message_chunk", "content": part}}}
+                for part in first["params"]["prompt"]))
+            return
+        turn = {"sessionId": session, "turnId": f"turn-{first['id']}",
+                "commandId": first["params"]["commandId"]}
+        feed({"jsonrpc": "2.0", "id": first["id"], "result": {
+                 **turn, "status": "accepted", "disposition": "started", "startedNewTurn": True}},
+             {"jsonrpc": "2.0", "method": "turn/started", "params": turn})
+
+    def text(said: str) -> dict[str, Any]:
+        """The agent's own words, as its session reports them."""
+
+        prompt = prompts()[-1]
+        session, turn = prompt["params"]["sessionId"], f"turn-{prompt['id']}"
+        if lane.agent == "agy":
+            return {"jsonrpc": "2.0", "method": "session/update", "params": {
+                "sessionId": session, "update": {"sessionUpdate": "agent_message_chunk",
+                                                 "content": {"type": "text", "text": said}}}}
+        return {"jsonrpc": "2.0", "method": "item/completed", "params": {
+            "sessionId": session, "turnId": turn, "item": {
+                "itemId": f"{turn}-said", "kind": "agentMessage", "turnId": turn, "revision": 1,
+                "status": "completed", "recordedAt": "2026-11-14T09:00:00Z", "text": said}}}
+
+    def turn_end() -> dict[str, Any]:
+        prompt = prompts()[-1]
+        if lane.agent == "agy":
+            return {"jsonrpc": "2.0", "id": prompt["id"], "result": {"stopReason": "end_turn"}}
+        return {"jsonrpc": "2.0", "method": "turn/completed", "params": {
+            "sessionId": prompt["params"]["sessionId"], "turnId": f"turn-{prompt['id']}",
+            "terminal": "completed"}}
 
     def hold_decisions() -> None:
         (lane.folder / "hold-decisions").touch()
@@ -233,14 +298,15 @@ def window(hosted):  # noqa: F811
 
     try:
         wait(prompts)
-        if lane.agent == "muse":
+        if lane.agent == "muse" and not hold_receipt:
             wait(lambda: any("turn_started" in r for r in lane.rows()))
         yield SimpleNamespace(
             lane=lane, agent=lane.agent, wait=wait, prompts=prompts, feed=feed, shown=shown,
             wait_shown=wait_shown, answers=answers, press=lambda keys: os.write(master, keys),
             ask=ask, text_from=text_from, wait_asked=wait_asked, end_turn=end_turn, pane=pane,
             received=received, hold_decisions=hold_decisions,
-            refuse_last_decision=refuse_last_decision)
+            refuse_last_decision=refuse_last_decision, first_state=first_state,
+            feed_receipt=feed_receipt, text=text, turn_end=turn_end)
     finally:
         if child.poll() is None:
             child.terminate()
@@ -383,14 +449,16 @@ def test_a_key_meant_for_a_question_muse_settled_does_not_answer_the_next_reques
     ((b"\x1b[200~a\x1b[201~",), 0, b"d", "no", 1),
     ((b"\x1b]11;rgb:", b"00/", b"dada/adad\x07"), 0.2, b"d", "no", 0),
     ((b"\x1b",), 0, b"d", "no", 0),
+    ((b"\r",), 0, b"d", "no", 1),
 ], ids=["capital-a", "capital-d", "arrow-whole", "arrow-in-two", "pasted-word", "bracketed-paste",
-        "terminal-reply", "lone-escape"])
+        "terminal-reply", "lone-escape", "enter-alone"])
 def test_input_that_is_not_one_answer_letter_is_ignored_and_a_later_key_answers(
         window, pieces: tuple[bytes, ...], gap: float, key: bytes, choice: str,
         said: int) -> None:
-    """K1, K3, M1, M2. Red when a letter inside such input answers, when what was ignored holds
-    back a key typed clearly later, when the lane does not say, once, that it ignored characters or
-    a paste, or when it says so of escape sequences, which terminals also send by themselves."""
+    """K1, K3, M1, M2, L5. Red when a letter inside such input answers, when what was ignored holds
+    back a key typed clearly later, when the lane does not say, once, that it ignored characters,
+    Enter alone or a paste, or when it says so of escape sequences, which terminals
+    also send by themselves."""
 
     window.feed(window.ask("first-question"))
     window.wait_shown("first-question")
@@ -476,13 +544,8 @@ def test_a_key_meant_for_a_question_dropped_with_its_turn_does_not_answer_the_ne
     names = ("first-question", "second-question")
     # The session's echo of the first message is its receipt. Only then, and with no question on
     # screen, does the lane accept the next message, which it holds until the turn ends.
-    first = window.prompts()[0]["params"]
-    window.feed(*({"jsonrpc": "2.0", "method": "session/update", "params": {
-        "sessionId": first["sessionId"],
-        "update": {"sessionUpdate": "user_message_chunk", "content": part}}}
-        for part in first["prompt"]))
-    window.wait(lambda: window.lane.state().get("deliveries", {}).get("initial", {}).get("state")
-                == "observed")
+    window.feed_receipt()
+    window.wait(lambda: window.first_state() == "observed")
     message = window.lane.plan("the next turn")
     window.wait(lambda: window.lane.send(message).get("state") != "busy")
     # Accepted may still mean only queued; submitted means it was handed to the session.
@@ -512,30 +575,27 @@ def test_a_key_meant_for_a_question_dropped_with_its_turn_does_not_answer_the_ne
 @pytest.mark.parametrize("kind, text", [("NEED", "db access"), ("QUESTION", "which port")])
 def test_the_lanes_own_lines_never_become_part_of_what_the_agent_asks(
         window, kind: str, text: str, end: str) -> None:
-    """M3. Red when the watchdog, reading the screen, takes one of the lane's lines for the end of
-    the agent's own. What it reads from the agent's line with nothing below is what it must read."""
+    """M3, L2, L3. Red when the watchdog, reading the screen, takes one of the lane's lines for
+    the end of the agent's own, or when a reply to a key is not set off by exactly one blank row.
+    What it reads from the agent's line with nothing below is what it must read."""
 
     from harness.lane_watchdog import _screen_asks
 
     said = f"FACTORY_{kind}: {text}"
     alone = list(_screen_asks(f"{said}\n", kind))
     assert len(alone) == 1 and text in alone[0]
-    session = window.prompts()[-1]["params"]["sessionId"]
 
     def read_above(line: bytes, key: bytes, before: float = float("inf")) -> list[str]:
         """What is read once the agent has spoken and then `key` has brought up `line`."""
 
         start = len(window.pane)
-        window.feed({"jsonrpc": "2.0", "method": "session/update", "params": {
-            "sessionId": session, "update": {"sessionUpdate": "agent_message_chunk",
-                                             "content": {"type": "text", "text": said + end}}}})
+        window.feed(window.text(said + end))
         window.wait(lambda: said.encode() in window.pane[start:])
         window.press(key)
         assert time.monotonic() < before, "machine too slow to type within half a second"
         window.wait(lambda: line in window.pane[start:])
-        screen = window.pane[start:].decode(errors="replace")
-        # As the watchdog's terminal shows it: without colours, bells and carriage returns.
-        return list(_screen_asks(re.sub(r"\x1b\[[0-9;?]*[A-Za-z]|[\r\x07]", "", screen), kind))
+        assert _blank_rows(window.pane[start:], said) == 1
+        return list(_screen_asks(_screen(window.pane[start:]), kind))
 
     window.feed(*(window.ask(name) for name in ("first-question", "second-question",
                                                 "third-question")))
@@ -567,6 +627,58 @@ def test_a_request_made_while_no_turn_runs_is_cancelled_and_said(window) -> None
     window.wait(lambda: window.pane[before:].strip())
     assert window.answers("first-question") == [("first-question", "cancelled")]
     assert b"[asking the operator]" not in window.pane[before:]
+
+
+@pytest.mark.parametrize("end", ["", "\n", "\n\n"], ids=["no-newline", "newline", "blank-row"])
+@pytest.mark.parametrize("line", ["question", "turn-end"])
+def test_one_blank_row_separates_the_agents_text_from_the_lanes_next_line(
+        window, line: str, end: str) -> None:
+    """L2, L3. Red when the lane's line follows the agent's text with no blank row, or when the
+    separation is added to a newline or a blank row the agent wrote itself."""
+
+    said = "the agent's own words"
+    start = len(window.pane)
+    window.feed(window.text(said + end),
+                window.ask("first-question") if line == "question" else window.turn_end())
+    window.wait(lambda: _blank_rows(window.pane[start:], said) is not None)
+    assert _blank_rows(window.pane[start:], said) == 1
+
+
+def test_one_blank_row_separates_a_reply_to_a_key_from_the_question_above_it(window) -> None:
+    """L2. Red when the reply stands directly under the question, on its last row, or more than
+    one blank row below it. The agent writes nothing between them."""
+
+    window.feed(window.ask("first-question"))
+    window.wait_shown("first-question")
+    _settle()  # only so that all of the question's text is in
+    window.press(b"x")
+    window.wait(lambda: IGNORED in window.pane)
+    above, _, _ = _screen(window.pane).partition(IGNORED.decode())
+    assert len(above) - len(above.rstrip("\n")) == 2, above  # the row's own end, and one blank
+
+
+@pytest.mark.parametrize("window", ["hold-receipt"], indirect=True)
+def test_a_receipt_that_comes_while_a_question_is_open_leaves_the_lane_asking(window) -> None:
+    """L1. Red when the receipt of the message takes the lane out of asking-operator, so that a new
+    message is accepted over an open question; when the receipt is lost; or when the lane stays
+    busy after the question is answered and the turn has ended."""
+
+    window.feed(window.ask("first-question"))
+    window.wait_shown("first-question")
+    window.wait(lambda: window.lane.state().get("phase") == "asking-operator")
+    asking = window.lane.state()["asking"]
+    assert asking and window.first_state() != "observed"
+    window.feed_receipt()
+    window.wait(lambda: window.first_state() == "observed")
+    message = window.lane.plan("sent while the question is open")
+    assert window.lane.send(message)["state"] == "busy"
+    state = window.lane.state()
+    assert (state["phase"], state["asking"]) == ("asking-operator", asking)
+    assert len(window.prompts()) == 1
+    window.press(b"d")
+    window.wait(lambda: window.answers("first-question"))
+    window.end_turn()  # the session's next report, not the answer, changes the phase
+    window.wait(lambda: window.lane.send(message)["state"] != "busy")
 
 
 MUSE = pytest.mark.parametrize("hosted", ["muse"], indirect=True)

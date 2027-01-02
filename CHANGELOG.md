@@ -163,7 +163,9 @@ public API is still pre-1.0.
 
 - A question in a hosted lane takes only a lowercase `a` or `d`, and every hint says so.
 - A hosted lane says, at most once per question, that typed text was ignored because it is not `a` or
-  `d` alone. A blank row keeps this and its other replies to a key out of an agent's `FACTORY_` line.
+  `d` alone. One blank row above every line the Factory writes there keeps it out of an agent's
+  `FACTORY_` line.
+- A hosted lane still counts as asking when a message is taken while its question is open.
 - An Antigravity coordinator seat reads the run's report status (`dash_status.py show` on its
   own run, and `--help`) without waiting for a person, and as Validator prepares a report's
   arguments (`update`, which writes nothing). Recording a report (`record`) asks.

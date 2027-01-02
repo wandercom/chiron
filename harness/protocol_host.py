@@ -678,6 +678,7 @@ class Host:
     begun_at = 0.0
     can_answer = False  # whether all that was last read, as it came, was an ``ANSWER``
     typed = False  # whether the last read held any typed character, escape sequences aside
+    newlines = 2  # how many newlines the pane ends with, other whitespace aside; 2: a blank row
 
     def __init__(self, args: argparse.Namespace, provider: list[str]) -> None:
         self.args = args
@@ -851,11 +852,14 @@ class Host:
     # -- the pane and the retained record ------------------------------------------------
 
     def show(self, text: str) -> None:
-        """Queue text for the pane. The pane is a courtesy and never holds the session up:
-        the wrapper that drains this terminal is at times waiting on this very program (while
-        it hands a message over), so a write that waited for the terminal would wait for
-        itself. What does not fit is dropped from the front; the lane's record is elsewhere."""
+        """Queue an agent's text for the pane; this program's own lines go through ``say``.
+        The pane is a courtesy and never holds the session up: the wrapper that drains this
+        terminal is at times waiting on this very program (while it hands a message over), so
+        a write that waited for the terminal would wait for itself. What does not fit is
+        dropped from the front; the lane's record is elsewhere."""
 
+        words = text.rstrip()
+        self.newlines = text[len(words):].count("\n") + (0 if words else self.newlines)
         self.pane.extend(text.encode("utf-8", "replace"))
         if len(self.pane) > PANE_LIMIT:
             del self.pane[:len(self.pane) - PANE_LIMIT]
@@ -873,13 +877,11 @@ class Host:
             del self.pane[:written]
 
     def say(self, text: str) -> None:
+        """Show a line of this program's own, one blank row below whatever came before it: the
+        watchdog reads an agent's FACTORY_ line from the screen down to the next blank row."""
+
+        text = "\n" * (2 - self.newlines) + text.lstrip("\n")
         self.show(text if text.endswith("\n") else text + "\n")
-
-    def say_apart(self, text: str) -> None:
-        """Say it below a blank row, wherever the agent's own text stopped: the watchdog reads
-        an agent's FACTORY_ line from the screen down to the next blank row."""
-
-        self.say("\n\n" + text)
 
     def keep(self, direction: str, frame: object) -> None:
         if self.frames_logged >= FRAME_LOG_LIMIT:
@@ -897,6 +899,14 @@ class Host:
     def report(self, event: str, **fields: object) -> None:
         native_session.record_hook(self.journal, {
             "hook_event_name": event, "session_id": self.session, **fields}, "hosted")
+
+    def receipt(self, turn: dict) -> None:
+        """Report a message as taken. The lane reads any later report as the end of a question,
+        so one that is still open is reported again."""
+
+        self.report("UserPromptSubmit", prompt=turn["text"], turn_id=turn["turn"])
+        if self.asking and not self.asking.get("answered"):
+            self.report("Notification", notification_type="permission_prompt")
 
     # -- the wire ------------------------------------------------------------------------
 
@@ -1009,7 +1019,7 @@ class Host:
                 turn["observed"] = True
                 turn["turn"] = str(params.get("turnId"))
                 self.turns[turn["turn"]] = turn
-                self.report("UserPromptSubmit", prompt=turn["text"], turn_id=turn["turn"])
+                self.receipt(turn)
                 self.say(f"\n[turn started] {turn['text'].splitlines()[0][:120]}")
         elif method == "item/started":
             item = _dict(params.get("item"))
@@ -1027,7 +1037,7 @@ class Host:
                 turn["reply"] = item["text"]
                 if str(item.get("itemId")) not in self.streamed:
                     # Its text never came as it was written, only now, whole: show it now.
-                    self.say("\n" + item["text"])
+                    self.show("\n" + item["text"])
             elif item.get("kind") not in ("agentMessage", "userMessage", None):
                 self.say(f"\n[{item.get('kind')}] {str(item.get('status') or '')}")
         elif method == "turn/completed":
@@ -1159,8 +1169,7 @@ class Host:
     def prompt_seen(self) -> None:
         if self.flight is not None and not self.flight["observed"]:
             self.flight["observed"] = True
-            self.report("UserPromptSubmit", prompt=self.flight["text"],
-                        turn_id=self.flight["turn"])
+            self.receipt(self.flight)
 
     def prompt_answered(self, frame: dict) -> None:
         flight = self.flight
@@ -1289,8 +1298,7 @@ class Host:
 
         if keys and self.asking and not (self.asking.get("told") or self.asking.get("answered")):
             self.asking["told"] = True
-            self.say_apart(
-                "  a key pressed before you could read this was ignored; it is still open")
+            self.say("  a key pressed before you could read this was ignored; it is still open")
 
     def decision_answered(self, frame: dict) -> None:
         """Muse's reply to ``approval/decide``. A result settles nothing by itself. An error
@@ -1427,7 +1435,7 @@ class Host:
                 "requirementId": question["requirement"], "choiceId": chosen.get("choiceId"),
                 "commandId": uuid7()})
             self.decided = {**self.decided, sent: question}
-        self.say_apart("  allowed once" if key == "a" else "  denied")
+        self.say("  allowed once" if key == "a" else "  denied")
         return True
 
     # -- the session ---------------------------------------------------------------------
@@ -1598,7 +1606,7 @@ class Host:
             elif self.typed and self.asking and not (
                     self.asking.get("hinted") or self.asking.get("answered")):
                 self.asking["hinted"] = True
-                self.say_apart("  ignored: press a or d alone, in lowercase")
+                self.say("  ignored: press a or d alone, in lowercase")
             readable, _, _ = select.select([server.fileno()], [], [], 0)
             if server.fileno() in readable:
                 with server.accept()[0] as connection:
